@@ -1,20 +1,26 @@
 ---
-title: 快速开始与安装
-description: 安装单二进制 rship 客户端、授权连接云盘存储后端，并运行你的第一次支持崩溃断点续传的同步任务。
+title: 安装与快速上手
+description: 安装单二进制 rship 客户端、连接云存储，并跑通第一次支持崩溃断点续传的传输任务。
 section: getting-started
 ---
 
-`rship` 作为单个自包含原生可执行文件发布，同时提供支持 Feature 按需裁剪的模块化 Rust SDK。
+`rship` 既可以作为单个自包含的原生可执行文件直接使用，也提供支持按特性裁剪的 Rust SDK crate。
 
 ## 安装
 
-推荐通过通用安装脚本安装最新预编译版本——脚本会自动从 [GitHub Releases](https://github.com/hua0512/rship/releases/latest) 解析最新标签、识别系统、架构与 libc（`glibc >= 2.28` 的 Linux 主机默认选择 `gnu`，Alpine 或低版本 glibc 自动选择静态 `musl`）并自动校验 `SHA256SUMS.txt`；也可以按架构手动下载压缩包（支持 Linux glibc ≥ 2.28 `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu`、Linux 静态 musl `x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl`、macOS `aarch64-apple-darwin` / `x86_64-apple-darwin` 与 Windows `x86_64-pc-windows-msvc`）。
+最省事的方式是运行通用安装脚本。脚本会自动从 [GitHub Releases](https://github.com/hua0512/rship/releases/latest) 拉取最新版，识别系统、CPU 架构和 libc 环境（`glibc >= 2.28` 的 Linux 默认选 `gnu`，Alpine 或老版本系统自动切到静态 `musl`），并在安装前校验 `SHA256SUMS.txt`。
+
+你也可以按平台手动下载压缩包：
+- **Linux（glibc >= 2.28）**：`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`
+- **Linux（静态 musl）**：`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`
+- **macOS**：`aarch64-apple-darwin`、`x86_64-apple-darwin`
+- **Windows**：`x86_64-pc-windows-msvc`
 
 <CodeTabs>
 <CodeTab label="macOS / Linux">
 
 ```bash
-# 自动解析最新 GitHub Release、识别 gnu (glibc >= 2.28) / musl 并校验 SHA256SUMS.txt
+# 自动获取最新 Release、识别 gnu (glibc >= 2.28) / musl，并校验 SHA256SUMS.txt
 curl -fsSL https://hua0512.github.io/rship/install.sh | sh
 
 # 可选：指定版本、libc（gnu|musl）或自定义安装目录
@@ -26,10 +32,10 @@ curl -fsSL https://hua0512.github.io/rship/install.sh | sh
 <CodeTab label="Windows (PowerShell)">
 
 ```powershell
-# 自动解析最新版本、校验 SHA256，并将 rship 加入用户 PATH
+# 自动获取最新版、校验 SHA256，并将 rship 加入当前用户的 PATH
 irm https://hua0512.github.io/rship/install.ps1 | iex
 
-# 可选：提前固定需要安装的发布版本
+# 可选：先指定需要安装的版本
 # $env:RSHIP_VERSION = "v0.1.0"
 # irm https://hua0512.github.io/rship/install.ps1 | iex
 ```
@@ -40,7 +46,7 @@ irm https://hua0512.github.io/rship/install.ps1 | iex
 ```bash
 VERSION="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/hua0512/rship/releases/latest | sed 's|.*/||')"
 OS="$(uname -s)" ARCH="$(uname -m)"
-# Alpine / 极简容器 / glibc < 2.28 请改用 -musl
+# Alpine、极简容器或 glibc < 2.28 请把后缀换成 -musl
 case "${OS}:${ARCH}" in
   Linux:x86_64|Linux:amd64)    TARGET="x86_64-unknown-linux-gnu" ;;
   Linux:aarch64|Linux:arm64)   TARGET="aarch64-unknown-linux-gnu" ;;
@@ -68,7 +74,7 @@ Expand-Archive $Archive -DestinationPath "$env:LOCALAPPDATA\rship" -Force
 </CodeTabs>
 
 <Callout type="tip" title="安装包完整性校验">
-`install.sh` 与 `install.ps1` 在覆盖二进制前都会自动校验 `SHA256SUMS.txt`。如选择手动下载，可使用同一 release tag 下的校验文件核对哈希：
+`install.sh` 和 `install.ps1` 在写入二进制之前都会自动校验 `SHA256SUMS.txt`。如果你是手动下载的压缩包，可以用同一版本的校验文件自行核对：
 
 ```bash
 curl -fsSLO "https://github.com/hua0512/rship/releases/download/${VERSION}/SHA256SUMS.txt"
@@ -78,13 +84,15 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 
 ## 连接存储后端
 
-如果机器上已配置 `rclone`，可以直接前往[从 rclone 迁移](/guide/migration)一条命令导入 8 大云盘配置（`rship config import-rclone`），或参考[Google Drive OAuth 5 分钟指南](/providers/gdrive#oauth-20-setup)、[S3 / R2 12 预设](/providers/s3)与 [Dropbox 控制台配置](/providers/dropbox) 获取凭据后直接授权：
+如果本机已经配好了 `rclone`，可以直接看[从 rclone 迁移](/guide/migration)，一条 `rship config import-rclone` 就能导入 8 种云盘配置。
+
+如果要从头授权，可以先按[Google Drive OAuth 配置指南](/providers/gdrive#oauth-20-setup)、[S3 与兼容存储（12 个预设）](/providers/s3)或 [Dropbox 配置指南](/providers/dropbox)拿到凭据，再执行 `rship auth`：
 
 ```bash
-# Google Drive（桌面 OAuth2 PKCE 本地回环授权）
+# Google Drive（桌面端 OAuth 2.0 PKCE 本地回调）
 rship auth gdrive gdrive --client-id <CLIENT_ID> --client-secret <CLIENT_SECRET>
 
-# Cloudflare R2 / AWS S3 / MinIO（内置 12 个主流服务商预设）
+# Cloudflare R2 / AWS S3 / MinIO（内置 12 个常用服务商预设）
 rship auth s3 r2 \
   --provider r2 \
   --bucket my-backups \
@@ -96,63 +104,63 @@ rship auth s3 r2 \
 # SSH / SFTP
 rship auth sftp vps --host 10.0.0.5 --user deploy --key-file ~/.ssh/id_ed25519
 
-# 在任意后端之上叠加零知识 STREAM OAE2 客户端加密保险库
+# 在任意后端之上叠加零知识 STREAM OAE2 加密库
 rship auth crypt vault --target r2:encrypted-vault --password "strong-passphrase"
 
-# 测试连通性并查看配额信息
+# 检查连通性并查看剩余空间
 rship config test r2
 rship about r2:
 ```
 
-想要交互式组合加密与密钥环命令？试试[存储后端配置生成器](/providers/)。
+想省去手拼参数？可以用[存储后端配置生成器](/providers/)直接勾选生成整套命令。
 
-## 运行第一次断点续传任务
+## 跑通第一次断点续传任务
 
 ```bash
-# 最简上手：先用 --dry-run 预览计划，再正式执行首次拷贝
+# 上手示例：先加 --dry-run 试运行，确认无误再真正上传
 rship copy ./photos gdrive:backups/photos --dry-run
 rship copy ./photos gdrive:backups/photos
 
-# 生产推荐：开启 Falcon 双通道自适应并发，并硬限制带宽与 16 MiB 缓冲池
+# 生产常用：启用 Falcon 双通道自适应并发，限制带宽与 16 MiB 内存缓冲池
 rship copy ./photos gdrive:backups/photos --adaptive --bwlimit 20M --max-buffer-mem 16M
 
-# 带顺序过滤规则、体积/时间范围与删除熔断保护的镜像同步
+# 镜像同步：配合过滤规则、文件大小/修改时间筛选，以及误删保护上限
 rship sync ./workspace r2:workspace --filter-from ./rules.txt --min-size 1K --max-age 30d --max-delete 100
 
-# 零流量云内服务端直接拷贝与重命名
+# 同云内零流量服务端直接拷贝或重命名
 rship copyto r2:backups/a.bin r2:backups/b.bin
 
-# 安全的单机/云端三树双向同步（默认 keep-both 零数据丢失策略）
+# 三树双向同步（默认 keep-both，冲突时保留双方副本，不丢数据）
 rship bisync ./notes gdrive:notes --conflict-strategy keep-both
 
-# 并发只读一致性校验（对比大小与共同哈希）
+# 并发只读校验（对比文件大小与共同哈希）
 rship check ./photos gdrive:backups/photos --checkers 16
 ```
 
-## 安全中断与崩溃恢复
+## 安全中断与断点续传
 
-按下 `Ctrl+C`（`SIGINT`）或发送 `SIGTERM` 时，`rship` 会优雅取消在途数据流、将 SQLite WAL 日志刷盘并保留未完成的分片/断点会话，随后以退出码 `130` 打印可直接执行的续传命令：
+按下 `Ctrl+C`（`SIGINT`）或发送 `SIGTERM` 时，`rship` 会先停掉进行中的传输流，把进度刷入 SQLite WAL 并保留尚未提交的分片会话，最后以退出码 `130` 退出，同时在终端打印可以直接复制执行的续传命令：
 
 ```bash
-# 查看近期作业记录与可恢复的活动会话
+# 查看最近的作业记录和可恢复的会话
 rship status
 
-# 保留原本全部参数与过滤规则直接断点续传
+# 沿用原来的全部参数和过滤规则继续传输
 rship resume <job-id>
 
-# 清理已放弃的本地暂存分片与远端未提交多段上传
+# 清理不再需要的本地临时分片，以及远端未完成的分片上传
 rship gc
 ```
 
-## 启用 Shell 自动补全
+## 开启 Shell 自动补全
 
 ```bash
-# Bash / Zsh / Fish / PowerShell / Elvish
+# 支持 Bash / Zsh / Fish / PowerShell / Elvish
 rship completions bash > ~/.local/share/bash-completion/completions/rship
 rship completions zsh > ~/.zfunc/_rship
 rship completions fish > ~/.config/fish/completions/rship.fish
-# PowerShell：追加写入 $PROFILE（若尚未创建配置文件，先执行 New-Item -Force $PROFILE）
+# PowerShell：追加到 $PROFILE（若文件不存在，先运行 New-Item -Force $PROFILE）
 rship completions powershell >> $PROFILE
 ```
 
-需要部署到无头 VPS 或 Docker 容器？请继续阅读[无头 VPS、Docker 与密钥环](/guide/deployment)、[双向同步 (Bisync)](/guide/bisync) 或[配置与故障排查](/guide/troubleshooting)。
+准备部署到远程 VPS 或 Docker 容器？可以接着看[VPS、Docker 与密钥环](/guide/deployment)、[双向同步（Bisync）](/guide/bisync)和[配置与故障排查](/guide/troubleshooting)。

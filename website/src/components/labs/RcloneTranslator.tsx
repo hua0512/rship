@@ -56,34 +56,34 @@ const COPY: Record<Locale, TranslatorCopy> = {
   zh: {
     labelRclone: 'rclone',
     labelRship: 'rship',
-    safetyNoteLabel: '内核级增强',
+    safetyNoteLabel: 'rship 带来的改进',
     copy: '复制',
     copied: '已复制',
     scenarios: {
       import: {
         label: '导入配置',
         upgrade:
-          '直接解析 8 大云盘配置，自动解密 AES-256-CTR 混淆密码并以 0600 权限落盘，还可选迁移进操作系统密钥环。',
+          '直接解析 8 种云存储后端配置，自动解密 AES-256-CTR 混淆密码并以 0600 权限写入，还可选把密钥迁入系统密钥环。',
       },
       copy: {
         label: '并发拷贝',
         upgrade:
-          'Falcon 双通道自适应区分小文件与大文件流，硬上限 <= 64 MiB 内存池，并默认启用 SQLite WAL 崩溃断点续传。',
+          'Falcon 双通道调度自动将小文件与大文件分流，缓冲池硬上限控制在 64 MiB RSS 以内，并自带 SQLite WAL 断点续传。',
       },
       sync: {
         label: '安全镜像同步',
         upgrade:
-          'Observation Completeness Gate 会在任何一次远端目录遍历失败时自动熔断所有删除操作，彻底杜绝网络抖动导致的误删。',
+          '目录完整遍历保护会在任意一页目录拉取失败时中止全部删除操作，避免网络抖动引发误删。',
       },
       bisync: {
         label: '双向同步',
         upgrade:
-          '三树模型双向同步默认采用 keep-both 零丢失策略，并显式捕获 NFC/大小写路径冲突，绝不静默覆盖任何文件。',
+          '三树双向同步默认采用 keep-both 策略保留冲突副本，并主动检出 NFC 与大小写路径冲突，不会静默覆盖文件。',
       },
       crypt: {
-        label: '流式加密保险库',
+        label: '加密库',
         upgrade:
-          '基于 STREAM OAE2（64 KiB XChaCha20-Poly1305），本地吞吐达 1,214 MiB/s 且峰值仅 52.9 MiB RSS（比 rclone 快 4.07×），并支持按字节偏移拉取密文片段，无需下载整包。',
+          'STREAM OAE2（64 KiB XChaCha20-Poly1305）本地写入可达 1,214 MiB/s、峰值内存仅 52.9 MiB（比 rclone 快 4.07 倍），并支持通过 HTTP Range 按偏移量随机解密，无需下载整包。',
       },
     },
   },

@@ -37,18 +37,18 @@ const COPY: Record<Locale, ComposerCopy> = {
   },
   zh: {
     title: '存储后端配置生成器',
-    subtitle: '选择目标云并叠加加密 Vault 或系统密钥环 — 全程在浏览器本地生成，零数据上传。',
-    badgeLocal: '100% 浏览器本地生成',
-    optCrypt: '叠加 STREAM OAE2 加密层',
-    optKeyring: '迁移密钥至系统 Keyring',
-    optRclone: '直接从 rclone.conf 导入',
+    subtitle: '选择云存储服务，按需叠加加密库或系统密钥环 — 命令全部在浏览器本地拼接，不会上传任何信息。',
+    badgeLocal: '纯本地生成',
+    optCrypt: '叠加 STREAM OAE2 加密库',
+    optKeyring: '将密钥存入系统密钥环',
+    optRclone: '从 rclone.conf 导入',
     copyScript: '复制脚本',
     copied: '已复制',
     cImport: '# 1. 从 rclone.conf 导入现有配置（可先加 --dry-run 预览）',
-    cConnectPrefix: '# 1. 配置连接',
-    cCrypt: '# 2. 在目标后端之上叠加可 Seek 的 STREAM OAE2 加密保险库',
-    cKeyring: '# 将明文凭据锁入操作系统密钥环',
-    cSync: '# 执行自适应断点续传同步（<= 64 MiB RSS）',
+    cConnectPrefix: '# 1. 授权并连接',
+    cCrypt: '# 2. 在目标后端上叠加支持随机读取的 STREAM OAE2 加密库',
+    cKeyring: '# 将配置里的明文密钥迁入系统密钥环',
+    cSync: '# 运行自适应并发同步（支持断点续传，峰值内存 <= 64 MiB）',
   },
 }
 
@@ -56,7 +56,9 @@ interface ProviderPreset {
   id: string
   name: string
   sub: string
+  subZh?: string
   meta: string
+  metaZh: string
   cmd: string
   target: string
 }
@@ -67,6 +69,7 @@ const PRESETS: ProviderPreset[] = [
     name: 'Cloudflare R2',
     sub: 'S3 · SigV4',
     meta: 'S3 Preset · CRC32C · Parallel Multipart',
+    metaZh: 'S3 内置预设 · CRC32C 校验 · 并发分片上传',
     cmd: 'rship auth s3 r2 --provider r2 --bucket backups --region auto --endpoint https://<ACCOUNT_ID>.r2.cloudflarestorage.com',
     target: 'r2:backups',
   },
@@ -75,6 +78,7 @@ const PRESETS: ProviderPreset[] = [
     name: 'Google Drive',
     sub: 'OAuth2 PKCE',
     meta: 'Drive v3 · 256 MiB 308 Resumable · changes.list',
+    metaZh: 'Drive v3 · 256 MiB 断点续传 · changes.list 增量缓存',
     cmd: 'rship auth gdrive gdrive --client-id <CLIENT_ID> --client-secret <CLIENT_SECRET>',
     target: 'gdrive:backups',
   },
@@ -83,6 +87,7 @@ const PRESETS: ProviderPreset[] = [
     name: 'SSH / SFTP',
     sub: 'russh',
     meta: 'Pooled Sessions · Offset Crash-Resume · known_hosts',
+    metaZh: '连接池复用 · 偏移量断点续传 · known_hosts 校验',
     cmd: 'rship auth sftp vps --host 10.0.0.5 --user deploy --key-file ~/.ssh/id_ed25519',
     target: 'vps:/srv/backups',
   },
@@ -91,6 +96,7 @@ const PRESETS: ProviderPreset[] = [
     name: 'WebDAV / NAS',
     sub: 'Nextcloud',
     meta: 'Chunked Upload v2 · Server-Side COPY',
+    metaZh: 'Chunked Upload v2 分片上传 · 服务端 COPY',
     cmd: 'rship auth webdav nc --vendor nextcloud --url https://cloud.example.com/remote.php/dav/files/alice --username alice',
     target: 'nc:backups',
   },
@@ -98,7 +104,9 @@ const PRESETS: ProviderPreset[] = [
     id: 'dropbox',
     name: 'Dropbox v2',
     sub: '4 MiB Block Hash',
+    subZh: '4 MiB 块哈希',
     meta: '4 MiB Upload Session · Native Content Hash',
+    metaZh: '4 MiB 分片上传会话 · 原生内容哈希校验',
     cmd: 'rship auth dropbox dbx --client-id <APP_KEY>',
     target: 'dbx:backups',
   },
@@ -107,6 +115,7 @@ const PRESETS: ProviderPreset[] = [
     name: 'Google Cloud Storage',
     sub: 'JWT / PKCE',
     meta: 'JSON API v1 · 256 KiB 308 Resumable · Rewrite Copy',
+    metaZh: 'JSON API v1 · 256 KiB 对齐续传 · 服务端重写拷贝',
     cmd: 'rship auth gcs gcs --bucket my-archive --service-account-file ./sa.json',
     target: 'gcs:my-archive',
   },
@@ -115,6 +124,7 @@ const PRESETS: ProviderPreset[] = [
     name: 'Azure Blob',
     sub: 'SharedKey / SAS',
     meta: 'REST 2023-11-03 · Put Block Parallel Resume',
+    metaZh: 'REST 2023-11-03 · Put Block 并发分块续传',
     cmd: 'rship auth azureblob az --account myacct --container backups --key <KEY>',
     target: 'az:backups',
   },
@@ -123,6 +133,7 @@ const PRESETS: ProviderPreset[] = [
     name: 'OneDrive / SharePoint',
     sub: 'Microsoft Graph',
     meta: '320 KiB Upload Sessions · Async Server Copy',
+    metaZh: '320 KiB 对齐上传会话 · 异步服务端拷贝',
     cmd: 'rship auth onedrive od --client-id <AZURE_CLIENT_ID>',
     target: 'od:backups',
   },
@@ -207,7 +218,9 @@ export function ProviderComposer() {
                   <span>{p.name}</span>
                   {isActive && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--brand)]" />}
                 </span>
-                <span className="font-mono text-[10.5px] text-[var(--muted)]">{p.sub}</span>
+                <span className="font-mono text-[10.5px] text-[var(--muted)]">
+                  {locale === 'zh' && p.subZh ? p.subZh : p.sub}
+                </span>
               </button>
             )
           })}
@@ -216,7 +229,9 @@ export function ProviderComposer() {
         {/* Right Detail Panel */}
         <div className="flex min-w-0 flex-col gap-3.5 bg-[var(--code-bg)] p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="font-mono text-[11px] text-[var(--muted)]">{active.meta}</span>
+            <span className="font-mono text-[11px] text-[var(--muted)]">
+              {locale === 'zh' ? active.metaZh : active.meta}
+            </span>
             <button
               type="button"
               onClick={() => void copy(plainScript)}

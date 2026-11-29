@@ -1,14 +1,14 @@
 ---
 title: 配置与故障排查
-description: config.toml 字段说明、状态目录结构、环境变量、ProcessLock 行为、代理/TLS 配置及常见故障恢复手册。
+description: config.toml 字段说明、状态目录结构、环境变量、ProcessLock 文件锁行为、代理与自签 TLS 配置，以及常见排障方法。
 section: core
 ---
 
-随时可通过 `rship config path`、`rship config show`（默认将敏感字段脱敏为 `***REDACTED***`，传入 `--show-secrets` 可显示明文）与 `rship status` 检查当前生效的配置路径与运行状态。
+需要确认当前生效的配置或作业状态时，可以随时运行 `rship config path`、`rship config show`（敏感字段默认脱敏为 `***REDACTED***`，加 `--show-secrets` 可显示明文）和 `rship status`。
 
 ## `config.toml` 结构
 
-`rship` 以原子写方式生成声明式 TOML 配置，在 Unix 系统上自动设置 `0600` 文件权限（父目录为 `0700`）：
+`rship` 采用声明式 TOML 配置，写入时走原子替换，不会把配置文件写坏；在 Unix 系统上会自动设置 `0600` 文件权限（父目录为 `0700`）：
 
 ```toml
 [defaults]
@@ -53,48 +53,48 @@ password = "keyring://rship/crypt.vault.password"
 filename_encryption = "standard"
 ```
 
-`[remotes.<alias>]` 支持的 `type` 值包括 `"local"`、`"gdrive"`、`"s3"`、`"onedrive"`、`"webdav"`、`"sftp"`、`"dropbox"`、`"gcs"`、`"azureblob"` 与 `"crypt"`。
+`[remotes.<alias>]` 支持的 `type` 包括 `"local"`、`"gdrive"`、`"s3"`、`"onedrive"`、`"webdav"`、`"sftp"`、`"dropbox"`、`"gcs"`、`"azureblob"` 和 `"crypt"`。
 
 ## 状态目录结构
 
-默认情况下，`rship` 按各操作系统规范解析应用目录（`ProjectDirs::from("dev", "rship", "rship")`，可通过 `--config` / `RSHIP_CONFIG` 与 `--state-dir` / `RSHIP_STATE_DIR` 覆盖）：
+默认情况下，`rship` 按各操作系统的应用目录规范定位数据目录（`ProjectDirs::from("dev", "rship", "rship")`），也可通过 `--config` / `RSHIP_CONFIG` 和 `--state-dir` / `RSHIP_STATE_DIR` 覆盖：
 
-| `state_dir` 内条目 | 用途 |
+| `state_dir` 内文件/目录 | 作用 |
 | :--- | :--- |
-| `state.db`（`-wal`、`-shm`） | WAL 模式 SQLite 数据库，存储作业历史、`Intent` 记录、断点续传 URI/ETag、`bisync` 基线（`sync_baseline`）以及 Google Drive `changes.list` 目录缓存。 |
-| `locks/<sha256_prefix>.lock` | 按目标端标识隔离的非阻塞互斥建议锁（`ProcessLock`），防止并发 `rship` 进程损坏共享目标或分片状态。 |
-| `runs/` | 单次运行临时生成的 `sync-<job_id>.db`（`SqliteSyncIndex`）索引库及 `--strict-source` 私有文件快照（运行结束后自动清理）。 |
-| `tokens/` | OAuth2 访问/刷新令牌 JSON（`<remote>.json`、`<remote>.dropbox.json`、`<remote>.gcs.json`、`<remote>.onedrive.json`）及解出的 Service Account JSON 密钥（权限 `0600`）。 |
+| `state.db`（`-wal`、`-shm`） | WAL 模式 SQLite 数据库，记录作业历史、传输意图（`Intent`）、续传 URI/ETag、`bisync` 基线（`sync_baseline`）以及 Google Drive `changes.list` 目录缓存。 |
+| `locks/<sha256_prefix>.lock` | 按目标端隔离的非阻塞互斥建议锁（`ProcessLock`），避免多个 `rship` 进程同时写入损坏目标文件或分片状态。 |
+| `runs/` | 单次任务生成的临时索引库 `sync-<job_id>.db`（`SqliteSyncIndex`）以及 `--strict-source` 私有文件快照，任务结束后自动清理。 |
+| `tokens/` | OAuth 2.0 访问与刷新令牌 JSON（`<remote>.json`、`<remote>.dropbox.json`、`<remote>.gcs.json`、`<remote>.onedrive.json`），以及导入凭据包时解出的服务账号密钥文件（权限 `0600`）。 |
 
 ## 环境变量
 
-常用运行时参数均可通过环境变量注入，适配 systemd 单元、CI 构建机与 Docker 容器：
+高频运行时选项均可通过环境变量注入，适合 systemd、CI 与 Docker 环境：
 
-| 环境变量 | 等价参数 | 说明 |
+| 环境变量 | 对应参数 | 说明 |
 | :--- | :--- | :--- |
 | `RSHIP_PROFILE` | `-p, --profile <NAME>` | 默认启用的 `[profiles.<NAME>]` 预设名 |
 | `RSHIP_CONFIG` | `--config <PATH>` | 覆盖 `config.toml` 路径 |
 | `RSHIP_STATE_DIR` | `--state-dir <PATH>` | 覆盖状态目录（`state.db`、`locks/`、`runs/`、`tokens/`） |
-| `RSHIP_CA_CERT` | `--ca-cert <PATH>` | 指定自定义 PEM 根证书包（用于企业内网/代理 TLS 根证书） |
-| `RSHIP_PROXY` | `--proxy <URL>` | 为控制面与数据面设置代理（`http://`、`https://`、`socks5://`、`socks5h://`） |
-| `RSHIP_TPSLIMIT` | `--tpslimit <N>` | 全局主动限速：每秒 API 请求数上限 |
-| `RSHIP_DRIVE_STOP_ON_UPLOAD_LIMIT` | `--drive-stop-on-upload-limit` | 触及 Google Drive 750 GiB/日上限时快速返回 `QuotaExceeded` |
-| `RSHIP_LOW_LEVEL_RETRIES` | `--low-level-retries <N>` | 云端后端单次 HTTP 请求的重试上限 |
-| `NO_COLOR` / `CLICOLOR_FORCE` | — | 控制 ANSI 色彩输出（`TERM=dumb` 同样关闭色彩） |
+| `RSHIP_CA_CERT` | `--ca-cert <PATH>` | 自定义 PEM 根证书（用于企业内网或代理自签 CA） |
+| `RSHIP_PROXY` | `--proxy <URL>` | 为控制面和数据面指定代理（`http://`、`https://`、`socks5://`、`socks5h://`） |
+| `RSHIP_TPSLIMIT` | `--tpslimit <N>` | 全局每秒 API 请求数上限 |
+| `RSHIP_DRIVE_STOP_ON_UPLOAD_LIMIT` | `--drive-stop-on-upload-limit` | 触发 Google Drive 每日 750 GiB 上限时立即返回 `QuotaExceeded` |
+| `RSHIP_LOW_LEVEL_RETRIES` | `--low-level-retries <N>` | 单次云端 HTTP 请求的底层重试上限 |
+| `NO_COLOR` / `CLICOLOR_FORCE` | — | 控制终端彩色输出（`TERM=dumb` 同样会关闭色彩） |
 
-## 常见问题与恢复
+## 常见问题排查
 
-### 1. ProcessLock 互斥锁冲突
+### 1. `ProcessLock` 文件锁冲突
 
-**现象**：`another rship process already holds exclusive lock ...`
+**报错**：`another rship process already holds exclusive lock ...`
 
-- 写入目标端前，`rship` 会按目标端标识获取互斥建议锁（Windows 上为 `LockFileEx`，Unix 上为 `File::try_lock`）。
-- 用 `rship status` 查看正在运行或暂停的作业。若是 cron 周期重叠引起，请用 `flock -n` 包装调度命令，或等待前一次运行完成。
-- **仅当**外部编排器能严格保证对同一目标串行调度时，才允许传入 `--no-lock`。
+- 写入目标端前，`rship` 会按目标路径获取互斥建议锁（Windows 使用 `LockFileEx`，Unix 使用 `File::try_lock`）。
+- 先用 `rship status` 确认是否已有任务正在运行。如果是 cron 定时任务触发重叠，建议用 `flock -n` 包裹命令，或等待前一次运行完成。
+- **仅当**外部调度器能严格保证对同一目标串行操作时，才可使用 `--no-lock` 跳过文件锁。
 
 ### 2. 企业代理与自签名 TLS 证书
 
-**现象**：在代理或启用 SSL 审计的防火墙后出现 TLS 证书报错或连接超时。
+**现象**：经过公司代理或启用 HTTPS 审计的防火墙时，报 TLS 证书校验失败或连接超时。
 
 ```bash
 rship --proxy http://proxy.corp.internal:8080 \
@@ -102,42 +102,42 @@ rship --proxy http://proxy.corp.internal:8080 \
   config test r2
 ```
 
-如需在跳板机上通过 SOCKS5 远端解析 DNS，请使用 `socks5h://127.0.0.1:1080`。
+如果需要通过 SOCKS5 代理在远端解析 DNS，请使用 `socks5h://127.0.0.1:1080`。
 
-### 3. Google Drive 7 天令牌过期或 750 GiB/日配额上限
+### 3. Google Drive 7 天令牌失效或 750 GiB/日配额上限
 
-- **7 天 `invalid_grant` 过期**：处于 **Testing（测试）** 状态的 Google Cloud 项目会在 7 天后使桌面端刷新令牌失效。请将 OAuth 应用发布为 *In production*（个人外部账号）或 *Internal*（Workspace 内部），或改用 Service Account；详见 [Google Drive OAuth 2.0 配置](/providers/gdrive#oauth-20-setup)。
-- **750 GiB/日上传上限**：传入 `--drive-stop-on-upload-limit`，遇到 `403 userRateLimitExceeded` 时立即返回 `QuotaExceeded`，避免陷入指数退避重试空等。
+- **7 天后报 `invalid_grant`**：处于 **Testing（测试）** 状态的 Google Cloud 外部应用，其桌面端刷新令牌会在 7 天后过期。建议将 OAuth 应用发布为 *In production*（个人账号）或设为 *Internal*（Workspace 组织内），或在共享云端硬盘场景下改用服务账号；详见 [Google Drive OAuth 2.0 配置](/providers/gdrive#oauth-20-setup)。
+- **750 GiB/日上传上限**：开启 `--drive-stop-on-upload-limit`，遇到 `403 userRateLimitExceeded` 时立即返回 `QuotaExceeded`，避免陷入指数退避不断空等。
 
-### 4. 清理滞留的分片会话与本地暂存
+### 4. 清理未完成的分片上传与本地残留文件
 
-中断的上传会保留多段/断点续传会话，以便 `rship resume <job_id>` 接着传。若已决定放弃旧的暂停作业，希望中止云端悬挂的分片上传或清理本地 `.rship.part.*` 暂存文件：
+任务中断后，`rship` 会保留未完成的分片上传会话和临时文件，以便后续通过 `rship resume <job_id>` 接着传。如果你决定放弃旧任务，想中止远端残留的分片上传并清理本地 `.rship.part.*` 临时文件：
 
 ```bash
-# 先检查活动或暂停中的作业
+# 先查看当前活动或已暂停的作业
 rship status
 
-# 中止 state.db 中记录的已放弃会话（--all 会清空全部活动记录）
+# 清理 state.db 中已放弃的会话（加 --all 会清理全部活动会话）
 rship gc
 rship gc --all
 ```
 
-### 5. 在无系统密钥环的容器中运行
+### 5. 容器或远程服务器里没有系统密钥环
 
-Docker 与精简 Linux 容器通常没有运行 D-Bus Secret Service。不要在无头容器内执行 `rship auth keyring-migrate`，应先在本地工作站完成授权，再用 `rship auth export <remote>` / `rship auth import` 迁入凭据包。完整命令示例见[无头 VPS、Docker 与密钥环](/guide/deployment)。
+Docker 和精简 Linux 服务器通常没有运行 D-Bus Secret Service。不要在容器内直接跑 `rship auth keyring-migrate`，而是先在本地电脑完成授权，再用 `rship auth export <remote>` 和 `rship auth import` 把凭据包导过去。具体步骤见 [VPS、Docker 与密钥环](/guide/deployment)。
 
-### 6. Windows 长路径（`> 260` 字符）与保留文件名
+### 6. Windows 长路径（`> 260` 字符）与特殊文件名
 
-在 Windows 上，`rship` 会先经双向可逆的 `EncodingLayer` 规范化，再自动将本地路径转换为 `\\?\` / `\\?\UNC\` 扩展逐字路径，深层嵌套目录及末尾带点或空格的文件名无需手动修改注册表即可正常工作。
+在 Windows 上，`rship` 会先经过双向可逆的 `EncodingLayer` 编码，再自动为本地路径补上 `\\?\` 或 `\\?\UNC\` 长路径前缀。深层嵌套目录以及末尾带点号或空格的文件名，无需修改系统注册表就能正常读写。
 
 ## 提交 Issue
 
-在提交 [GitHub Issue](https://github.com/hua0512/rship/issues) 时，请附上脱敏后的诊断信息（`rship config show` 会自动隐藏密钥）：
+在 [GitHub Issues](https://github.com/hua0512/rship/issues) 反馈问题时，请附上以下诊断信息（`rship config show` 会自动隐藏密钥）：
 
 ```bash
 rship --version
 rship config show
 rship status --json
-# 复现问题并在 stderr 输出详细的 HTTP 与引擎追踪日志
+# 复现问题并在 stderr 输出详细的 HTTP 与引擎调试日志
 rship -vv copy <SRC> <DST> --dry-run
 ```

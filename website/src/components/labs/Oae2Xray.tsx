@@ -28,10 +28,10 @@ const COPY: Record<Locale, XrayCopy> = {
     copied: 'Copied',
   },
   zh: {
-    title: '10 GiB 加密对象 · 64 KiB AEAD 分块透视',
-    subtitle: '拖动偏移量与读取块数滑块，实时查看 HTTP Range 精确拉取的数据块范围。',
+    title: '10 GiB 加密归档 · 64 KiB AEAD 分块示意',
+    subtitle: '拖动偏移量与读取块数滑块，观察 HTTP Range 如何只拉取所需密文块。',
     fetchedLabel: '实际拉取',
-    skippedLabel: '节省流量',
+    skippedLabel: '已跳过流量',
     offsetLabel: '--offset',
     countLabel: '--count',
     blocksUnit: '块',

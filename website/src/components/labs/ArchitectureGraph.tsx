@@ -90,71 +90,71 @@ const COPY: Record<Locale, ArchCopy> = {
     },
   },
   zh: {
-    diagramLabel: '7-Crate 工作区依赖拓扑',
-    invariantsLabel: '核心职责与工程不变量',
+    diagramLabel: '7-Crate 工作区依赖关系',
+    invariantsLabel: '核心职责与设计约束',
     keyTypesLabel: '关键模块与类型',
-    viewCrateOnGitHub: '在 GitHub 查看源码目录',
+    viewCrateOnGitHub: '在 GitHub 查看源码',
     crates: {
       'rship-cli': {
         layer: '单二进制 CLI 与实时 TUI',
         summary:
-          '单二进制 CLI 入口、实时 TUI 看板、系统密钥环迁移、无头凭据包导出/导入以及 ProviderAdapter 鉴权与 GC 调度。',
+          '独立的 CLI 入口，包含无边框实时 TUI 看板、系统密钥环迁移、跨主机凭据包导出/导入，以及基于 ProviderAdapter 的认证与 GC 调度。',
         invariants: [
-          '所有后端实例化统一委托给 rship::factory',
-          '严格遵循 NO_COLOR / TERM=dumb 与 --json / --json-progress 机器可读契约',
+          '所有存储后端的构建均委托给 rship::factory 统一处理',
+          '遵循 NO_COLOR / TERM=dumb，并支持 --json 与 --json-progress 结构化输出',
         ],
       },
       rship: {
-        layer: 'Rust SDK 高层门面',
+        layer: 'Rust SDK 顶层入口',
         summary:
-          '面向 Tokio 服务的顶层 Rust SDK 门面 crate：公开 API 零 anyhow，默认仅开启 local 特性，共享配置与工厂实例。',
+          '面向 Tokio 服务的顶层 SDK crate：公开 API 不暴露 anyhow，默认只启用 local 特性，并共享配置、密钥与工厂逻辑。',
         invariants: [
-          '跨全部并发任务共享单个 HttpTransport、BufferPool 与 WAL StateActor',
-          '支持 RshipClient::ephemeral() 全内存零落盘模式',
+          '所有并发任务共享同一个 HttpTransport、BufferPool 与 SQLite WAL StateActor',
+          '支持通过 RshipClient::ephemeral() 进入纯内存模式，不写磁盘',
         ],
       },
       'rship-backends': {
-        layer: '9 大存储驱动（Feature 按需裁剪）',
-        summary: '按 Cargo feature 按需编译的 9 大存储驱动，共用流式请求/校验与 XML/JWT 辅助层。',
+        layer: '9 种存储驱动（按特性编译）',
+        summary: '通过 Cargo feature 按需编译的 9 种存储后端实现，共享流式传输、校验和以及 XML/JWT 等公共模块。',
         invariants: [
-          '重量级依赖（russh、rsa、quick-xml）仅在启用对应 feature 时参与编译',
-          '每个后端均须通过统一一致性测试套件 run_backend_conformance()',
+          'russh、rsa、quick-xml 等较重依赖只在启用对应特性时才会编译',
+          '每个驱动都必须通过通用一致性测试 run_backend_conformance()',
         ],
       },
       'rship-crypto': {
-        layer: 'STREAM OAE2 加密叠加层 (#![forbid(unsafe_code)])',
+        layer: 'STREAM OAE2 加密层 (#![forbid(unsafe_code)])',
         summary:
-          '零 unsafe 代码、基于 aws-lc-rs 硬件加速的 64 KiB 可随机 Seek XChaCha20-Poly1305 加密叠加层，附带 Argon2id 与 SIV 文件名加密。',
+          '纯安全代码实现、基于 aws-lc-rs 硬件加速的 64 KiB 可随机读取 XChaCha20-Poly1305 加密层，支持 Argon2id 密钥派生与 SIV base32 文件名加密。',
         invariants: [
-          '通过 zeroize 在析构时自动擦除内存中的密钥材料',
-          '支持按字节范围随机解密，无需整文件下载',
+          '密钥材料在释放时通过 zeroize 自动从内存清零',
+          '支持通过 HTTP Range 按区间随机解密，无需下载整个文件',
         ],
       },
       'rship-state': {
         layer: '内置 SQLite WAL 状态引擎',
         summary:
-          '内置 SQLite WAL StateActor 持久化传输意图与分片偏移，并提供面向百万级文件差异比对的临时 SqliteSyncIndex。',
+          '内置基于 SQLite WAL 的 StateActor，用来记录传输意图与分片断点；并提供用于百万级文件对比的临时索引 SqliteSyncIndex。',
         invariants: [
-          '强制 PRAGMA mmap_size = 0 与受控页缓存（-4096 / -8192）',
-          '跨平台 ProcessLock 文件锁防止多进程并发写入损坏',
+          '强制设置 PRAGMA mmap_size = 0，并将 SQLite 页缓存限制在可控范围（-4096 / -8192）',
+          '通过跨平台建议锁 ProcessLock 防止多进程并发写坏状态库',
         ],
       },
       'rship-transport': {
-        layer: 'H2/H1 分离传输与 OAuth2 引擎',
+        layer: 'H2/H1 分离传输与 OAuth 2.0 引擎',
         summary:
-          '控制面 HTTP/2 与数据面 HTTP/1.1 分离传输避免 h2 缓冲区膨胀，内置 CUBIC 自适应限流、字节停滞看门狗与 OAuth2 PKCE 引擎。',
+          '将控制面（HTTP/2）与数据面（HTTP/1.1）拆开以避免 h2 接收缓冲区膨胀，内置 CUBIC 自适应限流、传输停滞看门狗与 OAuth 2.0 PKCE 引擎。',
         invariants: [
-          '数据面默认 .http1_only() 并配备字节进度停滞看门狗',
-          '统一支持 --proxy、--ca-cert 与 --tpslimit 全局速率上限',
+          '数据面默认启用 .http1_only()，并按实际传输字节进度检测卡顿超时',
+          '统一支持 --proxy、--ca-cert 与全局 --tpslimit 速率限制',
         ],
       },
       'rship-core': {
-        layer: '零 I/O 内核与一致性测试核心',
+        layer: '零 I/O 核心引擎与一致性测试',
         summary:
-          '零网络/磁盘耦合的纯内核引擎：包含 BufferPool 字节信号量、Falcon 双通道调度、三树双向同步规划器与 ChaosBackend 确定性测试。',
+          '不直接接触网络与磁盘的纯逻辑内核：涵盖 BufferPool 字节信号量、Falcon 双通道调度、三树双向同步规划器、FilterSet 以及 ChaosBackend 确定性测试。',
         invariants: [
-          '防死锁不变量：单个任务同一时间最多持有 1 个 PooledSlice 租约',
-          'Observation Completeness Gate 在不完整遍历下严格禁止执行任何删除',
+          '防死锁约束：单个任务同一时间最多持有 1 块 PooledSlice 缓冲',
+          '目录完整遍历保护：任一分页列举失败即中止本次全部删除操作',
         ],
       },
     },

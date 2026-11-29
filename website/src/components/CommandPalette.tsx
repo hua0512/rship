@@ -24,7 +24,9 @@ interface CommandEntry {
 interface StaticCommandDef {
   id: string
   title: string
+  titleZh?: string
   subtitle: string
+  subtitleZh: string
   keywords: string
   to: string
 }
@@ -59,56 +61,64 @@ const CLI_FLAG_ENTRIES: StaticCommandDef[] = [
     id: 'flag-adaptive',
     title: '--adaptive',
     subtitle: 'Falcon dual-lane small/large concurrency controller',
-    keywords: 'falcon adaptive concurrency dual lane small large',
+    subtitleZh: 'Falcon 双通道自适应并发调度（区分小文件与大文件）',
+    keywords: 'falcon adaptive concurrency dual lane small large 自适应 并发 双通道',
     to: '/guide/cli-reference#key-transfer-flags',
   },
   {
     id: 'flag-bwlimit',
     title: '--bwlimit <RATE>',
     subtitle: 'Sustained bandwidth cap (e.g. 20M, 500K, 1G)',
-    keywords: 'bwlimit bandwidth rate limit throttle',
+    subtitleZh: '传输带宽上限或分时段限速（如 20M、500K、1G）',
+    keywords: 'bwlimit bandwidth rate limit throttle 限速 带宽',
     to: '/guide/cli-reference#key-transfer-flags',
   },
   {
     id: 'flag-max-buffer-mem',
     title: '--max-buffer-mem <SIZE>',
     subtitle: 'Hard cap on BufferPool byte semaphore (<= 64 MiB RSS)',
-    keywords: 'bufferpool memory rss max-buffer-mem 16M 8M',
+    subtitleZh: 'BufferPool 缓冲池内存硬上限（默认稳控 64 MiB RSS 以内）',
+    keywords: 'bufferpool memory rss max-buffer-mem 16M 8M 内存 缓冲池',
     to: '/guide/cli-reference#key-transfer-flags',
   },
   {
     id: 'flag-max-delete',
     title: '--max-delete <N>',
     subtitle: 'Circuit breaker aborting sync/delete if deletions exceed N',
-    keywords: 'max-delete sync safety circuit breaker',
+    subtitleZh: '误删保护上限：待删除数量超过阈值时自动中止',
+    keywords: 'max-delete sync safety circuit breaker 误删 熔断 删除保护',
     to: '/guide/cli-reference#key-transfer-flags',
   },
   {
     id: 'flag-conflict-strategy',
     title: 'rship bisync --conflict-strategy',
     subtitle: 'Three-Tree two-way sync conflict policy (keep-both | abort | prefer-a | prefer-b)',
-    keywords: 'bisync resync conflict strategy keep-both three-tree',
+    subtitleZh: '三树双向同步冲突策略（keep-both | abort | prefer-a | prefer-b）',
+    keywords: 'bisync resync conflict strategy keep-both three-tree 双向同步 冲突',
     to: '/guide/bisync',
   },
   {
     id: 'flag-no-lock',
     title: '--no-lock / ProcessLock',
     subtitle: 'Exclusive destination lock management & state directory recovery',
-    keywords: 'no-lock processlock state config.toml troubleshooting gc',
+    subtitleZh: '目标端互斥文件锁说明与状态目录排障',
+    keywords: 'no-lock processlock state config.toml troubleshooting gc 文件锁 排障 状态目录',
     to: '/guide/troubleshooting',
   },
   {
     id: 'flag-import-rclone',
     title: 'rship config import-rclone',
     subtitle: 'Import 8 cloud providers & obscured secrets from rclone.conf',
-    keywords: 'import-rclone migrate rclone.conf config',
+    subtitleZh: '从 rclone.conf 一键导入 8 种云存储配置与混淆密码',
+    keywords: 'import-rclone migrate rclone.conf config 迁移 导入',
     to: '/guide/migration',
   },
   {
     id: 'flag-drive-stop',
     title: '--drive-stop-on-upload-limit',
     subtitle: 'Fast-fail with QuotaExceeded on Google Drive 750 GiB/day cap',
-    keywords: 'google drive quota 750gb userRateLimitExceeded failover',
+    subtitleZh: '触发 Google Drive 每日 750 GiB 配额上限时立即报错退出',
+    keywords: 'google drive quota 750gb userRateLimitExceeded failover 配额 切换',
     to: '/guide/cli-reference#global-flags',
   },
 ]
@@ -118,91 +128,118 @@ const PROVIDER_ENTRIES: StaticCommandDef[] = [
     id: 'prov-gdrive',
     title: 'Google Drive v3',
     subtitle: 'OAuth2 PKCE, Service Accounts, Shared Drives, changes.list',
-    keywords: 'gdrive google drive oauth pkce service account',
+    subtitleZh: 'OAuth 2.0 PKCE、服务账号、共享云端硬盘、changes.list 增量缓存',
+    keywords: 'gdrive google drive oauth pkce service account 谷歌云盘 共享盘',
     to: '/providers/gdrive',
   },
   {
     id: 'prov-s3',
     title: 'S3-Compatible (AWS, Cloudflare R2, MinIO, B2, OSS)',
+    titleZh: 'S3 与兼容存储（AWS、Cloudflare R2、MinIO、B2、阿里云 OSS）',
     subtitle: '12 presets, SigV4, CRC64NVME / CRC32C, parallel multipart',
-    keywords: 's3 r2 cloudflare aws minio backblaze b2 oss wasabi hetzner',
+    subtitleZh: '12 个内置预设、SigV4 签名、CRC64NVME / CRC32C 校验、并发分片上传',
+    keywords: 's3 r2 cloudflare aws minio backblaze b2 oss wasabi hetzner cos 阿里云 腾讯云 对象存储',
     to: '/providers/s3',
   },
   {
     id: 'prov-sftp',
     title: 'SSH / SFTP (russh)',
     subtitle: 'Pooled sessions, offset crash-resume, known_hosts',
-    keywords: 'sftp ssh russh vps',
+    subtitleZh: '连接池复用、字节偏移断点续传、known_hosts 主机密钥校验',
+    keywords: 'sftp ssh russh vps 服务器',
     to: '/providers/sftp',
   },
   {
     id: 'prov-webdav',
     title: 'WebDAV (Nextcloud, OwnCloud, Alist, Synology)',
+    titleZh: 'WebDAV 与 NAS（Nextcloud、OwnCloud、Alist、群晖）',
     subtitle: 'Chunked Upload v2, COPY, PROPFIND quota',
-    keywords: 'webdav nextcloud owncloud alist synology nas',
+    subtitleZh: '分片上传 v2、服务端 COPY、PROPFIND 配额查询',
+    keywords: 'webdav nextcloud owncloud alist synology nas 群晖 网盘',
     to: '/providers/webdav',
   },
   {
     id: 'prov-gcs',
     title: 'Google Cloud Storage (GCS)',
     subtitle: 'RS256 JWT, OAuth2 PKCE, public buckets, 256 KiB resumable',
-    keywords: 'gcs google cloud storage gcp bucket fake-gcs-server',
+    subtitleZh: '服务账号 RS256 JWT、OAuth 2.0 PKCE、公开存储桶、256 KiB 对齐续传',
+    keywords: 'gcs google cloud storage gcp bucket fake-gcs-server 存储桶',
     to: '/providers/gcs',
   },
   {
     id: 'prov-azureblob',
     title: 'Azure Blob Storage',
     subtitle: 'SharedKey, SAS URL, Azurite emulator, Put Block resume',
-    keywords: 'azure blob storage sas azurite sharedkey',
+    subtitleZh: 'SharedKey、SAS URL、Azurite 模拟器、Put Block 并发续传',
+    keywords: 'azure blob storage sas azurite sharedkey 微软云',
     to: '/providers/azureblob',
   },
   {
     id: 'prov-dropbox',
     title: 'Dropbox API v2',
     subtitle: '4 MiB upload sessions, dropbox_content_hash, copy_v2',
+    subtitleZh: '4 MiB 对齐上传会话、原生内容哈希校验、copy_v2 服务端拷贝',
     keywords: 'dropbox dbx oauth pkce content hash',
     to: '/providers/dropbox',
   },
   {
     id: 'prov-onedrive',
     title: 'OneDrive & SharePoint',
+    titleZh: 'OneDrive 与 SharePoint',
     subtitle: 'Microsoft Graph v1.0, 320 KiB sessions, async copy',
-    keywords: 'onedrive sharepoint microsoft graph entra',
+    subtitleZh: 'Microsoft Graph v1.0、320 KiB 对齐上传会话、异步服务端拷贝',
+    keywords: 'onedrive sharepoint microsoft graph entra 微软',
     to: '/providers/onedrive',
   },
   {
     id: 'prov-crypt',
     title: 'STREAM OAE2 Encrypted Vault',
+    titleZh: 'STREAM OAE2 客户端加密库',
     subtitle: '64 KiB XChaCha20-Poly1305 seekable range reads + SIV names',
-    keywords: 'crypt encryption xchacha20 poly1305 argon2id vault',
+    subtitleZh: '64 KiB XChaCha20-Poly1305 随机区间解密 + SIV 文件名加密',
+    keywords: 'crypt encryption xchacha20 poly1305 argon2id vault 加密 密文',
     to: '/guide/encryption',
   },
 ]
 
-function makeStaticEntry(def: StaticCommandDef, group: 'flags' | 'providers'): CommandEntry {
-  const titleLower = def.title.toLowerCase()
-  const subtitleLower = def.subtitle.toLowerCase()
+function makeStaticEntry(
+  def: StaticCommandDef,
+  group: 'flags' | 'providers',
+  locale: string,
+): CommandEntry {
+  const isZh = locale === 'zh'
+  const title = isZh && def.titleZh ? def.titleZh : def.title
+  const subtitle = isZh ? def.subtitleZh : def.subtitle
+  const titleLower = title.toLowerCase()
+  const altTitleLower = title !== def.title ? def.title.toLowerCase() : ''
+  const subtitleLower = `${subtitle} ${def.subtitle}`.toLowerCase()
   const keywordsLower = def.keywords.toLowerCase()
   return {
     id: def.id,
     group,
-    title: def.title,
-    subtitle: def.subtitle,
+    title,
+    subtitle,
     to: def.to,
     titleLower,
-    altTitleLower: '',
+    altTitleLower,
     subtitleLower,
     headingsLower: '',
     keywordsLower,
     bodyLower: '',
-    fullTextLower: `${titleLower} ${subtitleLower} ${keywordsLower}`,
+    fullTextLower: `${titleLower} ${altTitleLower} ${subtitleLower} ${keywordsLower}`,
   }
 }
 
-const STATIC_ENTRIES: CommandEntry[] = [
-  ...CLI_FLAG_ENTRIES.map((e) => makeStaticEntry(e, 'flags')),
-  ...PROVIDER_ENTRIES.map((e) => makeStaticEntry(e, 'providers')),
-]
+const STATIC_ENTRIES_BY_LOCALE: Record<string, CommandEntry[]> = {
+  en: [
+    ...CLI_FLAG_ENTRIES.map((e) => makeStaticEntry(e, 'flags', 'en')),
+    ...PROVIDER_ENTRIES.map((e) => makeStaticEntry(e, 'providers', 'en')),
+  ],
+  zh: [
+    ...CLI_FLAG_ENTRIES.map((e) => makeStaticEntry(e, 'flags', 'zh')),
+    ...PROVIDER_ENTRIES.map((e) => makeStaticEntry(e, 'providers', 'zh')),
+  ],
+}
 
 function hasWordStartMatch(haystack: string, term: string): boolean {
   let idx = haystack.indexOf(term)
@@ -334,7 +371,7 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
       }
     })
 
-    return [...docItems, ...STATIC_ENTRIES]
+    return [...docItems, ...(STATIC_ENTRIES_BY_LOCALE[locale] ?? STATIC_ENTRIES_BY_LOCALE.en)]
   }, [locale, t, searchDocs])
 
   const filtered = useMemo(() => {

@@ -1,68 +1,68 @@
 ---
-title: 双向同步 (Bisync)
-description: 基于 SQLite sync_baseline 的三树双向同步模型，内置零数据丢失冲突策略与崩溃安全恢复。
+title: 双向同步（Bisync）
+description: 基于 SQLite sync_baseline 的三树双向同步模型，默认零数据丢失冲突策略，并支持崩溃断点续传。
 section: core
 ---
 
-`rship bisync` 在两端路径（`A` 与 `B`）之间**双向**同步变更，不会静默覆盖并发修改，也不会误判远端删除。
+`rship bisync` 用于在两端路径（`A` 和 `B`）之间**双向**同步变更，既不会静默覆盖并发修改，也不会把新建和删除混为一谈。
 
-## 三树模型
+## 三树同步模型
 
-大多数朴素的双向同步工具只比对 `A` 端与 `B` 端，当某个文件只在 `A` 端存在而 `B` 端缺失时，无法区分它是**在 `A` 端新建**还是**在 `B` 端删除**。
+普通的双向同步工具往往只直接比对 `A` 和 `B` 两端。一旦某个文件在 `A` 端存在、`B` 端缺失，它根本分不清这是**在 `A` 端刚新建的**，还是**在 `B` 端被删掉的**。
 
 `rship` 实现了由 SQLite WAL 持久化支撑的 **Unison / Dropbox Canopy 三树模型**：
 
-1. **Tree A** — `path_a` 当前扫描快照，加载至临时落盘索引 `SqliteSyncIndex`。
-2. **Tree B** — `path_b` 当前扫描快照，并发加载至同一有界索引。
-3. **Merge-Base O** — 存于 `state.db` 中的双端 `sync_baseline` 表，记录上次成功同步后两端达成一致的状态。
+1. **Tree A** — `path_a` 的当前目录快照，写入临时索引库 `SqliteSyncIndex`。
+2. **Tree B** — `path_b` 的当前目录快照，并发写入同一有界索引。
+3. **Merge-Base O** — 存于 `state.db` 的双端基线表 `sync_baseline`，记录上一次成功同步后双方达成一致的状态。
 
-由于同时保留两端基线指纹，面对 S3 等 `LastModified` 记录上传时间而非源文件 mtime 的对象存储，也能消除误报差异。
+因为同时保存了双端的基线指纹，哪怕面对 S3 这类把 `LastModified` 记为上传时间而非源文件修改时间的对象存储，也不会误判文件变更。
 
-## 首次引导（`--resync`）
+## 首次建立基线（`--resync`）
 
-首次同步两个已存在非空目录（尚无该配对的 `sync_baseline` 记录）时，需传入 `--resync`，让 `rship` 安全合并两端并集，避免将空基线误判为全量删除：
+首次同步两个已存在内容的目录时，`state.db` 里还没有这一对路径的基线记录。此时必须传入 `--resync`，让 `rship` 安全合并两端的并集，避免把空基线误判成全量删除：
 
 ```bash
-# 1. 首次引导前先演练计划动作，不修改两端任何文件
+# 1. 首次初始化前先用 --dry-run 试运行，不会修改任何文件
 rship bisync ./notes gdrive:notes --resync --dry-run
 
-# 2. 建立基线并将两端收敛一致
+# 2. 建立基线，并让两端内容保持一致
 rship bisync ./notes gdrive:notes --resync
 
-# 3. 后续运行自动基于持久化的 Merge-Base O 计算差异
+# 3. 之后直接运行即可，会自动基于 Merge-Base O 计算增量变更
 rship bisync ./notes gdrive:notes
 ```
 
-<Callout type="tip" title="先用 Dry-Run 核对计划">
-在执行 `--resync` 前（或修改过滤规则后），先加上 `--dry-run` 检查计划中的传输、冲突重命名与删除动作，确认无误再实际写入远端。
+<Callout type="tip" title="先试运行再正式写入">
+在执行 `--resync` 或调整过滤规则之后，建议先加 `--dry-run` 确认即将发生的传输、冲突重命名和删除操作，无误后再正式运行。
 </Callout>
 
-## 冲突策略（`--conflict-strategy`）
+## 冲突处理策略（`--conflict-strategy`）
 
-当 `A`、`B` 两端相对 Merge-Base `O` 同时发生修改、内容分叉，或出现“一端修改、另一端删除”时，`rship` 按 `--conflict-strategy` 处理：
+当 `A`、`B` 两端相对 Merge-Base `O` 同时发生修改，或出现“一端修改、另一端删除”时，`rship` 会按 `--conflict-strategy` 决定如何处理：
 
-| 策略 | 别名 | 分叉时行为 |
+| 策略 | 别名 | 冲突时的处理方式 |
 | :--- | :--- | :--- |
-| `keep-both` *（默认）* | `keep_both`、`both` | 在原路径保留 A 端文件，并将 B 端冲突版本以 `<stem>.conflict-<ts>.<ext>` 写入两端（**零数据丢失**）。 |
-| `abort` | `none`、`skip` | Unison 严格模式：两端均保持不动，并记录显式 `SyncConflict` 交由人工处理。 |
-| `prefer-a` | `prefer_a`、`a` | 冲突路径一律以 A 端覆盖 B 端。 |
-| `prefer-b` | `prefer_b`、`b` | 冲突路径一律以 B 端覆盖 A 端。 |
+| `keep-both` *（默认）* | `keep_both`、`both` | 在原路径保留 A 端文件，同时把 B 端冲突版本重命名为 `<stem>.conflict-<ts>.<ext>` 写回两端（**不丢数据**）。 |
+| `abort` | `none`、`skip` | Unison 严格模式：两边都不覆盖，记录 `SyncConflict` 留待人工介入。 |
+| `prefer-a` | `prefer_a`、`a` | 冲突路径统一以 A 端为准，覆盖 B 端。 |
+| `prefer-b` | `prefer_b`、`b` | 冲突路径统一以 B 端为准，覆盖 A 端。 |
 
 ```bash
-# 默认零丢失策略（在 cron 脚本中显式写明便于审阅）
+# 默认零数据丢失策略（在定时脚本里显式写出更方便日后排查）
 rship bisync ./workspace dropbox:workspace --conflict-strategy keep-both
 
-# Unison 严格模式：适合代码仓库或合规目录，交由人工合并
+# Unison 严格模式：适合代码仓库或合规文档，留给人工合并
 rship bisync ./contracts s3:bucket/contracts --conflict-strategy abort
 ```
 
-## 内置安全保障
+## 内置安全保护
 
-- **文件与目录类型翻转**：若一端的普通文件在另一端变成了目录，`rship` 必定报出显式冲突，绝不会清空子树强行替换。
-- **Observation Completeness Gate**：若 `A` 或 `B` **任一端**在列举目录或扫描中途失败，`rship` 会自动禁用本次运行**两端的全部删除操作**。
-- **重叠根目录拦截**：传入相互嵌套或重叠的本地目录（例如 `./repo` 与 `./repo/docs`）会在规划阶段前直接报错拒绝。
-- **NFC 与大小写冲突检测**：借助非唯一 `nfc_path` 与大小写折叠索引，在两端互覆前即标记混用大小写或 macOS NFD/NFC 同级冲突。
-- **统一过滤与删除熔断**：`--exclude`、`--filter-from`、`--min-size`、`--max-size`、`--max-age`、`--bwlimit`、`--max-buffer-mem` 与 `--max-delete` 参数行为与 `rship sync` 完全一致：
+- **文件与目录类型冲突**：如果一端的普通文件在另一端变成了目录，`rship` 会直接报告冲突，绝不会清空目录强行替换。
+- **目录完整遍历保护**：只要 `A` 或 `B` **任一端**在列举目录中途出错，本次运行会自动禁用**两端的全部删除操作**。
+- **禁止重叠目录**：如果传入的本地目录存在嵌套或重叠（例如 `./repo` 与 `./repo/docs`），会在规划阶段之前直接报错拦截。
+- **Unicode NFC 与大小写冲突检测**：借助非唯一 `nfc_path` 与大小写折叠索引，在两端互相覆盖之前提前标出大小写混用或 macOS NFD/NFC 同名冲突。
+- **统一的过滤与限流参数**：`--exclude`、`--filter-from`、`--min-size`、`--max-size`、`--max-age`、`--bwlimit`、`--max-buffer-mem` 与 `--max-delete` 的用法与 `rship sync` 完全一致：
 
 ```bash
 rship bisync ./projects nextcloud:projects \
@@ -72,10 +72,10 @@ rship bisync ./projects nextcloud:projects \
   --bwlimit 20M
 ```
 
-<Callout type="warning" title="按同步对隔离基线">
-基线在 `state.db` 中以规范化的 `(side_a, side_b)` 配对标识为键。请保证 `--state-dir` 在多次运行间持久可写（参阅[无头 VPS、Docker 与密钥环](/guide/deployment)）；删除 `state.db` 会重置合并基线，之后必须重新执行 `--resync` 引导。
+<Callout type="warning" title="保持 --state-dir 持久可写">
+`state.db` 中以规范化的 `(side_a, side_b)` 路径对隔离保存各组同步基线。请确保 `--state-dir` 在多次运行之间持久可写（详见 [VPS、Docker 与密钥环](/guide/deployment)）；如果删掉 `state.db`，合并基线会被清空，下次必须重新用 `--resync` 建立基线。
 </Callout>
 
 ## 中断与崩溃恢复
 
-每次 `bisync` 运行都会在 `state.db`（SQLite WAL）中记录作业进度与多段上传检查点。若进程因 `Ctrl+C`、`SIGTERM` 或断电中断，重新执行 `rship bisync`（或先用 `rship status` 查看近期作业）即可续传未完成的分片上传，并基于已提交的基线记录重新评估剩余路径。
+`bisync` 每次运行都会把作业进度与分片上传断点写入 `state.db`（SQLite WAL）。遇到 `Ctrl+C`、`SIGTERM` 或断电中断后，直接重新运行 `rship bisync`（也可先通过 `rship status` 查看上次作业状态），即可接续未完成的分片上传，并基于已提交的基线重新处理剩余文件。
