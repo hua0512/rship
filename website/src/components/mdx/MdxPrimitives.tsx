@@ -85,10 +85,10 @@ export function Callout({ type = 'tip', title, children }: CalloutProps) {
   const Icon = styles.Icon
 
   return (
-    <aside className="my-5 rounded-[8px] border border-[var(--border)] bg-[var(--chrome)]/55 px-4 py-3.5 text-[13.5px] leading-[1.6]">
+    <aside className="my-5 rounded-[8px] border border-[var(--border)] bg-[var(--chrome)]/55 px-4.5 py-4 text-[14.5px] leading-[1.68]">
       {title && (
-        <div className="mb-1.5 flex items-center gap-2 text-[12.5px] font-semibold tracking-[-0.01em] text-[var(--fg)]">
-          <Icon size={14} className={styles.iconColor} />
+        <div className="mb-1.5 flex items-center gap-2 text-[13.5px] font-semibold tracking-[-0.01em] text-[var(--fg)]">
+          <Icon size={15} className={styles.iconColor} />
           <span>{title}</span>
         </div>
       )}
@@ -177,7 +177,7 @@ export function CodeTabs({
                   setActiveIdx(idx)
                   reset()
                 }}
-                className={`relative cursor-pointer whitespace-nowrap px-3 py-2 font-mono text-[11px] font-medium transition-colors ${
+                className={`relative cursor-pointer whitespace-nowrap px-3.5 py-2.5 font-mono text-[12.5px] font-medium transition-colors ${
                   active ? 'text-[var(--fg)]' : 'text-[var(--muted)] hover:text-[var(--fg)]'
                 }`}
               >
@@ -193,9 +193,9 @@ export function CodeTabs({
         <button
           type="button"
           onClick={copyTab}
-          className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded border border-[var(--border)] bg-[var(--surface)] px-2 font-mono text-[10.5px] text-[var(--muted)] hover:border-[var(--border-strong)] hover:text-[var(--fg)]"
+          className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 font-mono text-[11.5px] text-[var(--muted)] hover:border-[var(--border-strong)] hover:text-[var(--fg)]"
         >
-          {copied ? <Check size={11} className="text-[var(--ok)]" /> : <Copy size={11} />}
+          {copied ? <Check size={12} className="text-[var(--ok)]" /> : <Copy size={12} />}
           <span>{copied ? t.docs.copiedCode : t.docs.copyCode}</span>
         </button>
       </div>
@@ -251,9 +251,9 @@ function MdxPre(props: ComponentPropsWithoutRef<'pre'> & { 'data-language'?: str
         <button
           type="button"
           onClick={copyCode}
-          className="inline-flex h-6 cursor-pointer items-center gap-1 rounded border border-[var(--border)] bg-[var(--surface)] px-2 font-mono text-[10.5px] text-[var(--muted)] hover:border-[var(--border-strong)] hover:text-[var(--fg)]"
+          className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 font-mono text-[11.5px] text-[var(--muted)] hover:border-[var(--border-strong)] hover:text-[var(--fg)]"
         >
-          {copied ? <Check size={11} className="text-[var(--ok)]" /> : <Copy size={11} />}
+          {copied ? <Check size={12} className="text-[var(--ok)]" /> : <Copy size={12} />}
           <span>{copied ? t.docs.copiedCode : t.docs.copyCode}</span>
         </button>
       </div>

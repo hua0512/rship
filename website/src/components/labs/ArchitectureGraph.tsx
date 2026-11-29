@@ -226,10 +226,10 @@ export function ArchitectureGraph() {
         }`}
       >
         <div className="flex items-center justify-between gap-2">
-          <span className="font-mono text-[12px] font-semibold text-[var(--fg)]">{c.name}</span>
+          <span className="font-mono text-[13px] font-semibold text-[var(--fg)]">{c.name}</span>
           {isSelected && <span className="h-1.5 w-1.5 rounded-full bg-[var(--brand)]" />}
         </div>
-        <div className="mt-0.5 truncate font-mono text-[10px] text-[var(--muted)]">
+        <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--muted)]">
           {copy?.layer ?? c.name}
         </div>
       </button>
@@ -238,14 +238,14 @@ export function ArchitectureGraph() {
 
   return (
     <div className="not-prose my-5 overflow-hidden rounded-[10px] border border-[var(--border)] bg-[var(--surface)]">
-      <div className="border-b border-[var(--border)] bg-[var(--chrome)] px-4 py-2.5 font-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--muted)]">
+      <div className="border-b border-[var(--border)] bg-[var(--chrome)] px-5 py-3 font-mono text-[12px] font-semibold uppercase tracking-[0.06em] text-[var(--muted)]">
         {copyText.diagramLabel}
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.05fr)_minmax(0,1fr)]">
         {/* Interactive Topology Layers */}
         <div
-          className="flex flex-col gap-2.5 border-b border-[var(--border)] bg-[var(--bg)] p-4 lg:border-b-0 lg:border-r"
+          className="flex flex-col gap-2.5 border-b border-[var(--border)] bg-[var(--bg)] p-5 lg:border-b-0 lg:border-r"
           role="group"
           aria-label="Workspace crates"
         >
@@ -263,11 +263,11 @@ export function ArchitectureGraph() {
         </div>
 
         {/* Selected Crate Detail Drawer */}
-        <div className="flex flex-col gap-3.5 p-4">
-          <div className="flex items-start justify-between gap-2 border-b border-[var(--border)] pb-3">
+        <div className="flex flex-col gap-4 p-5">
+          <div className="flex items-start justify-between gap-2 border-b border-[var(--border)] pb-3.5">
             <div>
-              <div className="font-mono text-[15px] font-bold text-[var(--fg)]">{active.name}</div>
-              <div className="font-mono text-[11px] text-[var(--brand)]">
+              <div className="font-mono text-[16px] font-bold text-[var(--fg)]">{active.name}</div>
+              <div className="font-mono text-[12px] text-[var(--brand)]">
                 {activeCopy?.layer ?? ''}
               </div>
             </div>
@@ -275,22 +275,22 @@ export function ArchitectureGraph() {
               href={`https://github.com/hua0512/rship/tree/main/crates/${active.id}`}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--chrome)] px-2 py-1 font-mono text-[10.5px] text-[var(--fg)] no-underline hover:border-[var(--brand)]"
+              className="inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--chrome)] px-2.5 py-1 font-mono text-[11.5px] text-[var(--fg)] no-underline hover:border-[var(--brand)]"
             >
               <span>{copyText.viewCrateOnGitHub}</span>
-              <ExternalLink size={11} />
+              <ExternalLink size={12} />
             </a>
           </div>
 
-          <p className="m-0 text-[13px] leading-[1.6] text-[var(--muted)]">
+          <p className="m-0 text-[14px] leading-[1.65] text-[var(--muted)]">
             {activeCopy?.summary ?? ''}
           </p>
 
           <div>
-            <div className="mb-1.5 font-mono text-[10.5px] font-semibold uppercase tracking-[0.06em] text-[var(--fg)]">
+            <div className="mb-1.5 font-mono text-[11.5px] font-semibold uppercase tracking-[0.06em] text-[var(--fg)]">
               {copyText.invariantsLabel}
             </div>
-            <ul className="m-0 flex flex-col gap-1.5 pl-4 text-[12.5px] text-[var(--muted)]">
+            <ul className="m-0 flex flex-col gap-1.5 pl-4 text-[13.5px] leading-[1.6] text-[var(--muted)]">
               {(activeCopy?.invariants ?? []).map((inv) => (
                 <li key={inv}>{inv}</li>
               ))}
@@ -298,14 +298,14 @@ export function ArchitectureGraph() {
           </div>
 
           <div className="mt-auto pt-1">
-            <div className="mb-1.5 font-mono text-[10.5px] font-semibold uppercase tracking-[0.06em] text-[var(--fg)]">
+            <div className="mb-1.5 font-mono text-[11.5px] font-semibold uppercase tracking-[0.06em] text-[var(--fg)]">
               {copyText.keyTypesLabel}
             </div>
             <div className="flex flex-wrap gap-1.5">
               {active.types.map((sym) => (
                 <code
                   key={sym}
-                  className="rounded border border-[var(--border)] bg-[var(--chrome)] px-2 py-0.5 font-mono text-[11px] text-[var(--fg)]"
+                  className="rounded border border-[var(--border)] bg-[var(--chrome)] px-2 py-0.5 font-mono text-[12px] text-[var(--fg)]"
                 >
                   {sym}
                 </code>

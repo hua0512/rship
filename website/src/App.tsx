@@ -155,25 +155,25 @@ function HomeSkeleton() {
     <main
       id="main-content"
       tabIndex={-1}
-      className="mx-auto max-w-[920px] px-4 pb-16 pt-14 outline-none sm:px-8 xl:max-w-[1120px] 2xl:max-w-[1280px]"
+      className="mx-auto max-w-[1120px] px-5 pb-20 pt-16 outline-none sm:px-8 xl:max-w-[1200px] 2xl:max-w-[1280px]"
       aria-busy="true"
     >
-      <div className="mb-4 h-3 w-48 rounded bg-[var(--chrome)]" />
-      <div className="mb-3 h-10 w-2/3 rounded bg-[var(--chrome)]" />
-      <div className="mb-8 h-4 w-1/2 rounded bg-[var(--chrome)]" />
-      <div className="h-56 w-full rounded-[10px] border border-[var(--border)] bg-[var(--surface)]" />
+      <div className="mb-4 h-3.5 w-48 rounded bg-[var(--chrome)]" />
+      <div className="mb-3 h-12 w-2/3 rounded bg-[var(--chrome)]" />
+      <div className="mb-8 h-5 w-1/2 rounded bg-[var(--chrome)]" />
+      <div className="h-64 w-full rounded-[10px] border border-[var(--border)] bg-[var(--surface)]" />
     </main>
   )
 }
 
 function DocSkeleton() {
   return (
-    <div className="mx-auto flex max-w-[1320px] items-start gap-8 px-4 pb-20 pt-8 sm:px-6 lg:px-8 xl:max-w-[1440px] 2xl:max-w-[1600px]">
-      <div className="hidden w-[236px] shrink-0 lg:block" />
+    <div className="mx-auto flex max-w-[1440px] items-start gap-10 px-4 pb-20 pt-8 sm:px-6 lg:px-8 2xl:max-w-[1560px]">
+      <div className="hidden w-[256px] shrink-0 lg:block" />
       <main
         id="main-content"
         tabIndex={-1}
-        className="mx-auto min-w-0 max-w-[760px] flex-1 outline-none xl:max-w-[820px] 2xl:max-w-[900px]"
+        className="mx-auto min-w-0 max-w-[780px] flex-1 outline-none xl:max-w-[840px] 2xl:max-w-[900px]"
         aria-busy="true"
       >
         <div className="mb-3 h-3 w-28 rounded bg-[var(--chrome)]" />
@@ -332,6 +332,7 @@ function AppShell() {
           onToggleSidebar={toggleSidebar}
           sidebarOpen={sidebarOpen}
           showSidebarToggle={!isHome}
+          contained={isHome}
         />
 
         {redirectTarget ? (

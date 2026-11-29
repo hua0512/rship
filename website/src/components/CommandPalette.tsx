@@ -446,27 +446,27 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
       aria-label={t.nav.search}
     >
       <div
-        className="w-full max-w-[540px] overflow-hidden rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface)] shadow-2xl"
+        className="w-full max-w-[600px] overflow-hidden rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface)] shadow-2xl"
         onKeyDown={onKeyDown}
       >
-        <div className="flex items-center gap-2.5 border-b border-[var(--border)] px-3.5 py-2.5">
-          <Search size={15} className="shrink-0 text-[var(--muted)]" />
+        <div className="flex items-center gap-2.5 border-b border-[var(--border)] px-4 py-3">
+          <Search size={16} className="shrink-0 text-[var(--muted)]" />
           <input
             ref={inputRef}
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={t.cmdk.placeholder}
-            className="w-full bg-transparent text-[13.5px] text-[var(--fg)] outline-none placeholder:text-[var(--subtle)]"
+            className="w-full bg-transparent text-[14.5px] text-[var(--fg)] outline-none placeholder:text-[var(--subtle)]"
           />
-          <kbd className="rounded border border-[var(--border)] bg-[var(--chrome)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted)]">
+          <kbd className="rounded border border-[var(--border)] bg-[var(--chrome)] px-2 py-0.5 font-mono text-[11px] text-[var(--muted)]">
             ESC
           </kbd>
         </div>
 
-        <div className="max-h-[340px] overflow-y-auto p-1.5">
+        <div className="max-h-[380px] overflow-y-auto p-1.5">
           {filtered.length === 0 ? (
-            <div className="px-4 py-10 text-center text-[13px] text-[var(--muted)]">
+            <div className="px-4 py-10 text-center text-[14px] text-[var(--muted)]">
               {t.cmdk.empty}
             </div>
           ) : (
@@ -484,22 +484,22 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
                   }}
                   onFocus={() => void preloadRoute(localizedPath)}
                   onClick={() => choose(item)}
-                  className={`flex w-full cursor-pointer items-center justify-between gap-3 rounded-md px-3 py-2 text-left transition-colors ${
+                  className={`flex w-full cursor-pointer items-center justify-between gap-3 rounded-md px-3.5 py-2.5 text-left transition-colors ${
                     active ? 'bg-[var(--chrome)]' : 'hover:bg-[var(--chrome)]/60'
                   }`}
                 >
                   <div className="flex min-w-0 items-center gap-2.5">
                     <GroupIcon g={item.group} />
                     <div className="min-w-0">
-                      <div className="truncate text-[13px] font-medium text-[var(--fg)]">
+                      <div className="truncate text-[14px] font-medium text-[var(--fg)]">
                         {item.title}
                       </div>
-                      <div className="truncate font-mono text-[11px] text-[var(--muted)]">
+                      <div className="truncate font-mono text-[12px] text-[var(--muted)]">
                         {item.subtitle}
                       </div>
                     </div>
                   </div>
-                  <span className="shrink-0 rounded border border-[var(--border)] bg-[var(--bg)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted)]">
+                  <span className="shrink-0 rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-0.5 font-mono text-[11px] text-[var(--muted)]">
                     {groupLabel(item.group)}
                   </span>
                 </button>
@@ -508,7 +508,7 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
           )}
         </div>
 
-        <div className="flex items-center justify-between border-t border-[var(--border)] bg-[var(--chrome)] px-3.5 py-2 font-mono text-[10.5px] text-[var(--muted)]">
+        <div className="flex items-center justify-between border-t border-[var(--border)] bg-[var(--chrome)] px-4 py-2.5 font-mono text-[11.5px] text-[var(--muted)]">
           <span className="inline-flex items-center gap-1.5">
             <CornerDownLeft size={11} />
             {t.cmdk.hintSelect}

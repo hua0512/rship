@@ -379,7 +379,7 @@ export function ProviderMatrix() {
                 type="button"
                 aria-pressed={active}
                 onClick={() => setFilter(f.id)}
-                className={`cursor-pointer rounded-md border px-2.5 py-1 font-mono text-[11px] font-medium transition-colors ${
+                className={`cursor-pointer rounded-md border px-3 py-1.5 font-mono text-[12px] font-medium transition-colors ${
                   active
                     ? 'border-[var(--brand-line)] bg-[var(--brand-soft)] text-[var(--brand)]'
                     : 'border-[var(--border)] bg-[var(--surface)] text-[var(--muted)] hover:border-[var(--border-strong)] hover:text-[var(--fg)]'
@@ -391,27 +391,27 @@ export function ProviderMatrix() {
           })}
         </div>
 
-        <div className="flex w-full items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 sm:w-[250px]">
-          <Search size={13} className="shrink-0 text-[var(--muted)]" />
+        <div className="flex w-full items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 sm:w-[270px]">
+          <Search size={14} className="shrink-0 text-[var(--muted)]" />
           <input
             type="search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={copyText.searchPlaceholder}
             aria-label={copyText.searchPlaceholder}
-            className="w-full bg-transparent text-[12.5px] text-[var(--fg)] outline-none placeholder:text-[var(--subtle)]"
+            className="w-full bg-transparent text-[13.5px] text-[var(--fg)] outline-none placeholder:text-[var(--subtle)]"
           />
         </div>
       </div>
 
       {/* Unified Swiss Hairline Ledger */}
       {filtered.length === 0 ? (
-        <div className="rounded-[9px] border border-dashed border-[var(--border-strong)] px-4 py-8 text-center text-[13px] text-[var(--muted)]">
+        <div className="rounded-[9px] border border-dashed border-[var(--border-strong)] px-4 py-8 text-center text-[14px] text-[var(--muted)]">
           {copyText.empty}
         </div>
       ) : (
         <div className="overflow-hidden rounded-[9px] border border-[var(--border)] bg-[var(--surface)]">
-          <div className="flex items-center justify-between border-b border-[var(--border)] bg-[var(--chrome)] px-4 py-2 font-mono text-[10.5px] text-[var(--muted)]">
+          <div className="flex items-center justify-between border-b border-[var(--border)] bg-[var(--chrome)] px-4.5 py-2.5 font-mono text-[11.5px] text-[var(--muted)]">
             <span className="uppercase tracking-[0.06em]">{copyText.tableHeader}</span>
             <span className="tabular-nums">
               {filtered.length} {copyText.countSuffix}
@@ -428,7 +428,7 @@ export function ProviderMatrix() {
               return (
                 <div
                   key={p.id}
-                  className="flex flex-col gap-3 px-4 py-3.5 transition-colors hover:bg-[var(--chrome)]/45 sm:flex-row sm:items-center sm:justify-between sm:gap-5"
+                  className="flex flex-col gap-3 px-4.5 py-4 transition-colors hover:bg-[var(--chrome)]/45 sm:flex-row sm:items-center sm:justify-between sm:gap-5"
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
@@ -436,23 +436,23 @@ export function ProviderMatrix() {
                         to={guideTo}
                         onMouseEnter={() => void preloadRoute(guideTo)}
                         onFocus={() => void preloadRoute(guideTo)}
-                        className="text-[14px] font-semibold tracking-[-0.015em] text-[var(--fg)] no-underline transition-colors hover:text-[var(--brand)]"
+                        className="text-[15px] font-semibold tracking-[-0.015em] text-[var(--fg)] no-underline transition-colors hover:text-[var(--brand)]"
                       >
                         {displayName}
                       </Link>
-                      <span className="rounded border border-[var(--border)] bg-[var(--chrome)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--brand)]">
+                      <span className="rounded border border-[var(--border)] bg-[var(--chrome)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--brand)]">
                         {p.feature}
                       </span>
-                      <span className="font-mono text-[10.5px] text-[var(--subtle)]">
+                      <span className="font-mono text-[11.5px] text-[var(--subtle)]">
                         {(locale === 'zh' ? p.metaTagsZh : p.metaTags).join(' · ')}
                       </span>
                     </div>
 
-                    <p className="m-0 mt-1 text-[12.5px] leading-[1.55] text-[var(--muted)]">
+                    <p className="m-0 mt-1.5 text-[13.5px] leading-[1.6] text-[var(--muted)]">
                       {copyItem?.summary ?? ''}
                     </p>
 
-                    <div className="mt-1.5 font-mono text-[11px] text-[var(--subtle)]">
+                    <div className="mt-1.5 font-mono text-[12px] text-[var(--subtle)]">
                       <span className="text-[var(--muted)]">{copyText.resumeLabel}:</span>{' '}
                       {copyItem?.resume ?? ''}
                     </div>
@@ -464,12 +464,12 @@ export function ProviderMatrix() {
                       onClick={() => void copyAuth(p)}
                       title={p.authCmd}
                       aria-label={`Copy ${displayName} CLI command`}
-                      className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 font-mono text-[11px] font-medium text-[var(--muted)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--fg)]"
+                      className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--bg)] px-3 font-mono text-[12px] font-medium text-[var(--muted)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--fg)]"
                     >
                       {isRowCopied ? (
-                        <Check size={11} className="text-[var(--ok)]" />
+                        <Check size={12} className="text-[var(--ok)]" />
                       ) : (
-                        <Copy size={11} />
+                        <Copy size={12} />
                       )}
                       <span>{isRowCopied ? copyText.copied : copyText.copyCli}</span>
                     </button>
@@ -478,10 +478,10 @@ export function ProviderMatrix() {
                       to={guideTo}
                       onMouseEnter={() => void preloadRoute(guideTo)}
                       onFocus={() => void preloadRoute(guideTo)}
-                      className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2.5 font-mono text-[11px] font-medium text-[var(--fg)] no-underline transition-colors hover:border-[var(--brand-line)] hover:text-[var(--brand)]"
+                      className="inline-flex h-8 items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 font-mono text-[12px] font-medium text-[var(--fg)] no-underline transition-colors hover:border-[var(--brand-line)] hover:text-[var(--brand)]"
                     >
                       <span>{copyText.guideLink}</span>
-                      <ArrowRight size={11} />
+                      <ArrowRight size={12} />
                     </Link>
                   </div>
                 </div>

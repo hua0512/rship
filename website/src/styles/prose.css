@@ -1,19 +1,13 @@
 @layer components {
   .mdx-prose {
     color: var(--fg);
-    font-size: 15px;
-    line-height: 1.72;
-  }
-
-  @media (min-width: 1280px) {
-    .mdx-prose {
-      font-size: 15.5px;
-    }
+    font-size: 16px;
+    line-height: 1.75;
   }
 
   @media (min-width: 1536px) {
     .mdx-prose {
-      font-size: 16px;
+      font-size: 16.5px;
     }
   }
 
@@ -22,15 +16,15 @@
   }
 
   .mdx-prose :where(h2):not(.not-prose, .not-prose *) {
-    margin: 2.35rem 0 0.85rem;
-    padding-top: 1.35rem;
+    margin: 2.5rem 0 0.9rem;
+    padding-top: 1.5rem;
     border-top: 1px solid var(--border);
-    font-size: 1.35rem;
+    font-size: 1.5rem;
     font-weight: 600;
     letter-spacing: -0.025em;
-    line-height: 1.25;
+    line-height: 1.28;
     color: var(--fg);
-    scroll-margin-top: 76px;
+    scroll-margin-top: 84px;
   }
 
   .mdx-prose :where(h2:first-child):not(.not-prose, .not-prose *) {
@@ -40,21 +34,21 @@
   }
 
   .mdx-prose :where(h3):not(.not-prose, .not-prose *) {
-    margin: 1.65rem 0 0.65rem;
-    font-size: 1.075rem;
+    margin: 1.8rem 0 0.7rem;
+    font-size: 1.1875rem;
     font-weight: 600;
     letter-spacing: -0.015em;
-    line-height: 1.35;
+    line-height: 1.38;
     color: var(--fg);
-    scroll-margin-top: 76px;
+    scroll-margin-top: 84px;
   }
 
   .mdx-prose :where(h4):not(.not-prose, .not-prose *) {
-    margin: 1.25rem 0 0.5rem;
-    font-size: 0.95rem;
+    margin: 1.35rem 0 0.55rem;
+    font-size: 1.025rem;
     font-weight: 600;
     color: var(--fg);
-    scroll-margin-top: 76px;
+    scroll-margin-top: 84px;
   }
 
   .mdx-prose :where(p):not(.not-prose, .not-prose *) {
@@ -104,7 +98,7 @@
 
   .mdx-prose :where(:not(pre) > code):not(.not-prose, .not-prose *) {
     font-family: var(--font-mono);
-    font-size: 0.84em;
+    font-size: 0.875em;
     padding: 0.14em 0.42em;
     border-radius: 5px;
     background: var(--chrome);
@@ -121,7 +115,7 @@
 
   /* Swiss hairline tables */
   .mdx-table-wrap {
-    margin: 1.25rem 0;
+    margin: 1.35rem 0;
     border: 1px solid var(--border);
     border-radius: 8px;
     overflow-x: auto;
@@ -133,8 +127,8 @@
   .mdx-prose :where(table):not(.not-prose, .not-prose *) {
     width: 100%;
     border-collapse: collapse;
-    font-size: 13.5px;
-    line-height: 1.5;
+    font-size: 14.5px;
+    line-height: 1.55;
     text-align: left;
   }
 
@@ -145,17 +139,17 @@
 
   .mdx-prose :where(th):not(.not-prose, .not-prose *) {
     font-family: var(--font-mono);
-    font-size: 10.5px;
+    font-size: 12px;
     font-weight: 600;
-    letter-spacing: 0.06em;
+    letter-spacing: 0.05em;
     text-transform: uppercase;
     color: var(--muted);
-    padding: 10px 14px;
+    padding: 11px 16px;
     white-space: nowrap;
   }
 
   .mdx-prose :where(td):not(.not-prose, .not-prose *) {
-    padding: 10px 14px;
+    padding: 11px 16px;
     color: var(--muted);
     border-top: 1px solid var(--border);
     vertical-align: top;
@@ -167,7 +161,7 @@
 
   /* Shiki dual-theme syntax highlighting */
   .mdx-code-shell {
-    margin: 1.1rem 0;
+    margin: 1.25rem 0;
     border: 1px solid var(--border);
     border-radius: 9px;
     overflow: hidden;
@@ -178,15 +172,15 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    height: 36px;
-    padding: 0 12px 0 14px;
+    height: 40px;
+    padding: 0 14px 0 16px;
     border-bottom: 1px solid var(--border);
     background: var(--chrome);
   }
 
   .mdx-code-lang {
     font-family: var(--font-mono);
-    font-size: 10.5px;
+    font-size: 11.5px;
     font-weight: 500;
     text-transform: uppercase;
     letter-spacing: 0.06em;
@@ -196,12 +190,12 @@
   .mdx-code-shell pre,
   .mdx-code-tabs-panel pre {
     margin: 0 !important;
-    padding: 14px 16px !important;
+    padding: 16px 18px !important;
     overflow-x: auto;
     background: transparent !important;
     font-family: var(--font-mono);
-    font-size: 12.5px;
-    line-height: 1.65;
+    font-size: 13.5px;
+    line-height: 1.68;
     tab-size: 2;
   }
 

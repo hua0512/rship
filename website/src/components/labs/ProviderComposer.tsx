@@ -183,17 +183,17 @@ export function ProviderComposer() {
 
   return (
     <div className="not-prose my-5 overflow-hidden rounded-[10px] border border-[var(--border)] bg-[var(--surface)]">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--chrome)] px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--chrome)] px-5 py-3.5">
         <div>
-          <div className="text-[13.5px] font-semibold text-[var(--fg)]">{copyText.title}</div>
-          <div className="text-[12px] text-[var(--muted)]">{copyText.subtitle}</div>
+          <div className="text-[15px] font-semibold text-[var(--fg)]">{copyText.title}</div>
+          <div className="text-[13px] text-[var(--muted)]">{copyText.subtitle}</div>
         </div>
-        <span className="rounded border border-[var(--ok)]/35 bg-[var(--ok-soft)] px-2 py-0.5 font-mono text-[10.5px] font-medium text-[var(--ok)]">
+        <span className="rounded border border-[var(--ok)]/35 bg-[var(--ok-soft)] px-2.5 py-0.5 font-mono text-[11.5px] font-medium text-[var(--ok)]">
           {copyText.badgeLocal}
         </span>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-[205px_minmax(0,1fr)]">
+      <div className="grid grid-cols-1 md:grid-cols-[220px_minmax(0,1fr)]">
         {/* Left Master List */}
         <div
           className="flex flex-row overflow-x-auto border-b border-[var(--border)] bg-[var(--bg)] md:flex-col md:border-b-0 md:border-r"
@@ -208,17 +208,17 @@ export function ProviderComposer() {
                 type="button"
                 aria-pressed={isActive}
                 onClick={() => setSelectedId(p.id)}
-                className={`flex shrink-0 cursor-pointer flex-col gap-0.5 border-r border-[var(--border)] px-3.5 py-2.5 text-left transition-colors md:border-b md:border-r-0 md:last:border-b-0 ${
+                className={`flex shrink-0 cursor-pointer flex-col gap-0.5 border-r border-[var(--border)] px-4 py-3 text-left transition-colors md:border-b md:border-r-0 md:last:border-b-0 ${
                   isActive
                     ? 'bg-[var(--surface)] text-[var(--fg)]'
                     : 'bg-transparent text-[var(--muted)] hover:bg-[var(--chrome)]/60 hover:text-[var(--fg)]'
                 }`}
               >
-                <span className="flex items-center justify-between gap-2 text-[12.5px] font-semibold text-[var(--fg)]">
+                <span className="flex items-center justify-between gap-2 text-[13.5px] font-semibold text-[var(--fg)]">
                   <span>{p.name}</span>
                   {isActive && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--brand)]" />}
                 </span>
-                <span className="font-mono text-[10.5px] text-[var(--muted)]">
+                <span className="font-mono text-[11.5px] text-[var(--muted)]">
                   {locale === 'zh' && p.subZh ? p.subZh : p.sub}
                 </span>
               </button>
@@ -227,33 +227,33 @@ export function ProviderComposer() {
         </div>
 
         {/* Right Detail Panel */}
-        <div className="flex min-w-0 flex-col gap-3.5 bg-[var(--code-bg)] p-4">
+        <div className="flex min-w-0 flex-col gap-4 bg-[var(--code-bg)] p-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="font-mono text-[11px] text-[var(--muted)]">
+            <span className="font-mono text-[12px] text-[var(--muted)]">
               {locale === 'zh' ? active.metaZh : active.meta}
             </span>
             <button
               type="button"
               onClick={() => void copy(plainScript)}
-              className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2.5 font-mono text-[11px] font-medium text-[var(--fg)] hover:border-[var(--border-strong)]"
+              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 font-mono text-[12px] font-medium text-[var(--fg)] hover:border-[var(--border-strong)]"
             >
-              {copied ? <Check size={12} className="text-[var(--ok)]" /> : <Copy size={12} />}
+              {copied ? <Check size={13} className="text-[var(--ok)]" /> : <Copy size={13} />}
               {copied ? copyText.copied : copyText.copyScript}
             </button>
           </div>
 
-          <div className="flex flex-wrap gap-3">
+          <div className="flex flex-wrap gap-2.5">
             <button
               type="button"
               aria-pressed={withCrypt}
               onClick={() => setWithCrypt((v) => !v)}
-              className={`inline-flex cursor-pointer items-center gap-2 rounded-md border px-2.5 py-1.5 text-[12px] font-medium transition-colors ${
+              className={`inline-flex cursor-pointer items-center gap-2 rounded-md border px-3 py-1.5 text-[13px] font-medium transition-colors ${
                 withCrypt
                   ? 'border-[var(--brand-line)] bg-[var(--brand-soft)] text-[var(--fg)]'
                   : 'border-[var(--border)] bg-[var(--surface)] text-[var(--muted)]'
               }`}
             >
-              <Lock size={12} className={withCrypt ? 'text-[var(--brand)]' : ''} />
+              <Lock size={13} className={withCrypt ? 'text-[var(--brand)]' : ''} />
               {copyText.optCrypt}
             </button>
 
@@ -261,13 +261,13 @@ export function ProviderComposer() {
               type="button"
               aria-pressed={withKeyring}
               onClick={() => setWithKeyring((v) => !v)}
-              className={`inline-flex cursor-pointer items-center gap-2 rounded-md border px-2.5 py-1.5 text-[12px] font-medium transition-colors ${
+              className={`inline-flex cursor-pointer items-center gap-2 rounded-md border px-3 py-1.5 text-[13px] font-medium transition-colors ${
                 withKeyring
                   ? 'border-[var(--brand-line)] bg-[var(--brand-soft)] text-[var(--fg)]'
                   : 'border-[var(--border)] bg-[var(--surface)] text-[var(--muted)]'
               }`}
             >
-              <KeyRound size={12} className={withKeyring ? 'text-[var(--brand)]' : ''} />
+              <KeyRound size={13} className={withKeyring ? 'text-[var(--brand)]' : ''} />
               {copyText.optKeyring}
             </button>
 
@@ -275,18 +275,18 @@ export function ProviderComposer() {
               type="button"
               aria-pressed={fromRclone}
               onClick={() => setFromRclone((v) => !v)}
-              className={`inline-flex cursor-pointer items-center gap-2 rounded-md border px-2.5 py-1.5 text-[12px] font-medium transition-colors ${
+              className={`inline-flex cursor-pointer items-center gap-2 rounded-md border px-3 py-1.5 text-[13px] font-medium transition-colors ${
                 fromRclone
                   ? 'border-[var(--brand-line)] bg-[var(--brand-soft)] text-[var(--fg)]'
                   : 'border-[var(--border)] bg-[var(--surface)] text-[var(--muted)]'
               }`}
             >
-              <PackageOpen size={12} className={fromRclone ? 'text-[var(--brand)]' : ''} />
+              <PackageOpen size={13} className={fromRclone ? 'text-[var(--brand)]' : ''} />
               {copyText.optRclone}
             </button>
           </div>
 
-          <pre className="m-0 overflow-x-auto rounded-[7px] border border-[var(--border)] bg-[var(--surface)] p-3.5 font-mono text-[11.5px] leading-[1.7] text-[var(--fg)]">
+          <pre className="m-0 overflow-x-auto rounded-[7px] border border-[var(--border)] bg-[var(--surface)] p-4 font-mono text-[12.5px] leading-[1.75] text-[var(--fg)]">
             {scriptLines.map((line, i) => {
               if (line.startsWith('#')) {
                 return (

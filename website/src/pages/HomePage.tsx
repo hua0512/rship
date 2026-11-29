@@ -34,39 +34,39 @@ export function HomePage() {
   }
 
   return (
-    <div className="mx-auto max-w-[920px] px-4 pb-16 pt-4 sm:px-8 xl:max-w-[1120px] 2xl:max-w-[1280px]">
+    <div className="mx-auto max-w-[1120px] px-5 pb-20 pt-6 sm:px-8 xl:max-w-[1200px] 2xl:max-w-[1280px]">
       <main id="main-content" tabIndex={-1} className="outline-none">
       {/* Spacious, Confident Hero */}
-      <section className="grid grid-cols-1 items-center gap-8 py-10 sm:py-12 md:grid-cols-[minmax(0,1fr)_172px]">
+      <section className="grid grid-cols-1 items-center gap-10 py-12 sm:py-16 md:grid-cols-[minmax(0,1fr)_210px] lg:grid-cols-[minmax(0,1fr)_240px]">
         <div className="min-w-0">
-          <div className="mb-4 inline-flex items-center gap-2 font-mono text-[10.5px] font-medium uppercase tracking-[0.08em] text-[var(--muted)]">
-            <span className="h-1.5 w-1.5 rounded-full bg-[var(--brand)]" />
+          <div className="mb-5 inline-flex items-center gap-2 font-mono text-[12px] font-medium uppercase tracking-[0.08em] text-[var(--muted)]">
+            <span className="h-2 w-2 rounded-full bg-[var(--brand)]" />
             {t.home.overline}
           </div>
 
-          <h1 className="m-0 mb-4 text-[34px] leading-[1.06] font-semibold tracking-[-0.045em] text-[var(--fg)] sm:text-[42px] xl:text-[46px] 2xl:text-[50px]">
+          <h1 className="m-0 mb-5 text-[38px] leading-[1.08] font-semibold tracking-[-0.04em] text-[var(--fg)] sm:text-[48px] lg:text-[54px] 2xl:text-[58px]">
             {t.home.titlePrimary}
             <span className="block font-medium text-[var(--muted)]">{t.home.titleMuted}</span>
           </h1>
 
-          <p className="m-0 mb-7 max-w-[460px] text-[14.5px] leading-[1.65] text-[var(--muted)] xl:text-[15px] 2xl:max-w-[520px] 2xl:text-[15.5px]">
+          <p className="m-0 mb-8 max-w-[600px] text-[16px] leading-[1.68] text-[var(--muted)] sm:text-[17.5px] lg:text-[18px]">
             {t.home.lead}
           </p>
 
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-3">
             <Link
               to={startTo}
               onMouseEnter={() => void preloadRoute(startTo)}
               onFocus={() => void preloadRoute(startTo)}
-              className="inline-flex h-[38px] shrink-0 items-center gap-1.5 rounded-[7px] bg-[var(--brand-bg)] px-4.5 text-[13px] font-semibold tracking-[-0.01em] text-white no-underline transition-opacity hover:opacity-90"
+              className="inline-flex h-11 shrink-0 items-center gap-2 rounded-[8px] bg-[var(--brand-bg)] px-5 text-[14.5px] font-semibold tracking-[-0.01em] text-white no-underline transition-opacity hover:opacity-90"
             >
               {t.home.ctaGetStarted}
-              <ArrowRight size={14} />
+              <ArrowRight size={16} />
             </Link>
 
-            <div className="inline-flex h-[38px] max-w-full min-w-0 items-center overflow-hidden rounded-[7px] border border-[var(--border)] bg-[var(--surface)] transition-colors hover:border-[var(--border-strong)]">
+            <div className="inline-flex h-11 max-w-full min-w-0 items-center overflow-hidden rounded-[8px] border border-[var(--border)] bg-[var(--surface)] transition-colors hover:border-[var(--border-strong)]">
               <div
-                className="flex h-full shrink-0 items-center border-r border-[var(--border)] bg-[var(--chrome)]/55 p-0.5 font-mono text-[10px]"
+                className="flex h-full shrink-0 items-center border-r border-[var(--border)] bg-[var(--chrome)]/55 p-1 font-mono text-[12px]"
                 role="group"
                 aria-label="Installer OS"
               >
@@ -74,7 +74,7 @@ export function HomePage() {
                   type="button"
                   aria-pressed={installPlatform === 'unix'}
                   onClick={() => selectPlatform('unix')}
-                  className={`h-full cursor-pointer rounded-[4px] px-2 transition-colors ${
+                  className={`h-full cursor-pointer rounded-[5px] px-2.5 transition-colors ${
                     installPlatform === 'unix'
                       ? 'bg-[var(--surface)] font-semibold text-[var(--fg)]'
                       : 'text-[var(--muted)] hover:text-[var(--fg)]'
@@ -86,7 +86,7 @@ export function HomePage() {
                   type="button"
                   aria-pressed={installPlatform === 'win'}
                   onClick={() => selectPlatform('win')}
-                  className={`h-full cursor-pointer rounded-[4px] px-2 transition-colors ${
+                  className={`h-full cursor-pointer rounded-[5px] px-2.5 transition-colors ${
                     installPlatform === 'win'
                       ? 'bg-[var(--surface)] font-semibold text-[var(--fg)]'
                       : 'text-[var(--muted)] hover:text-[var(--fg)]'
@@ -99,7 +99,7 @@ export function HomePage() {
               <button
                 type="button"
                 onClick={() => void copy(installCmd)}
-                className="flex h-full min-w-0 cursor-pointer items-center gap-2 px-3 font-mono text-[11.5px] text-[var(--muted)]"
+                className="flex h-full min-w-0 cursor-pointer items-center gap-2.5 px-3.5 font-mono text-[13px] text-[var(--muted)]"
                 aria-label={`${t.home.ctaCopy}: ${installCmd}`}
               >
                 <span className="shrink-0 text-[var(--brand)]">
@@ -107,13 +107,13 @@ export function HomePage() {
                 </span>
                 <span className="truncate text-[var(--fg)]">{installCmd}</span>
                 <span className="inline-flex shrink-0 items-center text-[var(--muted)]">
-                  {copied ? <Check size={13} className="text-[var(--ok)]" /> : <Copy size={13} />}
+                  {copied ? <Check size={15} className="text-[var(--ok)]" /> : <Copy size={15} />}
                 </span>
               </button>
             </div>
           </div>
 
-          <div className="mt-3 text-[12.5px] text-[var(--muted)] 2xl:text-[13.5px]">
+          <div className="mt-4 text-[14px] text-[var(--muted)]">
             {t.home.migrateHintPrefix}{' '}
             <Link
               to={migrateTo}
@@ -128,7 +128,11 @@ export function HomePage() {
 
         {/* Quiet architectural wireframe hull schematic */}
         <div className="hidden justify-end select-none md:flex" aria-hidden="true">
-          <svg width="168" height="146" viewBox="0 0 172 152" fill="none">
+          <svg
+            className="h-auto w-[204px] lg:w-[236px]"
+            viewBox="0 0 172 152"
+            fill="none"
+          >
             <line
               x1="8"
               y1="24"
@@ -188,7 +192,7 @@ export function HomePage() {
       </section>
 
       {/* Single Quiet Terminal Centerpiece */}
-      <div className="mb-9">
+      <div className="mb-11">
         <HeroTerminal />
       </div>
 
@@ -202,19 +206,19 @@ export function HomePage() {
               to={capTo}
               onMouseEnter={() => void preloadRoute(capTo)}
               onFocus={() => void preloadRoute(capTo)}
-              className={`group flex flex-col gap-1.5 border-b border-[var(--border)] py-5 no-underline transition-colors sm:pr-5 lg:border-b-0 ${
-                idx < 3 ? 'lg:mr-5 lg:border-r' : ''
-              } ${idx % 2 === 0 ? 'sm:mr-5 sm:border-r lg:mr-5' : 'sm:border-r-0 lg:border-r'} ${
+              className={`group flex flex-col gap-2 border-b border-[var(--border)] py-7 no-underline transition-colors sm:pr-6 lg:border-b-0 ${
+                idx < 3 ? 'lg:mr-6 lg:border-r' : ''
+              } ${idx % 2 === 0 ? 'sm:mr-6 sm:border-r lg:mr-6' : 'sm:border-r-0 lg:border-r'} ${
                 idx === 3 ? 'border-b-0 lg:border-r-0' : ''
               } ${idx === 2 ? 'sm:border-b-0' : ''}`}
             >
-              <span className="font-mono text-[10px] font-semibold text-[var(--brand)] 2xl:text-[11px]">
+              <span className="font-mono text-[11.5px] font-semibold text-[var(--brand)]">
                 {cap.index}
               </span>
-              <span className="text-[13.5px] font-semibold tracking-[-0.015em] text-[var(--fg)] group-hover:text-[var(--brand)] 2xl:text-[14.5px]">
+              <span className="text-[15.5px] font-semibold tracking-[-0.015em] text-[var(--fg)] group-hover:text-[var(--brand)]">
                 {cap.title}
               </span>
-              <span className="text-[12.5px] leading-[1.55] text-[var(--muted)] 2xl:text-[13.5px]">
+              <span className="text-[14px] leading-[1.62] text-[var(--muted)]">
                 {cap.desc}
               </span>
             </Link>
@@ -224,14 +228,14 @@ export function HomePage() {
       </main>
 
       {/* Understated Ecosystem Footer */}
-      <footer className="flex flex-col gap-3 pt-5">
-        <div className="font-mono text-[11px] leading-[1.6] text-[var(--subtle)] 2xl:text-[12px]">
+      <footer className="flex flex-col gap-3.5 pt-7">
+        <div className="font-mono text-[12.5px] leading-[1.65] text-[var(--subtle)]">
           <strong className="font-medium text-[var(--muted)]">{t.home.backendsLabel}</strong>{' '}
           {t.home.backendsList}
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] text-[var(--subtle)] 2xl:text-[12px]">
+          <div className="flex flex-wrap items-center gap-3 font-mono text-[12.5px] text-[var(--subtle)]">
             <span>
               {t.home.licenseNote} · v{APP_VERSION}
             </span>
@@ -264,7 +268,7 @@ export function HomePage() {
             </a>
           </div>
 
-          <div className="flex items-center gap-5 font-mono text-[11px] 2xl:text-[12px]">
+          <div className="flex items-center gap-6 font-mono text-[12.5px]">
             <Link
               to={benchmarksTo}
               onMouseEnter={() => void preloadRoute(benchmarksTo)}

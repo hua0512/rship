@@ -138,7 +138,7 @@ export function RcloneTranslator() {
   return (
     <div className="not-prose my-5 overflow-hidden rounded-[10px] border border-[var(--border)] bg-[var(--surface)]">
       <div
-        className="flex flex-wrap gap-1.5 border-b border-[var(--border)] bg-[var(--chrome)] px-4 py-2.5"
+        className="flex flex-wrap gap-1.5 border-b border-[var(--border)] bg-[var(--chrome)] px-5 py-3"
         role="tablist"
         aria-label="rclone command scenarios"
       >
@@ -157,7 +157,7 @@ export function RcloneTranslator() {
                 setActiveId(s.id)
                 reset()
               }}
-              className={`cursor-pointer rounded-md border px-2.5 py-1 font-mono text-[11px] font-medium transition-colors ${
+              className={`cursor-pointer rounded-md border px-3 py-1.5 font-mono text-[12px] font-medium transition-colors ${
                 active
                   ? 'border-[var(--brand-line)] bg-[var(--surface)] text-[var(--brand)]'
                   : 'border-transparent text-[var(--muted)] hover:text-[var(--fg)]'
@@ -175,37 +175,37 @@ export function RcloneTranslator() {
         aria-labelledby={`${baseId}-tab-${activeId}`}
         className="grid grid-cols-1 divide-y divide-[var(--border)] md:grid-cols-2 md:divide-x md:divide-y-0"
       >
-        <div className="p-4">
-          <div className="mb-2 font-mono text-[10.5px] font-semibold uppercase tracking-[0.06em] text-[var(--muted)]">
+        <div className="p-5">
+          <div className="mb-2.5 font-mono text-[11.5px] font-semibold uppercase tracking-[0.06em] text-[var(--muted)]">
             {copyText.labelRclone}
           </div>
-          <pre className="m-0 overflow-x-auto rounded-md border border-[var(--border)] bg-[var(--code-bg)] p-3 font-mono text-[11.5px] leading-[1.65] text-[var(--muted)]">
+          <pre className="m-0 overflow-x-auto rounded-md border border-[var(--border)] bg-[var(--code-bg)] p-3.5 font-mono text-[12.5px] leading-[1.7] text-[var(--muted)]">
             {item.rcloneCmd}
           </pre>
         </div>
 
-        <div className="p-4">
-          <div className="mb-2 flex items-center justify-between gap-2">
-            <span className="font-mono text-[10.5px] font-semibold uppercase tracking-[0.06em] text-[var(--brand)]">
+        <div className="p-5">
+          <div className="mb-2.5 flex items-center justify-between gap-2">
+            <span className="font-mono text-[11.5px] font-semibold uppercase tracking-[0.06em] text-[var(--brand)]">
               {copyText.labelRship}
             </span>
             <button
               type="button"
               onClick={() => void copy(item.rshipCmd)}
-              className="inline-flex h-6 cursor-pointer items-center gap-1 rounded border border-[var(--border)] bg-[var(--chrome)] px-2 font-mono text-[10.5px] text-[var(--fg)]"
+              className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded border border-[var(--border)] bg-[var(--chrome)] px-2.5 font-mono text-[11.5px] text-[var(--fg)]"
             >
-              {copied ? <Check size={11} className="text-[var(--ok)]" /> : <Copy size={11} />}
+              {copied ? <Check size={12} className="text-[var(--ok)]" /> : <Copy size={12} />}
               <span>{copied ? copyText.copied : copyText.copy}</span>
             </button>
           </div>
-          <pre className="m-0 overflow-x-auto rounded-md border border-[var(--brand-line)] bg-[var(--code-bg)] p-3 font-mono text-[11.5px] leading-[1.65] text-[var(--fg)]">
+          <pre className="m-0 overflow-x-auto rounded-md border border-[var(--brand-line)] bg-[var(--code-bg)] p-3.5 font-mono text-[12.5px] leading-[1.7] text-[var(--fg)]">
             {item.rshipCmd}
           </pre>
         </div>
       </div>
 
-      <div className="border-t border-[var(--border)] bg-[var(--chrome)] px-4 py-2.5 text-[12.5px] leading-[1.55] text-[var(--muted)]">
-        <strong className="mr-2 font-mono text-[10.5px] uppercase tracking-[0.05em] text-[var(--fg)]">
+      <div className="border-t border-[var(--border)] bg-[var(--chrome)] px-5 py-3 text-[13.5px] leading-[1.6] text-[var(--muted)]">
+        <strong className="mr-2 font-mono text-[11.5px] uppercase tracking-[0.05em] text-[var(--fg)]">
           {copyText.safetyNoteLabel}:
         </strong>
         {activeCopy?.upgrade ?? ''}

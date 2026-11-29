@@ -64,19 +64,19 @@ export function Oae2Xray() {
 
   return (
     <div className="not-prose my-5 overflow-hidden rounded-[10px] border border-[var(--border)] bg-[var(--surface)]">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--chrome)] px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--chrome)] px-5 py-3.5">
         <div>
-          <div className="font-mono text-[11px] font-semibold uppercase tracking-[0.05em] text-[var(--fg)]">
+          <div className="font-mono text-[12.5px] font-semibold uppercase tracking-[0.05em] text-[var(--fg)]">
             {copyText.title}
           </div>
-          <div className="text-[12px] text-[var(--muted)]">{copyText.subtitle}</div>
+          <div className="text-[13px] text-[var(--muted)]">{copyText.subtitle}</div>
         </div>
-        <span className="font-mono text-[11px] font-semibold text-[var(--brand)] tabular-nums">
+        <span className="font-mono text-[12px] font-semibold text-[var(--brand)] tabular-nums">
           {fetchedKiB} KiB {copyText.fetchedLabel} · {skippedPct}% {copyText.skippedLabel}
         </span>
       </div>
 
-      <div className="p-4">
+      <div className="p-5">
         <div
           className="mb-4 grid grid-cols-16 gap-1 sm:grid-cols-32"
           role="img"
@@ -87,7 +87,7 @@ export function Oae2Xray() {
             return (
               <div
                 key={idx}
-                className={`h-6 rounded-[2px] transition-colors ${
+                className={`h-7 rounded-[2px] transition-colors ${
                   hit ? 'bg-[var(--brand)]' : 'border border-[var(--border)] bg-[var(--chrome)]'
                 }`}
               />
@@ -99,7 +99,7 @@ export function Oae2Xray() {
           <div>
             <label
               htmlFor={offsetId}
-              className="mb-1.5 flex items-center justify-between font-mono text-[11px] text-[var(--muted)]"
+              className="mb-1.5 flex items-center justify-between font-mono text-[12px] text-[var(--muted)]"
             >
               <span>{copyText.offsetLabel}</span>
               <span className="font-semibold text-[var(--fg)] tabular-nums">
@@ -123,7 +123,7 @@ export function Oae2Xray() {
           <div>
             <label
               htmlFor={countId}
-              className="mb-1.5 flex items-center justify-between font-mono text-[11px] text-[var(--muted)]"
+              className="mb-1.5 flex items-center justify-between font-mono text-[12px] text-[var(--muted)]"
             >
               <span>{copyText.countLabel}</span>
               <span className="font-semibold text-[var(--fg)] tabular-nums">
@@ -148,16 +148,16 @@ export function Oae2Xray() {
           </div>
         </div>
 
-        <div className="flex items-center justify-between gap-3 rounded-md border border-[var(--border)] bg-[var(--code-bg)] px-3 py-2">
-          <code className="overflow-x-auto whitespace-nowrap font-mono text-[11.5px] text-[var(--fg)]">
+        <div className="flex items-center justify-between gap-3 rounded-md border border-[var(--border)] bg-[var(--code-bg)] px-3.5 py-2.5">
+          <code className="overflow-x-auto whitespace-nowrap font-mono text-[12.5px] text-[var(--fg)]">
             <span className="font-semibold text-[var(--brand)]">$</span> {cmd}
           </code>
           <button
             type="button"
             onClick={() => void copy(cmd)}
-            className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded border border-[var(--border)] bg-[var(--surface)] px-2 font-mono text-[10.5px] text-[var(--muted)] hover:border-[var(--border-strong)] hover:text-[var(--fg)]"
+            className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 font-mono text-[11.5px] text-[var(--muted)] hover:border-[var(--border-strong)] hover:text-[var(--fg)]"
           >
-            {copied ? <Check size={11} className="text-[var(--ok)]" /> : <Copy size={11} />}
+            {copied ? <Check size={12} className="text-[var(--ok)]" /> : <Copy size={12} />}
             <span>{copied ? copyText.copied : copyText.copy}</span>
           </button>
         </div>

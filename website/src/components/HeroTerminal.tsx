@@ -148,10 +148,10 @@ export function HeroTerminal() {
 
   return (
     <section className="overflow-hidden rounded-[10px] border border-[var(--border)] bg-[var(--surface)]">
-      <div className="flex h-10 items-center justify-between gap-2.5 border-b border-[var(--border)] bg-[var(--chrome)] px-4">
-        <span className="inline-flex items-center gap-2 font-mono text-[11px] text-[var(--muted)] 2xl:text-[12px]">
+      <div className="flex h-11 items-center justify-between gap-2.5 border-b border-[var(--border)] bg-[var(--chrome)] px-5">
+        <span className="inline-flex items-center gap-2 font-mono text-[12.5px] text-[var(--muted)]">
           <span
-            className={`h-1.5 w-1.5 rounded-full ${
+            className={`h-2 w-2 rounded-full ${
               simState === 'killed' ? 'bg-[var(--err)]' : 'bg-[var(--ok)]'
             }`}
           />
@@ -161,22 +161,22 @@ export function HeroTerminal() {
         <button
           type="button"
           onClick={() => dispatch({ type: 'TOGGLE' })}
-          className={`inline-flex h-[26px] cursor-pointer items-center rounded-[5px] border px-2.5 font-mono text-[10.5px] font-medium transition-colors 2xl:text-[11.5px] ${btnClass}`}
+          className={`inline-flex h-7 cursor-pointer items-center rounded-[5px] border px-3 font-mono text-[12px] font-medium transition-colors ${btnClass}`}
         >
           {btnLabel}
         </button>
       </div>
 
-      <div className="overflow-x-auto px-5 py-4 font-mono text-[12px] leading-[1.75] tabular-nums 2xl:text-[13px]">
-        <div className="min-w-[500px]">
-          <div className="mb-3 text-[var(--fg)]">
+      <div className="overflow-x-auto px-6 py-5 font-mono text-[13.5px] leading-[1.8] tabular-nums">
+        <div className="min-w-[540px]">
+          <div className="mb-3.5 text-[var(--fg)]">
             <span className="mr-2 font-semibold text-[var(--brand)]">$</span>
             rship copy ./photos gdrive:backups/photos --adaptive
           </div>
 
-          <div className="mb-1 flex items-center gap-3 whitespace-nowrap">
+          <div className="mb-1.5 flex items-center gap-3 whitespace-nowrap">
             <span
-              className="w-3 font-semibold"
+              className="w-3.5 font-semibold"
               style={{
                 color:
                   simState === 'killed'
@@ -193,13 +193,13 @@ export function HeroTerminal() {
                   : SPINNER_FRAMES[frame]}
             </span>
             <span className="font-semibold text-[var(--fg)]">copy</span>
-            <div className="h-[3px] flex-1 overflow-hidden rounded-full bg-[var(--border)]">
+            <div className="h-[4px] flex-1 overflow-hidden rounded-full bg-[var(--border)]">
               <div
                 className={`h-full transition-all duration-200 ${barColor}`}
                 style={{ width: `${pct.toFixed(1)}%` }}
               />
             </div>
-            <span className="w-11 text-right font-semibold text-[var(--fg)]">
+            <span className="w-12 text-right font-semibold text-[var(--fg)]">
               {pct.toFixed(1)}%
             </span>
             <span className="text-[var(--muted)]">{volumeTransferred} / 18.4 GiB</span>
@@ -208,15 +208,15 @@ export function HeroTerminal() {
             </span>
           </div>
 
-          <div className="mb-3.5 pl-4 text-[11px] text-[var(--muted)] 2xl:text-[11.5px]">
+          <div className="mb-4 pl-5 text-[12.5px] text-[var(--muted)]">
             {t.home.terminal.statsSummary}
           </div>
 
-          <div className="flex flex-col gap-1.5 pl-4 text-[11.5px] 2xl:text-[12.5px]">
-            <div className="grid grid-cols-[26px_minmax(0,1fr)_100px_38px] items-center gap-3">
+          <div className="flex flex-col gap-2 pl-5 text-[13px]">
+            <div className="grid grid-cols-[28px_minmax(0,1fr)_120px_42px] items-center gap-3">
               <span className="text-[var(--brand)]">[L]</span>
               <span className="truncate text-[var(--fg)]">photos/RAW_8842.dng</span>
-              <div className="h-[3px] overflow-hidden rounded-full bg-[var(--border)]">
+              <div className="h-[4px] overflow-hidden rounded-full bg-[var(--border)]">
                 <div
                   className={`h-full transition-all duration-200 ${slotColor(slot0)}`}
                   style={{ width: `${slot0}%` }}
@@ -225,12 +225,12 @@ export function HeroTerminal() {
               <span className="text-right text-[var(--muted)]">{slot0}%</span>
             </div>
 
-            <div className="grid grid-cols-[26px_minmax(0,1fr)_100px_38px] items-center gap-3">
+            <div className="grid grid-cols-[28px_minmax(0,1fr)_120px_42px] items-center gap-3">
               <span className="text-[var(--brand)]">[L]</span>
               <span className="truncate text-[var(--fg)]">
                 photos/archive_2026_backup.tar.zst
               </span>
-              <div className="h-[3px] overflow-hidden rounded-full bg-[var(--border)]">
+              <div className="h-[4px] overflow-hidden rounded-full bg-[var(--border)]">
                 <div
                   className={`h-full transition-all duration-200 ${slotColor(slot1)}`}
                   style={{ width: `${slot1}%` }}
@@ -239,10 +239,10 @@ export function HeroTerminal() {
               <span className="text-right text-[var(--muted)]">{slot1}%</span>
             </div>
 
-            <div className="grid grid-cols-[26px_minmax(0,1fr)_100px_38px] items-center gap-3">
+            <div className="grid grid-cols-[28px_minmax(0,1fr)_120px_42px] items-center gap-3">
               <span className="text-[var(--muted)]">[S]</span>
               <span className="truncate text-[var(--fg)]">photos/meta/exif_0412.json</span>
-              <div className="h-[3px] overflow-hidden rounded-full bg-[var(--border)]">
+              <div className="h-[4px] overflow-hidden rounded-full bg-[var(--border)]">
                 <div className="h-full w-full bg-[var(--ok)]" />
               </div>
               <span className="text-right text-[var(--muted)]">100%</span>
@@ -251,7 +251,7 @@ export function HeroTerminal() {
 
           {eventKind !== 'none' && (
             <div
-              className={`mt-3.5 border-t border-dashed border-[var(--border)] pt-3 text-[11px] 2xl:text-[12px] ${
+              className={`mt-4 border-t border-dashed border-[var(--border)] pt-3.5 text-[12.5px] ${
                 eventKind === 'killed' ? 'text-[var(--err)]' : 'text-[var(--ok)]'
               }`}
             >

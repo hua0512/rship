@@ -294,10 +294,10 @@ export function VpsMemoryLab() {
   return (
     <div className="not-prose my-5 overflow-hidden rounded-[10px] border border-[var(--border)] bg-[var(--surface)]">
       {/* Header & Controls */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] bg-[var(--chrome)] px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] bg-[var(--chrome)] px-5 py-3.5">
         <div>
-          <div className="text-[13.5px] font-semibold text-[var(--fg)]">{copy.title}</div>
-          <div className="text-[12px] text-[var(--muted)]">{copy.subtitle}</div>
+          <div className="text-[15px] font-semibold text-[var(--fg)]">{copy.title}</div>
+          <div className="text-[13px] text-[var(--muted)]">{copy.subtitle}</div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -307,7 +307,7 @@ export function VpsMemoryLab() {
               role="group"
               aria-label={copy.ramBudgetLabel}
             >
-              <span className="border-r border-[var(--border)] px-2.5 py-1 font-mono text-[10.5px] text-[var(--muted)]">
+              <span className="border-r border-[var(--border)] px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--muted)]">
                 {copy.ramBudgetLabel}
               </span>
               {RAM_LIMITS.map((ram) => (
@@ -316,7 +316,7 @@ export function VpsMemoryLab() {
                   type="button"
                   aria-pressed={vpsRam === ram}
                   onClick={() => setVpsRam(ram)}
-                  className={`cursor-pointer border-r border-[var(--border)] px-2.5 py-1 font-mono text-[11px] last:border-r-0 ${
+                  className={`cursor-pointer border-r border-[var(--border)] px-2.5 py-1.5 font-mono text-[12px] last:border-r-0 ${
                     vpsRam === ram
                       ? 'bg-[var(--brand-soft)] font-semibold text-[var(--brand)]'
                       : 'text-[var(--muted)] hover:text-[var(--fg)]'
@@ -337,7 +337,7 @@ export function VpsMemoryLab() {
               type="button"
               aria-pressed={category === 'gdrive'}
               onClick={() => setCategory('gdrive')}
-              className={`cursor-pointer px-2.5 py-1 font-mono text-[11px] font-medium transition-colors ${
+              className={`cursor-pointer px-3 py-1.5 font-mono text-[12px] font-medium transition-colors ${
                 category === 'gdrive'
                   ? 'bg-[var(--chrome)] font-semibold text-[var(--fg)]'
                   : 'text-[var(--muted)] hover:text-[var(--fg)]'
@@ -349,7 +349,7 @@ export function VpsMemoryLab() {
               type="button"
               aria-pressed={category === 'local'}
               onClick={() => setCategory('local')}
-              className={`cursor-pointer px-2.5 py-1 font-mono text-[11px] font-medium transition-colors ${
+              className={`cursor-pointer px-3 py-1.5 font-mono text-[12px] font-medium transition-colors ${
                 category === 'local'
                   ? 'bg-[var(--chrome)] font-semibold text-[var(--fg)]'
                   : 'text-[var(--muted)] hover:text-[var(--fg)]'
@@ -368,7 +368,7 @@ export function VpsMemoryLab() {
               type="button"
               aria-pressed={metric === 'rss'}
               onClick={() => setMetric('rss')}
-              className={`cursor-pointer px-2.5 py-1 font-mono text-[11px] font-medium transition-colors ${
+              className={`cursor-pointer px-3 py-1.5 font-mono text-[12px] font-medium transition-colors ${
                 metric === 'rss'
                   ? 'bg-[var(--chrome)] font-semibold text-[var(--fg)]'
                   : 'text-[var(--muted)] hover:text-[var(--fg)]'
@@ -380,7 +380,7 @@ export function VpsMemoryLab() {
               type="button"
               aria-pressed={metric === 'speed'}
               onClick={() => setMetric('speed')}
-              className={`cursor-pointer px-2.5 py-1 font-mono text-[11px] font-medium transition-colors ${
+              className={`cursor-pointer px-3 py-1.5 font-mono text-[12px] font-medium transition-colors ${
                 metric === 'speed'
                   ? 'bg-[var(--chrome)] font-semibold text-[var(--fg)]'
                   : 'text-[var(--muted)] hover:text-[var(--fg)]'
@@ -393,7 +393,7 @@ export function VpsMemoryLab() {
       </div>
 
       {/* Legend strip */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] px-4 py-2 font-mono text-[11px] text-[var(--muted)]">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] px-5 py-2.5 font-mono text-[12px] text-[var(--muted)]">
         <div className="flex items-center gap-4">
           <span className="inline-flex items-center gap-1.5 font-medium text-[var(--fg)]">
             <span className="h-2 w-2 rounded-[2px] bg-[var(--brand)]" />
@@ -408,7 +408,7 @@ export function VpsMemoryLab() {
       </div>
 
       {/* Rows */}
-      <div className="divide-y divide-[var(--border)] px-4">
+      <div className="divide-y divide-[var(--border)] px-5">
         {visible.map((row) => {
           const isOom = metric === 'rss' && row.rcloneRss > vpsRam
           const isRshipOom = metric === 'rss' && row.rshipRss > vpsRam
@@ -429,10 +429,10 @@ export function VpsMemoryLab() {
           const rclonePerfLabel = isZh ? row.rclonePerfZh : row.rclonePerf
 
           return (
-            <div key={row.workload} className="py-3">
+            <div key={row.workload} className="py-3.5">
               <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                <span className="text-[13px] font-medium text-[var(--fg)]">{workloadLabel}</span>
-                <div className="flex items-center gap-2 font-mono text-[11px]">
+                <span className="text-[14px] font-medium text-[var(--fg)]">{workloadLabel}</span>
+                <div className="flex items-center gap-2 font-mono text-[12px]">
                   <span className="rounded border border-[var(--border)] bg-[var(--chrome)] px-2 py-0.5 text-[var(--fg)]">
                     {metric === 'rss' ? rssGainLabel : speedGainLabel}
                   </span>
@@ -449,10 +449,10 @@ export function VpsMemoryLab() {
                 </div>
               </div>
 
-              <div className="flex flex-col gap-1.5 font-mono text-[11px] tabular-nums">
-                <div className="grid grid-cols-[52px_1fr_auto] items-center gap-3">
+              <div className="flex flex-col gap-1.5 font-mono text-[12px] tabular-nums">
+                <div className="grid grid-cols-[56px_1fr_auto] items-center gap-3">
                   <span className="font-semibold text-[var(--fg)]">rship</span>
-                  <div className="relative h-2 overflow-hidden rounded-[2px] bg-[var(--chrome)]">
+                  <div className="relative h-2.5 overflow-hidden rounded-[2px] bg-[var(--chrome)]">
                     <div
                       className={`h-full rounded-[2px] transition-all duration-300 ${
                         isRshipOom ? 'bg-[var(--err)] opacity-85' : 'bg-[var(--brand)]'
@@ -467,7 +467,7 @@ export function VpsMemoryLab() {
                     )}
                   </div>
                   <span
-                    className={`min-w-[82px] text-right font-semibold ${
+                    className={`min-w-[90px] text-right font-semibold ${
                       isRshipOom ? 'text-[var(--err)]' : 'text-[var(--fg)]'
                     }`}
                   >
@@ -475,9 +475,9 @@ export function VpsMemoryLab() {
                   </span>
                 </div>
 
-                <div className="grid grid-cols-[52px_1fr_auto] items-center gap-3">
+                <div className="grid grid-cols-[56px_1fr_auto] items-center gap-3">
                   <span className="text-[var(--muted)]">rclone</span>
-                  <div className="relative h-2 overflow-hidden rounded-[2px] bg-[var(--chrome)]">
+                  <div className="relative h-2.5 overflow-hidden rounded-[2px] bg-[var(--chrome)]">
                     <div
                       className={`h-full rounded-[2px] transition-all duration-300 ${
                         isOom ? 'bg-[var(--err)] opacity-85' : 'bg-[var(--subtle)] opacity-60'
@@ -492,7 +492,7 @@ export function VpsMemoryLab() {
                     )}
                   </div>
                   <span
-                    className={`min-w-[82px] text-right ${
+                    className={`min-w-[90px] text-right ${
                       isOom ? 'font-semibold text-[var(--err)]' : 'text-[var(--muted)]'
                     }`}
                   >
@@ -506,7 +506,7 @@ export function VpsMemoryLab() {
       </div>
 
       {/* Footer notes */}
-      <div className="flex flex-col gap-1 border-t border-[var(--border)] bg-[var(--chrome)] px-4 py-2.5 font-mono text-[11px] text-[var(--muted)]">
+      <div className="flex flex-col gap-1 border-t border-[var(--border)] bg-[var(--chrome)] px-5 py-3 font-mono text-[12px] text-[var(--muted)]">
         <div>{copy.footSyncDiff}</div>
         <div>{copy.footCrashResume}</div>
       </div>

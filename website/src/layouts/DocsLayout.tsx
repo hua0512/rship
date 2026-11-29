@@ -110,17 +110,17 @@ export function DocsLayout({ doc, DocComponent, sidebarOpen, onCloseSidebar }: D
                 aria-expanded={isOpen}
                 aria-controls={`sidebar-sec-${section.id}`}
                 onClick={() => toggleSection(section.id)}
-                className="flex w-full cursor-pointer items-center justify-between gap-2 py-1 text-left text-[12px] font-semibold tracking-[-0.01em] text-[var(--fg)] transition-colors hover:text-[var(--brand)]"
+                className="flex w-full cursor-pointer items-center justify-between gap-2 py-1 text-left text-[13px] font-semibold tracking-[-0.01em] text-[var(--fg)] transition-colors hover:text-[var(--brand)]"
               >
                 <span>{t.docs.sections[section.id]}</span>
                 <span className="inline-flex items-center gap-1.5">
                   {!isOpen && (
-                    <span className="font-mono text-[10.5px] font-normal text-[var(--subtle)]">
+                    <span className="font-mono text-[11.5px] font-normal text-[var(--subtle)]">
                       {section.slugs.length}
                     </span>
                   )}
                   <ChevronRight
-                    size={13}
+                    size={14}
                     className={`text-[var(--subtle)] transition-transform duration-150 ${
                       isOpen ? 'rotate-90 text-[var(--muted)]' : ''
                     }`}
@@ -128,7 +128,7 @@ export function DocsLayout({ doc, DocComponent, sidebarOpen, onCloseSidebar }: D
                 </span>
               </button>
             ) : (
-              <div className="mb-1.5 text-[12px] font-semibold tracking-[-0.01em] text-[var(--fg)]">
+              <div className="mb-1.5 text-[13px] font-semibold tracking-[-0.01em] text-[var(--fg)]">
                 {t.docs.sections[section.id]}
               </div>
             )}
@@ -151,7 +151,7 @@ export function DocsLayout({ doc, DocComponent, sidebarOpen, onCloseSidebar }: D
                         onMouseEnter={() => void preloadRoute(localizedTo)}
                         onFocus={() => void preloadRoute(localizedTo)}
                         onClick={onCloseSidebar}
-                        className={`-ml-[1px] block border-l-[1.5px] py-1.5 pl-3.5 pr-2 text-[13px] no-underline transition-colors ${
+                        className={`-ml-[1px] block border-l-[1.5px] py-1.5 pl-3.5 pr-2 text-[14px] no-underline transition-colors ${
                           isActive
                             ? 'border-[var(--brand)] font-medium text-[var(--brand)]'
                             : 'border-transparent text-[var(--muted)] hover:border-[var(--border-strong)] hover:text-[var(--fg)]'
@@ -171,9 +171,9 @@ export function DocsLayout({ doc, DocComponent, sidebarOpen, onCloseSidebar }: D
   )
 
   return (
-    <div className="mx-auto flex max-w-[1320px] items-start gap-8 px-4 pb-20 pt-6 sm:px-6 lg:px-8 xl:max-w-[1440px] 2xl:max-w-[1600px]">
+    <div className="mx-auto flex max-w-[1440px] items-start gap-10 px-4 pb-20 pt-8 sm:px-6 lg:px-8 2xl:max-w-[1560px]">
       {/* Desktop Sticky Left Sidebar */}
-      <aside className="sticky top-[74px] hidden max-h-[calc(100vh-92px)] w-[236px] shrink-0 overflow-y-auto pr-3 lg:block">
+      <aside className="sticky top-[84px] hidden max-h-[calc(100vh-104px)] w-[256px] shrink-0 overflow-y-auto pr-3 lg:block">
         {sidebarContent}
       </aside>
 
@@ -185,7 +185,7 @@ export function DocsLayout({ doc, DocComponent, sidebarOpen, onCloseSidebar }: D
             if (e.target === e.currentTarget) onCloseSidebar()
           }}
         >
-          <aside className="h-full w-[272px] overflow-y-auto border-r border-[var(--border)] bg-[var(--bg)] p-4 shadow-xl">
+          <aside className="h-full w-[280px] overflow-y-auto border-r border-[var(--border)] bg-[var(--bg)] p-5 shadow-xl">
             {sidebarContent}
           </aside>
         </div>
@@ -195,37 +195,37 @@ export function DocsLayout({ doc, DocComponent, sidebarOpen, onCloseSidebar }: D
       <main
         id="main-content"
         tabIndex={-1}
-        className="mx-auto min-w-0 max-w-[760px] flex-1 outline-none xl:max-w-[820px] 2xl:max-w-[900px]"
+        className="mx-auto min-w-0 max-w-[780px] flex-1 outline-none xl:max-w-[840px] 2xl:max-w-[900px]"
       >
-        <header className="mb-7 border-b border-[var(--border)] pb-5">
-          <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-            <span className="font-mono text-[10.5px] font-semibold uppercase tracking-[0.08em] text-[var(--brand)]">
+        <header className="mb-8 border-b border-[var(--border)] pb-6">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <span className="font-mono text-[12px] font-semibold uppercase tracking-[0.08em] text-[var(--brand)]">
               {sectionLabel}
             </span>
             <button
               type="button"
               onClick={() => void copyMarkdown()}
-              className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2.5 font-mono text-[11px] font-medium text-[var(--muted)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--fg)]"
+              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 font-mono text-[12px] font-medium text-[var(--muted)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--fg)]"
             >
-              {copiedMd ? <Check size={12} className="text-[var(--ok)]" /> : <Copy size={12} />}
+              {copiedMd ? <Check size={13} className="text-[var(--ok)]" /> : <Copy size={13} />}
               <span>{copiedMd ? t.docs.copiedMarkdown : t.docs.copyMarkdown}</span>
             </button>
           </div>
 
-          <h1 className="m-0 mb-2 text-[28px] leading-[1.15] font-semibold tracking-[-0.035em] text-[var(--fg)] sm:text-[32px] 2xl:text-[36px]">
+          <h1 className="m-0 mb-2.5 text-[32px] leading-[1.15] font-semibold tracking-[-0.035em] text-[var(--fg)] sm:text-[36px] 2xl:text-[40px]">
             {pageTitle}
           </h1>
 
           {doc.meta.description && (
-            <p className="m-0 text-[15px] leading-[1.6] text-[var(--muted)] 2xl:text-[16px]">
+            <p className="m-0 text-[16px] leading-[1.65] text-[var(--muted)] 2xl:text-[17px]">
               {doc.meta.description}
             </p>
           )}
         </header>
 
         {doc.isFallback && (
-          <div className="mb-6 flex items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--chrome)] px-3.5 py-2 text-[12.5px] text-[var(--muted)]">
-            <Info size={14} className="shrink-0 text-[var(--info)]" />
+          <div className="mb-6 flex items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--chrome)] px-4 py-2.5 text-[13.5px] text-[var(--muted)]">
+            <Info size={15} className="shrink-0 text-[var(--info)]" />
             <span>{t.docs.fallbackNotice}</span>
           </div>
         )}
@@ -237,41 +237,41 @@ export function DocsLayout({ doc, DocComponent, sidebarOpen, onCloseSidebar }: D
         </article>
 
         {/* Footer: GitHub Edit + Prev/Next Pagination */}
-        <footer className="mt-12 border-t border-[var(--border)] pt-6">
+        <footer className="mt-14 border-t border-[var(--border)] pt-7">
           <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
             <a
               href={doc.githubEditUrl}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1.5 font-mono text-[11.5px] text-[var(--muted)] no-underline hover:text-[var(--brand)]"
+              className="inline-flex items-center gap-1.5 font-mono text-[13px] text-[var(--muted)] no-underline hover:text-[var(--brand)]"
             >
               <span>{t.docs.editOnGitHub}</span>
-              <ExternalLink size={12} />
+              <ExternalLink size={13} />
             </a>
 
             <Link
               to={privacyTo}
               onMouseEnter={() => void preloadRoute(privacyTo)}
               onFocus={() => void preloadRoute(privacyTo)}
-              className="font-mono text-[11.5px] text-[var(--muted)] no-underline hover:text-[var(--fg)]"
+              className="font-mono text-[13px] text-[var(--muted)] no-underline hover:text-[var(--fg)]"
             >
               {t.home.linkPrivacy}
             </Link>
           </div>
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
             {doc.prevSlug && prevTo ? (
               <Link
                 to={prevTo}
                 onMouseEnter={() => void preloadRoute(prevTo)}
                 onFocus={() => void preloadRoute(prevTo)}
-                className="group flex flex-col gap-1 rounded-[8px] border border-[var(--border)] bg-[var(--surface)] px-4 py-3 no-underline transition-colors hover:border-[var(--brand-line)]"
+                className="group flex flex-col gap-1 rounded-[8px] border border-[var(--border)] bg-[var(--surface)] px-4.5 py-3.5 no-underline transition-colors hover:border-[var(--brand-line)]"
               >
-                <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-[var(--muted)]">
-                  <ArrowLeft size={11} />
+                <span className="inline-flex items-center gap-1 font-mono text-[11.5px] text-[var(--muted)]">
+                  <ArrowLeft size={12} />
                   {t.docs.previous}
                 </span>
-                <span className="text-[13.5px] font-medium text-[var(--fg)] group-hover:text-[var(--brand)]">
+                <span className="text-[14.5px] font-medium text-[var(--fg)] group-hover:text-[var(--brand)]">
                   {t.docs.pageTitles[doc.prevSlug] ?? doc.prevSlug}
                 </span>
               </Link>
@@ -284,13 +284,13 @@ export function DocsLayout({ doc, DocComponent, sidebarOpen, onCloseSidebar }: D
                 to={nextTo}
                 onMouseEnter={() => void preloadRoute(nextTo)}
                 onFocus={() => void preloadRoute(nextTo)}
-                className="group flex flex-col items-end gap-1 rounded-[8px] border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-right no-underline transition-colors hover:border-[var(--brand-line)]"
+                className="group flex flex-col items-end gap-1 rounded-[8px] border border-[var(--border)] bg-[var(--surface)] px-4.5 py-3.5 text-right no-underline transition-colors hover:border-[var(--brand-line)]"
               >
-                <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-[var(--muted)]">
+                <span className="inline-flex items-center gap-1 font-mono text-[11.5px] text-[var(--muted)]">
                   {t.docs.next}
-                  <ArrowRight size={11} />
+                  <ArrowRight size={12} />
                 </span>
-                <span className="text-[13.5px] font-medium text-[var(--fg)] group-hover:text-[var(--brand)]">
+                <span className="text-[14.5px] font-medium text-[var(--fg)] group-hover:text-[var(--brand)]">
                   {t.docs.pageTitles[doc.nextSlug] ?? doc.nextSlug}
                 </span>
               </Link>
@@ -302,10 +302,10 @@ export function DocsLayout({ doc, DocComponent, sidebarOpen, onCloseSidebar }: D
       </main>
 
       {/* Right Sticky TOC */}
-      <aside className="sticky top-[74px] hidden max-h-[calc(100vh-92px)] w-[210px] shrink-0 overflow-y-auto xl:block">
+      <aside className="sticky top-[84px] hidden max-h-[calc(100vh-104px)] w-[228px] shrink-0 overflow-y-auto xl:block">
         {doc.headings.length > 0 && (
           <div>
-            <div className="mb-2.5 text-[12px] font-semibold tracking-[-0.01em] text-[var(--fg)]">
+            <div className="mb-3 text-[13px] font-semibold tracking-[-0.01em] text-[var(--fg)]">
               {t.docs.onThisPage}
             </div>
             <ul className="m-0 flex list-none flex-col gap-1.5 border-l border-[var(--border)] p-0">
@@ -316,8 +316,8 @@ export function DocsLayout({ doc, DocComponent, sidebarOpen, onCloseSidebar }: D
                     <a
                       href={`#${h.id}`}
                       aria-current={isActive ? 'location' : undefined}
-                      className={`-ml-[1px] block border-l-[1.5px] py-0.5 text-[12px] leading-[1.45] no-underline transition-colors ${
-                        h.level === 3 ? 'pl-5' : 'pl-3'
+                      className={`-ml-[1px] block border-l-[1.5px] py-1 text-[13px] leading-[1.45] no-underline transition-colors ${
+                        h.level === 3 ? 'pl-5' : 'pl-3.5'
                       } ${
                         isActive
                           ? 'border-[var(--brand)] font-medium text-[var(--fg)]'
@@ -333,15 +333,15 @@ export function DocsLayout({ doc, DocComponent, sidebarOpen, onCloseSidebar }: D
           </div>
         )}
 
-        <div className="mt-6 border-t border-[var(--border)] pt-3">
+        <div className="mt-6 border-t border-[var(--border)] pt-3.5">
           <a
             href={llmsUrl}
             target="_blank"
             rel="noreferrer"
-            className="inline-flex items-center gap-1.5 font-mono text-[11px] text-[var(--muted)] no-underline hover:text-[var(--brand)]"
+            className="inline-flex items-center gap-1.5 font-mono text-[12px] text-[var(--muted)] no-underline hover:text-[var(--brand)]"
           >
             <span>{t.docs.llmsContext}</span>
-            <ExternalLink size={11} />
+            <ExternalLink size={12} />
           </a>
         </div>
       </aside>
