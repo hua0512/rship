@@ -36,11 +36,11 @@ futures = "0.3"
 globset = "0.4"
 hex = "0.4"
 hkdf = "0.13"
-http = "1.5"
+http = "1.6"
 # Local-zone lookup: `tz-system` reads TZ or /etc/localtime at runtime (works on static musl);
 # `tzdb-zoneinfo` resolves IANA names from /usr/share/zoneinfo; `tzdb-bundle-platform` embeds
 # the tzdb only on Windows, which has no system copy.
-jiff = { version = "1.0.3", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
+jiff = { version = "1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 keyring = "4.2"
 libc = "0.2"
 md-5 = "0.11"
@@ -64,7 +64,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 unicode-normalization = "0.1"
 url = "2.5"
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",

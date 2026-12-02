@@ -591,7 +591,7 @@ pub(in crate::local) fn try_rename_open_handle_windows(
     // references), `wide` fits inside the trailing `FileName` buffer, and `file.as_raw_handle()`
     // is a live Win32 file handle for the duration of `SetFileInformationByHandle`.
     unsafe {
-        std::ptr::addr_of_mut!((*ptr).Anonymous.ReplaceIfExists).write(replace);
+        std::ptr::addr_of_mut!((*ptr).Anonymous.ReplaceIfExists).write(u8::from(replace));
         std::ptr::addr_of_mut!((*ptr).RootDirectory).write(std::ptr::null_mut());
         std::ptr::addr_of_mut!((*ptr).FileNameLength).write(name_bytes_u32);
         let dst_name = (storage.as_mut_ptr() as *mut u8).add(header_offset) as *mut u16;
