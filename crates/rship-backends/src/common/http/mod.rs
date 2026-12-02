@@ -527,10 +527,12 @@ where
                                     if !err.is_retryable() {
                                         return Err(err);
                                     }
-                                    if err.is_throttled() {
-                                        limiter.record_throttle();
-                                    }
                                     let ra = err.retry_after;
+                                    if err.is_throttled() {
+                                        limiter.record_throttle_with_retry_after(
+                                            ra.map(|d| d.min(cfg.max_delay)),
+                                        );
+                                    }
                                     (err, false, ra)
                                 }
                             }
@@ -543,17 +545,19 @@ where
                     }
                     PolicyDecision::Fail(err) => return Err(err),
                     PolicyDecision::Reconcile(err) => {
-                        if err.is_throttled() {
-                            limiter.record_throttle();
-                        }
                         let ra = err.retry_after.or(header_retry_after);
+                        if err.is_throttled() {
+                            limiter
+                                .record_throttle_with_retry_after(ra.map(|d| d.min(cfg.max_delay)));
+                        }
                         (err, true, ra)
                     }
                     PolicyDecision::Retry(err) => {
-                        if err.is_throttled() {
-                            limiter.record_throttle();
-                        }
                         let ra = err.retry_after.or(header_retry_after);
+                        if err.is_throttled() {
+                            limiter
+                                .record_throttle_with_retry_after(ra.map(|d| d.min(cfg.max_delay)));
+                        }
                         // RFC 6585: a `429` means the request was NOT processed, so even a
                         // non-idempotent request can be resent without reconciling first
                         // (a reconcile probe would just add another throttled request).
@@ -570,25 +574,26 @@ where
                 if !err.is_retryable() {
                     return Err(err);
                 }
-                if err.is_throttled() {
-                    limiter.record_throttle();
-                }
                 let ra = err.retry_after;
+                if err.is_throttled() {
+                    limiter.record_throttle_with_retry_after(ra.map(|d| d.min(cfg.max_delay)));
+                }
                 (err, false, ra)
             }
             Err(SendStepError::Transport(err)) => {
                 if !err.is_retryable() {
                     return Err(err);
                 }
-                if err.is_throttled() {
-                    limiter.record_throttle();
-                }
                 let ra = err.retry_after;
+                if err.is_throttled() {
+                    limiter.record_throttle_with_retry_after(ra.map(|d| d.min(cfg.max_delay)));
+                }
                 (err, idempotency == Idempotency::NonIdempotent, ra)
             }
         };
 
         let is_timeout = err.kind == ErrorKind::Timeout;
+        let is_throttled = err.is_throttled();
         let err_for_exhausted = if must_reconcile {
             match reconcile(err).await {
                 Ok(ReconcileAction::Resolved(val)) => {
@@ -613,6 +618,9 @@ where
             }
             attempt += 1;
             let delay = limiter.backoff_delay(attempt, cfg.base_delay, cfg.max_delay, retry_after);
+            if is_throttled {
+                limiter.record_shared_cooldown(delay);
+            }
             // Sleep through the limiter's injectable clock (identical to `tokio::time::sleep`
             // in production; virtualised under DST).
             limiter.sleep(delay).await;

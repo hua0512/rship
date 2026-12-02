@@ -82,12 +82,24 @@ impl TransferEngine {
         let mut dst_ok = true;
         let mut observed_dst_files = 0u64;
         let mut protected_dst_dirs = ProtectedDirs::default();
-        let list_opts = ListOptions::recursive().with_filter_pruning(&cfg.filter, &cfg.dst_prefix);
-        let mut stream = match self
-            .dst
-            .list_with_options(&cfg.dst_prefix, &list_opts)
-            .await
-        {
+        let list_opts = ListOptions::recursive()
+            .with_prefer_full_sync(true)
+            .with_filter_pruning(&cfg.filter, &cfg.dst_prefix);
+        let stream_res = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => {
+                return DstPipelineLoad::InMemory {
+                    dst_map: HashMap::new(),
+                    dst_conflicts: Vec::new(),
+                    dst_ok: false,
+                    dst_errs,
+                    observed_dst_files: 0,
+                    protected_dst_dirs,
+                };
+            }
+            res = self.dst.list_with_options(&cfg.dst_prefix, &list_opts) => res,
+        };
+        let mut stream = match stream_res {
             Ok(s) => s,
             Err(e) if self.dst.kind() == "local" && e.kind == ErrorKind::NotFound => {
                 return DstPipelineLoad::InMemory {
@@ -120,11 +132,18 @@ impl TransferEngine {
         let mut dst_dup_counts: HashMap<RelPath, usize> = HashMap::new();
         let mut dst_extra_dups: Vec<Entry> = Vec::new();
 
-        while let Some(item) = stream.next().await {
-            if self.cancel.is_cancelled() {
-                dst_ok = false;
-                break;
-            }
+        loop {
+            let item = tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => {
+                    dst_ok = false;
+                    break;
+                }
+                next = stream.next() => match next {
+                    Some(item) => item,
+                    None => break,
+                },
+            };
             match item {
                 Ok(mut entry) => {
                     if !cfg.dst_prefix.is_root() {
@@ -434,13 +453,18 @@ impl TransferEngine {
         let mut producer_closed = false;
 
         let producer_res: Result<()> = async {
-            let list_opts =
-                ListOptions::recursive().with_filter_pruning(&cfg.filter, &cfg.src_prefix);
-            let mut src_stream = match self
-                .src
-                .list_with_options(&cfg.src_prefix, &list_opts)
-                .await
-            {
+            let list_opts = ListOptions::recursive()
+                .with_prefer_full_sync(true)
+                .with_filter_pruning(&cfg.filter, &cfg.src_prefix);
+            let src_stream_res = tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => {
+                    src_ok = false;
+                    return Ok(());
+                }
+                res = self.src.list_with_options(&cfg.src_prefix, &list_opts) => res,
+            };
+            let mut src_stream = match src_stream_res {
                 Ok(s) => s,
                 Err(e) => {
                     src_ok = false;

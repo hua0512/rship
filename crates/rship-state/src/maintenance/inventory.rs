@@ -244,17 +244,46 @@ pub(crate) fn inspect_inventory_conn_with_need(
         Ok(t) => t,
         Err(_) => return Ok(None),
     };
+    let has_v2_meta_and_nodes =
+        tables.iter().any(|t| t == "scope_meta") && tables.iter().any(|t| t == "delta_nodes");
     let mut out = ShardInspection::default();
     for table in tables {
         let qt = quote_sql_ident(&table);
-        let has_row = match conn
-            .query_row(&format!("SELECT 1 FROM {qt} LIMIT 1"), [], |r| {
-                r.get::<_, i64>(0)
-            })
-            .optional()
-        {
-            Ok(v) => v.is_some(),
-            Err(_) => return Ok(None),
+        let has_row = if has_v2_meta_and_nodes && table == "scope_meta" {
+            // In v2 single-scope shards, a bare `scope_meta` row with no token, no
+            // overflow marker, and 0 `delta_nodes` rows (e.g. aborted first bootstrap)
+            // is logically empty so `RemoveEmpty` can reclaim the shard.
+            let meta_has_state = match conn
+                .query_row(
+                    "SELECT 1 FROM scope_meta WHERE token IS NOT NULL OR overflowed_at IS NOT NULL LIMIT 1",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+            {
+                Ok(v) => v.is_some(),
+                Err(_) => return Ok(None),
+            };
+            let nodes_has_row = match conn
+                .query_row("SELECT 1 FROM delta_nodes LIMIT 1", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .optional()
+            {
+                Ok(v) => v.is_some(),
+                Err(_) => return Ok(None),
+            };
+            meta_has_state || nodes_has_row
+        } else {
+            match conn
+                .query_row(&format!("SELECT 1 FROM {qt} LIMIT 1"), [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .optional()
+            {
+                Ok(v) => v.is_some(),
+                Err(_) => return Ok(None),
+            }
         };
         if !has_row {
             continue;
@@ -521,9 +550,10 @@ pub(crate) fn delete_remote_rows_in_conn(conn: &Connection, remote_name: &str) -
         return Ok(0);
     }
     let mut total_deleted = 0usize;
+    let mut deleted_scope_meta = false;
     for table in &matching_tables {
         let qt = quote_sql_ident(table);
-        total_deleted += conn
+        let n = conn
             .execute(
                 &format!("DELETE FROM {qt} WHERE remote_name = ?1"),
                 [remote_name],
@@ -531,6 +561,15 @@ pub(crate) fn delete_remote_rows_in_conn(conn: &Connection, remote_name: &str) -
             .map_err(|e| {
                 Error::state_store(format!("delete remote `{remote_name}` from `{table}`: {e}"))
             })?;
+        if table == "scope_meta" && n > 0 {
+            deleted_scope_meta = true;
+        }
+        total_deleted += n;
+    }
+    if deleted_scope_meta {
+        // In v2 single-scope shards, `delta_nodes` omits `remote_name`; once `scope_meta`
+        // for that remote is deleted, cascade-delete `delta_nodes` so no orphan rows remain.
+        let _ = conn.execute("DELETE FROM delta_nodes", []);
     }
     Ok(total_deleted)
 }

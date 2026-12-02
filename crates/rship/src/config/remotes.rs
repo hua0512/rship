@@ -70,6 +70,10 @@ pub struct GdriveRemoteConfig {
     /// Enable incremental `changes.list` local SQLite inventory syncing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub use_changes_feed: Option<bool>,
+    /// Metadata cache policy (`auto`, `sparse`, `full`, `off`). Overrides `use_changes_feed`
+    /// when set (`auto` avoids cold full-drive bootstrapping on narrow/streaming listings).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_cache: Option<rship_core::state::MetadataCacheMode>,
     /// Only list/query files shared with the user (`sharedWithMe = true`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_with_me: Option<bool>,
@@ -162,6 +166,12 @@ impl GdriveRemoteConfig {
         self
     }
 
+    /// Configure the metadata cache policy (`auto`, `sparse`, `full`, `off`).
+    pub fn with_metadata_cache(mut self, mode: rship_core::state::MetadataCacheMode) -> Self {
+        self.metadata_cache = Some(mode);
+        self
+    }
+
     /// Filter listings to files shared with the user (`sharedWithMe = true`).
     pub fn with_shared_with_me(mut self, enabled: bool) -> Self {
         self.shared_with_me = Some(enabled);
@@ -235,6 +245,7 @@ impl std::fmt::Debug for GdriveRemoteConfig {
             .field("impersonate", &self.impersonate)
             .field("use_trash", &self.use_trash)
             .field("use_changes_feed", &self.use_changes_feed)
+            .field("metadata_cache", &self.metadata_cache)
             .field("shared_with_me", &self.shared_with_me)
             .field("trashed_only", &self.trashed_only)
             .field("write_qps", &self.write_qps)

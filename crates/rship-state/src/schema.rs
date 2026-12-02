@@ -26,11 +26,12 @@ pub const JOURNAL_SCHEMA_VERSION: u32 = 2;
 /// Current `PRAGMA user_version` for persistent `baselines/<pair>.db` shards.
 pub const BASELINE_SCHEMA_VERSION: u32 = 1;
 /// Current `PRAGMA user_version` for persistent `inventory/<scope>.db` shards.
-pub const INVENTORY_SCHEMA_VERSION: u32 = 1;
+pub const INVENTORY_SCHEMA_VERSION: u32 = 2;
 
 const FLAG_HASH_RAW_BYTES: i64 = 1 << 5;
 const FLAG_ETAG_QUOTED_HASH: i64 = 1 << 6;
 const FLAG_ETAG_UNQUOTED_HASH: i64 = 1 << 7;
+pub(crate) const FLAG_DELTA_TRASHED: i64 = 1 << 8;
 
 /// Bitpack `(kind, hash_kind, binary-hash encoding, etag-dedup)` and encode compact
 /// `(flags, stored_etag, hash_blob)` for lossless storage in SQLite.
@@ -235,33 +236,34 @@ CREATE TABLE IF NOT EXISTS sync_baseline (
 "#;
 
 const INVENTORY_SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS change_tokens (
-    remote_name  TEXT NOT NULL,
-    principal    TEXT NOT NULL,
-    corpus_id    TEXT NOT NULL,
-    root_id      TEXT NOT NULL,
-    token        TEXT NOT NULL,
-    updated_at   INTEGER NOT NULL,
-    PRIMARY KEY (remote_name, principal, corpus_id, root_id)
+CREATE TABLE IF NOT EXISTS scope_meta (
+    id                 INTEGER PRIMARY KEY CHECK (id = 1),
+    remote_name        TEXT NOT NULL,
+    scope_fingerprint  TEXT NOT NULL,
+    token              TEXT,
+    active_generation  INTEGER NOT NULL DEFAULT 0,
+    last_allocated_gen INTEGER NOT NULL DEFAULT 0,
+    overflowed_at      INTEGER,
+    updated_at         INTEGER NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS gdrive_nodes (
-    remote_name  TEXT NOT NULL,
-    corpus_id    TEXT NOT NULL,
-    file_id      TEXT NOT NULL,
-    parent_id    TEXT,
-    raw_name     TEXT NOT NULL,
-    nfc_name     TEXT NOT NULL,
-    kind         TEXT NOT NULL,
-    size         INTEGER NOT NULL DEFAULT 0,
-    mtime_ns     INTEGER NOT NULL DEFAULT 0,
-    md5          TEXT,
-    trashed      INTEGER NOT NULL DEFAULT 0,
-    generation   INTEGER NOT NULL DEFAULT 1,
-    updated_at   INTEGER NOT NULL,
-    PRIMARY KEY (remote_name, corpus_id, file_id)
+CREATE TABLE IF NOT EXISTS delta_nodes (
+    generation  INTEGER NOT NULL,
+    file_id     TEXT NOT NULL,
+    parent_id   TEXT,
+    nfc_name    TEXT NOT NULL,
+    raw_name    TEXT,
+    flags       INTEGER NOT NULL,
+    size        INTEGER NOT NULL DEFAULT 0,
+    mtime_ns    INTEGER NOT NULL DEFAULT 0,
+    etag        TEXT,
+    hash_blob   BLOB,
+    extra_meta  TEXT,
+    updated_at  INTEGER NOT NULL,
+    PRIMARY KEY (generation, file_id)
 );
-CREATE INDEX IF NOT EXISTS idx_gdrive_nodes_parent ON gdrive_nodes(remote_name, corpus_id, parent_id);
+CREATE INDEX IF NOT EXISTS idx_delta_nodes_parent
+    ON delta_nodes(generation, parent_id, nfc_name);
 "#;
 
 pub const EPHEMERAL_SRC_RAW_SCHEMA: &str = r#"
@@ -686,15 +688,29 @@ const BASELINE_SPEC: SchemaSpec<'static> = SchemaSpec {
     migrations: &[],
 };
 
+fn migrate_inventory_v1_to_v2(conn: &Connection) -> rusqlite::Result<()> {
+    // Inventory shards are purely rebuildable caches: drop legacy v1 multi-scope tables
+    // cleanly so no unvalidated pre-v2 partial nodes survive into v2 Shadow Generations.
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS gdrive_nodes;
+         DROP TABLE IF EXISTS change_tokens;",
+    )?;
+    conn.execute_batch(INVENTORY_SCHEMA)
+}
+
 const INVENTORY_SPEC: SchemaSpec<'static> = SchemaSpec {
     label: "inventory.db",
     current_version: INVENTORY_SCHEMA_VERSION,
     synchronous: SynchronousMode::Normal,
     page_size: Some(8192),
-    legacy_tables: &["gdrive_nodes", "change_tokens"],
+    legacy_tables: &["gdrive_nodes", "change_tokens", "scope_meta", "delta_nodes"],
     ddl: INVENTORY_SCHEMA,
     ensure_v1: None,
-    migrations: &[],
+    migrations: &[SchemaMigration {
+        from_version: 1,
+        to_version: 2,
+        apply: migrate_inventory_v1_to_v2,
+    }],
 };
 
 pub fn configure_journal_db(conn: &Connection) -> Result<()> {
@@ -867,10 +883,18 @@ mod tests {
         let inv_path = dir.path().join("inventory.db");
         {
             let conn = Connection::open(&inv_path).unwrap();
-            conn.execute_batch(INVENTORY_SCHEMA).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE change_tokens (remote_name TEXT NOT NULL);
+                 CREATE TABLE gdrive_nodes (remote_name TEXT NOT NULL, file_id TEXT NOT NULL);",
+            )
+            .unwrap();
             assert_eq!(get_user_version(&conn), 0);
             configure_inventory_db(&conn).unwrap();
-            assert_eq!(get_user_version(&conn), 1);
+            assert_eq!(get_user_version(&conn), INVENTORY_SCHEMA_VERSION);
+            assert!(table_exists(&conn, "scope_meta").unwrap());
+            assert!(table_exists(&conn, "delta_nodes").unwrap());
+            assert!(!table_exists(&conn, "gdrive_nodes").unwrap());
+            assert!(!table_exists(&conn, "change_tokens").unwrap());
         }
     }
 

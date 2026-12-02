@@ -376,10 +376,18 @@ pub async fn execute_resolved_transfer(
             let (src_backend, src_prefix) =
                 rt.resolve_backend_with_copy_links(&req.src, Some(pool.clone()), opts.copy_links)?;
             let remote_single_file = if !matches!(mode, JobMode::Sync) && !src_prefix.is_root() {
-                match src_backend
-                    .stat(&BackendPath::from_rel(src_prefix.clone()))
-                    .await?
-                {
+                let stat_path = BackendPath::from_rel(src_prefix.clone());
+                let stat_res = tokio::select! {
+                    biased;
+                    sig = super::wait_for_interrupt_signal() => {
+                        crate::tui::restore_cursor_if_hidden();
+                        return Err(crate::errors::cancelled_err(format!(
+                            "operation interrupted by {sig}"
+                        )));
+                    }
+                    res = src_backend.stat(&stat_path) => res?,
+                };
+                match stat_res {
                     Some(e) if e.kind == EntryKind::File => Some(e),
                     _ => None,
                 }

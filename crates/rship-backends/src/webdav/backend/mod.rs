@@ -378,17 +378,21 @@ impl WebdavBackend {
                         }
                         PolicyDecision::Fail(err) => return Err(err),
                         PolicyDecision::Reconcile(err) => {
-                            if err.is_throttled() {
-                                limiter.record_throttle();
-                            }
                             let ra = err.retry_after.or(header_retry_after);
+                            if err.is_throttled() {
+                                limiter.record_throttle_with_retry_after(
+                                    ra.map(|d| d.min(policy_cfg.max_delay)),
+                                );
+                            }
                             (err, true, ra)
                         }
                         PolicyDecision::Retry(err) => {
-                            if err.is_throttled() {
-                                limiter.record_throttle();
-                            }
                             let ra = err.retry_after.or(header_retry_after);
+                            if err.is_throttled() {
+                                limiter.record_throttle_with_retry_after(
+                                    ra.map(|d| d.min(policy_cfg.max_delay)),
+                                );
+                            }
                             let rejected_unprocessed = status == StatusCode::TOO_MANY_REQUESTS;
                             (
                                 err,
@@ -402,15 +406,18 @@ impl WebdavBackend {
                     if !err.is_retryable() {
                         return Err(err);
                     }
-                    if err.is_throttled() {
-                        limiter.record_throttle();
-                    }
                     let ra = err.retry_after;
+                    if err.is_throttled() {
+                        limiter.record_throttle_with_retry_after(
+                            ra.map(|d| d.min(policy_cfg.max_delay)),
+                        );
+                    }
                     (err, idempotency == Idempotency::NonIdempotent, ra)
                 }
             };
 
             let is_timeout = err.kind == ErrorKind::Timeout;
+            let is_throttled = err.is_throttled();
             let err_for_exhausted = if must_reconcile {
                 match reconcile(err).await {
                     Ok(ReconcileAction::Resolved(val)) => {
@@ -439,6 +446,9 @@ impl WebdavBackend {
                     policy_cfg.max_delay,
                     retry_after,
                 );
+                if is_throttled {
+                    limiter.record_shared_cooldown(delay);
+                }
                 limiter.sleep(delay).await;
                 continue;
             }

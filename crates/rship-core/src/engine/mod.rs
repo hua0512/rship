@@ -446,8 +446,17 @@ impl TransferEngine {
         let mut complete = true;
         let mut files_observed = 0u64;
         let mut protected_dirs = ProtectedDirs::default();
-        let list_opts = ListOptions::recursive().with_filter_pruning(filter, prefix);
-        let stream = match backend.list_with_options(prefix, &list_opts).await {
+        let list_opts = ListOptions::recursive()
+            .with_prefer_full_sync(true)
+            .with_filter_pruning(filter, prefix);
+        let stream_res = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => {
+                return (false, 0, errors, protected_dirs);
+            }
+            res = backend.list_with_options(prefix, &list_opts) => res,
+        };
+        let stream = match stream_res {
             Ok(s) => s,
             Err(e) if !is_src && backend.kind() == "local" && e.kind == ErrorKind::NotFound => {
                 // Brand-new local destination directory (e.g. `rship copy ./src ./new_dst`):
@@ -467,11 +476,18 @@ impl TransferEngine {
 
         let mut stream = stream;
         let mut batch = Vec::with_capacity(OBSERVE_BATCH_SIZE);
-        while let Some(item) = stream.next().await {
-            if self.cancel.is_cancelled() {
-                complete = false;
-                break;
-            }
+        loop {
+            let item = tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => {
+                    complete = false;
+                    break;
+                }
+                next = stream.next() => match next {
+                    Some(item) => item,
+                    None => break,
+                },
+            };
             match item {
                 Ok(mut entry) => {
                     // Strip prefix so `nfc_path` and `raw_path` are relative to the sync root.

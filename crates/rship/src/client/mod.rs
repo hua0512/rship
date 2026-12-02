@@ -34,7 +34,8 @@ use tokio::sync::Notify;
 use crate::config::{AppConfig, AppPaths, RuntimeOptions};
 use crate::factory::{
     InMemoryCredentials, ResolveContext, build_remote_backend, extract_remote_unit,
-    resolve_file_target_path, resolve_target_path, target_needs_inventory, target_needs_transport,
+    resolve_file_target_path, resolve_target_path, target_needs_inventory_with_override,
+    target_needs_transport,
 };
 
 use transfer::TransferShape;
@@ -396,9 +397,10 @@ impl RshipClient {
             return Err(Error::cancelled("rship client is shutting down"));
         }
         let actor = self.inner.state_actor.get_or_try_init(|| {
-            Ok(Arc::new(rship_state::StateActor::open(
-                &self.inner.paths.state_dir,
-            )?))
+            Ok(Arc::new(
+                rship_state::StateActor::open(&self.inner.paths.state_dir)?
+                    .with_clock(self.inner.clock.clone()),
+            ))
         })?;
         Ok(Some(actor))
     }
@@ -433,7 +435,14 @@ impl RshipClient {
     #[cfg(feature = "http")]
     pub fn transport(&self) -> Result<rship_transport::HttpTransport> {
         self.inner.transport.get_or_try_init(|| {
-            rship_transport::HttpTransport::new(self.inner.transport_config.clone())
+            let mut cfg = self.inner.transport_config.clone();
+            if cfg.shared_cooldown.is_none() && !self.inner.ephemeral {
+                cfg = cfg.with_shared_cooldown(Arc::new(
+                    rship_transport::FileCooldownStore::new(self.inner.paths.state_dir.clone())
+                        .with_read_only(self.inner.runtime_options.read_only_state),
+                ));
+            }
+            rship_transport::HttpTransport::new_with_clock(cfg, self.inner.clock.clone())
         })
     }
 
@@ -651,8 +660,12 @@ impl RshipClient {
             path: path.clone(),
         };
         let need_transport = target_needs_transport(&target, &self.inner.app_cfg);
-        let need_inventory =
-            target_needs_inventory(&target, &self.inner.app_cfg, self.inner.allow_changes_feed);
+        let need_inventory = target_needs_inventory_with_override(
+            &target,
+            &self.inner.app_cfg,
+            self.inner.allow_changes_feed,
+            self.inner.runtime_options.metadata_cache,
+        );
         #[cfg(feature = "http")]
         let transport_guard = if need_transport {
             Some(self.transport()?)

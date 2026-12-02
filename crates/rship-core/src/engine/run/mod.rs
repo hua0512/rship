@@ -963,7 +963,11 @@ impl TransferEngine {
                             }
                             replaced_nfc = Some(nfc);
                         }
-                        let res = dst.mkdir(&target).await;
+                        let res = tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => Err(crate::Error::cancelled("transfer cancelled during mkdir")),
+                            r = dst.mkdir(&target) => r,
+                        };
                         (target, replaced_nfc, wk, res)
                     }
                 })
@@ -978,6 +982,9 @@ impl TransferEngine {
                 if let Err(e) = res {
                     if let (Some(wm), Some(wk)) = (watermark, wk.as_deref()) {
                         wm.mark_completed(wk, false);
+                    }
+                    if e.kind == crate::ErrorKind::Cancelled || self.cancel.is_cancelled() {
+                        break;
                     }
                     if let Some(p) = &self.progress {
                         p.inc_errors();

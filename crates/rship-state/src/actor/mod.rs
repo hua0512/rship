@@ -16,10 +16,12 @@ mod worker;
 
 use async_trait::async_trait;
 use rship_core::backend::CompletedPart;
+use rship_core::clock::{Clock, SystemClock};
 use rship_core::path::RelPath;
 use rship_core::state::{
-    BaselineRecord, BisyncPairState, DeltaChangeBatch, DeltaInventoryStore, DeltaNodeRecord,
-    DeltaScope, InventoryLockGuard, JobRecord, JournalStore, OperationRecord,
+    BaselineRecord, BisyncPairState, BootstrapChunkResult, BootstrapSession, DeltaChangeBatch,
+    DeltaCommitOutcome, DeltaInventoryStore, DeltaNodeRecord, DeltaScope, InventoryLockGuard,
+    JobRecord, JournalStore, OperationRecord,
 };
 use rship_core::{Error, Result};
 use rusqlite::Connection;
@@ -31,12 +33,14 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 use crate::maintenance::{InventoryPruneReport, JobPrunePolicy, OperationPrunePolicy};
-use crate::schema::{configure_baseline_db, configure_inventory_db, configure_journal_db};
+use crate::schema::{configure_baseline_db, configure_journal_db};
+use delta::{InvCmd, InventoryActorState, inventory_actor_loop};
 
 pub(super) const MAX_GROUP_COMMIT_BATCH: usize = 2048;
 const ACTOR_CHANNEL_CAPACITY: usize = 4096;
 const MAX_OPEN_SHARD_CONNS: usize = 8;
 const MAX_SCOPE_LOCKS_SOFT_CAP: usize = 1024;
+const DEFAULT_SCOPE_LOCK_TIMEOUT: Duration = Duration::from_secs(60);
 
 type ScopeLockMap = std::sync::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>;
 
@@ -71,37 +75,6 @@ pub(super) enum Cmd {
         oneshot::Sender<Result<Vec<BaselineRecord>>>,
     ),
     GetBisyncState(String, oneshot::Sender<Result<Option<BisyncPairState>>>),
-    GetChangeToken(DeltaScope, oneshot::Sender<Result<Option<String>>>),
-    GetGdriveNode(
-        String,
-        String,
-        String,
-        oneshot::Sender<Result<Option<DeltaNodeRecord>>>,
-    ),
-    GetGdriveNodesBatch(
-        String,
-        String,
-        Vec<String>,
-        oneshot::Sender<Result<HashMap<String, DeltaNodeRecord>>>,
-    ),
-    ListGdriveChildren(
-        String,
-        String,
-        String,
-        oneshot::Sender<Result<Vec<DeltaNodeRecord>>>,
-    ),
-    FindGdriveChildrenByName(
-        String,
-        String,
-        String,
-        String,
-        oneshot::Sender<Result<Vec<DeltaNodeRecord>>>,
-    ),
-    ListAllGdriveNodes(
-        String,
-        String,
-        oneshot::Sender<Result<Vec<DeltaNodeRecord>>>,
-    ),
     Flush(oneshot::Sender<Result<()>>),
     PruneJobs {
         policy: JobPrunePolicy,
@@ -118,18 +91,6 @@ pub(super) enum Cmd {
     VacuumJournal {
         force: bool,
         reply: oneshot::Sender<Result<bool>>,
-    },
-    DeleteRemoteInventories {
-        remote_name: String,
-        reply: oneshot::Sender<Result<usize>>,
-    },
-    PruneInventories {
-        active_remotes: Option<HashSet<String>>,
-        max_idle_age: Option<Duration>,
-        empty_min_age: Duration,
-        dry_run: bool,
-        now_unix_secs: i64,
-        reply: oneshot::Sender<Result<InventoryPruneReport>>,
     },
     #[cfg(test)]
     JournalSynchronousMode(oneshot::Sender<Result<i64>>),
@@ -151,8 +112,6 @@ pub(super) enum WriteCmd {
     DeleteBaselinesBatch(String, Vec<RelPath>),
     DeletePairBaselines(String),
     UpsertBisyncState(Box<BisyncPairState>),
-    ApplyGdriveChangeBatch(DeltaScope, DeltaChangeBatch),
-    ClearGdriveInventory(DeltaScope),
 }
 
 #[derive(Default)]
@@ -238,7 +197,6 @@ pub(super) struct ActorState {
     pub(super) storage: StorageMode,
     pub(super) journal: Connection,
     pub(super) baselines: HashMap<String, ShardEntry>,
-    pub(super) inventories: HashMap<String, ShardEntry>,
     pub(super) known_baseline_pairs: Arc<RwLock<HashSet<String>>>,
     pub(super) tick: u64,
 }
@@ -252,13 +210,6 @@ impl ActorState {
     fn baseline_path(&self, pair_key: &str) -> Option<PathBuf> {
         match &self.storage {
             StorageMode::Disk(root) => Some(root.join("baselines").join(shard_filename(pair_key))),
-            StorageMode::Memory => None,
-        }
-    }
-
-    fn inventory_path(&self, inv_key: &str) -> Option<PathBuf> {
-        match &self.storage {
-            StorageMode::Disk(root) => Some(root.join("inventory").join(shard_filename(inv_key))),
             StorageMode::Memory => None,
         }
     }
@@ -338,144 +289,12 @@ impl ActorState {
         Ok(())
     }
 
-    pub(super) fn get_inventory_conn_existing(
-        &mut self,
-        remote_name: &str,
-        corpus_id: &str,
-    ) -> Result<Option<&mut Connection>> {
-        let key = inventory_shard_key(remote_name, corpus_id);
-        if self.inventories.contains_key(&key) {
-            let t = self.next_tick();
-            let entry = self.inventories.get_mut(&key).unwrap();
-            entry.last_used = t;
-            return Ok(Some(&mut entry.conn));
-        }
-        let Some(path) = self.inventory_path(&key) else {
-            return Ok(None);
-        };
-        if !path.exists() {
-            return Ok(None);
-        }
-        self.open_inventory_conn_inner(remote_name, corpus_id, false)
-    }
-
-    pub(super) fn open_inventory_conn(
-        &mut self,
-        remote_name: &str,
-        corpus_id: &str,
-    ) -> Result<&mut Connection> {
-        self.open_inventory_conn_inner(remote_name, corpus_id, true)?
-            .ok_or_else(|| Error::state_store("failed to open inventory shard"))
-    }
-
-    fn open_inventory_conn_inner(
-        &mut self,
-        remote_name: &str,
-        corpus_id: &str,
-        create: bool,
-    ) -> Result<Option<&mut Connection>> {
-        let key = inventory_shard_key(remote_name, corpus_id);
-        if self.inventories.contains_key(&key) {
-            let t = self.next_tick();
-            let entry = self.inventories.get_mut(&key).unwrap();
-            entry.last_used = t;
-            return Ok(Some(&mut entry.conn));
-        }
-
-        if matches!(self.storage, StorageMode::Disk(_))
-            && self.inventories.len() >= MAX_OPEN_SHARD_CONNS
-        {
-            evict_oldest_shard(&mut self.inventories);
-        }
-
-        let conn = match self.inventory_path(&key) {
-            Some(path) => {
-                if create && let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| {
-                        Error::io(format!("create inventory dir `{}`", parent.display()), e)
-                    })?;
-                }
-                // Coordinate briefly with `<inventory_dir>/.gc.lock` so a concurrent GC pass
-                // cannot unlink this shard between opening it and establishing WAL `-shm` locks.
-                let gc_guard = if let Some(parent) = path.parent()
-                    && parent.is_dir()
-                {
-                    let gc_lock_path = parent.join(".gc.lock");
-                    let mut acquired = None;
-                    for attempt in 0..40u32 {
-                        match crate::lock::ProcessLock::try_acquire_file(&gc_lock_path) {
-                            Ok(lock) => {
-                                acquired = Some(lock);
-                                break;
-                            }
-                            Err(_) if attempt + 1 < 40 => {
-                                std::thread::sleep(Duration::from_millis(25));
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    acquired
-                } else {
-                    None
-                };
-                if !create && !path.exists() {
-                    drop(gc_guard);
-                    return Ok(None);
-                }
-                let c = Connection::open(&path).map_err(|e| {
-                    Error::state_store(format!("open inventory db `{}`: {e}", path.display()))
-                })?;
-                configure_inventory_db(&c)?;
-                drop(gc_guard);
-                c
-            }
-            None => {
-                if !create {
-                    return Ok(None);
-                }
-                let c = Connection::open_in_memory()
-                    .map_err(|e| Error::state_store(format!("open mem inventory db: {e}")))?;
-                configure_inventory_db(&c)?;
-                c
-            }
-        };
-
-        let t = self.next_tick();
-        self.inventories
-            .insert(key.clone(), ShardEntry { conn, last_used: t });
-        Ok(Some(&mut self.inventories.get_mut(&key).unwrap().conn))
-    }
-
-    pub(super) fn close_inventory_by_path(&mut self, target: &Path) {
-        let Some(stem) = target.file_stem().and_then(|s| s.to_str()) else {
-            return;
-        };
-        let keys_to_close: Vec<String> = self
-            .inventories
-            .keys()
-            .filter(|k| shard_stem(k) == stem)
-            .cloned()
-            .collect();
-        for key in keys_to_close {
-            if let Some(entry) = self.inventories.remove(&key) {
-                let _ = checkpoint_wal(&entry.conn);
-            }
-        }
-    }
-
     pub(super) fn checkpoint_all(&mut self) -> Result<()> {
         let mut first_err: Option<Error> = None;
         if let Err(e) = checkpoint_wal(&self.journal) {
             first_err = Some(e);
         }
         for shard in self.baselines.values() {
-            if let Err(e) = checkpoint_wal(&shard.conn)
-                && first_err.is_none()
-            {
-                first_err = Some(e);
-            }
-        }
-        for shard in self.inventories.values() {
             if let Err(e) = checkpoint_wal(&shard.conn)
                 && first_err.is_none()
             {
@@ -587,28 +406,25 @@ fn scan_existing_baseline_stems(state_dir: &Path) -> HashSet<String> {
     set
 }
 
-fn inventory_shard_key(remote_name: &str, corpus_id: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(remote_name.as_bytes());
-    h.update([0u8]);
-    h.update(corpus_id.as_bytes());
-    hex::encode(h.finalize())
-}
-
 #[derive(Clone)]
 pub struct StateActor {
     tx: std_mpsc::SyncSender<Cmd>,
+    inv_tx: std_mpsc::SyncSender<InvCmd>,
     active_ops: Arc<RwLock<ActiveOpIndex>>,
     known_baseline_pairs: Arc<RwLock<HashSet<String>>>,
     locks_dir: Option<PathBuf>,
     scope_locks: Arc<ScopeLockMap>,
+    clock: Arc<dyn Clock>,
+    scope_lock_timeout: Duration,
     join_handle: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
+    inv_join_handle: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
 }
 
 impl StateActor {
     /// Open (or initialize) the split SQLite state store under `state_dir`:
     /// `<state_dir>/journal.db`, `<state_dir>/baselines/<pair_key>.db`, and
-    /// `<state_dir>/inventory/<scope>.db`.
+    /// `<state_dir>/inventory/<scope>.db` (served on a dedicated worker thread so heavy
+    /// inventory bootstraps never cause head-of-line blocking on `journal.db`).
     pub fn open(state_dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(state_dir)
             .map_err(|e| Error::io(format!("create state dir `{}`", state_dir.display()), e))?;
@@ -624,7 +440,6 @@ impl StateActor {
             storage: StorageMode::Disk(state_dir.to_path_buf()),
             journal,
             baselines: HashMap::new(),
-            inventories: HashMap::new(),
             known_baseline_pairs: known_baseline_pairs.clone(),
             tick: 0,
         };
@@ -635,13 +450,24 @@ impl StateActor {
             .spawn(move || worker::actor_loop(state, rx, active_ops_thread))
             .map_err(|e| Error::io("spawn state actor thread", e))?;
 
+        let inv_state = InventoryActorState::new(StorageMode::Disk(state_dir.to_path_buf()));
+        let (inv_tx, inv_rx) = std_mpsc::sync_channel::<InvCmd>(ACTOR_CHANNEL_CAPACITY);
+        let inv_handle = std::thread::Builder::new()
+            .name("rship-inventory-actor".into())
+            .spawn(move || inventory_actor_loop(inv_state, inv_rx))
+            .map_err(|e| Error::io("spawn inventory actor thread", e))?;
+
         Ok(Self {
             tx,
+            inv_tx,
             active_ops,
             known_baseline_pairs,
             locks_dir: Some(state_dir.join("locks")),
             scope_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            clock: SystemClock::shared(),
+            scope_lock_timeout: DEFAULT_SCOPE_LOCK_TIMEOUT,
             join_handle: Arc::new(std::sync::Mutex::new(Some(handle))),
+            inv_join_handle: Arc::new(std::sync::Mutex::new(Some(inv_handle))),
         })
     }
 
@@ -657,7 +483,6 @@ impl StateActor {
             storage: StorageMode::Memory,
             journal,
             baselines: HashMap::new(),
-            inventories: HashMap::new(),
             known_baseline_pairs: known_baseline_pairs.clone(),
             tick: 0,
         };
@@ -667,14 +492,38 @@ impl StateActor {
             .name("rship-state-actor-mem".into())
             .spawn(move || worker::actor_loop(state, rx, active_ops_thread))
             .map_err(|e| Error::io("spawn mem state actor thread", e))?;
+
+        let inv_state = InventoryActorState::new(StorageMode::Memory);
+        let (inv_tx, inv_rx) = std_mpsc::sync_channel::<InvCmd>(ACTOR_CHANNEL_CAPACITY);
+        let inv_handle = std::thread::Builder::new()
+            .name("rship-inventory-actor-mem".into())
+            .spawn(move || inventory_actor_loop(inv_state, inv_rx))
+            .map_err(|e| Error::io("spawn mem inventory actor thread", e))?;
+
         Ok(Self {
             tx,
+            inv_tx,
             active_ops,
             known_baseline_pairs,
             locks_dir: None,
             scope_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            clock: SystemClock::shared(),
+            scope_lock_timeout: DEFAULT_SCOPE_LOCK_TIMEOUT,
             join_handle: Arc::new(std::sync::Mutex::new(Some(handle))),
+            inv_join_handle: Arc::new(std::sync::Mutex::new(Some(inv_handle))),
         })
+    }
+
+    /// Inject a custom [`Clock`] (e.g. `VirtualClock` in DST tests) used by async scope locks.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Override the maximum wait duration for cross-process scope locks (default: 60s).
+    pub fn with_scope_lock_timeout(mut self, timeout: Duration) -> Self {
+        self.scope_lock_timeout = timeout;
+        self
     }
 
     fn local_scope_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -705,8 +554,17 @@ impl StateActor {
         self.tx
             .send(Cmd::Flush(otx))
             .map_err(|_| Error::state_store("state actor stopped"))?;
-        orx.await
-            .map_err(|_| Error::state_store("state actor dropped reply"))?
+        let state_res = orx
+            .await
+            .map_err(|_| Error::state_store("state actor dropped reply"))?;
+        let (itx, irx) = oneshot::channel();
+        self.inv_tx
+            .send(InvCmd::Flush(itx))
+            .map_err(|_| Error::state_store("inventory actor stopped"))?;
+        let inv_res = irx
+            .await
+            .map_err(|_| Error::state_store("inventory actor dropped reply"))?;
+        state_res.and(inv_res)
     }
 
     /// Prune old rows from `journal.db`'s `jobs` table according to `policy`.
@@ -789,14 +647,14 @@ impl StateActor {
     /// matching rows) owned by `remote_name`.
     pub async fn delete_remote_inventories(&self, remote_name: &str) -> Result<usize> {
         let (otx, orx) = oneshot::channel();
-        self.tx
-            .send(Cmd::DeleteRemoteInventories {
+        self.inv_tx
+            .send(InvCmd::DeleteRemoteInventories {
                 remote_name: remote_name.to_string(),
                 reply: otx,
             })
-            .map_err(|_| Error::state_store("state actor stopped"))?;
+            .map_err(|_| Error::state_store("inventory actor stopped"))?;
         orx.await
-            .map_err(|_| Error::state_store("state actor dropped reply"))?
+            .map_err(|_| Error::state_store("inventory actor dropped reply"))?
     }
 
     /// Provider-agnostically inspect and prune empty, orphaned, or idle
@@ -810,8 +668,8 @@ impl StateActor {
         now_unix_secs: i64,
     ) -> Result<InventoryPruneReport> {
         let (otx, orx) = oneshot::channel();
-        self.tx
-            .send(Cmd::PruneInventories {
+        self.inv_tx
+            .send(InvCmd::PruneInventories {
                 active_remotes,
                 max_idle_age,
                 empty_min_age,
@@ -819,9 +677,9 @@ impl StateActor {
                 now_unix_secs,
                 reply: otx,
             })
-            .map_err(|_| Error::state_store("state actor stopped"))?;
+            .map_err(|_| Error::state_store("inventory actor stopped"))?;
         orx.await
-            .map_err(|_| Error::state_store("state actor dropped reply"))?
+            .map_err(|_| Error::state_store("inventory actor dropped reply"))?
     }
 
     #[cfg(test)]
@@ -840,6 +698,13 @@ impl StateActor {
         let mut flush_res = Ok(());
         if self.tx.send(Cmd::Shutdown(otx)).is_ok()
             && let Ok(res) = orx.await
+        {
+            flush_res = res;
+        }
+        let (itx, irx) = oneshot::channel();
+        if self.inv_tx.send(InvCmd::Shutdown(itx)).is_ok()
+            && let Ok(res) = irx.await
+            && flush_res.is_ok()
         {
             flush_res = res;
         }
@@ -862,6 +727,28 @@ impl StateActor {
                 };
                 return Err(Error::state_store(format!(
                     "state actor thread panicked: {msg}"
+                )));
+            }
+        }
+        let inv_handle = self
+            .inv_join_handle
+            .lock()
+            .expect("inventory actor join mutex poisoned")
+            .take();
+        if let Some(h) = inv_handle {
+            let join_res = tokio::task::spawn_blocking(move || h.join())
+                .await
+                .map_err(|e| Error::state_store(format!("join inventory actor task: {e}")))?;
+            if let Err(payload) = join_res {
+                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                    (*s).to_string()
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "unknown panic payload".to_string()
+                };
+                return Err(Error::state_store(format!(
+                    "inventory actor thread panicked: {msg}"
                 )));
             }
         }
@@ -1074,119 +961,220 @@ impl JournalStore for StateActor {
 impl DeltaInventoryStore for StateActor {
     async fn get_change_token(&self, scope: &DeltaScope) -> Result<Option<String>> {
         let (otx, orx) = oneshot::channel();
-        self.tx
-            .send(Cmd::GetChangeToken(scope.clone(), otx))
-            .map_err(|_| Error::state_store("state actor stopped"))?;
+        self.inv_tx
+            .send(InvCmd::GetChangeToken(scope.clone(), otx))
+            .map_err(|_| Error::state_store("inventory actor stopped"))?;
         orx.await
-            .map_err(|_| Error::state_store("state actor dropped reply"))?
+            .map_err(|_| Error::state_store("inventory actor dropped reply"))?
     }
 
-    async fn apply_change_batch(&self, scope: &DeltaScope, batch: DeltaChangeBatch) -> Result<()> {
-        self.send_write(WriteCmd::ApplyGdriveChangeBatch(scope.clone(), batch))
-            .await
-    }
-
-    async fn get_node(
+    async fn apply_change_batch_cas(
         &self,
-        remote_name: &str,
-        corpus_id: &str,
-        file_id: &str,
-    ) -> Result<Option<DeltaNodeRecord>> {
+        scope: &DeltaScope,
+        batch: DeltaChangeBatch,
+    ) -> Result<DeltaCommitOutcome> {
         let (otx, orx) = oneshot::channel();
-        self.tx
-            .send(Cmd::GetGdriveNode(
-                remote_name.to_string(),
-                corpus_id.to_string(),
-                file_id.to_string(),
-                otx,
-            ))
-            .map_err(|_| Error::state_store("state actor stopped"))?;
+        self.inv_tx
+            .send(InvCmd::ApplyChangeBatchCas(scope.clone(), batch, otx))
+            .map_err(|_| Error::state_store("inventory actor stopped"))?;
         orx.await
-            .map_err(|_| Error::state_store("state actor dropped reply"))?
+            .map_err(|_| Error::state_store("inventory actor dropped reply"))?
+    }
+
+    async fn get_node(&self, scope: &DeltaScope, file_id: &str) -> Result<Option<DeltaNodeRecord>> {
+        let (otx, orx) = oneshot::channel();
+        self.inv_tx
+            .send(InvCmd::GetNode(scope.clone(), file_id.to_string(), otx))
+            .map_err(|_| Error::state_store("inventory actor stopped"))?;
+        orx.await
+            .map_err(|_| Error::state_store("inventory actor dropped reply"))?
     }
 
     async fn get_nodes_batch(
         &self,
-        remote_name: &str,
-        corpus_id: &str,
+        scope: &DeltaScope,
         file_ids: &[String],
     ) -> Result<HashMap<String, DeltaNodeRecord>> {
         if file_ids.is_empty() {
             return Ok(HashMap::new());
         }
         let (otx, orx) = oneshot::channel();
-        self.tx
-            .send(Cmd::GetGdriveNodesBatch(
-                remote_name.to_string(),
-                corpus_id.to_string(),
-                file_ids.to_vec(),
-                otx,
-            ))
-            .map_err(|_| Error::state_store("state actor stopped"))?;
+        self.inv_tx
+            .send(InvCmd::GetNodesBatch(scope.clone(), file_ids.to_vec(), otx))
+            .map_err(|_| Error::state_store("inventory actor stopped"))?;
         orx.await
-            .map_err(|_| Error::state_store("state actor dropped reply"))?
+            .map_err(|_| Error::state_store("inventory actor dropped reply"))?
     }
 
     async fn list_children(
         &self,
-        remote_name: &str,
-        corpus_id: &str,
+        scope: &DeltaScope,
         parent_id: &str,
     ) -> Result<Vec<DeltaNodeRecord>> {
         let (otx, orx) = oneshot::channel();
-        self.tx
-            .send(Cmd::ListGdriveChildren(
-                remote_name.to_string(),
-                corpus_id.to_string(),
+        self.inv_tx
+            .send(InvCmd::ListChildren(
+                scope.clone(),
                 parent_id.to_string(),
                 otx,
             ))
-            .map_err(|_| Error::state_store("state actor stopped"))?;
+            .map_err(|_| Error::state_store("inventory actor stopped"))?;
         orx.await
-            .map_err(|_| Error::state_store("state actor dropped reply"))?
+            .map_err(|_| Error::state_store("inventory actor dropped reply"))?
+    }
+
+    async fn get_active_generation(&self, scope: &DeltaScope) -> Result<Option<i64>> {
+        let (otx, orx) = oneshot::channel();
+        self.inv_tx
+            .send(InvCmd::GetActiveGeneration(scope.clone(), otx))
+            .map_err(|_| Error::state_store("inventory actor stopped"))?;
+        orx.await
+            .map_err(|_| Error::state_store("inventory actor dropped reply"))?
+    }
+
+    async fn list_children_at_generation(
+        &self,
+        scope: &DeltaScope,
+        generation: i64,
+        parent_id: &str,
+    ) -> Result<Option<Vec<DeltaNodeRecord>>> {
+        let (otx, orx) = oneshot::channel();
+        self.inv_tx
+            .send(InvCmd::ListChildrenAtGeneration(
+                scope.clone(),
+                generation,
+                parent_id.to_string(),
+                otx,
+            ))
+            .map_err(|_| Error::state_store("inventory actor stopped"))?;
+        orx.await
+            .map_err(|_| Error::state_store("inventory actor dropped reply"))?
     }
 
     async fn find_children_by_name(
         &self,
-        remote_name: &str,
-        corpus_id: &str,
+        scope: &DeltaScope,
         parent_id: &str,
         name: &str,
     ) -> Result<Vec<DeltaNodeRecord>> {
         let (otx, orx) = oneshot::channel();
-        self.tx
-            .send(Cmd::FindGdriveChildrenByName(
-                remote_name.to_string(),
-                corpus_id.to_string(),
+        self.inv_tx
+            .send(InvCmd::FindChildrenByName(
+                scope.clone(),
                 parent_id.to_string(),
                 name.to_string(),
                 otx,
             ))
-            .map_err(|_| Error::state_store("state actor stopped"))?;
+            .map_err(|_| Error::state_store("inventory actor stopped"))?;
         orx.await
-            .map_err(|_| Error::state_store("state actor dropped reply"))?
+            .map_err(|_| Error::state_store("inventory actor dropped reply"))?
     }
 
-    async fn list_all_nodes(
-        &self,
-        remote_name: &str,
-        corpus_id: &str,
-    ) -> Result<Vec<DeltaNodeRecord>> {
+    async fn list_all_nodes(&self, scope: &DeltaScope) -> Result<Vec<DeltaNodeRecord>> {
         let (otx, orx) = oneshot::channel();
-        self.tx
-            .send(Cmd::ListAllGdriveNodes(
-                remote_name.to_string(),
-                corpus_id.to_string(),
-                otx,
-            ))
-            .map_err(|_| Error::state_store("state actor stopped"))?;
+        self.inv_tx
+            .send(InvCmd::ListAllNodes(scope.clone(), otx))
+            .map_err(|_| Error::state_store("inventory actor stopped"))?;
         orx.await
-            .map_err(|_| Error::state_store("state actor dropped reply"))?
+            .map_err(|_| Error::state_store("inventory actor dropped reply"))?
     }
 
     async fn clear_inventory(&self, scope: &DeltaScope) -> Result<()> {
-        self.send_write(WriteCmd::ClearGdriveInventory(scope.clone()))
-            .await
+        let (otx, orx) = oneshot::channel();
+        self.inv_tx
+            .send(InvCmd::ClearInventory(scope.clone(), otx))
+            .map_err(|_| Error::state_store("inventory actor stopped"))?;
+        orx.await
+            .map_err(|_| Error::state_store("inventory actor dropped reply"))?
+    }
+
+    async fn begin_bootstrap(
+        &self,
+        scope: &DeltaScope,
+        updated_at: i64,
+    ) -> Result<BootstrapSession> {
+        let (otx, orx) = oneshot::channel();
+        self.inv_tx
+            .send(InvCmd::BeginBootstrap(scope.clone(), updated_at, otx))
+            .map_err(|_| Error::state_store("inventory actor stopped"))?;
+        orx.await
+            .map_err(|_| Error::state_store("inventory actor dropped reply"))?
+    }
+
+    async fn write_bootstrap_chunk(
+        &self,
+        scope: &DeltaScope,
+        generation: i64,
+        nodes: Vec<DeltaNodeRecord>,
+    ) -> Result<BootstrapChunkResult> {
+        let (otx, orx) = oneshot::channel();
+        self.inv_tx
+            .send(InvCmd::WriteBootstrapChunk(
+                scope.clone(),
+                generation,
+                nodes,
+                otx,
+            ))
+            .map_err(|_| Error::state_store("inventory actor stopped"))?;
+        orx.await
+            .map_err(|_| Error::state_store("inventory actor dropped reply"))?
+    }
+
+    async fn commit_bootstrap(
+        &self,
+        scope: &DeltaScope,
+        session: &BootstrapSession,
+        start_page_token: Option<String>,
+        updated_at: i64,
+    ) -> Result<DeltaCommitOutcome> {
+        let (otx, orx) = oneshot::channel();
+        self.inv_tx
+            .send(InvCmd::CommitBootstrap {
+                scope: scope.clone(),
+                session: session.clone(),
+                start_page_token,
+                updated_at,
+                reply: otx,
+            })
+            .map_err(|_| Error::state_store("inventory actor stopped"))?;
+        orx.await
+            .map_err(|_| Error::state_store("inventory actor dropped reply"))?
+    }
+
+    async fn abort_bootstrap(&self, scope: &DeltaScope, generation: i64) -> Result<()> {
+        let (otx, orx) = oneshot::channel();
+        self.inv_tx
+            .send(InvCmd::AbortBootstrap(scope.clone(), generation, otx))
+            .map_err(|_| Error::state_store("inventory actor stopped"))?;
+        orx.await
+            .map_err(|_| Error::state_store("inventory actor dropped reply"))?
+    }
+
+    async fn prune_inactive_generations(&self, scope: &DeltaScope) -> Result<usize> {
+        let (otx, orx) = oneshot::channel();
+        self.inv_tx
+            .send(InvCmd::PruneInactiveGenerations(scope.clone(), otx))
+            .map_err(|_| Error::state_store("inventory actor stopped"))?;
+        orx.await
+            .map_err(|_| Error::state_store("inventory actor dropped reply"))?
+    }
+
+    async fn get_overflowed_at(&self, scope: &DeltaScope) -> Result<Option<i64>> {
+        let (otx, orx) = oneshot::channel();
+        self.inv_tx
+            .send(InvCmd::GetOverflowedAt(scope.clone(), otx))
+            .map_err(|_| Error::state_store("inventory actor stopped"))?;
+        orx.await
+            .map_err(|_| Error::state_store("inventory actor dropped reply"))?
+    }
+
+    async fn mark_overflowed(&self, scope: &DeltaScope, now_unix_secs: i64) -> Result<()> {
+        let (otx, orx) = oneshot::channel();
+        self.inv_tx
+            .send(InvCmd::MarkOverflowed(scope.clone(), now_unix_secs, otx))
+            .map_err(|_| Error::state_store("inventory actor stopped"))?;
+        orx.await
+            .map_err(|_| Error::state_store("inventory actor dropped reply"))?
     }
 
     async fn acquire_scope_lock(
@@ -1195,19 +1183,25 @@ impl DeltaInventoryStore for StateActor {
         purpose: &str,
     ) -> Result<Option<InventoryLockGuard>> {
         let lock_key = format!(
-            "inventory::{}::{}::{}::{}::{}",
-            scope.remote_name, scope.principal, scope.corpus_id, scope.root_id, purpose
+            "inventory::{}::{}::{}::{}::{}::{}",
+            scope.remote_name,
+            scope.principal,
+            scope.corpus_id,
+            scope.root_id,
+            scope.view_flags,
+            purpose
         );
         // Serialize intra-process callers asynchronously first so waiting tasks never pin
         // Tokio blocking threads before acquiring the OS file lock.
         let local_guard = self.local_scope_lock(&lock_key).lock_owned().await;
-        let process_lock = if let Some(locks_dir) = self.locks_dir.clone() {
-            let key = lock_key;
-            let lock = tokio::task::spawn_blocking(move || {
-                crate::lock::ProcessLock::acquire_blocking(&locks_dir, &key)
-            })
-            .await
-            .map_err(|e| Error::state_store(format!("acquire inventory scope lock join: {e}")))??;
+        let process_lock = if let Some(locks_dir) = &self.locks_dir {
+            let lock = crate::lock::ProcessLock::acquire_async(
+                locks_dir,
+                &lock_key,
+                self.clock.as_ref(),
+                self.scope_lock_timeout,
+            )
+            .await?;
             Some(lock)
         } else {
             None

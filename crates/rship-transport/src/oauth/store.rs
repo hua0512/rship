@@ -7,6 +7,20 @@ use std::sync::Mutex as StdMutex;
 
 use super::{OAuthToken, StoredOAuthToken};
 
+/// Outcome of a single non-blocking, zero-sleep cross-process refresh lock attempt.
+pub enum TokenLockAttempt {
+    /// Store does not require a cross-process lock (e.g. in-memory test store).
+    NotNeeded,
+    /// Exclusive cross-process refresh lock acquired.
+    Acquired(Box<dyn Send>),
+    /// Lock is currently held by another process (`WouldBlock`).
+    Busy,
+    /// Transient filesystem open contention (e.g. Windows NTFS delete-pending / sharing
+    /// violation). Callers retry briefly and fail fast with the underlying I/O error if
+    /// contention persists (preventing permanent ACL/read-only errors from hanging).
+    TransientContention(Error),
+}
+
 /// Durable token storage abstraction (file-backed in production, in-memory in tests).
 pub trait TokenStore: Send + Sync {
     fn load(&self) -> Result<Option<OAuthToken>>;
@@ -30,6 +44,16 @@ pub trait TokenStore: Send + Sync {
     /// operations against this store (implemented by [`FileTokenStore`]).
     fn lock_refresh(&self) -> Result<Option<Box<dyn Send>>> {
         Ok(None)
+    }
+
+    /// Perform a single non-blocking, zero-sleep attempt to acquire the cross-process
+    /// refresh lock for this store. Used by [`super::OAuth2TokenManager`] to poll
+    /// asynchronously via `Clock::sleep` so waiting futures cancel immediately on drop.
+    fn try_lock_refresh_once(&self) -> Result<TokenLockAttempt> {
+        match self.lock_refresh()? {
+            Some(guard) => Ok(TokenLockAttempt::Acquired(guard)),
+            None => Ok(TokenLockAttempt::NotNeeded),
+        }
     }
 }
 
@@ -283,6 +307,46 @@ impl TokenStore for FileTokenStore {
             .map_err(|e| Error::io(format!("lock token file `{}`", lock_path.display()), e))?;
         Ok(Some(Box::new(FileLockGuard { file })))
     }
+
+    fn try_lock_refresh_once(&self) -> Result<TokenLockAttempt> {
+        self.ensure_parent_dir()?;
+        let lock_path = self.lock_path();
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = match opts.open(&lock_path) {
+            Ok(f) => f,
+            // On Windows, concurrent lock-file open/delete-pending can transiently surface
+            // `PermissionDenied` or sharing violations; cap retries in `lock_store_refresh`
+            // so permanent ACL/read-only failures fail fast with `Error::io`.
+            // On Unix, `open()` `PermissionDenied` is a real permission failure: fail immediately.
+            #[cfg(windows)]
+            Err(e) if is_transient_fs_contention(&e) => {
+                return Ok(TokenLockAttempt::TransientContention(Error::io(
+                    format!("open token lock file `{}`", lock_path.display()),
+                    e,
+                )));
+            }
+            Err(e) => {
+                return Err(Error::io(
+                    format!("open token lock file `{}`", lock_path.display()),
+                    e,
+                ));
+            }
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(TokenLockAttempt::Acquired(Box::new(FileLockGuard { file }))),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(TokenLockAttempt::Busy),
+            Err(std::fs::TryLockError::Error(e)) => Err(Error::io(
+                format!("lock token file `{}`", lock_path.display()),
+                e,
+            )),
+        }
+    }
 }
 
 /// In-memory token store for deterministic unit/integration tests.
@@ -316,6 +380,10 @@ impl TokenStore for InMemoryTokenStore {
 
     fn load_with_margin(&self) -> Result<Option<(OAuthToken, Option<i64>)>> {
         Ok(self.token.lock().expect("token mutex").clone())
+    }
+
+    fn try_lock_refresh_once(&self) -> Result<TokenLockAttempt> {
+        Ok(TokenLockAttempt::NotNeeded)
     }
 
     fn save_with_margin(&self, token: &OAuthToken, refresh_margin_secs: Option<i64>) -> Result<()> {

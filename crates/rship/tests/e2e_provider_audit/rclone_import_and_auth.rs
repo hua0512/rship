@@ -1282,6 +1282,52 @@ mod factory_and_rclone_import {
             &cfg,
             false
         ));
+
+        use rship::MetadataCacheMode;
+        use rship::factory::target_needs_inventory_with_override;
+        assert!(target_needs_inventory_with_override(
+            &TargetPath::parse("gdr:").unwrap(),
+            &cfg,
+            true,
+            Some(MetadataCacheMode::Auto),
+        ));
+        assert!(!target_needs_inventory_with_override(
+            &TargetPath::parse("gdr:").unwrap(),
+            &cfg,
+            true,
+            Some(MetadataCacheMode::Sparse),
+        ));
+        #[cfg(feature = "crypt")]
+        {
+            cfg.remotes.insert(
+                "enc_gd".into(),
+                RemoteConfig::Crypt(Box::new(rship::CryptRemoteConfig::new("gdr:vault"))),
+            );
+            assert!(target_needs_inventory_with_override(
+                &TargetPath::parse("enc_gd:").unwrap(),
+                &cfg,
+                true,
+                Some(MetadataCacheMode::Auto),
+            ));
+            assert!(target_needs_inventory_with_override(
+                &TargetPath::parse("enc_gd:").unwrap(),
+                &cfg,
+                true,
+                Some(MetadataCacheMode::Full),
+            ));
+            assert!(!target_needs_inventory_with_override(
+                &TargetPath::parse("enc_gd:").unwrap(),
+                &cfg,
+                true,
+                Some(MetadataCacheMode::Sparse),
+            ));
+            assert!(!target_needs_inventory_with_override(
+                &TargetPath::parse("enc_gd:").unwrap(),
+                &cfg,
+                true,
+                Some(MetadataCacheMode::Off),
+            ));
+        }
     }
 
     #[cfg(feature = "s3")]

@@ -4,6 +4,7 @@
 use futures::StreamExt;
 use rship_core::backend::{DirPruner, EntryStream, ListOptions};
 use rship_core::path::RelPath;
+use rship_core::state::MetadataCacheMode;
 use rship_core::types::{Entry, EntryKind, NodeId};
 use rship_core::{Error, ErrorKind, Result};
 use std::collections::HashMap;
@@ -16,7 +17,7 @@ use crate::gdrive::query::{
     FOLDER_MIME, SHORTCUT_MIME, is_exportable_workspace_doc, parse_rfc3339_nanos,
 };
 
-use super::super::{DriveFile, GdriveBackend};
+use super::super::GdriveBackend;
 use super::{ProbeFileOutcome, RemoteChildrenPage, ResolvedDriveNode};
 
 /// Maximum concurrent `files.list` page RPCs during directory traversal.
@@ -136,14 +137,36 @@ impl GdriveBackend {
         let base_depth = prefix.segments().count();
         let effective_max_depth = options.effective_max_depth();
 
-        if self.inner.cfg.use_changes_feed {
+        let use_inventory = match self.inner.cfg.effective_metadata_cache() {
+            MetadataCacheMode::Full => true,
+            MetadataCacheMode::Auto => {
+                let scope = self.scope();
+                if self.is_in_overflow_cooldown(&scope).await {
+                    false
+                } else if self
+                    .inner
+                    .inventory
+                    .get_change_token(&scope)
+                    .await?
+                    .is_some()
+                {
+                    true
+                } else {
+                    options.prefer_full_sync
+                }
+            }
+            MetadataCacheMode::Sparse | MetadataCacheMode::Off | _ => false,
+        };
+        if use_inventory {
             let report = self.sync_changes().await?;
             if report.incomplete_search {
                 return Err(Error::protocol(
                     "Google Drive returned incompleteSearch=true during incremental changes.list sync; blocking incomplete observation",
                 ));
             }
-            return self.stream_cached_entries(prefix, options).await;
+            if !report.overflowed {
+                return self.stream_cached_entries(prefix, options).await;
+            }
         }
 
         let Some(start_resolved) = self.resolve_rel_path_raw(prefix, true).await? else {
@@ -324,7 +347,6 @@ impl GdriveBackend {
                 }
                 let actual_root_id = backend.inner.actual_root_id.get().map(String::as_str);
 
-                let mut batch_to_cache: Vec<DriveFile> = Vec::with_capacity(page.files.len());
                 let mut pending_file_shortcuts: Vec<PendingFileShortcut> = Vec::new();
                 let mut discovered_subdirs: Vec<PendingDirPage> = Vec::new();
 
@@ -497,10 +519,6 @@ impl GdriveBackend {
                     } else {
                         None
                     };
-                    if !is_dir && !backend.inner.cfg.use_changes_feed && !work.from_shortcut {
-                        batch_to_cache.push(file);
-                    }
-
                     if tx.send(Ok(entry)).await.is_err() {
                         in_flight.abort_all();
                         return;
@@ -514,15 +532,6 @@ impl GdriveBackend {
                 if tx.is_closed() {
                     in_flight.abort_all();
                     return;
-                }
-
-                if !batch_to_cache.is_empty()
-                    && !backend.inner.cfg.use_changes_feed
-                    && !work.from_shortcut
-                {
-                    backend
-                        .cache_nodes_batch(&batch_to_cache, &work.dir_id)
-                        .await;
                 }
 
                 if !pending_file_shortcuts.is_empty()
@@ -589,20 +598,35 @@ pub(in crate::gdrive::backend) async fn resolve_and_emit_file_shortcuts(
     }
 
     let scope = backend.scope();
-    let cached_nodes = match backend
-        .inner
-        .inventory
-        .get_nodes_batch(&scope.remote_name, &scope.corpus_id, &unique_ids)
-        .await
-    {
-        Ok(map) => map,
-        Err(e) => {
-            warn!(
-                error = %e,
-                "gdrive inventory batch lookup failed during shortcut resolution; falling back to remote"
-            );
-            HashMap::new()
+    let can_read_inventory = backend.inner.cfg.effective_use_changes_feed()
+        && !(backend.inner.cfg.effective_metadata_cache() == MetadataCacheMode::Auto
+            && backend.is_in_overflow_cooldown(&scope).await)
+        && backend
+            .inner
+            .inventory
+            .get_change_token(&scope)
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+    let cached_nodes = if can_read_inventory {
+        match backend
+            .inner
+            .inventory
+            .get_nodes_batch(&scope, &unique_ids)
+            .await
+        {
+            Ok(map) => map,
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "gdrive inventory batch lookup failed during shortcut resolution; falling back to remote"
+                );
+                HashMap::new()
+            }
         }
+    } else {
+        HashMap::new()
     };
 
     let mut missing_ids: Vec<String> = Vec::new();

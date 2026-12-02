@@ -160,6 +160,16 @@ pub struct Cli {
     )]
     pub no_changes_feed: bool,
 
+    /// Metadata cache policy for delta-capable cloud backends (`auto`, `sparse`, `full`, `off`)
+    #[arg(
+        long,
+        global = true,
+        env = "RSHIP_METADATA_CACHE",
+        hide_short_help = true,
+        help_heading = HEADING_BACKEND
+    )]
+    pub metadata_cache: Option<String>,
+
     /// [Google Drive] Fail fast with QuotaExceeded on `403 userRateLimitExceeded` uploads (750 GiB/day cap; also configurable per remote via `stop_on_upload_limit`)
     #[arg(
         long,
@@ -1221,6 +1231,59 @@ impl Command {
             Self::Gc { .. } => "gc",
             Self::Auth { .. } => "auth",
             Self::Config { .. } => "config",
+        }
+    }
+
+    /// Returns `true` for transfer/bisync commands that install their own cooperative
+    /// `CancelFlag` signal handler so interrupted runs persist resumable journal state
+    /// cleanly before exiting `130`. All other runtime commands are cancelled via
+    /// top-level future drop on `SIGINT`/`SIGTERM`.
+    pub fn manages_own_signals(&self) -> bool {
+        matches!(
+            self,
+            Self::Copy(_)
+                | Self::Copyto(_)
+                | Self::Sync(_)
+                | Self::Move(_)
+                | Self::Moveto(_)
+                | Self::Bisync(_)
+                | Self::Resume { .. }
+        )
+    }
+
+    /// Returns `true` when this invocation is a `--dry-run` or pure read-only inspection
+    /// command that must avoid writing state-directory side effects (such as 429 cooldown
+    /// marker files) even when `state_dir` already exists on disk.
+    pub fn is_read_only_state(&self) -> bool {
+        match self {
+            Self::Ls { .. }
+            | Self::Tree(_)
+            | Self::Size(_)
+            | Self::About { .. }
+            | Self::Check(_)
+            | Self::Hashsum(_)
+            | Self::Cat(_)
+            | Self::Completions { .. }
+            | Self::Status { .. } => true,
+            Self::Copy(a) | Self::Copyto(a) | Self::Sync(a) | Self::Moveto(a) => a.dry_run,
+            Self::Move(a) => a.transfer.dry_run,
+            Self::Bisync(a) => a.dry_run,
+            Self::Dedupe(a) => a.dry_run,
+            Self::Delete(a) => a.dry_run,
+            Self::Purge(a) => a.dry_run,
+            Self::Gc { dry_run, .. } => *dry_run,
+            Self::Config { action } => matches!(
+                action,
+                Some(
+                    ConfigAction::List { .. }
+                        | ConfigAction::Profiles { .. }
+                        | ConfigAction::Path
+                        | ConfigAction::Show { .. }
+                        | ConfigAction::Test { .. }
+                        | ConfigAction::ImportRclone { dry_run: true, .. }
+                )
+            ),
+            Self::Mkdir { .. } | Self::Rcat(_) | Self::Resume { .. } | Self::Auth { .. } => false,
         }
     }
 }

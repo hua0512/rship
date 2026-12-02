@@ -1,5 +1,6 @@
 //! Production Google Drive v3 [`StorageBackend`] implementation.
 
+mod dir_cache;
 mod inventory;
 mod streams;
 mod transfer;
@@ -34,6 +35,7 @@ use crate::common::http::{
 };
 use crate::common::lock_unpoisoned;
 use crate::gdrive::auth::AuthProvider;
+use crate::gdrive::backend::dir_cache::{IndexedDirLru, L0_DIR_CACHE_CAPACITY};
 use crate::gdrive::changes::InMemoryGdriveStore;
 use crate::gdrive::config::{GDRIVE_CHUNK_ALIGN_BYTES, GdriveConfig};
 use crate::gdrive::error::{classify_gdrive_error, classify_gdrive_upload_error};
@@ -202,9 +204,9 @@ struct GdriveInner {
     /// under concurrent `mkdir` / upload workers, stored as `Weak` references so idle
     /// locks do not accumulate unboundedly.
     mkdir_locks: StdMutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
-    /// Bounded in-memory `(parent_id, folder_name) -> folder_id` cache eliminating
-    /// redundant SQLite / HTTP lookups on hot nested uploads and path resolution.
-    dir_id_cache: StdMutex<HashMap<(String, String), String>>,
+    /// Bounded in-memory LRU `(parent_id, folder_name) -> folder_id` cache with
+    /// adjacency indexes for fast cascading subtree invalidation.
+    dir_id_cache: StdMutex<IndexedDirLru>,
     /// Bounded in-memory `shortcut_id -> (target_id, target_mime_type)` cache so
     /// node-id-based reads/copies/overwrites avoid extra `files.get` probes when hot.
     shortcut_targets: StdMutex<HashMap<String, (String, String)>>,
@@ -217,6 +219,11 @@ struct GdriveInner {
     /// (e.g. `"0AI...PVA"`), learned at zero cost from top-level listings/uploads or
     /// queried once via `files.get("root")` when needed by `changes.list`.
     actual_root_id: tokio::sync::OnceCell<String>,
+    /// Tracks whether this process has validated the persisted L1 SQLite inventory cursor
+    /// against live Drive `changes.list` at least once. Point operations (`stat`, `mkdir`,
+    /// `delete`, single-file upload/read) MUST validate the cursor lazily before trusting
+    /// cross-process L1 rows so externally renamed or trashed folders are never misaddressed.
+    l1_cursor_validated: std::sync::atomic::AtomicBool,
 }
 
 impl GdriveBackend {
@@ -246,11 +253,12 @@ impl GdriveBackend {
                 inventory,
                 clock,
                 mkdir_locks: StdMutex::new(HashMap::new()),
-                dir_id_cache: StdMutex::new(HashMap::new()),
+                dir_id_cache: StdMutex::new(IndexedDirLru::new(L0_DIR_CACHE_CAPACITY)),
                 shortcut_targets: StdMutex::new(HashMap::new()),
                 generated_id_pool: Mutex::new((String::new(), Vec::new())),
                 sync_lock: Arc::new(Mutex::new(())),
                 actual_root_id: tokio::sync::OnceCell::new(),
+                l1_cursor_validated: std::sync::atomic::AtomicBool::new(false),
             }),
         }
     }
@@ -312,11 +320,18 @@ impl GdriveBackend {
     }
 
     pub fn scope(&self) -> DeltaScope {
+        let view_flags = match (self.inner.cfg.shared_with_me, self.inner.cfg.trashed_only) {
+            (false, false) => String::new(),
+            (true, false) => "shared_with_me".to_string(),
+            (false, true) => "trashed_only".to_string(),
+            (true, true) => "shared_with_me|trashed_only".to_string(),
+        };
         DeltaScope {
             remote_name: self.inner.cfg.remote_name.clone(),
             principal: self.inner.auth.principal().to_string(),
             corpus_id: self.inner.cfg.corpus_id().to_string(),
             root_id: self.inner.cfg.effective_root_id().to_string(),
+            view_flags,
         }
     }
 
@@ -333,15 +348,35 @@ impl GdriveBackend {
         lock
     }
 
+    async fn acquire_scope_lock_with_notice(
+        &self,
+        scope: &DeltaScope,
+        purpose: &str,
+    ) -> Result<Option<InventoryLockGuard>> {
+        let fut = self.inner.inventory.acquire_scope_lock(scope, purpose);
+        if self.inner.clock.is_instant_sleep() {
+            return fut.await;
+        }
+        tokio::pin!(fut);
+        let notice = self.inner.clock.sleep(Duration::from_millis(1500));
+        tokio::select! {
+            res = &mut fut => res,
+            () = notice => {
+                tracing::info!(
+                    remote = %scope.remote_name,
+                    operation = purpose,
+                    "waiting for another rship process holding Google Drive scope lock"
+                );
+                fut.await
+            }
+        }
+    }
+
     /// Acquire the in-process and (when disk-backed) cross-process exclusive lock for
     /// change-feed synchronization and stale-cache healing on `scope`.
     pub(super) async fn lock_inventory_sync(&self, scope: &DeltaScope) -> Result<ScopedGdriveLock> {
         let local = Arc::clone(&self.inner.sync_lock).lock_owned().await;
-        let cross_process = self
-            .inner
-            .inventory
-            .acquire_scope_lock(scope, "sync")
-            .await?;
+        let cross_process = self.acquire_scope_lock_with_notice(scope, "sync").await?;
         Ok(ScopedGdriveLock {
             _cross_process: cross_process,
             _local: local,
@@ -358,11 +393,7 @@ impl GdriveBackend {
     ) -> Result<ScopedGdriveLock> {
         let local = self.mkdir_lock_for(prefix).lock_owned().await;
         let purpose = format!("mkdir:{prefix}");
-        let cross_process = self
-            .inner
-            .inventory
-            .acquire_scope_lock(scope, &purpose)
-            .await?;
+        let cross_process = self.acquire_scope_lock_with_notice(scope, &purpose).await?;
         Ok(ScopedGdriveLock {
             _cross_process: cross_process,
             _local: local,
@@ -370,39 +401,21 @@ impl GdriveBackend {
     }
 
     pub(super) fn lookup_dir_cache(&self, parent_id: &str, name: &str) -> Option<String> {
-        lock_unpoisoned(&self.inner.dir_id_cache)
-            .get(&(parent_id.to_string(), name.to_string()))
-            .cloned()
+        if !self.inner.cfg.uses_l0_dir_cache() {
+            return None;
+        }
+        lock_unpoisoned(&self.inner.dir_id_cache).get(parent_id, name)
     }
 
     pub(super) fn insert_dir_cache(&self, parent_id: &str, name: &str, folder_id: &str) {
-        let mut map = lock_unpoisoned(&self.inner.dir_id_cache);
-        if map.len() >= 16_384 {
-            map.clear();
+        if !self.inner.cfg.uses_l0_dir_cache() {
+            return;
         }
-        map.insert(
-            (parent_id.to_string(), name.to_string()),
-            folder_id.to_string(),
-        );
+        lock_unpoisoned(&self.inner.dir_id_cache).insert(parent_id, name, folder_id);
     }
 
     pub(super) fn invalidate_dir_cache_for_id(&self, file_id: &str) {
-        let mut map = lock_unpoisoned(&self.inner.dir_id_cache);
-        let mut to_evict: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
-        queue.push_back(file_id.to_string());
-        while let Some(cur) = queue.pop_front() {
-            if !to_evict.insert(cur.clone()) {
-                continue;
-            }
-            for ((parent, _), child) in map.iter() {
-                if parent == &cur && !to_evict.contains(child) {
-                    queue.push_back(child.clone());
-                }
-            }
-        }
-        map.retain(|(parent, _), child| !to_evict.contains(parent) && !to_evict.contains(child));
-        drop(map);
+        lock_unpoisoned(&self.inner.dir_id_cache).invalidate_subtree(file_id);
         self.invalidate_shortcut_target(file_id);
     }
 
@@ -442,28 +455,14 @@ impl GdriveBackend {
         }
 
         let scope = self.scope();
-        if !self.inner.cfg.use_changes_feed {
-            let _ = self
-                .inner
-                .inventory
-                .apply_change_batch(
-                    &scope,
-                    rship_core::state::DeltaChangeBatch {
-                        evict_subtree_root_ids: unique_ids,
-                        updated_at: self.inner.clock.now_unix_secs(),
-                        ..Default::default()
-                    },
-                )
-                .await;
+        if !self.inner.cfg.effective_use_changes_feed() {
             return true;
         }
 
         // Coalesce concurrent tasks AND concurrent CLI processes hitting the same stale dir.
         let _local_sync = Arc::clone(&self.inner.sync_lock).lock_owned().await;
         let _cross_sync = self
-            .inner
-            .inventory
-            .acquire_scope_lock(&scope, "sync")
+            .acquire_scope_lock_with_notice(&scope, "sync")
             .await
             .ok()
             .flatten();
@@ -471,7 +470,7 @@ impl GdriveBackend {
         let before_nodes = self
             .inner
             .inventory
-            .get_nodes_batch(&scope.remote_name, &scope.corpus_id, &unique_ids)
+            .get_nodes_batch(&scope, &unique_ids)
             .await
             .unwrap_or_default();
         let had_non_l1_suspect = unique_ids.iter().any(|id| !before_nodes.contains_key(id));
@@ -497,7 +496,7 @@ impl GdriveBackend {
             let after_nodes = self
                 .inner
                 .inventory
-                .get_nodes_batch(&scope.remote_name, &scope.corpus_id, &unique_ids)
+                .get_nodes_batch(&scope, &unique_ids)
                 .await
                 .unwrap_or_default();
             let l1_changed = remaining.iter().any(|(id, old)| {
@@ -896,12 +895,12 @@ impl GdriveBackend {
         // un-crawled directory never appears as `was_known.is_some()` in `sync_changes`.
         if updated.mime_type != FOLDER_MIME {
             self.cache_node(&updated, None).await;
-        } else if self.inner.cfg.use_changes_feed {
+        } else if self.inner.cfg.effective_use_changes_feed() {
             let scope = self.scope();
             if self
                 .inner
                 .inventory
-                .get_node(&scope.remote_name, &scope.corpus_id, &updated.id)
+                .get_node(&scope, &updated.id)
                 .await
                 .ok()
                 .flatten()

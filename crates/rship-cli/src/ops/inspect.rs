@@ -258,7 +258,12 @@ pub async fn execute_dedupe(args: DedupeArgs, rt: &mut CliRuntime<'_>) -> Result
     let sync_index = SqliteSyncIndex::open_temp(&rt.paths.ephemeral_dir(), &run_id)?;
 
     let mut batch: Vec<Entry> = Vec::with_capacity(2000);
-    let mut stream = backend.list_stream(&prefix, true).await?;
+    let mut stream = backend
+        .list_with_options(
+            &prefix,
+            &ListOptions::recursive().with_prefer_full_sync(true),
+        )
+        .await?;
     while let Some(item) = stream.next().await {
         let entry = item?;
         if entry.kind != EntryKind::File {

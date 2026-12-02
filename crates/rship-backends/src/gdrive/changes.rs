@@ -15,7 +15,8 @@ use async_trait::async_trait;
 use rship_core::Result;
 use rship_core::path::RelPath;
 use rship_core::state::{
-    DeltaChangeBatch, DeltaInventoryStore, DeltaNodeRecord, DeltaScope, InventoryLockGuard,
+    BootstrapChunkResult, BootstrapSession, DeltaChangeBatch, DeltaCommitOutcome,
+    DeltaInventoryStore, DeltaNodeRecord, DeltaScope, InventoryLockGuard,
 };
 use rship_core::types::{Checksum, Entry, EntryKind, HashKind, NodeId};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -32,6 +33,9 @@ pub struct ChangesSyncReport {
     pub crawled_moved_in_dirs: usize,
     pub evicted_subtrees: usize,
     pub incomplete_search: bool,
+    /// Set when `MetadataCacheMode::Auto` aborted a cold full bootstrap after exceeding
+    /// `max_inventory_nodes` and recorded the `overflowed_at` circuit breaker.
+    pub overflowed: bool,
     pub new_start_page_token: Option<String>,
 }
 
@@ -39,15 +43,18 @@ pub struct ChangesSyncReport {
 /// `StateActor` is wired (e.g. unit tests or ephemeral invocations).
 #[derive(Debug, Default)]
 pub struct InMemoryGdriveStore {
-    inner: RwLock<InMemState>,
+    inner: RwLock<HashMap<DeltaScope, InMemScopeState>>,
     scope_locks: StdMutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 #[derive(Debug, Default)]
-struct InMemState {
-    tokens: HashMap<DeltaScope, String>,
-    /// Keyed by `(remote_name, corpus_id)` -> `file_id -> DeltaNodeRecord`.
-    nodes: HashMap<(String, String), HashMap<String, DeltaNodeRecord>>,
+struct InMemScopeState {
+    token: Option<String>,
+    active_generation: i64,
+    last_allocated_gen: i64,
+    overflowed_at: Option<i64>,
+    /// Keyed by `generation` -> `file_id -> DeltaNodeRecord`.
+    generations: HashMap<i64, HashMap<String, DeltaNodeRecord>>,
 }
 
 impl InMemoryGdriveStore {
@@ -60,15 +67,31 @@ impl InMemoryGdriveStore {
 impl DeltaInventoryStore for InMemoryGdriveStore {
     async fn get_change_token(&self, scope: &DeltaScope) -> Result<Option<String>> {
         let guard = self.inner.read().expect("gdrive mem store poisoned");
-        Ok(guard.tokens.get(scope).cloned())
+        Ok(guard.get(scope).and_then(|s| s.token.clone()))
     }
 
-    async fn apply_change_batch(&self, scope: &DeltaScope, batch: DeltaChangeBatch) -> Result<()> {
+    async fn apply_change_batch_cas(
+        &self,
+        scope: &DeltaScope,
+        batch: DeltaChangeBatch,
+    ) -> Result<DeltaCommitOutcome> {
         let mut guard = self.inner.write().expect("gdrive mem store poisoned");
-        let bucket = guard
-            .nodes
-            .entry((scope.remote_name.clone(), scope.corpus_id.clone()))
-            .or_default();
+        let st = guard.entry(scope.clone()).or_default();
+
+        if let Some(ref expected) = batch.expected_token
+            && st.token.as_deref() != Some(expected.as_str())
+        {
+            return Ok(DeltaCommitOutcome::StaleToken {
+                current_token: st.token.clone(),
+            });
+        }
+
+        if st.active_generation == 0 {
+            st.last_allocated_gen = st.last_allocated_gen.saturating_add(1);
+            st.active_generation = st.last_allocated_gen;
+        }
+        let active_gen = st.active_generation;
+        let bucket = st.generations.entry(active_gen).or_default();
 
         // 1. Recursive cycle-safe subtree eviction.
         for root_id in &batch.evict_subtree_root_ids {
@@ -98,35 +121,32 @@ impl DeltaInventoryStore for InMemoryGdriveStore {
         }
 
         // 3. Upserts.
-        for rec in batch.upserts {
+        for mut rec in batch.upserts {
+            rec.generation = active_gen;
             bucket.insert(rec.file_id.clone(), rec);
         }
 
         // 4. Atomic token update.
         if let Some(tok) = batch.new_start_page_token {
-            guard.tokens.insert(scope.clone(), tok);
+            st.token = Some(tok);
+            st.overflowed_at = None;
         }
-        Ok(())
+        Ok(DeltaCommitOutcome::Applied)
     }
 
-    async fn get_node(
-        &self,
-        remote_name: &str,
-        corpus_id: &str,
-        file_id: &str,
-    ) -> Result<Option<DeltaNodeRecord>> {
+    async fn get_node(&self, scope: &DeltaScope, file_id: &str) -> Result<Option<DeltaNodeRecord>> {
         let guard = self.inner.read().expect("gdrive mem store poisoned");
         Ok(guard
-            .nodes
-            .get(&(remote_name.to_string(), corpus_id.to_string()))
+            .get(scope)
+            .filter(|s| s.active_generation > 0)
+            .and_then(|s| s.generations.get(&s.active_generation))
             .and_then(|m| m.get(file_id))
             .cloned())
     }
 
     async fn get_nodes_batch(
         &self,
-        remote_name: &str,
-        corpus_id: &str,
+        scope: &DeltaScope,
         file_ids: &[String],
     ) -> Result<HashMap<String, DeltaNodeRecord>> {
         if file_ids.is_empty() {
@@ -134,8 +154,9 @@ impl DeltaInventoryStore for InMemoryGdriveStore {
         }
         let guard = self.inner.read().expect("gdrive mem store poisoned");
         let Some(m) = guard
-            .nodes
-            .get(&(remote_name.to_string(), corpus_id.to_string()))
+            .get(scope)
+            .filter(|s| s.active_generation > 0)
+            .and_then(|s| s.generations.get(&s.active_generation))
         else {
             return Ok(HashMap::new());
         };
@@ -152,14 +173,14 @@ impl DeltaInventoryStore for InMemoryGdriveStore {
 
     async fn list_children(
         &self,
-        remote_name: &str,
-        corpus_id: &str,
+        scope: &DeltaScope,
         parent_id: &str,
     ) -> Result<Vec<DeltaNodeRecord>> {
         let guard = self.inner.read().expect("gdrive mem store poisoned");
         let Some(m) = guard
-            .nodes
-            .get(&(remote_name.to_string(), corpus_id.to_string()))
+            .get(scope)
+            .filter(|s| s.active_generation > 0)
+            .and_then(|s| s.generations.get(&s.active_generation))
         else {
             return Ok(Vec::new());
         };
@@ -169,17 +190,51 @@ impl DeltaInventoryStore for InMemoryGdriveStore {
             .collect())
     }
 
+    async fn get_active_generation(&self, scope: &DeltaScope) -> Result<Option<i64>> {
+        let guard = self.inner.read().expect("gdrive mem store poisoned");
+        Ok(guard
+            .get(scope)
+            .map(|s| s.active_generation)
+            .filter(|&g| g > 0))
+    }
+
+    async fn list_children_at_generation(
+        &self,
+        scope: &DeltaScope,
+        generation: i64,
+        parent_id: &str,
+    ) -> Result<Option<Vec<DeltaNodeRecord>>> {
+        let guard = self.inner.read().expect("gdrive mem store poisoned");
+        let Some(st) = guard.get(scope) else {
+            return Ok(None);
+        };
+        if st.active_generation != generation || generation <= 0 {
+            return Ok(None);
+        }
+        let rows = st
+            .generations
+            .get(&generation)
+            .map(|m| {
+                m.values()
+                    .filter(|n| !n.trashed && n.parent_id.as_deref() == Some(parent_id))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(Some(rows))
+    }
+
     async fn find_children_by_name(
         &self,
-        remote_name: &str,
-        corpus_id: &str,
+        scope: &DeltaScope,
         parent_id: &str,
         name: &str,
     ) -> Result<Vec<DeltaNodeRecord>> {
         let guard = self.inner.read().expect("gdrive mem store poisoned");
         let Some(m) = guard
-            .nodes
-            .get(&(remote_name.to_string(), corpus_id.to_string()))
+            .get(scope)
+            .filter(|s| s.active_generation > 0)
+            .and_then(|s| s.generations.get(&s.active_generation))
         else {
             return Ok(Vec::new());
         };
@@ -193,15 +248,12 @@ impl DeltaInventoryStore for InMemoryGdriveStore {
             .collect())
     }
 
-    async fn list_all_nodes(
-        &self,
-        remote_name: &str,
-        corpus_id: &str,
-    ) -> Result<Vec<DeltaNodeRecord>> {
+    async fn list_all_nodes(&self, scope: &DeltaScope) -> Result<Vec<DeltaNodeRecord>> {
         let guard = self.inner.read().expect("gdrive mem store poisoned");
         let Some(m) = guard
-            .nodes
-            .get(&(remote_name.to_string(), corpus_id.to_string()))
+            .get(scope)
+            .filter(|s| s.active_generation > 0)
+            .and_then(|s| s.generations.get(&s.active_generation))
         else {
             return Ok(Vec::new());
         };
@@ -210,10 +262,119 @@ impl DeltaInventoryStore for InMemoryGdriveStore {
 
     async fn clear_inventory(&self, scope: &DeltaScope) -> Result<()> {
         let mut guard = self.inner.write().expect("gdrive mem store poisoned");
-        guard
-            .nodes
-            .remove(&(scope.remote_name.clone(), scope.corpus_id.clone()));
-        guard.tokens.remove(scope);
+        if let Some(st) = guard.get_mut(scope) {
+            st.active_generation = 0;
+            st.token = None;
+            st.overflowed_at = None;
+            st.generations.clear();
+        }
+        Ok(())
+    }
+
+    async fn begin_bootstrap(
+        &self,
+        scope: &DeltaScope,
+        _updated_at: i64,
+    ) -> Result<BootstrapSession> {
+        let mut guard = self.inner.write().expect("gdrive mem store poisoned");
+        let st = guard.entry(scope.clone()).or_default();
+        st.last_allocated_gen = st.last_allocated_gen.saturating_add(1);
+        Ok(BootstrapSession {
+            generation: st.last_allocated_gen,
+            expected_active_generation: st.active_generation,
+            expected_token: st.token.clone(),
+        })
+    }
+
+    async fn write_bootstrap_chunk(
+        &self,
+        scope: &DeltaScope,
+        generation: i64,
+        nodes: Vec<DeltaNodeRecord>,
+    ) -> Result<BootstrapChunkResult> {
+        let mut guard = self.inner.write().expect("gdrive mem store poisoned");
+        let st = guard.entry(scope.clone()).or_default();
+        let bucket = st.generations.entry(generation).or_default();
+        let mut inserted = 0usize;
+        let mut new_dir_ids = Vec::new();
+        for mut rec in nodes {
+            if !bucket.contains_key(&rec.file_id) {
+                inserted += 1;
+                if rec.kind == EntryKind::Directory {
+                    new_dir_ids.push(rec.file_id.clone());
+                }
+                rec.generation = generation;
+                bucket.insert(rec.file_id.clone(), rec);
+            }
+        }
+        Ok(BootstrapChunkResult {
+            inserted,
+            new_dir_ids,
+        })
+    }
+
+    async fn commit_bootstrap(
+        &self,
+        scope: &DeltaScope,
+        session: &BootstrapSession,
+        start_page_token: Option<String>,
+        _updated_at: i64,
+    ) -> Result<DeltaCommitOutcome> {
+        let mut guard = self.inner.write().expect("gdrive mem store poisoned");
+        let st = guard.entry(scope.clone()).or_default();
+        if st.active_generation != session.expected_active_generation
+            || st.token != session.expected_token
+        {
+            st.generations.remove(&session.generation);
+            return Ok(DeltaCommitOutcome::StaleToken {
+                current_token: st.token.clone(),
+            });
+        }
+        st.active_generation = session.generation;
+        st.token = start_page_token;
+        st.overflowed_at = None;
+        Ok(DeltaCommitOutcome::Applied)
+    }
+
+    async fn abort_bootstrap(&self, scope: &DeltaScope, generation: i64) -> Result<()> {
+        let mut guard = self.inner.write().expect("gdrive mem store poisoned");
+        if let Some(st) = guard.get_mut(scope)
+            && st.active_generation != generation
+        {
+            st.generations.remove(&generation);
+        }
+        Ok(())
+    }
+
+    async fn prune_inactive_generations(&self, scope: &DeltaScope) -> Result<usize> {
+        let mut guard = self.inner.write().expect("gdrive mem store poisoned");
+        let Some(st) = guard.get_mut(scope) else {
+            return Ok(0);
+        };
+        let active = st.active_generation;
+        let mut removed = 0usize;
+        st.generations.retain(|&gen_id, map| {
+            if gen_id == active {
+                true
+            } else {
+                removed += map.len();
+                false
+            }
+        });
+        Ok(removed)
+    }
+
+    async fn get_overflowed_at(&self, scope: &DeltaScope) -> Result<Option<i64>> {
+        let guard = self.inner.read().expect("gdrive mem store poisoned");
+        Ok(guard.get(scope).and_then(|s| s.overflowed_at))
+    }
+
+    async fn mark_overflowed(&self, scope: &DeltaScope, now_unix_secs: i64) -> Result<()> {
+        let mut guard = self.inner.write().expect("gdrive mem store poisoned");
+        let st = guard.entry(scope.clone()).or_default();
+        st.overflowed_at = Some(now_unix_secs);
+        st.active_generation = 0;
+        st.token = None;
         Ok(())
     }
 
@@ -223,8 +384,13 @@ impl DeltaInventoryStore for InMemoryGdriveStore {
         purpose: &str,
     ) -> Result<Option<InventoryLockGuard>> {
         let key = format!(
-            "{}::{}::{}::{}::{}",
-            scope.remote_name, scope.principal, scope.corpus_id, scope.root_id, purpose
+            "{}::{}::{}::{}::{}::{}",
+            scope.remote_name,
+            scope.principal,
+            scope.corpus_id,
+            scope.root_id,
+            scope.view_flags,
+            purpose
         );
         let lock = {
             let mut map = self.scope_locks.lock().unwrap_or_else(|e| e.into_inner());

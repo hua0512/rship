@@ -2,12 +2,30 @@
 //! bucket, and write-QPS pacer (modeled after AWS SDK Adaptive Retry Mode +
 //! Google Drive write-ceiling pacing).
 
+use crate::cooldown::SharedCooldownStore;
 use rand::RngExt;
 use rship_core::RetryQuota;
 use rship_core::clock::{Clock, SystemClock};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Minimum interval between disk polls of the optional [`SharedCooldownStore`] per scope
+/// on the `acquire_send_permit` hot path (`1s`, eliminating per-request disk I/O).
+const SHARED_COOLDOWN_POLL_INTERVAL_MS: i64 = 1_000;
+
+/// Upper bound of randomized anti-re-burst wake jitter (`0..=1500ms`) added when a peer
+/// process observes an active shared 429 cooldown window.
+const SHARED_COOLDOWN_WAKE_JITTER_MAX_MS: u64 = 1_500;
+
+/// Default fallback shared cooldown (`1s`) broadcast by Data-Plane uploads/downloads when
+/// a throttling response (`429`, `503 SlowDown`, GDrive `403 userRateLimitExceeded`) carries
+/// no explicit `Retry-After` header.
+pub const DEFAULT_DATA_THROTTLE_COOLDOWN: Duration = Duration::from_secs(1);
+
+/// Minimum deadline advance (`250ms`) required before rewriting the shared cooldown file,
+/// coalescing concurrent 429 responses from parallel workers in the same process.
+const SHARED_COOLDOWN_WRITE_COALESCE_MS: i64 = 250;
 
 /// Transport plane used to isolate rate limiting between Control Plane metadata
 /// RPCs and Data Plane bulk uploads/downloads.
@@ -365,6 +383,10 @@ struct LimiterInner {
     retry_quota: RetryQuotaState,
     tps_bucket: Option<WriteBucketState>,
     write_bucket: Option<WriteBucketState>,
+    shared_backoff_until_ms: i64,
+    last_shared_poll_ms: i64,
+    last_shared_write_until_ms: i64,
+    applied_shared_backoff_until_ms: i64,
 }
 
 /// Snapshot of limiter telemetry useful for diagnostics & testing.
@@ -386,11 +408,21 @@ pub struct ScopedLimiter {
     scope: LimiterScope,
     cfg: RateLimiterConfig,
     clock: Arc<dyn Clock>,
+    shared_cooldown: Option<Arc<dyn SharedCooldownStore>>,
     inner: Mutex<LimiterInner>,
 }
 
 impl ScopedLimiter {
     pub fn new(scope: LimiterScope, cfg: RateLimiterConfig, clock: Arc<dyn Clock>) -> Self {
+        Self::with_shared_cooldown(scope, cfg, clock, None)
+    }
+
+    pub fn with_shared_cooldown(
+        scope: LimiterScope,
+        cfg: RateLimiterConfig,
+        clock: Arc<dyn Clock>,
+        shared_cooldown: Option<Arc<dyn SharedCooldownStore>>,
+    ) -> Self {
         let now = now_secs(&clock);
         let tps_bucket = cfg
             .tps_limit
@@ -406,11 +438,16 @@ impl ScopedLimiter {
             },
             tps_bucket,
             write_bucket,
+            shared_backoff_until_ms: 0,
+            last_shared_poll_ms: i64::MIN,
+            last_shared_write_until_ms: 0,
+            applied_shared_backoff_until_ms: 0,
         };
         Self {
             scope,
             cfg,
             clock,
+            shared_cooldown,
             inner: Mutex::new(inner),
         }
     }
@@ -433,17 +470,64 @@ impl ScopedLimiter {
         }
     }
 
-    /// Acquire a global TPS + CUBIC send permit before issuing an HTTP request.
+    /// Acquire a global TPS + CUBIC (+ optional cross-process shared 429 cooldown)
+    /// send permit before issuing an HTTP request.
     pub async fn acquire_send_permit(&self) {
+        let now_ms = now_millis(&self.clock);
+        let polled_until = if let Some(store) = &self.shared_cooldown {
+            let should_poll = {
+                let guard = self.inner.lock().expect("limiter mutex poisoned");
+                guard.last_shared_poll_ms == i64::MIN
+                    || now_ms < guard.last_shared_poll_ms
+                    || now_ms.saturating_sub(guard.last_shared_poll_ms)
+                        >= SHARED_COOLDOWN_POLL_INTERVAL_MS
+            };
+            if should_poll {
+                Some(store.read_backoff_until_ms(&self.scope))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let wait = {
             let now = now_secs(&self.clock);
+            let now_ms = now_millis(&self.clock);
             let mut guard = self.inner.lock().expect("limiter mutex poisoned");
+            if let Some(observed) = polled_until {
+                guard.last_shared_poll_ms = now_ms;
+                if let (Some(store), Some(until_ms)) = (&self.shared_cooldown, observed) {
+                    let max_until = now_ms.saturating_add(
+                        store.max_cooldown().as_millis().min(i64::MAX as u128) as i64,
+                    );
+                    let clamped = until_ms.min(max_until);
+                    if clamped > guard.shared_backoff_until_ms {
+                        guard.shared_backoff_until_ms = clamped;
+                    }
+                }
+            }
+
+            let shared_wait = if guard.shared_backoff_until_ms > now_ms {
+                // Engage local CUBIC slowdown once per observed shared cooldown wave so
+                // peer processes ramp back smoothly instead of re-bursting simultaneously.
+                if guard.shared_backoff_until_ms > guard.applied_shared_backoff_until_ms {
+                    guard.applied_shared_backoff_until_ms = guard.shared_backoff_until_ms;
+                    guard.cubic.on_throttle(&self.cfg.cubic, now);
+                }
+                let remaining_ms = (guard.shared_backoff_until_ms - now_ms) as u64;
+                let jitter_ms = rand::rng().random_range(0..=SHARED_COOLDOWN_WAKE_JITTER_MAX_MS);
+                Duration::from_millis(remaining_ms.saturating_add(jitter_ms))
+            } else {
+                Duration::ZERO
+            };
+
             let tps_wait = match guard.tps_bucket.as_mut() {
                 Some(tb) => tb.reserve(now),
                 None => Duration::ZERO,
             };
             let cubic_wait = guard.cubic.reserve_token(now);
-            tps_wait.max(cubic_wait)
+            tps_wait.max(cubic_wait).max(shared_wait)
         };
         if !wait.is_zero() {
             self.clock.sleep(wait).await;
@@ -527,6 +611,69 @@ impl ScopedLimiter {
         guard.cubic.on_throttle(&self.cfg.cubic, now);
     }
 
+    /// Broadcast a bounded cross-process cooldown window (e.g. a server `Retry-After` or
+    /// chosen throttle backoff delay) to the optional [`SharedCooldownStore`] without
+    /// applying a duplicate CUBIC multiplicative decrease.
+    pub fn record_shared_cooldown(&self, cooldown: Duration) {
+        let Some(store) = &self.shared_cooldown else {
+            return;
+        };
+        if cooldown.is_zero() {
+            return;
+        }
+        let capped = cooldown.min(store.max_cooldown());
+        if capped.is_zero() {
+            return;
+        }
+        let now_ms = now_millis(&self.clock);
+        let until_ms = now_ms.saturating_add(capped.as_millis().min(i64::MAX as u128) as i64);
+        let should_write = {
+            let mut guard = self.inner.lock().expect("limiter mutex poisoned");
+            if until_ms > guard.shared_backoff_until_ms {
+                guard.shared_backoff_until_ms = until_ms;
+            }
+            if until_ms > guard.applied_shared_backoff_until_ms {
+                guard.applied_shared_backoff_until_ms = until_ms;
+            }
+            if until_ms
+                > guard
+                    .last_shared_write_until_ms
+                    .saturating_add(SHARED_COOLDOWN_WRITE_COALESCE_MS)
+            {
+                guard.last_shared_write_until_ms = until_ms;
+                true
+            } else {
+                false
+            }
+        };
+        if should_write {
+            store.record_backoff_until_ms(&self.scope, until_ms, now_ms);
+        }
+    }
+
+    /// Record a throttling signal with an optional server `Retry-After` hint, updating
+    /// local CUBIC state and (when configured and non-zero) broadcasting a bounded shared
+    /// cooldown deadline to peer CLI processes.
+    pub fn record_throttle_with_retry_after(&self, retry_after: Option<Duration>) {
+        self.record_throttle_with_cooldown(retry_after, Duration::ZERO);
+    }
+
+    /// Record a throttling signal and broadcast a bounded cross-process shared cooldown using
+    /// `retry_after` when present (and non-zero) or `fallback_cooldown` otherwise.
+    pub fn record_throttle_with_cooldown(
+        &self,
+        retry_after: Option<Duration>,
+        fallback_cooldown: Duration,
+    ) {
+        self.record_throttle();
+        let effective = retry_after
+            .filter(|d| !d.is_zero())
+            .unwrap_or(fallback_cooldown);
+        if !effective.is_zero() {
+            self.record_shared_cooldown(effective);
+        }
+    }
+
     /// Compute full-jitter exponential backoff (`[0, min(cap, base * 2^attempt)]`),
     /// honoring an explicit server `Retry-After` hint when present.
     pub fn backoff_delay(
@@ -593,6 +740,7 @@ impl RetryQuota for ScopedLimiter {
 pub struct LimiterRegistry {
     default_cfg: RateLimiterConfig,
     clock: Arc<dyn Clock>,
+    shared_cooldown: Option<Arc<dyn SharedCooldownStore>>,
     entries: Arc<Mutex<HashMap<LimiterScope, Arc<ScopedLimiter>>>>,
 }
 
@@ -602,9 +750,18 @@ impl LimiterRegistry {
     }
 
     pub fn with_clock(default_cfg: RateLimiterConfig, clock: Arc<dyn Clock>) -> Self {
+        Self::with_clock_and_cooldown(default_cfg, clock, None)
+    }
+
+    pub fn with_clock_and_cooldown(
+        default_cfg: RateLimiterConfig,
+        clock: Arc<dyn Clock>,
+        shared_cooldown: Option<Arc<dyn SharedCooldownStore>>,
+    ) -> Self {
         Self {
             default_cfg,
             clock,
+            shared_cooldown,
             entries: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -625,13 +782,24 @@ impl LimiterRegistry {
         let mut guard = self.entries.lock().expect("registry mutex poisoned");
         guard
             .entry(scope.clone())
-            .or_insert_with(|| Arc::new(ScopedLimiter::new(scope, cfg, self.clock.clone())))
+            .or_insert_with(|| {
+                Arc::new(ScopedLimiter::with_shared_cooldown(
+                    scope,
+                    cfg,
+                    self.clock.clone(),
+                    self.shared_cooldown.clone(),
+                ))
+            })
             .clone()
     }
 }
 
 fn now_secs(clock: &Arc<dyn Clock>) -> f64 {
     clock.now_unix_nanos() as f64 / 1_000_000_000.0
+}
+
+fn now_millis(clock: &Arc<dyn Clock>) -> i64 {
+    clock.now_unix_nanos() / 1_000_000
 }
 
 #[cfg(test)]

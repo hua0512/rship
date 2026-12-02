@@ -1717,6 +1717,9 @@ impl BisyncEngine {
                 report.cancelled = true;
                 break;
             }
+            if self.cancel.is_cancelled() {
+                return Ok(());
+            }
             if dry_run {
                 report.dirs_created += dirs.len() as u64;
                 continue;
@@ -1726,17 +1729,39 @@ impl BisyncEngine {
                 targets.push(prefix.join_path(&rel));
             }
             let b = backend.clone();
+            let cancel = self.cancel.clone();
             let mut stream = futures::stream::iter(targets)
                 .map(move |target| {
                     let b = b.clone();
+                    let c = cancel.clone();
                     async move {
-                        let res = b.mkdir(&target).await;
-                        (target, res)
+                        if c.is_cancelled() {
+                            return (target, None);
+                        }
+                        tokio::select! {
+                            biased;
+                            () = c.cancelled() => (target, None),
+                            res = b.mkdir(&target) => (target, Some(res)),
+                        }
                     }
                 })
                 .buffer_unordered(conc);
-            while let Some((target, res)) = stream.next().await {
+            loop {
+                let next_item = tokio::select! {
+                    biased;
+                    () = self.cancel.cancelled() => return Ok(()),
+                    item = stream.next() => item,
+                };
+                let Some((target, opt_res)) = next_item else {
+                    break;
+                };
+                let Some(res) = opt_res else {
+                    return Ok(());
+                };
                 if let Err(e) = res {
+                    if e.kind == crate::ErrorKind::Cancelled || self.cancel.is_cancelled() {
+                        return Ok(());
+                    }
                     if let Some(p) = &self.progress {
                         p.inc_errors();
                     }
@@ -1772,9 +1797,17 @@ impl BisyncEngine {
         let mut complete = true;
         let mut files_observed = 0u64;
         let mut protected_dirs = ProtectedDirs::default();
-        let list_opts =
-            crate::backend::ListOptions::recursive().with_filter_pruning(filter, prefix);
-        let mut stream = match backend.list_with_options(prefix, &list_opts).await {
+        let list_opts = crate::backend::ListOptions::recursive()
+            .with_prefer_full_sync(true)
+            .with_filter_pruning(filter, prefix);
+        let stream_res = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => {
+                return (false, 0, errors, protected_dirs);
+            }
+            res = backend.list_with_options(prefix, &list_opts) => res,
+        };
+        let mut stream = match stream_res {
             Ok(s) => s,
             Err(e) => {
                 errors.push(TransferErrorInfo::from_error_with_message(
@@ -1786,11 +1819,18 @@ impl BisyncEngine {
             }
         };
         let mut batch = Vec::with_capacity(OBSERVE_BATCH_SIZE);
-        while let Some(item) = stream.next().await {
-            if self.cancel.is_cancelled() {
-                complete = false;
-                break;
-            }
+        loop {
+            let item = tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => {
+                    complete = false;
+                    break;
+                }
+                next = stream.next() => match next {
+                    Some(item) => item,
+                    None => break,
+                },
+            };
             match item {
                 Ok(mut entry) => {
                     if !prefix.is_root() {
@@ -1893,12 +1933,25 @@ async fn backend_has_any_matching_file(
     now_ns: i64,
     cancel: &CancelFlag,
 ) -> Option<bool> {
+    if cancel.is_cancelled() {
+        return None;
+    }
+    // Short-circuit 1-file probe: do NOT force a cold full-tree bootstrap (`prefer_full_sync = false`).
     let opts = ListOptions::recursive().with_filter_pruning(filter, prefix);
-    let mut stream = backend.list_with_options(prefix, &opts).await.ok()?;
-    while let Some(item) = stream.next().await {
-        if cancel.is_cancelled() {
-            return None;
-        }
+    let mut stream = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return None,
+        res = backend.list_with_options(prefix, &opts) => res.ok()?,
+    };
+    loop {
+        let item = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return None,
+            next = stream.next() => next,
+        };
+        let Some(item) = item else {
+            break;
+        };
         match item {
             Ok(mut entry) => {
                 if !prefix.is_root() {

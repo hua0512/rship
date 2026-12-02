@@ -7,6 +7,16 @@ use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 
 use crate::error::{Error, Result};
 
+/// Normalize `s` to Unicode NFC, returning a borrowed slice without allocating when `s` is
+/// already ASCII or in NFC form.
+pub fn nfc_normalize_cow(s: &str) -> Cow<'_, str> {
+    if s.is_ascii() || is_nfc_quick(s.chars()) == IsNormalized::Yes {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(s.nfc().collect())
+    }
+}
+
 /// Canonical, traversal-safe, NFC-normalized relative path using `/` separators.
 ///
 /// Empty string represents the root of a backend target.

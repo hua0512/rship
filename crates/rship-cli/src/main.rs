@@ -257,9 +257,15 @@ async fn run_cli(cli: Cli, dump_mode: rship_transport::HttpDumpMode) -> Result<E
     let paths = AppPaths::resolve(cli.config.clone(), cli.state_dir.clone());
     let mut app_cfg = load_config(&paths.config_file)?;
     let active_profile = app_cfg.resolve_profile(cli.profile.as_deref())?;
+    let metadata_cache = match cli.metadata_cache.as_deref() {
+        Some(raw) => Some(raw.parse::<rship::MetadataCacheMode>()?),
+        None => None,
+    };
     let runtime_options = rship::RuntimeOptions::new()
         .with_gdrive_stop_on_upload_limit(cli.drive_stop_on_upload_limit)
-        .with_gdrive_low_level_retries(cli.low_level_retries.or(active_profile.low_level_retries));
+        .with_gdrive_low_level_retries(cli.low_level_retries.or(active_profile.low_level_retries))
+        .with_metadata_cache(metadata_cache)
+        .with_read_only_state(cli.command.is_read_only_state());
     let t_opts = TransportOverrides::from_cli_and_profile(&cli, &active_profile, dump_mode)?;
     ops::validate_transport_overrides(&t_opts)?;
     let allow_changes_feed = !cli.no_changes_feed;
@@ -321,8 +327,10 @@ async fn run_cli(cli: Cli, dump_mode: rship_transport::HttpDumpMode) -> Result<E
                     false,
                     runtime_options,
                 )?;
-                let code = execute_config_test(&remote, json, &mut rt).await?;
-                rt.shutdown().await?;
+                let res = run_cancellable(execute_config_test(&remote, json, &mut rt)).await;
+                let shutdown_res = rt.shutdown().await;
+                let code = res?;
+                shutdown_res?;
                 Ok(code)
             }
             Some(ConfigAction::Rm { remote }) => execute_config_rm(&remote, &paths, &mut app_cfg),
@@ -359,11 +367,28 @@ async fn run_cli(cli: Cli, dump_mode: rship_transport::HttpDumpMode) -> Result<E
                 allow_changes_feed,
                 runtime_options,
             )?;
-            let res = run_runtime_command(cmd, &mut rt).await;
+            let res = if cmd.manages_own_signals() {
+                run_runtime_command(cmd, &mut rt).await
+            } else {
+                run_cancellable(run_runtime_command(cmd, &mut rt)).await
+            };
             let shutdown_res = rt.shutdown().await;
             let code = res?;
             shutdown_res?;
             Ok(code)
+        }
+    }
+}
+
+async fn run_cancellable<F>(fut: F) -> Result<ExitCode>
+where
+    F: std::future::Future<Output = Result<ExitCode>>,
+{
+    tokio::select! {
+        res = fut => res,
+        sig = ops::wait_for_interrupt_signal() => {
+            tui::restore_cursor_if_hidden();
+            Err(errors::cancelled_err(format!("operation interrupted by {sig}")))
         }
     }
 }

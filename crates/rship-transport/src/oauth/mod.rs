@@ -12,16 +12,21 @@ use rship_core::clock::Clock;
 use rship_core::{Error, ErrorKind, Result, RetryClass};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 use crate::{HttpTransport, LimiterScope, parse_retry_after};
 
 pub use pkce::{DEFAULT_OAUTH_CALLBACK_PORT, PkceConfig, PkceSession};
-pub use store::{FileTokenStore, InMemoryTokenStore, TokenStore};
+pub use store::{FileTokenStore, InMemoryTokenStore, TokenLockAttempt, TokenStore};
 
 /// Proactive refresh window before token expiry (seconds).
 pub const PROACTIVE_REFRESH_MARGIN_SECS: i64 = 60;
+
+const OAUTH_LOCK_TIMEOUT: Duration = Duration::from_secs(60);
+const OAUTH_LOCK_WAIT_NOTICE_AFTER: Duration = Duration::from_millis(1500);
+const MAX_OAUTH_TRANSIENT_OPEN_RETRIES: u32 = 16;
 
 fn default_bearer() -> String {
     "Bearer".to_string()
@@ -342,11 +347,77 @@ impl OAuth2TokenManager {
     }
 
     async fn lock_store_refresh(&self) -> Result<RefreshLockGuard> {
-        let store = Arc::clone(&self.store);
-        let lock = tokio::task::spawn_blocking(move || store.lock_refresh())
-            .await
-            .map_err(|e| Error::protocol(format!("OAuth2 token store lock task failed: {e}")))??;
-        Ok(RefreshLockGuard(lock))
+        let start = Instant::now();
+        let mut waited = Duration::ZERO;
+        let mut attempt = 0u32;
+        let mut consecutive_transient = 0u32;
+        let mut noticed = false;
+
+        loop {
+            let store = Arc::clone(&self.store);
+            let outcome = tokio::task::spawn_blocking(move || store.try_lock_refresh_once())
+                .await
+                .map_err(|e| {
+                    Error::protocol(format!("OAuth2 token store lock task failed: {e}"))
+                })??;
+
+            match outcome {
+                TokenLockAttempt::NotNeeded => return Ok(RefreshLockGuard(None)),
+                TokenLockAttempt::Acquired(lock) => return Ok(RefreshLockGuard(Some(lock))),
+                TokenLockAttempt::TransientContention(err) => {
+                    consecutive_transient = consecutive_transient.saturating_add(1);
+                    if consecutive_transient >= MAX_OAUTH_TRANSIENT_OPEN_RETRIES {
+                        return Err(err);
+                    }
+                    let elapsed = if self.clock.is_instant_sleep() {
+                        waited
+                    } else {
+                        start.elapsed().max(waited)
+                    };
+                    if elapsed >= OAUTH_LOCK_TIMEOUT {
+                        return Err(err);
+                    }
+                    let remaining = OAUTH_LOCK_TIMEOUT.saturating_sub(elapsed);
+                    let delay =
+                        oauth_poll_delay_with_jitter(attempt, self.clock.as_ref()).min(remaining);
+                    attempt = attempt.saturating_add(1);
+                    self.clock.sleep(delay).await;
+                    waited = waited.saturating_add(delay);
+                }
+                TokenLockAttempt::Busy => {
+                    consecutive_transient = 0;
+                    let elapsed = if self.clock.is_instant_sleep() {
+                        waited
+                    } else {
+                        start.elapsed().max(waited)
+                    };
+                    if !noticed
+                        && !self.clock.is_instant_sleep()
+                        && elapsed >= OAUTH_LOCK_WAIT_NOTICE_AFTER
+                    {
+                        noticed = true;
+                        tracing::info!(
+                            principal = %self.cfg.principal,
+                            waited_ms = elapsed.as_millis() as u64,
+                            "waiting for another rship process refreshing OAuth2 token"
+                        );
+                    }
+                    if elapsed >= OAUTH_LOCK_TIMEOUT {
+                        return Err(Error::lock_busy(format!(
+                            "timed out after {}ms waiting for OAuth2 refresh lock for `{}`",
+                            OAUTH_LOCK_TIMEOUT.as_millis(),
+                            self.cfg.principal
+                        )));
+                    }
+                    let remaining = OAUTH_LOCK_TIMEOUT.saturating_sub(elapsed);
+                    let delay =
+                        oauth_poll_delay_with_jitter(attempt, self.clock.as_ref()).min(remaining);
+                    attempt = attempt.saturating_add(1);
+                    self.clock.sleep(delay).await;
+                    waited = waited.saturating_add(delay);
+                }
+            }
+        }
     }
 
     async fn refresh_locked(
@@ -521,7 +592,7 @@ impl OAuth2TokenManager {
             let is_timeout = step_err.kind == ErrorKind::Timeout;
             had_timeout |= is_timeout;
             if step_err.is_throttled() {
-                limiter.record_throttle();
+                limiter.record_throttle_with_retry_after(step_err.retry_after);
             }
             if attempt < self.max_retries && limiter.try_acquire_retry_quota(is_timeout) {
                 attempt += 1;
@@ -577,6 +648,24 @@ impl OAuth2TokenManager {
         }
         Ok(parsed.access_token)
     }
+}
+
+fn oauth_poll_delay_with_jitter(attempt: u32, clock: &dyn Clock) -> Duration {
+    static JITTER_SEQ: AtomicU64 = AtomicU64::new(1);
+    let base_ms: u64 = match attempt {
+        0 => 5,
+        1 => 10,
+        2 => 20,
+        3 => 35,
+        _ => 40,
+    };
+    let seq = JITTER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mix = seq
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(u64::from(std::process::id()))
+        .wrapping_add(clock.now_unix_nanos() as u64);
+    let jitter_ms = (mix >> 32) % 11; // 0..=10ms -> total 5..=50ms
+    Duration::from_millis((base_ms + jitter_ms).min(50))
 }
 
 #[async_trait]

@@ -419,7 +419,16 @@ pub async fn post_save_interactive(
             false,
             ctx.runtime_options.clone(),
         )?;
-        let test_res = execute_config_test(remote_name, false, &mut rt).await;
+        let test_res = tokio::select! {
+            biased;
+            sig = super::wait_for_interrupt_signal() => {
+                crate::tui::restore_cursor_if_hidden();
+                Err(crate::errors::cancelled_err(format!(
+                    "connection test interrupted by {sig}"
+                )))
+            }
+            res = execute_config_test(remote_name, false, &mut rt) => res,
+        };
         let _ = rt.shutdown().await;
         if let Err(e) = test_res {
             crate::ui::print_error(&e);
@@ -677,7 +686,16 @@ pub async fn execute_config_interactive(
                         false,
                         rship::RuntimeOptions::default(),
                     )?;
-                    let res = execute_config_test(target, false, &mut rt).await;
+                    let res = tokio::select! {
+                        biased;
+                        sig = super::wait_for_interrupt_signal() => {
+                            crate::tui::restore_cursor_if_hidden();
+                            Err(crate::errors::cancelled_err(format!(
+                                "connection test interrupted by {sig}"
+                            )))
+                        }
+                        r = execute_config_test(target, false, &mut rt) => r,
+                    };
                     let _ = rt.shutdown().await;
                     if let Err(e) = res {
                         crate::ui::print_error(&e);

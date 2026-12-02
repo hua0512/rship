@@ -405,16 +405,12 @@ async fn provider_agnostic_inventory_cleanup_handles_custom_provider_tables_and_
     let actor = StateActor::open(dir.path()).unwrap();
     let now = 2_000_000_000i64;
     for (remote, ts) in [("gd_active", now), ("gd_removed", now)] {
-        let scope = DeltaScope {
-            remote_name: remote.into(),
-            principal: "u@example.com".into(),
-            corpus_id: "root".into(),
-            root_id: "root".into(),
-        };
+        let scope = DeltaScope::new(remote, "u@example.com", "root", "root");
         actor
             .apply_change_batch(
                 &scope,
                 DeltaChangeBatch {
+                    expected_token: None,
                     upserts: vec![DeltaNodeRecord {
                         file_id: "f1".into(),
                         parent_id: Some("root".into()),
@@ -543,12 +539,9 @@ async fn provider_agnostic_inventory_cleanup_handles_custom_provider_tables_and_
         junk_path.exists(),
         "unreadable non-SQLite file must never be blindly deleted"
     );
+    let active_scope = DeltaScope::new("gd_active", "u@example.com", "root", "root");
     assert_eq!(
-        actor
-            .list_all_nodes("gd_active", "root")
-            .await
-            .unwrap()
-            .len(),
+        actor.list_all_nodes(&active_scope).await.unwrap().len(),
         1,
         "active remote inventory must remain intact"
     );
@@ -558,12 +551,7 @@ async fn provider_agnostic_inventory_cleanup_handles_custom_provider_tables_and_
 #[tokio::test]
 async fn concurrent_open_idle_wal_inventory_shard_is_skipped_not_unlinked() {
     let dir = TempDir::new().unwrap();
-    let scope = DeltaScope {
-        remote_name: "gd_shared".into(),
-        principal: "p".into(),
-        corpus_id: "root".into(),
-        root_id: "root".into(),
-    };
+    let scope = DeltaScope::new("gd_shared", "p", "root", "root");
 
     // Actor 1 opens and keeps an idle WAL connection cached to `gd_shared`'s inventory shard.
     let holder = StateActor::open(dir.path()).unwrap();
@@ -571,6 +559,7 @@ async fn concurrent_open_idle_wal_inventory_shard_is_skipped_not_unlinked() {
         .apply_change_batch(
             &scope,
             DeltaChangeBatch {
+                expected_token: None,
                 upserts: vec![DeltaNodeRecord {
                     file_id: "f1".into(),
                     parent_id: Some("root".into()),
@@ -661,12 +650,7 @@ async fn clear_inventory_and_vacuum_journal_reclaim_freed_pages() {
     // Explicit `force = true` always runs VACUUM even when `freelist_count == 0`.
     assert!(actor.vacuum_journal(true).await.unwrap());
 
-    let scope = DeltaScope {
-        remote_name: "gd_big".into(),
-        principal: "p".into(),
-        corpus_id: "root".into(),
-        root_id: "root".into(),
-    };
+    let scope = DeltaScope::new("gd_big", "p", "root", "root");
     let nodes: Vec<DeltaNodeRecord> = (0..4000)
         .map(|i| DeltaNodeRecord {
             file_id: format!("file-id-{i:06}"),
@@ -686,6 +670,7 @@ async fn clear_inventory_and_vacuum_journal_reclaim_freed_pages() {
         .apply_change_batch(
             &scope,
             DeltaChangeBatch {
+                expected_token: None,
                 upserts: nodes,
                 remove_file_ids: vec![],
                 evict_subtree_root_ids: vec![],
@@ -844,16 +829,12 @@ async fn throttled_maintenance_sweeps_once_per_interval_heals_clock_jump_and_pro
 #[tokio::test]
 async fn in_memory_state_actor_supports_prune_inventories_parity() {
     let actor = StateActor::open_in_memory().unwrap();
-    let scope = DeltaScope {
-        remote_name: "mem_orphan".into(),
-        principal: "p".into(),
-        corpus_id: "root".into(),
-        root_id: "root".into(),
-    };
+    let scope = DeltaScope::new("mem_orphan", "p", "root", "root");
     actor
         .apply_change_batch(
             &scope,
             DeltaChangeBatch {
+                expected_token: None,
                 upserts: vec![DeltaNodeRecord {
                     file_id: "f1".into(),
                     parent_id: Some("root".into()),
@@ -882,13 +863,7 @@ async fn in_memory_state_actor_supports_prune_inventories_parity() {
         .unwrap();
     assert_eq!(rep.scanned, 1);
     assert_eq!(rep.removed_orphans, 1);
-    assert!(
-        actor
-            .list_all_nodes("mem_orphan", "root")
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(actor.list_all_nodes(&scope).await.unwrap().is_empty());
     actor.shutdown().await.unwrap();
 }
 

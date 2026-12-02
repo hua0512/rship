@@ -341,6 +341,43 @@ pub fn build_transport(opts: &TransportOverrides) -> Result<HttpTransport> {
     HttpTransport::new(opts.to_transport_config()?).context("failed to initialize HTTP transport")
 }
 
+/// Wait until `SIGINT` (Ctrl-C) or, on Unix, `SIGTERM` arrives. Used to wrap
+/// non-transfer commands (`ls`, `mkdir`, `check`, `dedupe`, `delete`, etc.) in a
+/// top-level `tokio::select!` so dropping the command future immediately cancels
+/// in-flight async lock waits, HTTP calls, and streams.
+pub async fn wait_for_interrupt_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => {
+                if res.is_ok() {
+                    "SIGINT"
+                } else {
+                    std::future::pending::<&'static str>().await
+                }
+            }
+            _ = async {
+                if let Some(ref mut s) = sigterm
+                    && s.recv().await.is_some()
+                {
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => "SIGTERM",
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            "SIGINT"
+        } else {
+            std::future::pending::<&'static str>().await
+        }
+    }
+}
+
 /// Spawn a cooperative cancellation task listening to both `SIGINT` (Ctrl-C) and,
 /// on Unix containers/supervisors, `SIGTERM` so `rship` flushes SQLite WAL, preserves
 /// resumable upload sessions, and exits cleanly (`130`) without deleting source files.
@@ -437,7 +474,9 @@ pub(super) async fn observe_into_index(
 ) -> (bool, Vec<TransferErrorInfo>) {
     let mut errors = Vec::new();
     let mut complete = true;
-    let list_opts = ListOptions::recursive().with_filter_pruning(filter, prefix);
+    let list_opts = ListOptions::recursive()
+        .with_prefer_full_sync(true)
+        .with_filter_pruning(filter, prefix);
     let mut stream = match backend.list_with_options(prefix, &list_opts).await {
         Ok(s) => s,
         Err(e) => {

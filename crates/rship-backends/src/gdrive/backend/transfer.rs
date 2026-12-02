@@ -109,41 +109,40 @@ impl GdriveBackend {
                     }
                 }
 
-                if !resolved_to_non_shortcut && self.inner.cfg.use_changes_feed {
+                if !resolved_to_non_shortcut {
                     let scope = self.scope();
-                    for _ in 0..8 {
-                        let Ok(Some(rec)) = self
-                            .inner
-                            .inventory
-                            .get_node(&scope.remote_name, &scope.corpus_id, &resolved_id)
-                            .await
-                        else {
-                            break;
-                        };
-                        if rec.kind == EntryKind::Directory {
-                            return Err(Error::invalid_path(format!(
-                                "cannot open directory `{}` for reading",
-                                path.nfc_path
-                            )));
-                        }
-                        if let Some((tk, tid)) = decode_shortcut_ref(&rec) {
-                            if tk == ShortcutTargetKind::Folder {
+                    if self.ensure_l1_ready_for_point_op(&scope).await? {
+                        for _ in 0..8 {
+                            let Ok(Some(rec)) =
+                                self.inner.inventory.get_node(&scope, &resolved_id).await
+                            else {
+                                break;
+                            };
+                            if rec.kind == EntryKind::Directory {
                                 return Err(Error::invalid_path(format!(
                                     "cannot open directory `{}` for reading",
                                     path.nfc_path
                                 )));
                             }
-                            if !visited.insert(tid.to_string()) {
+                            if let Some((tk, tid)) = decode_shortcut_ref(&rec) {
+                                if tk == ShortcutTargetKind::Folder {
+                                    return Err(Error::invalid_path(format!(
+                                        "cannot open directory `{}` for reading",
+                                        path.nfc_path
+                                    )));
+                                }
+                                if !visited.insert(tid.to_string()) {
+                                    break;
+                                }
+                                resolved_id = tid.to_string();
+                                if tk == ShortcutTargetKind::File {
+                                    // Check next iteration only if target happens to be in inventory;
+                                    // if external, `get_node` returns `None` and breaks with `tid`.
+                                    continue;
+                                }
+                            } else {
                                 break;
                             }
-                            resolved_id = tid.to_string();
-                            if tk == ShortcutTargetKind::File {
-                                // Check next iteration only if target happens to be in inventory;
-                                // if external, `get_node` returns `None` and breaks with `tid`.
-                                continue;
-                            }
-                        } else {
-                            break;
                         }
                     }
                 }
@@ -389,7 +388,10 @@ impl GdriveBackend {
                 )));
             }
             if err.retry == RetryClass::Throttled {
-                self.inner.data_limiter.record_throttle();
+                self.inner.data_limiter.record_throttle_with_cooldown(
+                    err.retry_after,
+                    rship_transport::DEFAULT_DATA_THROTTLE_COOLDOWN,
+                );
             }
             return Err(err);
         }
@@ -814,7 +816,10 @@ impl GdriveBackend {
             self.inner.cfg.stop_on_upload_limit,
         );
         if err.retry == RetryClass::Throttled {
-            self.inner.data_limiter.record_throttle();
+            self.inner.data_limiter.record_throttle_with_cooldown(
+                err.retry_after,
+                rship_transport::DEFAULT_DATA_THROTTLE_COOLDOWN,
+            );
         }
         Err(err)
     }
@@ -1108,40 +1113,40 @@ impl GdriveBackend {
 
                 if resolved_file_id.is_none() {
                     let scope = self.scope();
-                    let mut last_sc_kind: Option<ShortcutTargetKind> = None;
-                    let mut hopped_in_inventory = false;
-                    for _ in 0..8 {
-                        if let Ok(Some(rec)) = self
-                            .inner
-                            .inventory
-                            .get_node(&scope.remote_name, &scope.corpus_id, &cur_id)
-                            .await
-                        {
-                            if (!self.inner.cfg.trashed_only && rec.trashed)
-                                || rec.kind == EntryKind::Directory
+                    if self.ensure_l1_ready_for_point_op(&scope).await? {
+                        let mut last_sc_kind: Option<ShortcutTargetKind> = None;
+                        let mut hopped_in_inventory = false;
+                        for _ in 0..8 {
+                            if let Ok(Some(rec)) =
+                                self.inner.inventory.get_node(&scope, &cur_id).await
                             {
-                                return Ok(None);
-                            }
-                            if let Some((tk, tid)) = decode_shortcut_ref(&rec) {
-                                if tk == ShortcutTargetKind::Folder {
+                                if (!self.inner.cfg.trashed_only && rec.trashed)
+                                    || rec.kind == EntryKind::Directory
+                                {
                                     return Ok(None);
                                 }
-                                if !visited.insert(tid.to_string()) {
-                                    return Ok(None);
+                                if let Some((tk, tid)) = decode_shortcut_ref(&rec) {
+                                    if tk == ShortcutTargetKind::Folder {
+                                        return Ok(None);
+                                    }
+                                    if !visited.insert(tid.to_string()) {
+                                        return Ok(None);
+                                    }
+                                    cur_id = tid.to_string();
+                                    last_sc_kind = Some(tk);
+                                    hopped_in_inventory = true;
+                                    continue;
                                 }
-                                cur_id = tid.to_string();
-                                last_sc_kind = Some(tk);
-                                hopped_in_inventory = true;
-                                continue;
+                                resolved_file_id = Some(rec.file_id);
+                                break;
+                            } else {
+                                if hopped_in_inventory
+                                    && last_sc_kind == Some(ShortcutTargetKind::File)
+                                {
+                                    resolved_file_id = Some(cur_id.clone());
+                                }
+                                break;
                             }
-                            resolved_file_id = Some(rec.file_id);
-                            break;
-                        } else {
-                            if hopped_in_inventory && last_sc_kind == Some(ShortcutTargetKind::File)
-                            {
-                                resolved_file_id = Some(cur_id.clone());
-                            }
-                            break;
                         }
                     }
                 }

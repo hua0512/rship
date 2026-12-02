@@ -8,7 +8,7 @@ pub use rclone_import::{RcloneImportSummary, import_rclone_conf};
 
 use rship_core::backend::StorageBackend;
 use rship_core::path::{RelPath, TargetPath};
-use rship_core::state::DeltaInventoryStore;
+use rship_core::state::{DeltaInventoryStore, MetadataCacheMode};
 use rship_core::{Error, Result};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -266,6 +266,17 @@ pub fn target_needs_inventory(
     cfg: &AppConfig,
     allow_changes_feed: bool,
 ) -> bool {
+    target_needs_inventory_with_override(target, cfg, allow_changes_feed, None)
+}
+
+/// Same as [`target_needs_inventory`], taking an optional process-level
+/// [`MetadataCacheMode`] override (e.g. `--metadata-cache=sparse|off|auto|full`).
+pub fn target_needs_inventory_with_override(
+    target: &TargetPath,
+    cfg: &AppConfig,
+    allow_changes_feed: bool,
+    metadata_cache_override: Option<MetadataCacheMode>,
+) -> bool {
     if !allow_changes_feed {
         return false;
     }
@@ -285,7 +296,12 @@ pub fn target_needs_inventory(
         match parsed {
             TargetPath::Local(_) => return false,
             TargetPath::Remote { remote, .. } => match cfg.remotes.get(&remote) {
-                Some(RemoteConfig::Gdrive(g)) => return g.use_changes_feed.unwrap_or(true),
+                Some(RemoteConfig::Gdrive(g)) => {
+                    if let Some(mode) = metadata_cache_override.or(g.metadata_cache) {
+                        return mode.uses_persistent_inventory();
+                    }
+                    return g.use_changes_feed.unwrap_or(true);
+                }
                 Some(RemoteConfig::Crypt(c)) => current = Some(c.remote.as_str()),
                 _ => return false,
             },
@@ -710,8 +726,32 @@ fn build_gdrive(
     cfg.use_trash_on_delete = rcfg.use_trash.unwrap_or(true);
     cfg.shared_with_me = rcfg.shared_with_me.unwrap_or(false);
     cfg.trashed_only = rcfg.trashed_only.unwrap_or(false);
-    cfg.use_changes_feed =
-        ctx.allow_changes_feed && rcfg.use_changes_feed.unwrap_or(ctx.inventory.is_some());
+    let requested_cache = ctx
+        .runtime_options
+        .metadata_cache
+        .or(rcfg.metadata_cache)
+        .or_else(|| {
+            rcfg.use_changes_feed.map(|enabled| {
+                if enabled {
+                    MetadataCacheMode::Full
+                } else {
+                    MetadataCacheMode::Sparse
+                }
+            })
+        })
+        .unwrap_or(if ctx.inventory.is_some() {
+            MetadataCacheMode::Auto
+        } else {
+            MetadataCacheMode::Sparse
+        });
+    let resolved_cache = if (!ctx.allow_changes_feed || ctx.inventory.is_none())
+        && requested_cache.uses_persistent_inventory()
+    {
+        MetadataCacheMode::Sparse
+    } else {
+        requested_cache
+    };
+    cfg = cfg.with_metadata_cache(resolved_cache);
     if let Some(v) = rcfg.write_qps {
         cfg.write_qps = Some(v);
     }

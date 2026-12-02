@@ -140,4 +140,5 @@ pub use config::{
     OnedriveRemoteConfig, RemoteConfig, RuntimeOptions, S3RemoteConfig, SftpRemoteConfig,
     TransferOptions, TransferProfile, WebdavRemoteConfig,
 };
+pub use rship_core::state::MetadataCacheMode;
 pub use rship_core::{Error, ErrorCategory, ErrorKind, FsyncMode, Result, RetryClass};

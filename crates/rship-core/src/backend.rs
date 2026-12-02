@@ -69,6 +69,14 @@ pub struct ListOptions {
     pub recursive: bool,
     /// Optional maximum directory depth relative to `prefix` (`Some(1)` = immediate children only).
     pub max_depth: Option<usize>,
+    /// Signals that the caller is performing a full-tree comparison or bulk operation
+    /// (`sync`, `bisync`, `check`, `dedupe`) that benefits from bootstrapping a cold
+    /// persistent delta inventory mirror (default: `false`).
+    ///
+    /// When `false` under [`crate::state::MetadataCacheMode::Auto`], cold listings without
+    /// a persisted change token stream directly from the remote instead of crawling the
+    /// entire drive root upfront.
+    pub prefer_full_sync: bool,
     dir_pruner: Option<PrunerSlot>,
 }
 
@@ -77,6 +85,7 @@ impl Default for ListOptions {
         Self {
             recursive: true,
             max_depth: None,
+            prefer_full_sync: false,
             dir_pruner: None,
         }
     }
@@ -91,6 +100,7 @@ impl ListOptions {
         Self {
             recursive: true,
             max_depth: None,
+            prefer_full_sync: false,
             dir_pruner: None,
         }
     }
@@ -99,6 +109,7 @@ impl ListOptions {
         Self {
             recursive: false,
             max_depth: Some(1),
+            prefer_full_sync: false,
             dir_pruner: None,
         }
     }
@@ -111,6 +122,13 @@ impl ListOptions {
     pub fn with_max_depth(mut self, max_depth: usize) -> Self {
         self.max_depth = Some(max_depth);
         self.recursive = max_depth > 1;
+        self
+    }
+
+    /// Indicate whether this listing is a full-tree comparison/sync pass that should
+    /// bootstrap a cold persistent delta inventory when `metadata_cache = auto`.
+    pub fn with_prefer_full_sync(mut self, prefer: bool) -> Self {
+        self.prefer_full_sync = prefer;
         self
     }
 

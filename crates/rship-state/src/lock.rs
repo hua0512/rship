@@ -1,17 +1,39 @@
 //! Cross-platform exclusive advisory process lock preventing two `rship`
 //! processes from mutating the same destination target concurrently.
 
+use rship_core::clock::Clock;
 use rship_core::{Error, Result};
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 const MAX_LOCK_ACQUIRE_RETRIES: usize = 8;
 /// Extra attempts after finding the lock held. `sweep_stale_locks` briefly locks a stale
 /// file before unlinking it; that is not a real holder, so a few short backoffs (about
 /// 30 ms in total) let the sweep finish before reporting the lock as busy.
 const MAX_BUSY_RETRIES: usize = 4;
+
+/// Maximum consecutive `open()` `PermissionDenied` retries in `acquire_file_async`
+/// (guarding transient Windows NTFS delete-pending races with `sweep_stale_locks` while
+/// failing fast with the real `Error::io` on permanent read-only directory / ACL errors).
+const MAX_TRANSIENT_OPEN_DENIED_RETRIES: u32 = 16;
+
+enum TryAcquireInternal {
+    Acquired(ProcessLock),
+    Busy,
+    #[cfg(windows)]
+    OpenPermissionDenied(std::io::Error),
+}
+/// Outcome of a single non-blocking, zero-sleep lock acquisition attempt.
+#[must_use]
+pub enum TryAcquireOutcome {
+    /// Exclusive lock acquired and verified against the live directory entry.
+    Acquired(ProcessLock),
+    /// Lock is currently held by another process or transiently unlinked/delete-pending.
+    Busy,
+}
 
 #[must_use]
 pub struct ProcessLock {
@@ -24,6 +46,159 @@ impl ProcessLock {
     pub fn try_acquire(lock_dir: &Path, scope_key: &str) -> Result<Self> {
         let path = scope_lock_path(lock_dir, scope_key)?;
         Self::try_acquire_file(&path)
+    }
+
+    /// Perform a single non-blocking, zero-sleep attempt to acquire an exclusive lock for
+    /// `scope_key` under `lock_dir`. Suitable for driving from async polling loops without
+    /// blocking executor threads.
+    pub fn try_acquire_once(lock_dir: &Path, scope_key: &str) -> Result<TryAcquireOutcome> {
+        let path = scope_lock_path(lock_dir, scope_key)?;
+        Self::try_acquire_file_once(&path)
+    }
+
+    /// Perform a single non-blocking, zero-sleep attempt to acquire an exclusive lock
+    /// directly on `path`. Transient contention (including Windows NTFS delete-pending
+    /// `PermissionDenied` races with `sweep_stale_locks` and Unix unlinked-inode races)
+    /// returns [`TryAcquireOutcome::Busy`] so callers can retry asynchronously.
+    pub fn try_acquire_file_once(path: &Path) -> Result<TryAcquireOutcome> {
+        match Self::try_acquire_file_once_internal(path)? {
+            TryAcquireInternal::Acquired(lock) => Ok(TryAcquireOutcome::Acquired(lock)),
+            TryAcquireInternal::Busy => Ok(TryAcquireOutcome::Busy),
+            #[cfg(windows)]
+            TryAcquireInternal::OpenPermissionDenied(_) => Ok(TryAcquireOutcome::Busy),
+        }
+    }
+
+    fn try_acquire_file_once_internal(path: &Path) -> Result<TryAcquireInternal> {
+        ensure_lock_parent_dir(path)?;
+
+        let file = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+        {
+            Ok(f) => f,
+            // On Windows, a stale lock file unlinked by a concurrent `sweep_stale_locks`
+            // stays briefly delete-pending until the sweeper drops its handle, surfacing
+            // as `PermissionDenied`. Return a distinct transient variant so `acquire_file_async`
+            // retries briefly (~300ms) but fails fast on permanent read-only/ACL errors.
+            #[cfg(windows)]
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Ok(TryAcquireInternal::OpenPermissionDenied(e));
+            }
+            Err(e) => return Err(Error::io(format!("open lock file `{}`", path.display()), e)),
+        };
+
+        match try_lock_exclusive(&file, path)? {
+            LockAttempt::Locked => {}
+            LockAttempt::Busy => return Ok(TryAcquireInternal::Busy),
+        }
+
+        if verify_locked_file_matches_path(&file, path)? {
+            Ok(TryAcquireInternal::Acquired(Self {
+                _file: file,
+                path: path.to_path_buf(),
+            }))
+        } else {
+            drop(file);
+            Ok(TryAcquireInternal::Busy)
+        }
+    }
+
+    /// Asynchronously acquire an exclusive lock for `scope_key` under `lock_dir` using
+    /// zero-sleep [`Self::try_acquire_file_once`] probes and bounded jittered `Clock::sleep`
+    /// polling (`5ms..=50ms`). Dropping the returned future cancels immediately without
+    /// stranding a blocking thread in `flock`/`LockFileEx`.
+    pub async fn acquire_async(
+        lock_dir: &Path,
+        scope_key: &str,
+        clock: &dyn Clock,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let dir = lock_dir.to_path_buf();
+        let key = scope_key.to_string();
+        let path = tokio::task::spawn_blocking(move || scope_lock_path(&dir, &key))
+            .await
+            .map_err(|e| Error::state_store(format!("compute lock path join: {e}")))??;
+        Self::acquire_file_async(&path, clock, timeout).await
+    }
+
+    /// Asynchronously acquire an exclusive lock directly on `path` with bounded jittered
+    /// polling via `clock`, returning [`Error::lock_busy`] if `timeout` elapses first.
+    /// Dropping the returned future cancels immediately.
+    pub async fn acquire_file_async(
+        path: &Path,
+        clock: &dyn Clock,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let start = Instant::now();
+        let mut waited = Duration::ZERO;
+        let mut attempt = 0u32;
+        #[cfg(windows)]
+        let mut consecutive_open_denied = 0u32;
+
+        loop {
+            let p = path.to_path_buf();
+            let outcome =
+                tokio::task::spawn_blocking(move || Self::try_acquire_file_once_internal(&p))
+                    .await
+                    .map_err(|e| Error::state_store(format!("async lock probe join: {e}")))??;
+
+            match outcome {
+                TryAcquireInternal::Acquired(lock) => return Ok(lock),
+                #[cfg(windows)]
+                TryAcquireInternal::OpenPermissionDenied(err) => {
+                    consecutive_open_denied = consecutive_open_denied.saturating_add(1);
+                    if consecutive_open_denied >= MAX_TRANSIENT_OPEN_DENIED_RETRIES {
+                        return Err(Error::io(
+                            format!("open lock file `{}`", path.display()),
+                            err,
+                        ));
+                    }
+                    let elapsed = if clock.is_instant_sleep() {
+                        waited
+                    } else {
+                        start.elapsed().max(waited)
+                    };
+                    if elapsed >= timeout {
+                        return Err(Error::io(
+                            format!("open lock file `{}`", path.display()),
+                            err,
+                        ));
+                    }
+                    let remaining = timeout.saturating_sub(elapsed);
+                    let delay = async_poll_delay_with_jitter(attempt, clock).min(remaining);
+                    attempt = attempt.saturating_add(1);
+                    clock.sleep(delay).await;
+                    waited = waited.saturating_add(delay);
+                }
+                TryAcquireInternal::Busy => {
+                    #[cfg(windows)]
+                    {
+                        consecutive_open_denied = 0;
+                    }
+                    let elapsed = if clock.is_instant_sleep() {
+                        waited
+                    } else {
+                        start.elapsed().max(waited)
+                    };
+                    if elapsed >= timeout {
+                        return Err(Error::lock_busy(format!(
+                            "timed out after {}ms waiting for exclusive lock `{}`",
+                            timeout.as_millis(),
+                            path.display()
+                        )));
+                    }
+                    let remaining = timeout.saturating_sub(elapsed);
+                    let delay = async_poll_delay_with_jitter(attempt, clock).min(remaining);
+                    attempt = attempt.saturating_add(1);
+                    clock.sleep(delay).await;
+                    waited = waited.saturating_add(delay);
+                }
+            }
+        }
     }
 
     /// Acquire a blocking exclusive lock for `scope_key` under `lock_dir`, waiting
@@ -242,6 +417,27 @@ fn backoff_acquire_retry(attempt: usize) {
         let ms = (1u64 << attempt.min(4)).min(15);
         std::thread::sleep(Duration::from_millis(ms));
     }
+}
+
+/// Bounded jittered poll interval (`5ms..=50ms`) for async lock acquisition.
+/// Keeps polling short and fair so early waiters cannot be starved by continuous
+/// short-lived CLI arrivals while staying gentle on CPU and filesystem metadata.
+fn async_poll_delay_with_jitter(attempt: u32, clock: &dyn Clock) -> Duration {
+    static JITTER_SEQ: AtomicU64 = AtomicU64::new(1);
+    let base_ms: u64 = match attempt {
+        0 => 5,
+        1 => 10,
+        2 => 20,
+        3 => 35,
+        _ => 40,
+    };
+    let seq = JITTER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mix = seq
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(u64::from(std::process::id()))
+        .wrapping_add(clock.now_unix_nanos() as u64);
+    let jitter_ms = (mix >> 32) % 11; // 0..=10ms -> total 5..=50ms
+    Duration::from_millis((base_ms + jitter_ms).min(50))
 }
 
 #[cfg(unix)]
@@ -639,5 +835,99 @@ mod tests {
             1,
             "acquire_blocking must never allow simultaneous lock holders even under sweep_stale_locks"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn phase1_acquire_async_cancels_on_drop_and_respects_virtual_clock_timeout() {
+        use rship_core::ErrorKind;
+        use rship_core::clock::{SystemClock, VirtualClock};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("async-cancel.lock");
+
+        // 1. Hold lock: zero-sleep `try_acquire_file_once` returns `Busy` immediately.
+        let holder = match ProcessLock::try_acquire_file_once(&path).unwrap() {
+            TryAcquireOutcome::Acquired(g) => g,
+            TryAcquireOutcome::Busy => panic!("fresh lock must acquire immediately"),
+        };
+        assert!(matches!(
+            ProcessLock::try_acquire_file_once(&path).unwrap(),
+            TryAcquireOutcome::Busy
+        ));
+
+        // 2. VirtualClock instant-sleep reaches timeout deterministically without hanging.
+        let vclock = VirtualClock::new_instant_sleep(1_700_000_000);
+        let err = ProcessLock::acquire_file_async(&path, &vclock, Duration::from_millis(120))
+            .await
+            .err()
+            .expect("contended async lock must time out");
+        assert_eq!(err.kind, ErrorKind::LockBusy);
+
+        // 3. Dropping an awaiting `acquire_file_async` future cancels cleanly within milliseconds
+        //    and never strands or corrupts subsequent acquisitions once the holder releases.
+        let sys_clock = SystemClock::shared();
+        let wait_fut =
+            ProcessLock::acquire_file_async(&path, sys_clock.as_ref(), Duration::from_secs(30));
+        let cancel_res = tokio::time::timeout(Duration::from_millis(40), wait_fut).await;
+        assert!(
+            cancel_res.is_err(),
+            "future must be dropped cleanly on timeout/cancel"
+        );
+
+        drop(holder);
+        let reacquired =
+            ProcessLock::acquire_file_async(&path, sys_clock.as_ref(), Duration::from_secs(5))
+                .await
+                .expect("lock must become immediately acquirable after holder release");
+        drop(reacquired);
+
+        // 4. Concurrent async tasks + background `sweep_stale_locks` serialize with max_concurrent == 1.
+        let dir_path = Arc::new(dir.path().to_path_buf());
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_c = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let sweeper = {
+            let d = dir_path.clone();
+            let s = stop.clone();
+            std::thread::spawn(move || {
+                while !s.load(Ordering::Relaxed) {
+                    let _ = sweep_stale_locks(&d, Duration::ZERO);
+                    std::thread::yield_now();
+                }
+            })
+        };
+
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let d = dir_path.clone();
+            let active = active.clone();
+            let max_c = max_c.clone();
+            let clock = SystemClock::shared();
+            tasks.push(tokio::spawn(async move {
+                for _ in 0..10 {
+                    let guard = ProcessLock::acquire_async(
+                        &d,
+                        "async-scope",
+                        clock.as_ref(),
+                        Duration::from_secs(10),
+                    )
+                    .await
+                    .unwrap();
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_c.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    drop(guard);
+                }
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        sweeper.join().unwrap();
+        assert_eq!(max_c.load(Ordering::SeqCst), 1);
     }
 }

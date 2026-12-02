@@ -270,6 +270,78 @@ impl FromStr for BaselineMode {
     }
 }
 
+/// Controls how delta-capable cloud backends (e.g. Google Drive) manage local
+/// directory and node metadata caches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum MetadataCacheMode {
+    /// Use in-process LRU directory caching for point operations and narrow listings;
+    /// use/materialize persistent delta inventory when a change token already exists
+    /// or when [`crate::backend::ListOptions::prefer_full_sync`] is `true`
+    /// (e.g. `sync`, `bisync`, `check`, `dedupe`).
+    #[default]
+    Auto,
+    /// Use in-process LRU directory caching only; never bootstrap or read a full
+    /// persistent delta inventory mirror (recommended for giant shared drives).
+    Sparse,
+    /// Always use and materialize the persistent delta inventory mirror on listings,
+    /// bootstrapping on cold start regardless of [`crate::backend::ListOptions::prefer_full_sync`].
+    Full,
+    /// Disable both persistent delta inventory and in-memory directory ID caching
+    /// (pure stateless remote lookups).
+    Off,
+}
+
+impl MetadataCacheMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Sparse => "sparse",
+            Self::Full => "full",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "sparse" => Some(Self::Sparse),
+            "full" => Some(Self::Full),
+            "off" | "none" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if this policy may read or materialize a persistent delta inventory.
+    pub fn uses_persistent_inventory(self) -> bool {
+        matches!(self, Self::Auto | Self::Full)
+    }
+
+    /// Returns `true` if this policy enables in-process L0 directory ID caching.
+    pub fn uses_in_memory_cache(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+impl fmt::Display for MetadataCacheMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for MetadataCacheMode {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse(s).ok_or_else(|| {
+            Error::config(format!(
+                "invalid metadata cache mode `{s}` (supported: auto, sparse, full, off)"
+            ))
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -597,7 +669,7 @@ pub trait SyncDiffIndex: Send + Sync {
 }
 
 /// Scope key isolating incremental delta change tokens and ID-keyed node graphs by
-/// `(remote_name, principal, corpus_id, root_id)` (e.g. Google Drive `changes.list`,
+/// `(remote_name, principal, corpus_id, root_id, view_flags)` (e.g. Google Drive `changes.list`,
 /// OneDrive `/delta`, etc.).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DeltaScope {
@@ -605,6 +677,34 @@ pub struct DeltaScope {
     pub principal: String,
     pub corpus_id: String,
     pub root_id: String,
+    /// View-mode fingerprint isolating incompatible node projections on the same remote/corpus
+    /// (e.g. Google Drive `shared_with_me` / `trashed_only` flags).
+    #[serde(default)]
+    pub view_flags: String,
+}
+
+impl DeltaScope {
+    /// Construct a [`DeltaScope`] with empty `view_flags`.
+    pub fn new(
+        remote_name: impl Into<String>,
+        principal: impl Into<String>,
+        corpus_id: impl Into<String>,
+        root_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            remote_name: remote_name.into(),
+            principal: principal.into(),
+            corpus_id: corpus_id.into(),
+            root_id: root_id.into(),
+            view_flags: String::new(),
+        }
+    }
+
+    /// Attach a canonical view-mode fingerprint (e.g. `"shared_with_me|trashed_only"`).
+    pub fn with_view_flags(mut self, view_flags: impl Into<String>) -> Self {
+        self.view_flags = view_flags.into();
+        self
+    }
 }
 
 /// Durable ID-keyed cloud node record persisted in the local delta inventory cache.
@@ -632,9 +732,43 @@ pub struct DeltaChangeBatch {
     pub remove_file_ids: Vec<String>,
     /// Root `file_id`s whose entire descendant subtrees (and themselves) must be evicted.
     pub evict_subtree_root_ids: Vec<String>,
+    /// If `Some`, CAS precondition requiring the currently stored change token to match
+    /// before committing (otherwise the transaction rolls back with [`DeltaCommitOutcome::StaleToken`]).
+    pub expected_token: Option<String>,
     /// If `Some`, atomically publishes `new_start_page_token`.
     pub new_start_page_token: Option<String>,
     pub updated_at: i64,
+}
+
+/// Outcome of a CAS-guarded [`DeltaInventoryStore`] commit or bootstrap activation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeltaCommitOutcome {
+    /// Mutation batch or staging generation was committed atomically.
+    Applied,
+    /// A concurrent writer already advanced the scope's change token or active generation;
+    /// this commit was rolled back without regressing state.
+    StaleToken { current_token: Option<String> },
+}
+
+/// Allocated Shadow Generation staging session returned by [`DeltaInventoryStore::begin_bootstrap`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootstrapSession {
+    /// Monotonically allocated staging generation number (unique per bootstrap attempt).
+    pub generation: i64,
+    /// Active generation observed when this bootstrap started (CAS guard on commit).
+    pub expected_active_generation: i64,
+    /// Change token observed when this bootstrap started (CAS guard on commit).
+    pub expected_token: Option<String>,
+}
+
+/// Outcome of streaming one batch of nodes into a staging bootstrap generation via
+/// `INSERT OR IGNORE` (deduplicating multi-parent nodes inside SQLite with bounded RAM).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BootstrapChunkResult {
+    /// Number of newly inserted nodes in this staging generation.
+    pub inserted: usize,
+    /// `file_id`s of newly inserted directories that have not been visited yet in this generation.
+    pub new_dir_ids: Vec<String>,
 }
 
 /// Opaque RAII guard returned by [`DeltaInventoryStore::acquire_scope_lock`] keeping an
@@ -647,26 +781,31 @@ pub trait DeltaInventoryStore: Send + Sync {
     async fn get_change_token(&self, scope: &DeltaScope) -> Result<Option<String>>;
 
     /// Atomically apply node upserts, removals, recursive subtree evictions, and
-    /// optional change-token update in ONE durable transaction.
-    async fn apply_change_batch(&self, scope: &DeltaScope, batch: DeltaChangeBatch) -> Result<()>;
-
-    async fn get_node(
+    /// optional change-token update in ONE durable transaction (honoring optional
+    /// [`DeltaChangeBatch::expected_token`] CAS precondition).
+    async fn apply_change_batch_cas(
         &self,
-        remote_name: &str,
-        corpus_id: &str,
-        file_id: &str,
-    ) -> Result<Option<DeltaNodeRecord>>;
+        scope: &DeltaScope,
+        batch: DeltaChangeBatch,
+    ) -> Result<DeltaCommitOutcome>;
+
+    /// Convenience wrapper around [`Self::apply_change_batch_cas`] discarding the outcome.
+    async fn apply_change_batch(&self, scope: &DeltaScope, batch: DeltaChangeBatch) -> Result<()> {
+        let _ = self.apply_change_batch_cas(scope, batch).await?;
+        Ok(())
+    }
+
+    async fn get_node(&self, scope: &DeltaScope, file_id: &str) -> Result<Option<DeltaNodeRecord>>;
 
     /// Fetch multiple live delta node records by `file_id` in a single round-trip.
     async fn get_nodes_batch(
         &self,
-        remote_name: &str,
-        corpus_id: &str,
+        scope: &DeltaScope,
         file_ids: &[String],
     ) -> Result<HashMap<String, DeltaNodeRecord>> {
         let mut out = HashMap::with_capacity(file_ids.len());
         for fid in file_ids {
-            if let Some(node) = self.get_node(remote_name, corpus_id, fid).await?
+            if let Some(node) = self.get_node(scope, fid).await?
                 && !node.trashed
             {
                 out.insert(fid.clone(), node);
@@ -677,26 +816,94 @@ pub trait DeltaInventoryStore: Send + Sync {
 
     async fn list_children(
         &self,
-        remote_name: &str,
-        corpus_id: &str,
+        scope: &DeltaScope,
         parent_id: &str,
     ) -> Result<Vec<DeltaNodeRecord>>;
 
+    /// Return the currently active MVCC generation (`> 0`) for `scope`, if an active
+    /// snapshot exists.
+    async fn get_active_generation(&self, scope: &DeltaScope) -> Result<Option<i64>> {
+        let _ = scope;
+        Ok(None)
+    }
+
+    /// List children of `parent_id` pinned to a specific `generation`.
+    ///
+    /// Returns `Ok(None)` if `scope`'s active generation has changed or been cleared/overflowed
+    /// since the listing started, allowing streaming readers to fail closed instead of emitting
+    /// a torn/truncated tree.
+    async fn list_children_at_generation(
+        &self,
+        scope: &DeltaScope,
+        generation: i64,
+        parent_id: &str,
+    ) -> Result<Option<Vec<DeltaNodeRecord>>> {
+        let _ = generation;
+        Ok(Some(self.list_children(scope, parent_id).await?))
+    }
+
     async fn find_children_by_name(
         &self,
-        remote_name: &str,
-        corpus_id: &str,
+        scope: &DeltaScope,
         parent_id: &str,
         name: &str,
     ) -> Result<Vec<DeltaNodeRecord>>;
 
-    async fn list_all_nodes(
-        &self,
-        remote_name: &str,
-        corpus_id: &str,
-    ) -> Result<Vec<DeltaNodeRecord>>;
+    async fn list_all_nodes(&self, scope: &DeltaScope) -> Result<Vec<DeltaNodeRecord>>;
 
     async fn clear_inventory(&self, scope: &DeltaScope) -> Result<()>;
+
+    /// Atomically allocate a monotonically increasing Shadow Generation for streaming a
+    /// full inventory bootstrap without clearing or blocking readers of the active snapshot.
+    async fn begin_bootstrap(
+        &self,
+        scope: &DeltaScope,
+        updated_at: i64,
+    ) -> Result<BootstrapSession>;
+
+    /// Stream a batch of discovered nodes into staging `generation` using `INSERT OR IGNORE`,
+    /// returning how many rows were newly inserted plus newly discovered directory IDs so
+    /// callers do not need unbounded in-memory `visited_dirs` sets.
+    async fn write_bootstrap_chunk(
+        &self,
+        scope: &DeltaScope,
+        generation: i64,
+        nodes: Vec<DeltaNodeRecord>,
+    ) -> Result<BootstrapChunkResult>;
+
+    /// Atomically activate `session.generation` and publish `start_page_token` via CAS on
+    /// `(active_generation, token)`. If another writer committed first, cleans up
+    /// `session.generation` and returns [`DeltaCommitOutcome::StaleToken`].
+    async fn commit_bootstrap(
+        &self,
+        scope: &DeltaScope,
+        session: &BootstrapSession,
+        start_page_token: Option<String>,
+        updated_at: i64,
+    ) -> Result<DeltaCommitOutcome>;
+
+    /// Discard an incomplete or overflowed staging `generation` without touching the active
+    /// generation.
+    async fn abort_bootstrap(&self, scope: &DeltaScope, generation: i64) -> Result<()>;
+
+    /// Delete rows belonging to inactive generations (`generation != active_generation`) in
+    /// bounded chunks. MUST ONLY be called while holding the scope's exclusive `"sync"` lock
+    /// so in-flight bootstrap writers can never be swept mid-crawl.
+    async fn prune_inactive_generations(&self, scope: &DeltaScope) -> Result<usize>;
+
+    /// Return the Unix timestamp when `scope` last hit the `max_inventory_nodes` circuit
+    /// breaker, if set.
+    async fn get_overflowed_at(&self, scope: &DeltaScope) -> Result<Option<i64>> {
+        let _ = scope;
+        Ok(None)
+    }
+
+    /// Record that `scope` exceeded `max_inventory_nodes` at `now_unix_secs` so subsequent
+    /// runs skip repeated cold bootstrap thrashing during the cooldown window.
+    async fn mark_overflowed(&self, scope: &DeltaScope, now_unix_secs: i64) -> Result<()> {
+        let _ = (scope, now_unix_secs);
+        Ok(())
+    }
 
     /// Acquire an exclusive advisory lock for `(scope, purpose)` (e.g. `"sync"` for
     /// change-feed sync/healing or `"mkdir:<prefix>"` for remote folder creation).

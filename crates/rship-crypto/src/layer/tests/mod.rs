@@ -62,3 +62,119 @@ pub(super) async fn upload_test_blob_via_bounded_stream(
     };
     crypto.put_single_shot(&init, body).await
 }
+
+#[tokio::test]
+async fn crypto_backend_list_with_options_propagates_prefer_full_sync_under_standard_encryption() {
+    use crate::keys::MasterKey;
+    use rship_backends::local::LocalBackend;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tempfile::TempDir;
+
+    struct SpyListBackend {
+        inner: Arc<LocalBackend>,
+        saw_prefer_full_sync: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl StorageBackend for SpyListBackend {
+        fn name(&self) -> &str {
+            "spy"
+        }
+        fn kind(&self) -> &'static str {
+            "gdrive"
+        }
+        fn endpoint_identity(&self) -> String {
+            "spy://root".into()
+        }
+        fn capabilities(&self) -> Capabilities {
+            self.inner.capabilities()
+        }
+        async fn stat(&self, path: &BackendPath) -> Result<Option<Entry>> {
+            self.inner.stat(path).await
+        }
+        async fn list_stream(&self, prefix: &RelPath, recursive: bool) -> Result<EntryStream> {
+            self.inner.list_stream(prefix, recursive).await
+        }
+        async fn list_with_options(
+            &self,
+            prefix: &RelPath,
+            options: &ListOptions,
+        ) -> Result<EntryStream> {
+            self.saw_prefer_full_sync
+                .store(options.prefer_full_sync, Ordering::SeqCst);
+            self.inner.list_with_options(prefix, options).await
+        }
+        async fn mkdir(&self, path: &RelPath) -> Result<()> {
+            self.inner.mkdir(path).await
+        }
+        async fn delete(&self, path: &BackendPath) -> Result<()> {
+            self.inner.delete(path).await
+        }
+        async fn compute_hash(
+            &self,
+            path: &BackendPath,
+            kind: HashKind,
+        ) -> Result<Option<Checksum>> {
+            self.inner.compute_hash(path, kind).await
+        }
+        async fn open_read(
+            &self,
+            path: &BackendPath,
+            range: Option<ByteRange>,
+        ) -> Result<DataSource> {
+            self.inner.open_read(path, range).await
+        }
+        async fn put_single_shot(&self, init: &UploadInit, body: ByteStream) -> Result<Entry> {
+            self.inner.put_single_shot(init, body).await
+        }
+        async fn begin_upload(&self, init: &UploadInit) -> Result<UploadSessionInit> {
+            self.inner.begin_upload(init).await
+        }
+        async fn query_upload(&self, op: &OperationRecord) -> Result<UploadProgress> {
+            self.inner.query_upload(op).await
+        }
+        async fn upload_chunk(&self, op: &OperationRecord, chunk: ChunkUpload) -> Result<ChunkAck> {
+            self.inner.upload_chunk(op, chunk).await
+        }
+        async fn finish_upload(
+            &self,
+            op: &OperationRecord,
+            parts: &[CompletedPart],
+        ) -> Result<Entry> {
+            self.inner.finish_upload(op, parts).await
+        }
+        async fn abort_upload(&self, op: &OperationRecord) -> Result<()> {
+            self.inner.abort_upload(op).await
+        }
+        async fn reconcile_operation(&self, op: &OperationRecord) -> Result<ReconcileOutcome> {
+            self.inner.reconcile_operation(op).await
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let local = Arc::new(LocalBackend::new("local", tmp.path()).unwrap());
+    let flag = Arc::new(AtomicBool::new(false));
+    let spy: Arc<dyn StorageBackend> = Arc::new(SpyListBackend {
+        inner: local,
+        saw_prefer_full_sync: Arc::clone(&flag),
+    });
+    let keys = MasterKey::from_bytes([0x42u8; 32]).derive_subkeys();
+    let mut cfg = CryptoConfig::new("crypt-spy");
+    cfg.filename_encryption = FilenameEncryption::Standard;
+    cfg.inner_prefix = RelPath::parse("vault").unwrap();
+    let crypto = CryptoBackend::new(spy, cfg, keys).unwrap();
+
+    let _ = crypto
+        .list_with_options(
+            &RelPath::root(),
+            &ListOptions::recursive().with_prefer_full_sync(true),
+        )
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert!(
+        flag.load(Ordering::SeqCst),
+        "CryptoBackend must preserve prefer_full_sync even when filename_encryption=Standard and inner_prefix!=root"
+    );
+}

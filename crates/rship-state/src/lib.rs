@@ -11,7 +11,7 @@ pub(crate) mod schema;
 pub mod sync_index;
 
 pub use actor::StateActor;
-pub use lock::{ProcessLock, count_stale_locks, sweep_stale_locks};
+pub use lock::{ProcessLock, TryAcquireOutcome, count_stale_locks, sweep_stale_locks};
 pub use maintenance::{
     InventoryPruneReport, JobPrunePolicy, MaintenancePolicy, MaintenanceReport,
     OperationPrunePolicy, delete_remote_inventories_in_dir, run_throttled_maintenance,

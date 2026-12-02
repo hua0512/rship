@@ -1112,7 +1112,7 @@ async fn gdrive_p0_changes_feed_atomic_gate_410_400_reset_403_parent_and_shortcu
         .unwrap();
     assert!(
         actor
-            .get_node("gd-p0-feed", "root", "big_moved_in")
+            .get_node(&backend.scope(), "big_moved_in")
             .await
             .unwrap()
             .is_none(),
@@ -1132,7 +1132,7 @@ async fn gdrive_p0_changes_feed_atomic_gate_410_400_reset_403_parent_and_shortcu
     );
     assert!(
         actor
-            .get_node("gd-p0-feed", "root", "big_moved_in")
+            .get_node(&backend.scope(), "big_moved_in")
             .await
             .unwrap()
             .is_none(),
@@ -1580,7 +1580,7 @@ async fn gdrive_external_shortcut_max_depth_1_does_not_cache_dir_before_move_in(
     // `ext_sub` is external and must NOT be cached into `gdrive_nodes`!
     assert!(
         actor
-            .get_node("gd-ext-depth1", "root", "ext_sub")
+            .get_node(&backend.scope(), "ext_sub")
             .await
             .unwrap()
             .is_none(),
@@ -2670,14 +2670,14 @@ async fn gdrive_sync_changes_prunes_moved_in_then_removed_dir_across_pages() {
 
     assert!(
         actor
-            .get_node("gd-ephem", "root", "ephem_dir")
+            .get_node(&backend.scope(), "ephem_dir")
             .await
             .unwrap()
             .is_none()
     );
     assert!(
         actor
-            .get_node("gd-ephem", "root", "ephem_child")
+            .get_node(&backend.scope(), "ephem_child")
             .await
             .unwrap()
             .is_none(),
@@ -2685,7 +2685,7 @@ async fn gdrive_sync_changes_prunes_moved_in_then_removed_dir_across_pages() {
     );
     assert!(
         actor
-            .list_all_nodes("gd-ephem", "root")
+            .list_all_nodes(&backend.scope())
             .await
             .unwrap()
             .is_empty()
@@ -2823,7 +2823,7 @@ async fn gdrive_sync_changes_mid_crawl_500_on_large_subtree_leaves_db_untouched(
             .as_deref(),
         Some("tok-500-0")
     );
-    let nodes_after_err = actor.list_all_nodes("gd-500-crawl", "root").await.unwrap();
+    let nodes_after_err = actor.list_all_nodes(&backend.scope()).await.unwrap();
     assert_eq!(nodes_after_err.len(), 1);
     assert_eq!(nodes_after_err[0].file_id, "init_f");
 
@@ -2958,7 +2958,7 @@ async fn gdrive_is_under_root_401_triggers_token_refresh_and_fails_when_unrecove
     assert_eq!(srv.state.lock().unwrap().counters.token_refreshes, 1);
     assert!(
         actor
-            .get_node("gd-401-iur", "root", "child_u")
+            .get_node(&backend.scope(), "child_u")
             .await
             .unwrap()
             .is_some(),
@@ -3452,7 +3452,7 @@ async fn gdrive_mkdir_heals_stale_changes_feed_inventory_on_deleted_and_trashed_
     b0.bootstrap_inventory().await.unwrap();
     assert!(
         actor
-            .get_node("gd-stale-mkdir", "root", "rec_deleted")
+            .get_node(&b0.scope(), "rec_deleted")
             .await
             .unwrap()
             .is_some()
@@ -3492,7 +3492,7 @@ async fn gdrive_mkdir_heals_stale_changes_feed_inventory_on_deleted_and_trashed_
     );
     assert!(
         actor
-            .get_node("gd-stale-mkdir", "root", "rec_deleted")
+            .get_node(&b1.scope(), "rec_deleted")
             .await
             .unwrap()
             .is_none(),
@@ -3519,7 +3519,7 @@ async fn gdrive_mkdir_heals_stale_changes_feed_inventory_on_deleted_and_trashed_
         .expect("mkdir must heal deleted cached parent even when changes.list lags");
     assert!(
         actor
-            .get_node("gd-stale-mkdir", "root", "rec_lag")
+            .get_node(&b2.scope(), "rec_lag")
             .await
             .unwrap()
             .is_none(),
@@ -3546,7 +3546,7 @@ async fn gdrive_mkdir_heals_stale_changes_feed_inventory_on_deleted_and_trashed_
         .expect("mkdir must heal externally trashed cached parent");
     assert!(
         actor
-            .get_node("gd-stale-mkdir", "root", "rec_trash")
+            .get_node(&b3.scope(), "rec_trash")
             .await
             .unwrap()
             .is_none(),
@@ -3686,7 +3686,7 @@ async fn gdrive_stat_and_uploads_heal_stale_changes_feed_inventory_without_corru
     );
     assert!(
         actor
-            .get_node("gd-stale-ops", "root", "stat_root")
+            .get_node(&b0.scope(), "stat_root")
             .await
             .unwrap()
             .is_some(),
@@ -3756,7 +3756,7 @@ async fn gdrive_stat_and_uploads_heal_stale_changes_feed_inventory_without_corru
     );
     assert!(
         actor
-            .get_node("gd-stale-ops", "root", "stat_root")
+            .get_node(&b1.scope(), "stat_root")
             .await
             .unwrap()
             .is_none(),
@@ -3789,7 +3789,7 @@ async fn gdrive_stat_and_uploads_heal_stale_changes_feed_inventory_without_corru
     assert!(!session.session_token.is_empty());
     assert!(
         actor
-            .get_node("gd-stale-ops", "root", "up_root")
+            .get_node(&b2.scope(), "up_root")
             .await
             .unwrap()
             .is_none()
@@ -3893,7 +3893,7 @@ async fn gdrive_stat_and_uploads_heal_stale_changes_feed_inventory_without_corru
     assert_eq!(first_err.retry, rship_core::RetryClass::Retryable);
     assert!(
         actor
-            .get_node("gd-stale-ops", "root", "ss_root")
+            .get_node(&b4.scope(), "ss_root")
             .await
             .unwrap()
             .is_none(),
@@ -3980,10 +3980,13 @@ async fn gdrive_multi_cli_disk_state_actors_serialize_healing_sync_and_mkdir() {
         );
     }
 
+    let barrier = Arc::new(tokio::sync::Barrier::new(6));
     let mut handles = Vec::new();
-    for _ in 0..6 {
-        let (_actor, backend) = open_cli_instance();
+    let cli_instances: Vec<_> = (0..6).map(|_| open_cli_instance()).collect();
+    for (_actor, backend) in cli_instances {
+        let b = Arc::clone(&barrier);
         handles.push(tokio::spawn(async move {
+            b.wait().await;
             backend
                 .mkdir(&RelPath::parse("records/streamer/2026/12/02").unwrap())
                 .await
@@ -3997,10 +4000,20 @@ async fn gdrive_multi_cli_disk_state_actors_serialize_healing_sync_and_mkdir() {
 
     {
         let g = srv.state.lock().unwrap();
+        let tok0_calls = g
+            .counters
+            .change_params
+            .iter()
+            .filter(|p| p.get("pageToken").map(String::as_str) == Some("tok-0"))
+            .count();
         assert_eq!(
-            g.counters.change_params.len(),
-            1,
-            "6 concurrent CLI processes healing the same stale dir must coalesce to 1 changes.list call"
+            tok0_calls, 1,
+            "6 concurrent CLI processes healing the same stale dir must coalesce to 1 changes.list(tok-0) call"
+        );
+        assert!(
+            g.counters.change_params.len() < 6,
+            "concurrent CLI waiters must coalesce onto the advanced cursor rather than issuing 6 separate changes.list calls (got {})",
+            g.counters.change_params.len()
         );
         for name in ["records", "streamer", "2026", "12", "02"] {
             let count = g
@@ -4113,4 +4126,706 @@ async fn gdrive_multi_cli_disk_state_actors_serialize_healing_sync_and_mkdir() {
             "cross-process sync lock must ensure only 1 CLI process fetches tok-1 (got {tok1_calls})"
         );
     }
+}
+
+#[tokio::test]
+async fn gdrive_metadata_cache_auto_skips_cold_bootstrap_for_ls_and_bootstraps_only_on_prefer_full_sync()
+ {
+    use rship_core::state::MetadataCacheMode;
+
+    let srv = MockGdriveServer::start().await;
+    {
+        let mut g = srv.state.lock().unwrap();
+        for (id, name, parent) in [
+            ("dir_records", "records", "root"),
+            ("dir_2026", "2026", "dir_records"),
+            ("dir_archive", "archive", "root"),
+            ("dir_huge", "huge_subtree", "dir_archive"),
+        ] {
+            g.files.insert(
+                id.into(),
+                MockFile {
+                    id: id.into(),
+                    name: name.into(),
+                    mime_type: "application/vnd.google-apps.folder".into(),
+                    parents: vec![parent.into()],
+                    modified_time: "2026-12-02T10:00:00.000Z".into(),
+                    data: vec![],
+                    trashed: false,
+                    shortcut_target: None,
+                    app_properties: HashMap::new(),
+                },
+            );
+        }
+        g.files.insert(
+            "clip_1".into(),
+            MockFile {
+                id: "clip_1".into(),
+                name: "clip.mp4".into(),
+                mime_type: "video/mp4".into(),
+                parents: vec!["dir_2026".into()],
+                modified_time: "2026-12-02T10:05:00.000Z".into(),
+                data: b"video".to_vec(),
+                trashed: false,
+                shortcut_target: None,
+                app_properties: HashMap::new(),
+            },
+        );
+        g.files.insert(
+            "old_bin".into(),
+            MockFile {
+                id: "old_bin".into(),
+                name: "old.bin".into(),
+                mime_type: "application/octet-stream".into(),
+                parents: vec!["dir_huge".into()],
+                modified_time: "2026-12-02T09:00:00.000Z".into(),
+                data: b"archive".to_vec(),
+                trashed: false,
+                shortcut_target: None,
+                app_properties: HashMap::new(),
+            },
+        );
+        g.start_page_token = "tok-auto-1".into();
+        g.changes_by_token.insert(
+            "tok-auto-1".into(),
+            MockChangePage {
+                items: vec![],
+                next_page_token: None,
+                new_start_page_token: Some("tok-auto-2".into()),
+            },
+        );
+    }
+
+    let actor = Arc::new(StateActor::open_in_memory().unwrap());
+    let inv: Arc<dyn DeltaInventoryStore> = actor.clone();
+    let cfg = srv
+        .config("gd-auto")
+        .with_metadata_cache(MetadataCacheMode::Auto);
+    let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+    let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
+    let backend = GdriveBackend::new(
+        cfg,
+        transport.clone(),
+        auth.clone(),
+        Some(inv.clone()),
+        None,
+    );
+
+    // 1. Cold narrow `ls` (`prefer_full_sync = false`) must NOT trigger `bootstrap_inventory`
+    //    and must NEVER crawl unrelated `archive/huge_subtree`!
+    let narrow: Vec<String> = backend
+        .list_with_options(
+            &RelPath::parse("records/2026").unwrap(),
+            &ListOptions::shallow(),
+        )
+        .await
+        .unwrap()
+        .map(|r| r.unwrap().nfc_path.as_str().to_string())
+        .collect()
+        .await;
+    assert_eq!(narrow, vec!["records/2026/clip.mp4"]);
+    assert_eq!(
+        actor.get_change_token(&backend.scope()).await.unwrap(),
+        None,
+        "cold narrow ls under Auto must not bootstrap full inventory"
+    );
+    {
+        let g = srv.state.lock().unwrap();
+        assert_eq!(g.counters.change_params.len(), 0);
+        assert!(
+            g.counters
+                .list_queries
+                .iter()
+                .all(|q| !q.contains("'dir_archive' in parents")
+                    && !q.contains("'dir_huge' in parents")),
+            "narrow ls must never crawl unrelated archive subtree: {:?}",
+            g.counters.list_queries
+        );
+    }
+
+    // 2. Cold `prefer_full_sync = true` (e.g. `sync` / `bisync` / `check` / `dedupe`)
+    //    bootstraps the full inventory and saves `change_token`.
+    let mut full: Vec<String> = backend
+        .list_with_options(
+            &RelPath::root(),
+            &ListOptions::recursive().with_prefer_full_sync(true),
+        )
+        .await
+        .unwrap()
+        .map(|r| r.unwrap().nfc_path.as_str().to_string())
+        .collect()
+        .await;
+    full.sort();
+    assert!(full.contains(&"records/2026/clip.mp4".to_string()));
+    assert!(full.contains(&"archive/huge_subtree/old.bin".to_string()));
+    assert_eq!(
+        actor
+            .get_change_token(&backend.scope())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("tok-auto-1")
+    );
+
+    // 3. Once `change_token` exists, warm `ls` (`prefer_full_sync = false`) automatically uses
+    //    fast O(Delta) `changes.list` with ZERO extra `files.list` calls!
+    let files_list_before = srv.state.lock().unwrap().counters.list_queries.len();
+    let warm: Vec<String> = backend
+        .list_with_options(
+            &RelPath::parse("records/2026").unwrap(),
+            &ListOptions::shallow(),
+        )
+        .await
+        .unwrap()
+        .map(|r| r.unwrap().nfc_path.as_str().to_string())
+        .collect()
+        .await;
+    assert_eq!(warm, vec!["records/2026/clip.mp4"]);
+    {
+        let g = srv.state.lock().unwrap();
+        assert_eq!(
+            g.counters.list_queries.len(),
+            files_list_before,
+            "warm Auto ls must reuse delta inventory without calling files.list"
+        );
+        assert_eq!(g.counters.change_params.len(), 1);
+    }
+
+    // 4. `MetadataCacheMode::Sparse` NEVER bootstraps even when `prefer_full_sync = true`.
+    let sparse_actor = Arc::new(StateActor::open_in_memory().unwrap());
+    let sparse_inv: Arc<dyn DeltaInventoryStore> = sparse_actor.clone();
+    let sparse_cfg = srv
+        .config("gd-sparse")
+        .with_metadata_cache(MetadataCacheMode::Sparse);
+    let sparse_backend = GdriveBackend::new(
+        sparse_cfg,
+        transport.clone(),
+        auth.clone(),
+        Some(sparse_inv),
+        None,
+    );
+    let _sparse_entries: Vec<_> = sparse_backend
+        .list_with_options(
+            &RelPath::root(),
+            &ListOptions::recursive().with_prefer_full_sync(true),
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert_eq!(
+        sparse_actor
+            .get_change_token(&sparse_backend.scope())
+            .await
+            .unwrap(),
+        None,
+        "Sparse mode must never bootstrap full inventory even with prefer_full_sync=true"
+    );
+
+    // 5. `MetadataCacheMode::Off` bypasses L0 in-memory dir cache on repeated stat lookups.
+    let off_cfg = srv
+        .config("gd-off")
+        .with_metadata_cache(MetadataCacheMode::Off);
+    let off_backend = GdriveBackend::new(off_cfg, transport, auth, None, None);
+    let before_off = srv.state.lock().unwrap().counters.list_queries.len();
+    assert!(
+        off_backend
+            .stat(&BackendPath::from_rel(
+                RelPath::parse("records/2026").unwrap()
+            ))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let after_first_off = srv.state.lock().unwrap().counters.list_queries.len();
+    assert!(
+        off_backend
+            .stat(&BackendPath::from_rel(
+                RelPath::parse("records/2026").unwrap()
+            ))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let after_second_off = srv.state.lock().unwrap().counters.list_queries.len();
+    assert!(
+        after_first_off > before_off && after_second_off > after_first_off,
+        "Off mode must perform fresh remote lookups instead of serving L0 cached directory IDs"
+    );
+}
+
+#[tokio::test]
+async fn phase3_shared_drive_distinct_root_folders_and_views_isolate_inventory_shards() {
+    let srv = MockGdriveServer::start().await;
+    {
+        let mut g = srv.state.lock().unwrap();
+        g.start_page_token = "tok-iso-0".into();
+        for (id, name, parent, mime) in [
+            ("sub_a", "team_a", "drive-shared-1", FOLDER_MIME),
+            ("sub_b", "team_b", "drive-shared-1", FOLDER_MIME),
+            ("file_a", "a.txt", "sub_a", "text/plain"),
+            ("file_b", "b.txt", "sub_b", "text/plain"),
+        ] {
+            g.files.insert(
+                id.into(),
+                MockFile {
+                    id: id.into(),
+                    name: name.into(),
+                    mime_type: mime.into(),
+                    parents: vec![parent.into()],
+                    modified_time: "2026-12-02T00:00:00.000Z".into(),
+                    data: if mime == FOLDER_MIME {
+                        vec![]
+                    } else {
+                        name.as_bytes().to_vec()
+                    },
+                    trashed: false,
+                    shortcut_target: None,
+                    app_properties: HashMap::new(),
+                },
+            );
+        }
+    }
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let actor = Arc::new(StateActor::open(tmp.path()).unwrap());
+    let inv: Arc<dyn DeltaInventoryStore> = actor.clone();
+    let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+    let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
+
+    let make_sd_backend = |root_folder: &str| {
+        let mut cfg = srv.config("gd-sd");
+        cfg.shared_drive_id = Some("drive-shared-1".into());
+        cfg.root_folder_id = root_folder.into();
+        cfg.use_changes_feed = true;
+        GdriveBackend::new(
+            cfg,
+            transport.clone(),
+            auth.clone(),
+            Some(inv.clone()),
+            None,
+        )
+    };
+
+    let ba = make_sd_backend("sub_a");
+    let bb = make_sd_backend("sub_b");
+
+    ba.bootstrap_inventory().await.unwrap();
+    bb.bootstrap_inventory().await.unwrap();
+    assert_eq!(actor.list_all_nodes(&ba.scope()).await.unwrap().len(), 1);
+    assert_eq!(actor.list_all_nodes(&bb.scope()).await.unwrap().len(), 1);
+
+    // Clear and rebuild `sub_a` -> `sub_b`'s inventory shard and token must stay 100% intact!
+    actor.clear_inventory(&ba.scope()).await.unwrap();
+    assert!(actor.list_all_nodes(&ba.scope()).await.unwrap().is_empty());
+    let b_nodes = actor.list_all_nodes(&bb.scope()).await.unwrap();
+    assert_eq!(b_nodes.len(), 1);
+    assert_eq!(b_nodes[0].file_id, "file_b");
+    assert_eq!(
+        actor
+            .get_change_token(&bb.scope())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("tok-iso-0")
+    );
+    actor.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn phase3_auto_max_inventory_nodes_circuit_breaker_and_sync_changes_mem_cap() {
+    use rship_core::state::MetadataCacheMode;
+
+    let srv = MockGdriveServer::start().await;
+    {
+        let mut g = srv.state.lock().unwrap();
+        g.start_page_token = "tok-ov-0".into();
+        for i in 0..30 {
+            let fid = format!("ov_f_{i:02}");
+            g.files.insert(
+                fid.clone(),
+                MockFile {
+                    id: fid,
+                    name: format!("file_{i:02}.bin"),
+                    mime_type: "application/octet-stream".into(),
+                    parents: vec!["root".into()],
+                    modified_time: "2026-12-02T00:00:00.000Z".into(),
+                    data: vec![1, 2],
+                    trashed: false,
+                    shortcut_target: None,
+                    app_properties: HashMap::new(),
+                },
+            );
+        }
+    }
+
+    let actor = Arc::new(StateActor::open_in_memory().unwrap());
+    let inv: Arc<dyn DeltaInventoryStore> = actor.clone();
+    let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+    let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
+
+    // Part A: `Auto` with `max_inventory_nodes = 10` trips circuit breaker, aborts staging
+    // generation, records `overflowed_at`, and falls back seamlessly to streaming!
+    let auto_cfg = srv
+        .config("gd-ov")
+        .with_metadata_cache(MetadataCacheMode::Auto)
+        .with_max_inventory_nodes(10);
+    let auto_backend = GdriveBackend::new(
+        auto_cfg,
+        transport.clone(),
+        auth.clone(),
+        Some(inv.clone()),
+        None,
+    );
+
+    let first_entries: Vec<rship_core::types::Entry> = auto_backend
+        .list_with_options(
+            &RelPath::root(),
+            &ListOptions::recursive().with_prefer_full_sync(true),
+        )
+        .await
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect()
+        .await;
+    assert_eq!(
+        first_entries.len(),
+        30,
+        "overflow fallback must stream all 30 files cleanly"
+    );
+    assert!(
+        actor
+            .get_overflowed_at(&auto_backend.scope())
+            .await
+            .unwrap()
+            .is_some(),
+        "overflow circuit breaker must persist overflowed_at"
+    );
+    assert!(
+        actor
+            .list_all_nodes(&auto_backend.scope())
+            .await
+            .unwrap()
+            .is_empty(),
+        "aborted overflow staging generation must leave 0 active rows"
+    );
+
+    // Second `prefer_full_sync` call inside cooldown must NOT re-attempt bootstrap!
+    let list_calls_before = srv.state.lock().unwrap().counters.list_queries.len();
+    let second_entries: Vec<rship_core::types::Entry> = auto_backend
+        .list_with_options(
+            &RelPath::root(),
+            &ListOptions::recursive().with_prefer_full_sync(true),
+        )
+        .await
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect()
+        .await;
+    assert_eq!(second_entries.len(), 30);
+    let list_calls_delta =
+        srv.state.lock().unwrap().counters.list_queries.len() - list_calls_before;
+    assert_eq!(
+        list_calls_delta, 1,
+        "second Auto run inside overflow cooldown must stream directly in 1 files.list without re-bootstrapping"
+    );
+
+    // Explicit `Full` mode overrides the Auto budget, commits all 30 nodes, and clears `overflowed_at`.
+    let full_cfg = srv
+        .config("gd-ov")
+        .with_metadata_cache(MetadataCacheMode::Full)
+        .with_max_inventory_nodes(10)
+        .with_sync_changes_mem_cap(5);
+    let full_backend = GdriveBackend::new(
+        full_cfg,
+        transport.clone(),
+        auth.clone(),
+        Some(inv.clone()),
+        None,
+    );
+    let boot = full_backend.bootstrap_inventory().await.unwrap();
+    assert!(!boot.overflowed);
+    assert_eq!(boot.upserted_nodes, 30);
+    assert_eq!(
+        actor
+            .get_overflowed_at(&full_backend.scope())
+            .await
+            .unwrap(),
+        None
+    );
+
+    // Part B: `sync_changes_mem_cap = 5` with 20 incoming change events switches to bounded
+    // shadow-generation rebuild instead of aggregating all changes in RAM!
+    {
+        let mut g = srv.state.lock().unwrap();
+        let mut items = Vec::new();
+        for i in 0..20 {
+            let fid = format!("chg_f_{i:02}");
+            let mf = MockFile {
+                id: fid.clone(),
+                name: format!("chg_{i:02}.bin"),
+                mime_type: "application/octet-stream".into(),
+                parents: vec!["root".into()],
+                modified_time: "2026-12-02T01:00:00.000Z".into(),
+                data: vec![9],
+                trashed: false,
+                shortcut_target: None,
+                app_properties: HashMap::new(),
+            };
+            g.files.insert(fid.clone(), mf.clone());
+            items.push(MockChangeItem {
+                file_id: fid,
+                removed: false,
+                file: Some(mf),
+            });
+        }
+        g.start_page_token = "tok-ov-rebuilt".into();
+        g.changes_by_token.insert(
+            "tok-ov-0".into(),
+            MockChangePage {
+                items,
+                next_page_token: None,
+                new_start_page_token: Some("tok-ov-delta".into()),
+            },
+        );
+    }
+
+    let rep = full_backend.sync_changes().await.unwrap();
+    assert!(
+        rep.bootstrapped,
+        "exceeding sync_changes_mem_cap must switch to streaming shadow-generation rebuild"
+    );
+    assert_eq!(rep.new_start_page_token.as_deref(), Some("tok-ov-rebuilt"));
+    assert_eq!(
+        actor
+            .list_all_nodes(&full_backend.scope())
+            .await
+            .unwrap()
+            .len(),
+        50
+    );
+}
+
+#[tokio::test]
+async fn phase1_transfer_engine_cancels_contended_locked_list_with_options_immediately() {
+    use rship_core::buffer::BufferPool;
+    use rship_core::clock::SystemClock;
+    use rship_core::engine::{CancelFlag, EngineConfig, TransferEngine};
+    use rship_core::state::{DeltaScope, JobMode};
+    use rship_state::SqliteSyncIndex;
+
+    let srv = MockGdriveServer::start().await;
+    srv.state.lock().unwrap().start_page_token = "tok-cancel-0".into();
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let actor = Arc::new(StateActor::open(tmp.path()).unwrap());
+    let inv: Arc<dyn DeltaInventoryStore> = actor.clone();
+    let mut cfg = srv.config("gd-cancel");
+    cfg.use_changes_feed = true;
+    let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+    let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
+    let src: Arc<dyn StorageBackend> =
+        Arc::new(GdriveBackend::new(cfg, transport, auth, Some(inv), None));
+
+    // Hold this scope's cross-process `sync` lock externally so `src.list_with_options`
+    // enters the 60s async lock wait!
+    let scope = DeltaScope::new("gd-cancel", "alice@example.com", "root", "root");
+    let _held_lock = actor
+        .acquire_scope_lock(&scope, "sync")
+        .await
+        .unwrap()
+        .expect("disk StateActor must return a held scope lock");
+
+    let dst_dir = tempfile::TempDir::new().unwrap();
+    let dst: Arc<dyn StorageBackend> =
+        Arc::new(rship_backends::local::LocalBackend::new("dst-local", dst_dir.path()).unwrap());
+
+    let cancel = CancelFlag::new();
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        cancel_trigger.cancel();
+    });
+
+    let engine = TransferEngine::new(
+        src,
+        dst,
+        actor.clone(),
+        BufferPool::new(2 * 1024 * 1024, 256 * 1024).unwrap(),
+        SystemClock::shared(),
+        cancel,
+    );
+    let idx = Arc::new(SqliteSyncIndex::open_in_memory().unwrap());
+    let engine_cfg = EngineConfig::new("job-cancel-lock", JobMode::Sync, "gd-cancel:", "dst:");
+
+    let started = std::time::Instant::now();
+    let res = engine.run(&engine_cfg, idx).await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "cancellation during contended lock wait must complete immediately, took {:?}",
+        started.elapsed()
+    );
+    match res {
+        Err(e) => assert_eq!(e.kind, rship_core::ErrorKind::Cancelled),
+        Ok(rep) => assert!(
+            rep.cancelled,
+            "sync interrupted by CancelFlag must report cancelled=true (got {rep:?})"
+        ),
+    }
+
+    drop(_held_lock);
+    actor.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn phase3_p0_point_ops_validate_l1_cursor_before_trusting_renamed_cached_dir_and_stream_pins_gen()
+ {
+    let srv = MockGdriveServer::start().await;
+    {
+        let mut g = srv.state.lock().unwrap();
+        g.start_page_token = "tok-ren-0".into();
+        for (id, name, parent, mime, data) in [
+            ("rec_dir", "records", "root", FOLDER_MIME, b"".as_slice()),
+            ("cur_old", "current", "rec_dir", FOLDER_MIME, b"".as_slice()),
+            (
+                "old_manifest",
+                "manifest.json",
+                "cur_old",
+                "application/json",
+                b"{\"v\":1}".as_slice(),
+            ),
+        ] {
+            g.files.insert(
+                id.into(),
+                MockFile {
+                    id: id.into(),
+                    name: name.into(),
+                    mime_type: mime.into(),
+                    parents: vec![parent.into()],
+                    modified_time: "2026-12-01T00:00:00.000Z".into(),
+                    data: data.to_vec(),
+                    trashed: false,
+                    shortcut_target: None,
+                    app_properties: HashMap::new(),
+                },
+            );
+        }
+    }
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let actor = Arc::new(StateActor::open(tmp.path()).unwrap());
+    let inv: Arc<dyn DeltaInventoryStore> = actor.clone();
+    let make_backend = || {
+        let mut cfg = srv.config("gd-p0-ren");
+        cfg.use_changes_feed = true;
+        let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+        let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
+        GdriveBackend::new(cfg, transport, auth, Some(inv.clone()), None)
+    };
+
+    // Process 1: warm persistent SQLite L1 inventory with `records/current -> cur_old`.
+    let b0 = make_backend();
+    b0.bootstrap_inventory().await.unwrap();
+
+    // External Drive UI mutation: rename `records/current` -> `records/2026-12-01` AND
+    // create a fresh `records/current` (`cur_new`)!
+    {
+        let mut g = srv.state.lock().unwrap();
+        let renamed_old = {
+            let f = g.files.get_mut("cur_old").unwrap();
+            f.name = "2026-12-01".into();
+            f.clone()
+        };
+        let cur_new = MockFile {
+            id: "cur_new".into(),
+            name: "current".into(),
+            mime_type: FOLDER_MIME.into(),
+            parents: vec!["rec_dir".into()],
+            modified_time: "2026-12-02T00:00:00.000Z".into(),
+            data: vec![],
+            trashed: false,
+            shortcut_target: None,
+            app_properties: HashMap::new(),
+        };
+        g.files.insert("cur_new".into(), cur_new.clone());
+        g.changes_by_token.insert(
+            "tok-ren-0".into(),
+            MockChangePage {
+                items: vec![
+                    MockChangeItem {
+                        file_id: "cur_old".into(),
+                        removed: false,
+                        file: Some(renamed_old),
+                    },
+                    MockChangeItem {
+                        file_id: "cur_new".into(),
+                        removed: false,
+                        file: Some(cur_new),
+                    },
+                ],
+                next_page_token: None,
+                new_start_page_token: Some("tok-ren-1".into()),
+            },
+        );
+    }
+
+    // Process 2 (fresh cold L0, persisted L1): upload `records/current/manifest.json` directly
+    // WITHOUT calling `list_with_options` first! Must lazily validate L1 cursor via `changes.list`,
+    // discover the rename, and upload into `cur_new` — leaving `records/2026-12-01/manifest.json` untouched!
+    let b1 = make_backend();
+    let payload = b"{\"v\":2}".to_vec();
+    let uploaded = b1
+        .put_single_shot(
+            &UploadInit {
+                op_id: "op-p0-ren".into(),
+                dst_path: RelPath::parse("records/current/manifest.json").unwrap(),
+                existing_node_id: None,
+                pregenerated_id: None,
+                total_size: payload.len() as u64,
+                src_mtime_ns: 1_700_000_000_000_000_000,
+                planned_chunk_size: payload.len() as u64,
+                checksums: vec![],
+                precondition: DstPrecondition::Absent,
+                src_etag: None,
+            },
+            Box::pin(futures::stream::once(
+                async move { Ok(Bytes::from(payload)) },
+            )),
+        )
+        .await
+        .expect("upload to newly recreated records/current must succeed");
+    assert_eq!(
+        uploaded.parent_id.as_ref().map(|p| p.0.as_str()),
+        Some("cur_new"),
+        "point upload MUST land in new `cur_new`, never silently in renamed archive `cur_old`"
+    );
+
+    // Archived file under `records/2026-12-01/manifest.json` MUST remain untouched!
+    assert_eq!(
+        read_gdrive_bytes(
+            &b1,
+            &RelPath::parse("records/2026-12-01/manifest.json").unwrap()
+        )
+        .await,
+        b"{\"v\":1}"
+    );
+    assert_eq!(
+        read_gdrive_bytes(
+            &b1,
+            &RelPath::parse("records/current/manifest.json").unwrap()
+        )
+        .await,
+        b"{\"v\":2}"
+    );
+
+    // P1-1 torn-read check: clearing inventory before `stream_cached_entries` fails closed with StateStore error.
+    actor.clear_inventory(&b1.scope()).await.unwrap();
+    let torn_err = b1
+        .stream_cached_entries(&RelPath::root(), &ListOptions::recursive())
+        .await
+        .err()
+        .expect("stream_cached_entries must fail closed when active generation was cleared");
+    assert_eq!(torn_err.kind, rship_core::ErrorKind::StateStore);
+
+    actor.shutdown().await.unwrap();
 }

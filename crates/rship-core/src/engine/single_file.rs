@@ -62,7 +62,14 @@ impl TransferEngine {
         let mut started_job: Option<JobRecord> = None;
         let run_res: Result<RunReport> = async {
             self.set_phase(&emitter, TransferPhase::Observing);
-            let Some(mut src_entry) = self.src.stat(src_path).await? else {
+            let src_stat = tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => {
+                    return Err(Error::cancelled("transfer cancelled during source stat"));
+                }
+                res = self.src.stat(src_path) => res?,
+            };
+            let Some(mut src_entry) = src_stat else {
                 return Err(Error::not_found(format!(
                     "source file `{}` not found",
                     src_path.nfc_path
@@ -82,7 +89,13 @@ impl TransferEngine {
             }
 
             let dst_bp = BackendPath::from_rel(dst_rel.clone());
-            let dst_existing = self.dst.stat(&dst_bp).await?;
+            let dst_existing = tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => {
+                    return Err(Error::cancelled("transfer cancelled during destination stat"));
+                }
+                res = self.dst.stat(&dst_bp) => res?,
+            };
             if let Some(ref de) = dst_existing
                 && de.kind == EntryKind::Directory
             {
@@ -609,7 +622,12 @@ impl TransferEngine {
                                     Err(e) => return (rel, None, None, Some(e)),
                                 };
                                 let src_bp = BackendPath::from_rel(src_full);
-                                let src_entry = match src.stat(&src_bp).await {
+                                let src_res = tokio::select! {
+                                    biased;
+                                    () = c.cancelled() => return (rel, None, None, None),
+                                    res = src.stat(&src_bp) => res,
+                                };
+                                let src_entry = match src_res {
                                     Ok(Some(mut e)) => {
                                         let old_raw = e.raw_path.take();
                                         e.nfc_path = rel.clone();
@@ -635,7 +653,12 @@ impl TransferEngine {
                                     Err(e) => return (rel, Some(src_entry), None, Some(e)),
                                 };
                                 let dst_bp = BackendPath::from_rel(dst_full);
-                                match dst.stat(&dst_bp).await {
+                                let dst_res = tokio::select! {
+                                    biased;
+                                    () = c.cancelled() => return (rel, None, None, None),
+                                    res = dst.stat(&dst_bp) => res,
+                                };
+                                match dst_res {
                                     Ok(Some(mut de)) => {
                                         let old_raw = de.raw_path.take();
                                         de.nfc_path = rel.clone();

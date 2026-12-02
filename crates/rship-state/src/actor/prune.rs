@@ -5,13 +5,9 @@ use rship_core::{Error, Result};
 use rusqlite::{Connection, ToSql, params};
 use std::collections::HashSet;
 use std::sync::RwLock;
-use std::time::Duration;
 
-use super::{ActiveOpIndex, ActorState};
-use crate::maintenance::{
-    InventoryPruneAction, InventoryPruneReport, JobPrunePolicy, OperationPrunePolicy,
-    classify_inventory_shard, delete_remote_rows_in_conn, inspect_inventory_conn_with_need,
-};
+use super::ActiveOpIndex;
+use crate::maintenance::{JobPrunePolicy, OperationPrunePolicy};
 
 /// Minimum staleness floor for pruning `status = 'running'` job rows even under
 /// `include_non_terminal = true` with a short `--older-than` (protects active in-flight
@@ -184,93 +180,4 @@ pub(super) fn execute_prune_expired_operations(
         }
     }
     Ok(deleted)
-}
-
-pub(super) fn delete_remote_inventories_in_memory(
-    state: &mut ActorState,
-    remote_name: &str,
-) -> Result<usize> {
-    let mut removed = 0usize;
-    let mut empty_keys = Vec::new();
-    for (key, shard) in &mut state.inventories {
-        let deleted = delete_remote_rows_in_conn(&shard.conn, remote_name)?;
-        if deleted > 0 {
-            removed += 1;
-            let still_has_rows = inspect_inventory_conn_with_need(&shard.conn, false, false)?
-                .is_some_and(|i| i.has_any_rows);
-            if !still_has_rows {
-                empty_keys.push(key.clone());
-            }
-        }
-    }
-    for k in empty_keys {
-        state.inventories.remove(&k);
-    }
-    Ok(removed)
-}
-
-pub(super) fn prune_inventories_in_memory(
-    state: &mut ActorState,
-    active_remotes: Option<&HashSet<String>>,
-    max_idle_age: Option<Duration>,
-    dry_run: bool,
-    now_unix_secs: i64,
-) -> Result<InventoryPruneReport> {
-    let mut report = InventoryPruneReport::default();
-    let mut drop_keys = Vec::new();
-    let need_remotes = active_remotes.is_some();
-    let need_max_updated_at = max_idle_age.is_some();
-
-    for (key, shard) in &mut state.inventories {
-        report.scanned += 1;
-        let Some(inspection) =
-            inspect_inventory_conn_with_need(&shard.conn, need_remotes, need_max_updated_at)?
-        else {
-            continue;
-        };
-        let Some(action) = classify_inventory_shard(
-            &inspection,
-            None,
-            active_remotes,
-            max_idle_age,
-            Duration::ZERO,
-            now_unix_secs,
-        ) else {
-            continue;
-        };
-
-        match action {
-            InventoryPruneAction::RemoveEmpty => {
-                if !dry_run {
-                    drop_keys.push(key.clone());
-                }
-                report.removed_empty += 1;
-            }
-            InventoryPruneAction::RemoveOrphan => {
-                if !dry_run {
-                    drop_keys.push(key.clone());
-                }
-                report.removed_orphans += 1;
-            }
-            InventoryPruneAction::RemoveIdle => {
-                if !dry_run {
-                    drop_keys.push(key.clone());
-                }
-                report.removed_idle += 1;
-            }
-            InventoryPruneAction::DeletePartialOrphans(orphans) => {
-                if !dry_run {
-                    for orphan in &orphans {
-                        let _ = delete_remote_rows_in_conn(&shard.conn, orphan);
-                    }
-                }
-                report.removed_orphans += 1;
-            }
-        }
-    }
-
-    for k in drop_keys {
-        state.inventories.remove(&k);
-    }
-    Ok(report)
 }

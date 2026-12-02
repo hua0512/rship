@@ -690,7 +690,7 @@ impl GdriveBackend {
             let cached = self
                 .inner
                 .inventory
-                .find_children_by_name(&scope.remote_name, &scope.corpus_id, parent_id, seg)
+                .find_children_by_name(scope, parent_id, seg)
                 .await?;
             if let Some(dir) = cached
                 .into_iter()
@@ -754,7 +754,7 @@ impl GdriveBackend {
         }
 
         let scope = self.scope();
-        let use_changes_feed = self.inner.cfg.use_changes_feed;
+        let use_l1 = self.ensure_l1_ready_for_point_op(&scope).await?;
         let mut prefix = String::new();
         let mut cached_ancestors: Vec<String> = Vec::new();
 
@@ -764,9 +764,9 @@ impl GdriveBackend {
             }
             prefix.push_str(seg);
 
-            // Level 0 + Level 1 fast path (skipping IDs already known to be stale).
+            // Level 0 + cursor-validated Level 1 fast path (skipping IDs already known to be stale).
             if let Some(dir_id) = self
-                .lookup_cached_dir_segment(&scope, use_changes_feed, &parent_id, seg, stale_ids)
+                .lookup_cached_dir_segment(&scope, use_l1, &parent_id, seg, stale_ids)
                 .await?
             {
                 cached_ancestors.push(dir_id.clone());
@@ -780,7 +780,7 @@ impl GdriveBackend {
 
             // Double-check caches after winning the lock.
             if let Some(dir_id) = self
-                .lookup_cached_dir_segment(&scope, use_changes_feed, &parent_id, seg, stale_ids)
+                .lookup_cached_dir_segment(&scope, use_l1, &parent_id, seg, stale_ids)
                 .await?
             {
                 cached_ancestors.push(dir_id.clone());
@@ -1029,7 +1029,11 @@ impl GdriveBackend {
         live_ancestors: &mut Vec<(usize, String, String, String)>,
     ) -> Result<Option<ResolvedDriveNode>> {
         let scope = self.scope();
-        let use_changes_feed = self.inner.cfg.use_changes_feed;
+        let use_l1 = if use_cache {
+            self.ensure_l1_ready_for_point_op(&scope).await?
+        } else {
+            false
+        };
         let empty_stale = HashSet::new();
         let mut parent_id = start_id.to_string();
         let mut visited = HashSet::new();
@@ -1040,13 +1044,7 @@ impl GdriveBackend {
             if !is_last
                 && use_cache
                 && let Ok(Some(cached_id)) = self
-                    .lookup_cached_dir_segment(
-                        &scope,
-                        use_changes_feed,
-                        &parent_id,
-                        seg,
-                        &empty_stale,
-                    )
+                    .lookup_cached_dir_segment(&scope, use_l1, &parent_id, seg, &empty_stale)
                     .await
             {
                 if !visited.insert(cached_id.clone()) {
@@ -1143,12 +1141,17 @@ impl GdriveBackend {
             let mut is_shortcut = self.lookup_shortcut_target(&existing.0).is_some();
             if !is_shortcut {
                 let scope = self.scope();
-                if let Ok(Some(rec)) = self
-                    .inner
-                    .inventory
-                    .get_node(&scope.remote_name, &scope.corpus_id, &existing.0)
-                    .await
-                {
+                let cached_rec = if self.ensure_l1_ready_for_point_op(&scope).await? {
+                    self.inner
+                        .inventory
+                        .get_node(&scope, &existing.0)
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+                if let Some(rec) = cached_rec {
                     is_shortcut = rec.kind == EntryKind::Symlink;
                 } else if let Ok(Some(f)) = self.get_file_by_id(&existing.0).await {
                     is_shortcut = f.mime_type == SHORTCUT_MIME;
@@ -1268,23 +1271,34 @@ impl GdriveBackend {
                 .await?;
         }
 
-        // Evict deleted file/folder subtree from in-memory caches & local node inventory.
+        // Evict deleted file/folder subtree from in-memory caches & active delta inventory.
         self.invalidate_dir_cache_for_id(file_id);
         let scope = self.scope();
-        let batch = if is_folder {
-            DeltaChangeBatch {
-                evict_subtree_root_ids: vec![file_id.to_string()],
-                updated_at: self.inner.clock.now_unix_secs(),
-                ..Default::default()
-            }
-        } else {
-            DeltaChangeBatch {
-                remove_file_ids: vec![file_id.to_string()],
-                updated_at: self.inner.clock.now_unix_secs(),
-                ..Default::default()
-            }
-        };
-        let _ = self.inner.inventory.apply_change_batch(&scope, batch).await;
+        if self.inner.cfg.effective_use_changes_feed()
+            && self
+                .inner
+                .inventory
+                .get_change_token(&scope)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            let batch = if is_folder {
+                DeltaChangeBatch {
+                    evict_subtree_root_ids: vec![file_id.to_string()],
+                    updated_at: self.inner.clock.now_unix_secs(),
+                    ..Default::default()
+                }
+            } else {
+                DeltaChangeBatch {
+                    remove_file_ids: vec![file_id.to_string()],
+                    updated_at: self.inner.clock.now_unix_secs(),
+                    ..Default::default()
+                }
+            };
+            let _ = self.inner.inventory.apply_change_batch(&scope, batch).await;
+        }
         Ok(())
     }
 

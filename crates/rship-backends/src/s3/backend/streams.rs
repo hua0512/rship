@@ -151,7 +151,13 @@ impl RemoteRangeReadable for S3RangeReader {
             }
             let err = classify_s3_error("S3 GetObject", status, &resp_headers, &body, false);
             if err.is_throttled() {
-                self.backend.inner.data_limiter.record_throttle();
+                self.backend
+                    .inner
+                    .data_limiter
+                    .record_throttle_with_cooldown(
+                        err.retry_after,
+                        rship_transport::DEFAULT_DATA_THROTTLE_COOLDOWN,
+                    );
             }
             return Err(err);
         };

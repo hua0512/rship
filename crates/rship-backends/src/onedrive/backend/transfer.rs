@@ -377,7 +377,13 @@ impl RemoteRangeReadable for OnedriveRangeReader {
             let rb = self.backend.inner.transport.read_data_body(resp).await?;
             let err = classify_graph_status("GET(OneDrive range)", status, &rh, &rb, false);
             if err.is_throttled() {
-                self.backend.inner.data_limiter.record_throttle();
+                self.backend
+                    .inner
+                    .data_limiter
+                    .record_throttle_with_cooldown(
+                        err.retry_after,
+                        rship_transport::DEFAULT_DATA_THROTTLE_COOLDOWN,
+                    );
             }
             return Err(err);
         };
@@ -649,7 +655,10 @@ impl OnedriveBackend {
             let err =
                 classify_graph_status("PUT(simple)", status, &resp_headers, &resp_body, false);
             if err.is_throttled() {
-                self.inner.data_limiter.record_throttle();
+                self.inner.data_limiter.record_throttle_with_cooldown(
+                    err.retry_after,
+                    rship_transport::DEFAULT_DATA_THROTTLE_COOLDOWN,
+                );
             }
             return Err(err);
         }
@@ -1059,7 +1068,10 @@ impl OnedriveBackend {
             self.inner.session_quickxor.forget(&op.op_id);
         }
         if err.is_throttled() {
-            self.inner.data_limiter.record_throttle();
+            self.inner.data_limiter.record_throttle_with_cooldown(
+                err.retry_after,
+                rship_transport::DEFAULT_DATA_THROTTLE_COOLDOWN,
+            );
         }
         Err(err)
     }

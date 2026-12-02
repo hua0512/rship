@@ -1207,16 +1207,12 @@ fn cli_gc_dry_run_expired_ops_jobs_inventory_vacuum_config_rm_and_bisync_mainten
             .unwrap();
 
         for remote in ["keep_rem", "rm_rem", "orphan_rem"] {
-            let scope = DeltaScope {
-                remote_name: remote.into(),
-                principal: "p".into(),
-                corpus_id: "root".into(),
-                root_id: "root".into(),
-            };
+            let scope = DeltaScope::new(remote, "p", "root", "root");
             actor
                 .apply_change_batch(
                     &scope,
                     DeltaChangeBatch {
+                        expected_token: None,
                         upserts: vec![DeltaNodeRecord {
                             file_id: "f1".into(),
                             parent_id: Some("root".into()),
@@ -1619,16 +1615,12 @@ fn cli_gc_safety_invariants_dry_run_parity_wal_preservation_and_conflicts() {
             actor.put_operation(&op).await.unwrap();
         }
 
-        let scope = DeltaScope {
-            remote_name: "keep_rem".into(),
-            principal: "p".into(),
-            corpus_id: "root".into(),
-            root_id: "root".into(),
-        };
+        let scope = DeltaScope::new("keep_rem", "p", "root", "root");
         actor
             .apply_change_batch(
                 &scope,
                 DeltaChangeBatch {
+                    expected_token: None,
                     upserts: vec![DeltaNodeRecord {
                         file_id: "f1".into(),
                         parent_id: Some("root".into()),

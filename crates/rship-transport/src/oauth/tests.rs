@@ -790,3 +790,199 @@ async fn static_bearer_auth_preserves_principal_token_order_and_redacts_debug() 
     assert_eq!(err.kind, ErrorKind::PermissionDenied);
     assert_eq!(err.retry_class(), RetryClass::Permanent);
 }
+
+#[tokio::test]
+async fn phase1_oauth2_async_refresh_lock_cancels_on_drop_and_recovers_after_leader_crash() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = calls.clone();
+    let app = Router::new().route(
+        "/token",
+        post(move || {
+            let calls_c = calls_c.clone();
+            async move {
+                let n = calls_c.fetch_add(1, Ordering::SeqCst) + 1;
+                Json(serde_json::json!({
+                    "access_token": format!("acc-rotated-{n}"),
+                    "refresh_token": format!("rt-rotated-{n}"),
+                    "token_type": "Bearer",
+                    "expires_in": 3600
+                }))
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = TempDirGuard::new("async-refresh");
+    let token_path = tmp.path().join("oauth.json");
+    let store_leader = Arc::new(FileTokenStore::new(&token_path));
+    store_leader
+        .save(&OAuthToken {
+            access_token: "acc-expired".into(),
+            refresh_token: Some("rt-initial".into()),
+            token_type: "Bearer".into(),
+            expires_at_unix_secs: 1_699_999_000,
+            scope: None,
+        })
+        .unwrap();
+
+    // Simulate a competing CLI process holding `<token_file>.lock`.
+    let leader_lock = match store_leader.try_lock_refresh_once().unwrap() {
+        TokenLockAttempt::Acquired(g) => g,
+        other => panic!(
+            "expected Acquired on fresh token lock, got {}",
+            match other {
+                TokenLockAttempt::NotNeeded => "NotNeeded",
+                TokenLockAttempt::Busy => "Busy",
+                TokenLockAttempt::TransientContention(_) => "TransientContention",
+                TokenLockAttempt::Acquired(_) => "Acquired",
+            }
+        ),
+    };
+    assert!(matches!(
+        store_leader.try_lock_refresh_once().unwrap(),
+        TokenLockAttempt::Busy
+    ));
+
+    let make_mgr = || {
+        let store = Arc::new(FileTokenStore::new(&token_path));
+        let clock = Arc::new(VirtualClock::new(1_700_000_000));
+        OAuth2TokenManager::new(
+            make_refresh_cfg(format!("http://{addr}/token")),
+            HttpTransport::new(TransportConfig::default()).unwrap(),
+            store,
+            clock,
+        )
+        .unwrap()
+    };
+
+    // 1. A waiting OAuth2 manager must cancel cleanly on Future Drop without making HTTP calls.
+    let cancelled_mgr = make_mgr();
+    let timed_out =
+        tokio::time::timeout(Duration::from_millis(45), cancelled_mgr.access_token()).await;
+    assert!(
+        timed_out.is_err(),
+        "refresh wait must cancel promptly on future drop while lock is held"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // 2. Simulate Leader crash/drop WITHOUT persisting a new token, then run 3 concurrent
+    //    CLI managers sharing the token file: lock-then-reread ensures ONLY ONE refreshes and
+    //    the remaining two adopt the rotated token with zero duplicate refresh requests!
+    let m1 = Arc::new(make_mgr());
+    let m2 = Arc::new(make_mgr());
+    let m3 = Arc::new(make_mgr());
+    let h1 = tokio::spawn({
+        let m = m1.clone();
+        async move { m.access_token().await }
+    });
+    let h2 = tokio::spawn({
+        let m = m2.clone();
+        async move { m.access_token().await }
+    });
+    let h3 = tokio::spawn({
+        let m = m3.clone();
+        async move { m.access_token().await }
+    });
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    drop(leader_lock);
+
+    let t1 = h1.await.unwrap().unwrap();
+    let t2 = h2.await.unwrap().unwrap();
+    let t3 = h3.await.unwrap().unwrap();
+    assert_eq!(t1, "acc-rotated-1");
+    assert_eq!(t2, "acc-rotated-1");
+    assert_eq!(t3, "acc-rotated-1");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "serialized lock-then-reread must refresh exactly once across competing CLI processes"
+    );
+    let persisted = store_leader.load().unwrap().unwrap();
+    assert_eq!(persisted.refresh_token.as_deref(), Some("rt-rotated-1"));
+}
+
+#[tokio::test]
+async fn phase1_oauth2_lock_virtual_clock_timeout_and_transient_contention_fail_fast() {
+    struct ScriptedLockStore {
+        always_transient: bool,
+        attempts: Arc<AtomicUsize>,
+    }
+
+    impl TokenStore for ScriptedLockStore {
+        fn load(&self) -> Result<Option<OAuthToken>> {
+            Ok(Some(OAuthToken {
+                access_token: "acc-expired".into(),
+                refresh_token: Some("rt-1".into()),
+                token_type: "Bearer".into(),
+                expires_at_unix_secs: 1_699_999_000,
+                scope: None,
+            }))
+        }
+
+        fn save(&self, _token: &OAuthToken) -> Result<()> {
+            Ok(())
+        }
+
+        fn try_lock_refresh_once(&self) -> Result<TokenLockAttempt> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            if self.always_transient {
+                Ok(TokenLockAttempt::TransientContention(Error::io(
+                    "open token lock",
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, "read-only"),
+                )))
+            } else {
+                Ok(TokenLockAttempt::Busy)
+            }
+        }
+    }
+
+    // 1. Contended `Busy` hits deterministic 60s timeout under VirtualClock::new_instant_sleep.
+    let busy_attempts = Arc::new(AtomicUsize::new(0));
+    let vclock = Arc::new(VirtualClock::new_instant_sleep(1_700_000_000));
+    let start_ns = vclock.now_unix_nanos();
+    let mgr_busy = OAuth2TokenManager::new(
+        make_refresh_cfg("http://127.0.0.1:9/token".into()),
+        HttpTransport::new(TransportConfig::default()).unwrap(),
+        Arc::new(ScriptedLockStore {
+            always_transient: false,
+            attempts: busy_attempts.clone(),
+        }),
+        vclock.clone(),
+    )
+    .unwrap();
+    let err = mgr_busy.access_token().await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::LockBusy);
+    assert_eq!(
+        (vclock.now_unix_nanos() - start_ns) / 1_000_000,
+        60_000,
+        "Busy lock wait must advance VirtualClock to exact 60s timeout"
+    );
+
+    // 2. Persistent `TransientContention` (e.g. permanent read-only ACL on Windows) fails fast
+    //    with real `ErrorKind::Io` after 16 probes instead of hanging for 60s as `LockBusy`.
+    let perm_attempts = Arc::new(AtomicUsize::new(0));
+    let vclock2 = Arc::new(VirtualClock::new_instant_sleep(1_700_000_000));
+    let start2_ns = vclock2.now_unix_nanos();
+    let mgr_perm = OAuth2TokenManager::new(
+        make_refresh_cfg("http://127.0.0.1:9/token".into()),
+        HttpTransport::new(TransportConfig::default()).unwrap(),
+        Arc::new(ScriptedLockStore {
+            always_transient: true,
+            attempts: perm_attempts.clone(),
+        }),
+        vclock2.clone(),
+    )
+    .unwrap();
+    let err2 = mgr_perm.access_token().await.unwrap_err();
+    assert_eq!(err2.kind, ErrorKind::PermissionDenied);
+    assert_eq!(perm_attempts.load(Ordering::SeqCst), 16);
+    assert!(
+        (vclock2.now_unix_nanos() - start2_ns) / 1_000_000 < 2_000,
+        "permanent open PermissionDenied must fail fast (<2s virtual time), not wait 60s"
+    );
+}

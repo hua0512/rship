@@ -134,12 +134,7 @@ async fn state_actor_persists_split_journal_and_baselines_atomically() {
 #[tokio::test]
 async fn state_actor_applies_gdrive_change_batch_and_evicts_subtrees_atomically() {
     let actor = StateActor::open_in_memory().unwrap();
-    let scope = DeltaScope {
-        remote_name: "gd".into(),
-        principal: "user@example.com".into(),
-        corpus_id: "root".into(),
-        root_id: "root".into(),
-    };
+    let scope = DeltaScope::new("gd", "user@example.com", "root", "root");
 
     let make_node = |id: &str, parent: Option<&str>, name: &str, kind: EntryKind| DeltaNodeRecord {
         file_id: id.into(),
@@ -159,6 +154,7 @@ async fn state_actor_applies_gdrive_change_batch_and_evicts_subtrees_atomically(
         .apply_change_batch(
             &scope,
             DeltaChangeBatch {
+                expected_token: None,
                 upserts: vec![
                     make_node("d1", Some("root"), "folder", EntryKind::Directory),
                     make_node("d2", Some("d1"), "sub", EntryKind::Directory),
@@ -178,12 +174,13 @@ async fn state_actor_applies_gdrive_change_batch_and_evicts_subtrees_atomically(
         actor.get_change_token(&scope).await.unwrap().as_deref(),
         Some("tok-100")
     );
-    assert_eq!(actor.list_all_nodes("gd", "root").await.unwrap().len(), 4);
+    assert_eq!(actor.list_all_nodes(&scope).await.unwrap().len(), 4);
 
     actor
         .apply_change_batch(
             &scope,
             DeltaChangeBatch {
+                expected_token: Some("tok-100".into()),
                 upserts: vec![],
                 remove_file_ids: vec![],
                 evict_subtree_root_ids: vec!["d1".into()],
@@ -198,7 +195,7 @@ async fn state_actor_applies_gdrive_change_batch_and_evicts_subtrees_atomically(
         actor.get_change_token(&scope).await.unwrap().as_deref(),
         Some("tok-101")
     );
-    let remaining = actor.list_all_nodes("gd", "root").await.unwrap();
+    let remaining = actor.list_all_nodes(&scope).await.unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].file_id, "keep");
     actor.shutdown().await.unwrap();
@@ -511,4 +508,363 @@ fn d13_remove_sqlite_files_deletes_wal_and_shm_before_main_db() {
         // Calling again when already deleted succeeds cleanly.
         remove_sqlite_files(&db_path).unwrap();
     }
+}
+
+#[tokio::test]
+async fn phase3_shadow_generation_mvcc_cas_isolation_and_chunked_prune() {
+    use rship_core::state::DeltaCommitOutcome;
+
+    let dir = TempDir::new().unwrap();
+    let actor = StateActor::open(dir.path()).unwrap();
+
+    // 1. Single-DeltaScope shard isolation: same (remote, principal, corpus) with different
+    //    `root_id` or `view_flags` MUST create independent shard DB files!
+    let scope_a = DeltaScope::new("gd-shared", "alice@example.com", "drive-1", "folder_a");
+    let scope_b = DeltaScope::new("gd-shared", "alice@example.com", "drive-1", "folder_b");
+    let scope_swm = DeltaScope::new("gd-shared", "alice@example.com", "drive-1", "folder_a")
+        .with_view_flags("shared_with_me");
+
+    let mk_node = |id: &str, parent: &str, name: &str, kind: EntryKind| DeltaNodeRecord {
+        file_id: id.into(),
+        parent_id: Some(parent.into()),
+        raw_name: name.into(),
+        nfc_name: name.into(),
+        kind,
+        size: if kind == EntryKind::Directory { 0 } else { 42 },
+        mtime_ns: 1_700_000_000_000_000_000,
+        md5: None,
+        trashed: false,
+        generation: 0,
+        updated_at: 100,
+    };
+
+    // Bootstrap gen 1 for scope_a (with > 5000 nodes to exercise chunked 5000-row prune!)
+    let s1 = actor.begin_bootstrap(&scope_a, 100).await.unwrap();
+    assert_eq!(s1.generation, 1);
+    assert_eq!(s1.expected_active_generation, 0);
+    assert_eq!(s1.expected_token, None);
+
+    let mut batch_nodes: Vec<DeltaNodeRecord> = (0..5_200)
+        .map(|i| {
+            mk_node(
+                &format!("a_f_{i:05}"),
+                "folder_a",
+                &format!("f_{i:05}.bin"),
+                EntryKind::File,
+            )
+        })
+        .collect();
+    // Duplicate directory row in same chunk verifies INSERT OR IGNORE deduplication!
+    batch_nodes.push(mk_node("a_dir_1", "folder_a", "sub", EntryKind::Directory));
+    batch_nodes.push(mk_node("a_dir_1", "folder_a", "sub", EntryKind::Directory));
+    let chunk_res = actor
+        .write_bootstrap_chunk(&scope_a, s1.generation, batch_nodes)
+        .await
+        .unwrap();
+    assert_eq!(chunk_res.inserted, 5_201);
+    assert_eq!(chunk_res.new_dir_ids, vec!["a_dir_1".to_string()]);
+
+    // Before commit, active readers see 0 nodes (staging isolation!).
+    assert!(actor.list_all_nodes(&scope_a).await.unwrap().is_empty());
+
+    assert_eq!(
+        actor
+            .commit_bootstrap(&scope_a, &s1, Some("tok-1".into()), 101)
+            .await
+            .unwrap(),
+        DeltaCommitOutcome::Applied
+    );
+    assert_eq!(actor.list_all_nodes(&scope_a).await.unwrap().len(), 5_201);
+
+    // Seed scope_b and scope_swm so all 3 scopes have independent shard DBs on disk.
+    for (sc, fid, tok) in [
+        (&scope_b, "b_file", "tok-b1"),
+        (&scope_swm, "swm_file", "tok-s1"),
+    ] {
+        let sess = actor.begin_bootstrap(sc, 100).await.unwrap();
+        actor
+            .write_bootstrap_chunk(
+                sc,
+                sess.generation,
+                vec![mk_node(fid, &sc.root_id, "x.txt", EntryKind::File)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            actor
+                .commit_bootstrap(sc, &sess, Some(tok.into()), 101)
+                .await
+                .unwrap(),
+            DeltaCommitOutcome::Applied
+        );
+    }
+    let shard_count = std::fs::read_dir(dir.path().join("inventory"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("db"))
+        .count();
+    assert_eq!(
+        shard_count, 3,
+        "distinct root_id and view_flags on same corpus MUST map to 3 independent shards"
+    );
+
+    // 2. Shadow Generation crash/abort + monotonic `last_allocated_gen` + CAS rejection:
+    let s2 = actor.begin_bootstrap(&scope_a, 102).await.unwrap();
+    assert_eq!(s2.generation, 2);
+    actor
+        .write_bootstrap_chunk(
+            &scope_a,
+            s2.generation,
+            vec![mk_node(
+                "staging_only",
+                "folder_a",
+                "tmp.txt",
+                EntryKind::File,
+            )],
+        )
+        .await
+        .unwrap();
+    // Active snapshot is completely untouched while gen 2 is staged or aborted!
+    assert!(
+        actor
+            .get_node(&scope_a, "staging_only")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    actor
+        .abort_bootstrap(&scope_a, s2.generation)
+        .await
+        .unwrap();
+    assert_eq!(actor.list_all_nodes(&scope_a).await.unwrap().len(), 5_201);
+
+    // Next bootstrap MUST get gen 3 (monotonic `last_allocated_gen`, never reuses aborted gen 2!).
+    let s3 = actor.begin_bootstrap(&scope_a, 103).await.unwrap();
+    assert_eq!(s3.generation, 3);
+    assert_eq!(s3.expected_token.as_deref(), Some("tok-1"));
+    actor
+        .write_bootstrap_chunk(
+            &scope_a,
+            s3.generation,
+            vec![mk_node(
+                "raced_gen3",
+                "folder_a",
+                "raced.txt",
+                EntryKind::File,
+            )],
+        )
+        .await
+        .unwrap();
+
+    // Concurrent incremental writer advances token from `tok-1` -> `tok-2` before s3 commits.
+    let cas_ok = actor
+        .apply_change_batch_cas(
+            &scope_a,
+            DeltaChangeBatch {
+                expected_token: Some("tok-1".into()),
+                upserts: vec![mk_node("delta_new", "folder_a", "d.txt", EntryKind::File)],
+                remove_file_ids: vec![],
+                evict_subtree_root_ids: vec![],
+                new_start_page_token: Some("tok-2".into()),
+                updated_at: 104,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cas_ok, DeltaCommitOutcome::Applied);
+
+    // Stale incremental writer with `expected_token = tok-1` MUST be rejected without rewinding!
+    let cas_stale = actor
+        .apply_change_batch_cas(
+            &scope_a,
+            DeltaChangeBatch {
+                expected_token: Some("tok-1".into()),
+                upserts: vec![mk_node(
+                    "should_not_exist",
+                    "folder_a",
+                    "bad.txt",
+                    EntryKind::File,
+                )],
+                remove_file_ids: vec![],
+                evict_subtree_root_ids: vec![],
+                new_start_page_token: Some("tok-rewind".into()),
+                updated_at: 105,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        cas_stale,
+        DeltaCommitOutcome::StaleToken {
+            current_token: Some("tok-2".into())
+        }
+    );
+    assert!(
+        actor
+            .get_node(&scope_a, "should_not_exist")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // s3's bootstrap commit MUST ALSO see StaleToken and discard gen 3!
+    let s3_commit = actor
+        .commit_bootstrap(&scope_a, &s3, Some("tok-from-s3".into()), 106)
+        .await
+        .unwrap();
+    assert_eq!(
+        s3_commit,
+        DeltaCommitOutcome::StaleToken {
+            current_token: Some("tok-2".into())
+        }
+    );
+    assert_eq!(
+        actor.get_change_token(&scope_a).await.unwrap().as_deref(),
+        Some("tok-2")
+    );
+    assert!(
+        actor
+            .get_node(&scope_a, "raced_gen3")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        actor
+            .get_node(&scope_a, "delta_new")
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // 3. Overflow cooldown invalidates stale active snapshot + token while keeping monotonic
+    //    `last_allocated_gen`; pinned generation reads detect invalidation (`None`); successful
+    //    gen 4 commit clears overflowed_at + chunked prune > 5000 rows!
+    assert_eq!(
+        actor.get_active_generation(&scope_a).await.unwrap(),
+        Some(1)
+    );
+    assert!(
+        actor
+            .list_children_at_generation(&scope_a, 1, "folder_a")
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    actor
+        .mark_overflowed(&scope_a, 1_700_000_500)
+        .await
+        .unwrap();
+    assert_eq!(
+        actor.get_overflowed_at(&scope_a).await.unwrap(),
+        Some(1_700_000_500)
+    );
+    assert_eq!(
+        actor.get_active_generation(&scope_a).await.unwrap(),
+        None,
+        "mark_overflowed must atomically deactivate stale active_generation"
+    );
+    assert_eq!(
+        actor.get_change_token(&scope_a).await.unwrap(),
+        None,
+        "mark_overflowed must atomically clear stale token"
+    );
+    assert_eq!(
+        actor
+            .list_children_at_generation(&scope_a, 1, "folder_a")
+            .await
+            .unwrap(),
+        None,
+        "pinned generation read must return None once active_generation is invalidated"
+    );
+
+    let s4 = actor.begin_bootstrap(&scope_a, 107).await.unwrap();
+    assert_eq!(s4.generation, 4);
+    assert_eq!(s4.expected_active_generation, 0);
+    assert_eq!(s4.expected_token, None);
+    let mut v4_node = mk_node("fresh_v4", "folder_a", "caf\u{00e9}.txt", EntryKind::File);
+    v4_node.raw_name = "cafe\u{0301}.txt".into();
+    actor
+        .write_bootstrap_chunk(&scope_a, s4.generation, vec![v4_node])
+        .await
+        .unwrap();
+    assert_eq!(
+        actor
+            .commit_bootstrap(&scope_a, &s4, Some("tok-4".into()), 108)
+            .await
+            .unwrap(),
+        DeltaCommitOutcome::Applied
+    );
+    assert_eq!(
+        actor.get_overflowed_at(&scope_a).await.unwrap(),
+        None,
+        "successful commit_bootstrap must clear overflowed_at"
+    );
+    let found_nfd = actor
+        .find_children_by_name(&scope_a, "folder_a", "cafe\u{0301}.txt")
+        .await
+        .unwrap();
+    assert_eq!(found_nfd.len(), 1);
+    assert_eq!(found_nfd[0].file_id, "fresh_v4");
+    let found_nfc = actor
+        .find_children_by_name(&scope_a, "folder_a", "caf\u{00e9}.txt")
+        .await
+        .unwrap();
+    assert_eq!(found_nfc.len(), 1);
+    assert_eq!(found_nfc[0].file_id, "fresh_v4");
+
+    let pruned = actor.prune_inactive_generations(&scope_a).await.unwrap();
+    assert_eq!(
+        pruned, 5_202,
+        "chunked prune must reclaim all 5202 rows from inactive generation 1"
+    );
+    let after_a = actor.list_all_nodes(&scope_a).await.unwrap();
+    assert_eq!(after_a.len(), 1);
+    assert_eq!(after_a[0].file_id, "fresh_v4");
+
+    // Scope B and Scope SWM MUST remain completely untouched!
+    assert_eq!(actor.list_all_nodes(&scope_b).await.unwrap().len(), 1);
+    assert_eq!(actor.list_all_nodes(&scope_swm).await.unwrap().len(), 1);
+
+    // 4. Clearing scope_a deactivates snapshot atomically, preserves monotonic `last_allocated_gen`,
+    //    and leaves a bare v2 scope_meta row (token=NULL, overflowed_at=NULL, 0 nodes)
+    //    which `prune_inventories` MUST treat as empty and reclaim!
+    actor.clear_inventory(&scope_a).await.unwrap();
+    assert_eq!(
+        actor
+            .list_children_at_generation(&scope_a, 4, "folder_a")
+            .await
+            .unwrap(),
+        None
+    );
+    let s5 = actor.begin_bootstrap(&scope_a, 109).await.unwrap();
+    assert_eq!(
+        s5.generation, 5,
+        "clear_inventory must preserve monotonic last_allocated_gen"
+    );
+    actor
+        .abort_bootstrap(&scope_a, s5.generation)
+        .await
+        .unwrap();
+    let keep_remotes: std::collections::HashSet<String> =
+        ["gd-shared".to_string()].into_iter().collect();
+    let rep = actor
+        .prune_inventories(
+            Some(keep_remotes),
+            None,
+            std::time::Duration::ZERO,
+            false,
+            200,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rep.removed_empty, 1,
+        "cleared v2 shard with bare scope_meta row must be reclaimed as empty"
+    );
+    assert_eq!(actor.list_all_nodes(&scope_b).await.unwrap().len(), 1);
+    assert_eq!(actor.list_all_nodes(&scope_swm).await.unwrap().len(), 1);
+
+    actor.shutdown().await.unwrap();
 }

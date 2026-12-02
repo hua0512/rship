@@ -1,5 +1,6 @@
 //! Configuration for [`crate::gdrive::GdriveBackend`].
 
+use rship_core::state::MetadataCacheMode;
 use std::time::Duration;
 
 pub const DEFAULT_API_BASE_URL: &str = "https://www.googleapis.com/drive/v3";
@@ -12,6 +13,9 @@ pub const GDRIVE_CHUNK_ALIGN_BYTES: u64 = 256 * 1024;
 pub const GDRIVE_SINGLE_SHOT_MAX_BYTES: u64 = 5 * 1024 * 1024;
 pub const GDRIVE_DEFAULT_CHUNK_SIZE: u64 = 256 * 1024 * 1024;
 pub const GDRIVE_DEFAULT_WRITE_QPS: f64 = 8.0;
+pub const GDRIVE_DEFAULT_MAX_INVENTORY_NODES: usize = 500_000;
+pub const GDRIVE_DEFAULT_OVERFLOW_COOLDOWN_SECS: i64 = 7 * 24 * 60 * 60;
+pub const GDRIVE_DEFAULT_SYNC_CHANGES_MEM_CAP: usize = 50_000;
 
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -39,6 +43,24 @@ pub struct GdriveConfig {
     /// `changes.list` and projects listings from local SQLite inventory instead of
     /// recursively crawling Drive folders on every run.
     pub use_changes_feed: bool,
+    /// Optional explicit metadata cache policy overriding [`Self::use_changes_feed`]:
+    /// - `Auto`: L0 in-process LRU + incremental SQLite inventory when a `change_token`
+    ///   already exists or `ListOptions::prefer_full_sync` is `true` (zero upfront full-drive
+    ///   bootstrap on cold narrow listings / `ls`).
+    /// - `Sparse`: L0 in-process LRU only; never bootstraps or queries persistent L1 inventory.
+    /// - `Full`: Always synchronize/bootstrap persistent L1 inventory on listings.
+    /// - `Off`: Stateless remote lookups (disables both L0 and L1 caches).
+    pub metadata_cache: Option<MetadataCacheMode>,
+    /// Maximum node budget for cold full inventory bootstrap under `MetadataCacheMode::Auto`
+    /// (default: `500_000`). Exceeding this cap aborts the staging generation, records
+    /// `overflowed_at`, and falls back to streaming remote traversal.
+    pub max_inventory_nodes: usize,
+    /// Cooldown duration (seconds) after hitting `max_inventory_nodes` during which `Auto`
+    /// listings skip repeated cold bootstraps (default: 7 days).
+    pub overflow_cooldown_secs: i64,
+    /// Maximum cumulative changes / moved-in nodes buffered in RAM during `sync_changes`
+    /// before switching to a bounded-memory streaming Shadow Generation rebuild (default: `50_000`).
+    pub sync_changes_mem_cap: usize,
     /// When enabled (`--drive-stop-on-upload-limit`), treat HTTP `403 userRateLimitExceeded`
     /// with `"User rate limit exceeded."` as a fatal `ErrorKind::QuotaExceeded` (750 GiB/day cap)
     /// so transfers fail fast instead of retrying.
@@ -68,6 +90,10 @@ impl GdriveConfig {
             default_chunk_size: GDRIVE_DEFAULT_CHUNK_SIZE,
             use_trash_on_delete: true,
             use_changes_feed: false,
+            metadata_cache: None,
+            max_inventory_nodes: GDRIVE_DEFAULT_MAX_INVENTORY_NODES,
+            overflow_cooldown_secs: GDRIVE_DEFAULT_OVERFLOW_COOLDOWN_SECS,
+            sync_changes_mem_cap: GDRIVE_DEFAULT_SYNC_CHANGES_MEM_CAP,
             stop_on_upload_limit: false,
             shared_with_me: false,
             trashed_only: false,
@@ -155,6 +181,42 @@ impl GdriveConfig {
     pub fn with_use_changes_feed(mut self, enabled: bool) -> Self {
         self.use_changes_feed = enabled;
         self
+    }
+
+    pub fn with_metadata_cache(mut self, mode: MetadataCacheMode) -> Self {
+        self.metadata_cache = Some(mode);
+        self.use_changes_feed = mode.uses_persistent_inventory();
+        self
+    }
+
+    pub fn with_max_inventory_nodes(mut self, cap: usize) -> Self {
+        self.max_inventory_nodes = cap;
+        self
+    }
+
+    pub fn with_sync_changes_mem_cap(mut self, cap: usize) -> Self {
+        self.sync_changes_mem_cap = cap;
+        self
+    }
+
+    /// Resolve the effective [`MetadataCacheMode`]. When [`Self::metadata_cache`] is `None`,
+    /// preserves legacy [`Self::use_changes_feed`] semantics (`true` -> `Full`, `false` -> `Sparse`).
+    pub fn effective_metadata_cache(&self) -> MetadataCacheMode {
+        self.metadata_cache.unwrap_or(if self.use_changes_feed {
+            MetadataCacheMode::Full
+        } else {
+            MetadataCacheMode::Sparse
+        })
+    }
+
+    /// Returns `true` when persistent `changes.list` inventory may be used.
+    pub fn effective_use_changes_feed(&self) -> bool {
+        self.effective_metadata_cache().uses_persistent_inventory()
+    }
+
+    /// Returns `true` when in-process L0 directory ID caching is enabled.
+    pub fn uses_l0_dir_cache(&self) -> bool {
+        self.effective_metadata_cache().uses_in_memory_cache()
     }
 
     pub fn with_stop_on_upload_limit(mut self, stop: bool) -> Self {
