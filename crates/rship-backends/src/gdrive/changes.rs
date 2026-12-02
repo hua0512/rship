@@ -14,10 +14,12 @@
 use async_trait::async_trait;
 use rship_core::Result;
 use rship_core::path::RelPath;
-use rship_core::state::{DeltaChangeBatch, DeltaInventoryStore, DeltaNodeRecord, DeltaScope};
+use rship_core::state::{
+    DeltaChangeBatch, DeltaInventoryStore, DeltaNodeRecord, DeltaScope, InventoryLockGuard,
+};
 use rship_core::types::{Checksum, Entry, EntryKind, HashKind, NodeId};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::RwLock;
+use std::sync::{Arc, Mutex as StdMutex, RwLock, Weak};
 
 /// Summary returned by [`crate::gdrive::GdriveBackend::bootstrap_inventory`] and
 /// [`crate::gdrive::GdriveBackend::sync_changes`].
@@ -38,6 +40,7 @@ pub struct ChangesSyncReport {
 #[derive(Debug, Default)]
 pub struct InMemoryGdriveStore {
     inner: RwLock<InMemState>,
+    scope_locks: StdMutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 #[derive(Debug, Default)]
@@ -212,6 +215,32 @@ impl DeltaInventoryStore for InMemoryGdriveStore {
             .remove(&(scope.remote_name.clone(), scope.corpus_id.clone()));
         guard.tokens.remove(scope);
         Ok(())
+    }
+
+    async fn acquire_scope_lock(
+        &self,
+        scope: &DeltaScope,
+        purpose: &str,
+    ) -> Result<Option<InventoryLockGuard>> {
+        let key = format!(
+            "{}::{}::{}::{}::{}",
+            scope.remote_name, scope.principal, scope.corpus_id, scope.root_id, purpose
+        );
+        let lock = {
+            let mut map = self.scope_locks.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+                existing
+            } else {
+                if map.len() >= 1024 {
+                    map.retain(|_, weak| weak.strong_count() > 0);
+                }
+                let created = Arc::new(tokio::sync::Mutex::new(()));
+                map.insert(key, Arc::downgrade(&created));
+                created
+            }
+        };
+        let guard = lock.lock_owned().await;
+        Ok(Some(Box::new(guard)))
     }
 }
 

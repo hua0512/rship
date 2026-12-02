@@ -22,48 +22,25 @@ pub struct ProcessLock {
 impl ProcessLock {
     /// Acquire a non-blocking exclusive lock for `scope_key` under `lock_dir`.
     pub fn try_acquire(lock_dir: &Path, scope_key: &str) -> Result<Self> {
-        std::fs::create_dir_all(lock_dir)
-            .map_err(|e| Error::io(format!("create lock dir `{}`", lock_dir.display()), e))?;
-        let mut h = Sha256::new();
-        h.update(scope_key.as_bytes());
-        let name = format!("{}.lock", &hex::encode(h.finalize())[..24]);
-        let path = lock_dir.join(name);
+        let path = scope_lock_path(lock_dir, scope_key)?;
         Self::try_acquire_file(&path)
+    }
+
+    /// Acquire a blocking exclusive lock for `scope_key` under `lock_dir`, waiting
+    /// in the OS kernel until any competing process releases the lock.
+    pub fn acquire_blocking(lock_dir: &Path, scope_key: &str) -> Result<Self> {
+        let path = scope_lock_path(lock_dir, scope_key)?;
+        Self::acquire_file_blocking(&path)
     }
 
     /// Acquire a non-blocking exclusive lock directly on `lock_path`.
     pub fn try_acquire_file(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| Error::io(format!("create lock dir `{}`", parent.display()), e))?;
-        }
+        ensure_lock_parent_dir(path)?;
 
         let mut busy_retries = 0usize;
         for attempt in 0..MAX_LOCK_ACQUIRE_RETRIES + MAX_BUSY_RETRIES {
-            let file = match OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(path)
-            {
-                Ok(f) => f,
-                // On Windows, a stale lock file unlinked by a concurrent `sweep_stale_locks`
-                // stays briefly delete-pending until the sweeper drops its handle, during
-                // which `CreateFileW` returns `ERROR_ACCESS_DENIED` (`PermissionDenied`).
-                #[cfg(windows)]
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::PermissionDenied
-                        && attempt + 1 < MAX_LOCK_ACQUIRE_RETRIES =>
-                {
-                    backoff_acquire_retry(attempt);
-                    continue;
-                }
-                Err(e) => {
-                    return Err(Error::io(format!("open lock file `{}`", path.display()), e));
-                }
+            let Some(file) = open_lock_file_step(path, attempt)? else {
+                continue;
             };
 
             match try_lock_exclusive(&file, path)? {
@@ -98,12 +75,88 @@ impl ProcessLock {
         )))
     }
 
+    /// Acquire a blocking exclusive lock directly on `path`, verifying against
+    /// concurrent `sweep_stale_locks` unlinks before returning.
+    pub fn acquire_file_blocking(path: &Path) -> Result<Self> {
+        ensure_lock_parent_dir(path)?;
+
+        for attempt in 0..MAX_LOCK_ACQUIRE_RETRIES {
+            let Some(file) = open_lock_file_step(path, attempt)? else {
+                continue;
+            };
+
+            file.lock()
+                .map_err(|e| Error::io(format!("lock file `{}`", path.display()), e))?;
+
+            if verify_locked_file_matches_path(&file, path)? {
+                return Ok(Self {
+                    _file: file,
+                    path: path.to_path_buf(),
+                });
+            }
+
+            drop(file);
+            backoff_acquire_retry(attempt);
+        }
+
+        Err(Error::lock_busy(format!(
+            "lock file `{}` was repeatedly unlinked during blocking acquisition",
+            path.display()
+        )))
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
 
     pub(crate) fn file_mut(&mut self) -> &mut File {
         &mut self._file
+    }
+}
+
+fn scope_lock_path(lock_dir: &Path, scope_key: &str) -> Result<PathBuf> {
+    std::fs::create_dir_all(lock_dir)
+        .map_err(|e| Error::io(format!("create lock dir `{}`", lock_dir.display()), e))?;
+    let mut h = Sha256::new();
+    h.update(scope_key.as_bytes());
+    let name = format!("{}.lock", &hex::encode(h.finalize())[..24]);
+    Ok(lock_dir.join(name))
+}
+
+fn ensure_lock_parent_dir(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| Error::io(format!("create lock dir `{}`", parent.display()), e))?;
+    }
+    Ok(())
+}
+
+/// Open `path` for exclusive locking, returning `Ok(None)` when a transient Windows
+/// delete-pending `PermissionDenied` should be retried on the next loop iteration.
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn open_lock_file_step(path: &Path, attempt: usize) -> Result<Option<File>> {
+    match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+    {
+        Ok(f) => Ok(Some(f)),
+        // On Windows, a stale lock file unlinked by a concurrent `sweep_stale_locks`
+        // stays briefly delete-pending until the sweeper drops its handle, during
+        // which `CreateFileW` returns `ERROR_ACCESS_DENIED` (`PermissionDenied`).
+        #[cfg(windows)]
+        Err(e)
+            if e.kind() == std::io::ErrorKind::PermissionDenied
+                && attempt + 1 < MAX_LOCK_ACQUIRE_RETRIES =>
+        {
+            backoff_acquire_retry(attempt);
+            Ok(None)
+        }
+        Err(e) => Err(Error::io(format!("open lock file `{}`", path.display()), e)),
     }
 }
 
@@ -530,5 +583,61 @@ mod tests {
             "acquired lock after retry must enforce mutual exclusion"
         );
         drop(lock2);
+    }
+
+    #[test]
+    fn d9_acquire_blocking_serializes_concurrent_holders_and_sweep() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let dir = TempDir::new().unwrap();
+        let dir_path = Arc::new(dir.path().to_path_buf());
+        let active_holders = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let d = dir_path.clone();
+            let active = active_holders.clone();
+            let max_c = max_concurrent.clone();
+            let done = completed.clone();
+            threads.push(std::thread::spawn(move || {
+                for _ in 0..15 {
+                    let guard = ProcessLock::acquire_blocking(&d, "blocking-scope").unwrap();
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_c.fetch_max(cur, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(2));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    drop(guard);
+                    done.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+        }
+
+        let sweeper = {
+            let d = dir_path.clone();
+            let s = stop.clone();
+            std::thread::spawn(move || {
+                while !s.load(Ordering::Relaxed) {
+                    let _ = sweep_stale_locks(&d, Duration::ZERO);
+                    std::thread::yield_now();
+                }
+            })
+        };
+
+        for t in threads {
+            t.join().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        sweeper.join().unwrap();
+
+        assert_eq!(completed.load(Ordering::SeqCst), 60);
+        assert_eq!(
+            max_concurrent.load(Ordering::SeqCst),
+            1,
+            "acquire_blocking must never allow simultaneous lock holders even under sweep_stale_locks"
+        );
     }
 }

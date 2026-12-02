@@ -19,7 +19,7 @@ use rship_core::backend::CompletedPart;
 use rship_core::path::RelPath;
 use rship_core::state::{
     BaselineRecord, BisyncPairState, DeltaChangeBatch, DeltaInventoryStore, DeltaNodeRecord,
-    DeltaScope, JobRecord, JournalStore, OperationRecord,
+    DeltaScope, InventoryLockGuard, JobRecord, JournalStore, OperationRecord,
 };
 use rship_core::{Error, Result};
 use rusqlite::Connection;
@@ -36,6 +36,16 @@ use crate::schema::{configure_baseline_db, configure_inventory_db, configure_jou
 pub(super) const MAX_GROUP_COMMIT_BATCH: usize = 2048;
 const ACTOR_CHANNEL_CAPACITY: usize = 4096;
 const MAX_OPEN_SHARD_CONNS: usize = 8;
+const MAX_SCOPE_LOCKS_SOFT_CAP: usize = 1024;
+
+type ScopeLockMap = std::sync::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>;
+
+/// Holds the cross-process OS file lock (released first) and the in-process async mutex
+/// guard (released second so woken intra-process tasks immediately see the OS lock free).
+struct InventoryScopeGuard {
+    _process_lock: Option<crate::lock::ProcessLock>,
+    _local_guard: tokio::sync::OwnedMutexGuard<()>,
+}
 
 pub(super) enum Cmd {
     Write(Box<WriteCmd>, oneshot::Sender<Result<()>>),
@@ -590,6 +600,8 @@ pub struct StateActor {
     tx: std_mpsc::SyncSender<Cmd>,
     active_ops: Arc<RwLock<ActiveOpIndex>>,
     known_baseline_pairs: Arc<RwLock<HashSet<String>>>,
+    locks_dir: Option<PathBuf>,
+    scope_locks: Arc<ScopeLockMap>,
     join_handle: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
 }
 
@@ -627,6 +639,8 @@ impl StateActor {
             tx,
             active_ops,
             known_baseline_pairs,
+            locks_dir: Some(state_dir.join("locks")),
+            scope_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             join_handle: Arc::new(std::sync::Mutex::new(Some(handle))),
         })
     }
@@ -657,8 +671,23 @@ impl StateActor {
             tx,
             active_ops,
             known_baseline_pairs,
+            locks_dir: None,
+            scope_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             join_handle: Arc::new(std::sync::Mutex::new(Some(handle))),
         })
+    }
+
+    fn local_scope_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.scope_locks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(key).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        if map.len() >= MAX_SCOPE_LOCKS_SOFT_CAP {
+            map.retain(|_, weak| weak.strong_count() > 0);
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        map.insert(key.to_string(), Arc::downgrade(&lock));
+        lock
     }
 
     fn has_baseline_shard(&self, pair_key: &str) -> bool {
@@ -1158,5 +1187,34 @@ impl DeltaInventoryStore for StateActor {
     async fn clear_inventory(&self, scope: &DeltaScope) -> Result<()> {
         self.send_write(WriteCmd::ClearGdriveInventory(scope.clone()))
             .await
+    }
+
+    async fn acquire_scope_lock(
+        &self,
+        scope: &DeltaScope,
+        purpose: &str,
+    ) -> Result<Option<InventoryLockGuard>> {
+        let lock_key = format!(
+            "inventory::{}::{}::{}::{}::{}",
+            scope.remote_name, scope.principal, scope.corpus_id, scope.root_id, purpose
+        );
+        // Serialize intra-process callers asynchronously first so waiting tasks never pin
+        // Tokio blocking threads before acquiring the OS file lock.
+        let local_guard = self.local_scope_lock(&lock_key).lock_owned().await;
+        let process_lock = if let Some(locks_dir) = self.locks_dir.clone() {
+            let key = lock_key;
+            let lock = tokio::task::spawn_blocking(move || {
+                crate::lock::ProcessLock::acquire_blocking(&locks_dir, &key)
+            })
+            .await
+            .map_err(|e| Error::state_store(format!("acquire inventory scope lock join: {e}")))??;
+            Some(lock)
+        } else {
+            None
+        };
+        Ok(Some(Box::new(InventoryScopeGuard {
+            _process_lock: process_lock,
+            _local_guard: local_guard,
+        })))
     }
 }

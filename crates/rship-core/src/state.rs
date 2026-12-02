@@ -637,6 +637,10 @@ pub struct DeltaChangeBatch {
     pub updated_at: i64,
 }
 
+/// Opaque RAII guard returned by [`DeltaInventoryStore::acquire_scope_lock`] keeping an
+/// exclusive intra-process and (when backed by disk) cross-process lock alive until dropped.
+pub type InventoryLockGuard = Box<dyn Send + Sync>;
+
 /// Provider-agnostic durable ID-keyed delta inventory & change-feed token persistence contract.
 #[async_trait]
 pub trait DeltaInventoryStore: Send + Sync {
@@ -693,6 +697,19 @@ pub trait DeltaInventoryStore: Send + Sync {
     ) -> Result<Vec<DeltaNodeRecord>>;
 
     async fn clear_inventory(&self, scope: &DeltaScope) -> Result<()>;
+
+    /// Acquire an exclusive advisory lock for `(scope, purpose)` (e.g. `"sync"` for
+    /// change-feed sync/healing or `"mkdir:<prefix>"` for remote folder creation).
+    ///
+    /// Disk-backed stores (such as `StateActor`) serialize callers across both in-process
+    /// tasks and concurrent CLI processes; ephemeral/mock stores default to a no-op.
+    async fn acquire_scope_lock(
+        &self,
+        _scope: &DeltaScope,
+        _purpose: &str,
+    ) -> Result<Option<InventoryLockGuard>> {
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Default)]

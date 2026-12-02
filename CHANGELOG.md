@@ -12,6 +12,9 @@ All notable changes to `rship` are documented in this file.
   - Extended `rship gc` with `--prune-inventory`, `--older-than`, `--vacuum`, `--dry-run`, and `--all`.
 
 ### Fixed
+- **Google Drive Stale Directory Cache Self-Healing & Multi-Process Coordination (`rship-core`, `rship-state`, `rship-backends`)**:
+  - Automatically healed stale cached or trashed Google Drive directory IDs on `mkdir`, path resolution, single-shot/resumable uploads, and server-side copies by advancing the `changes.list` inventory (or falling back to targeted `files.get` validation) instead of leaving `gdrive_nodes` poisoned with deleted folder IDs or blindly evicting live directories.
+  - Added cross-process blocking scope locks (`DeltaInventoryStore::acquire_scope_lock` backed by `ProcessLock::acquire_blocking`) to serialize `bootstrap_inventory`, `sync_changes`, stale-cache healing, and remote directory creation across concurrent CLI processes.
 - **Resumable Session Expiration & Abort Propagation (`rship-backends`)**:
   - Stamped 7-day resumable session `expires_at` via injectable `Clock` in the GCS and Dropbox backends.
   - Propagated real `abort_upload` errors across SFTP, WebDAV, and Local backends instead of swallowing failures.

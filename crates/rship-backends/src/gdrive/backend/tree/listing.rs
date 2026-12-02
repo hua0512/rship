@@ -291,7 +291,9 @@ impl GdriveBackend {
                             continue;
                         }
                         if e.is_not_found() {
-                            backend.evict_cached_dir(&work.dir_id).await;
+                            backend
+                                .heal_stale_dir_cache(std::slice::from_ref(&work.dir_id))
+                                .await;
                         }
                         let _ = tx.send(Err(e)).await;
                         in_flight.abort_all();

@@ -3406,3 +3406,711 @@ async fn gdrive_prefix_over_8_hop_shortcut_chain_returns_empty() {
         "prefix listing of >8-hop shortcut chain must return empty, got {entries:?}"
     );
 }
+
+#[tokio::test]
+async fn gdrive_mkdir_heals_stale_changes_feed_inventory_on_deleted_and_trashed_parent() {
+    let srv = MockGdriveServer::start().await;
+    {
+        let mut g = srv.state.lock().unwrap();
+        g.faults.enforce_parent_exists = true;
+        g.start_page_token = "tok-0".into();
+        for (id, name) in [
+            ("rec_deleted", "records"),
+            ("rec_lag", "records_lag"),
+            ("rec_trash", "records_trash"),
+            ("rec_conc", "records_conc"),
+        ] {
+            g.files.insert(
+                id.into(),
+                MockFile {
+                    id: id.into(),
+                    name: name.into(),
+                    mime_type: FOLDER_MIME.into(),
+                    parents: vec!["root".into()],
+                    modified_time: "2026-11-28T00:16:39.000Z".into(),
+                    data: vec![],
+                    trashed: false,
+                    shortcut_target: None,
+                    app_properties: HashMap::new(),
+                },
+            );
+        }
+    }
+
+    let actor = Arc::new(StateActor::open_in_memory().unwrap());
+    let inv: Arc<dyn DeltaInventoryStore> = actor.clone();
+    let make_backend = || {
+        let mut cfg = srv.config("gd-stale-mkdir");
+        cfg.use_changes_feed = true;
+        let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+        let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
+        GdriveBackend::new(cfg, transport, auth, Some(inv.clone()), None)
+    };
+
+    // Bootstrap persistent SQLite inventory (all 4 folders cached with token `tok-0`).
+    let b0 = make_backend();
+    b0.bootstrap_inventory().await.unwrap();
+    assert!(
+        actor
+            .get_node("gd-stale-mkdir", "root", "rec_deleted")
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Case A (exact production bug): `records` permanently deleted remotely with a
+    // `changes.list` removal event; a brand-new process (cold L0, stale L1) runs `mkdir`.
+    {
+        let mut g = srv.state.lock().unwrap();
+        g.files.remove("rec_deleted");
+        g.changes_by_token.insert(
+            "tok-0".into(),
+            MockChangePage {
+                items: vec![MockChangeItem {
+                    file_id: "rec_deleted".into(),
+                    removed: true,
+                    file: None,
+                }],
+                next_page_token: None,
+                new_start_page_token: Some("tok-1".into()),
+            },
+        );
+    }
+
+    let b1 = make_backend();
+    b1.mkdir(&RelPath::parse("records/streamer/2026/12/02").unwrap())
+        .await
+        .expect("mkdir must heal deleted cached parent via sync_changes and recreate chain");
+    assert_eq!(
+        actor
+            .get_change_token(&b1.scope())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("tok-1"),
+        "healing via sync_changes must advance change_token atomically"
+    );
+    assert!(
+        actor
+            .get_node("gd-stale-mkdir", "root", "rec_deleted")
+            .await
+            .unwrap()
+            .is_none(),
+        "deleted folder ID must be evicted from persistent inventory"
+    );
+    let fresh_leaf = b1
+        .stat(&BackendPath::from_rel(
+            RelPath::parse("records/streamer/2026/12/02").unwrap(),
+        ))
+        .await
+        .unwrap()
+        .expect("recreated nested directory must exist remotely");
+    assert_eq!(fresh_leaf.kind, EntryKind::Directory);
+
+    // Case B (`changes.list` eventual-consistency lag): `records_lag` deleted on Drive
+    // WITHOUT any change event in `changes_by_token`; fallback `files.get` probe must heal L1.
+    {
+        let mut g = srv.state.lock().unwrap();
+        g.files.remove("rec_lag");
+    }
+    let b2 = make_backend();
+    b2.mkdir(&RelPath::parse("records_lag/sub").unwrap())
+        .await
+        .expect("mkdir must heal deleted cached parent even when changes.list lags");
+    assert!(
+        actor
+            .get_node("gd-stale-mkdir", "root", "rec_lag")
+            .await
+            .unwrap()
+            .is_none(),
+        "fallback files.get probe must evict confirmed-404 folder from persistent inventory"
+    );
+    assert!(
+        b2.stat(&BackendPath::from_rel(
+            RelPath::parse("records_lag/sub").unwrap()
+        ))
+        .await
+        .unwrap()
+        .is_some()
+    );
+
+    // Case C (externally trashed parent): `records_trash` is trashed on Drive without
+    // a change event yet; `mkdir` detects trashed creation, heals L1, and recreates live dir.
+    {
+        let mut g = srv.state.lock().unwrap();
+        g.files.get_mut("rec_trash").unwrap().trashed = true;
+    }
+    let b3 = make_backend();
+    b3.mkdir(&RelPath::parse("records_trash/live_sub").unwrap())
+        .await
+        .expect("mkdir must heal externally trashed cached parent");
+    assert!(
+        actor
+            .get_node("gd-stale-mkdir", "root", "rec_trash")
+            .await
+            .unwrap()
+            .is_none(),
+        "trashed cached parent must be evicted from persistent inventory"
+    );
+    let live_sub = b3
+        .stat(&BackendPath::from_rel(
+            RelPath::parse("records_trash/live_sub").unwrap(),
+        ))
+        .await
+        .unwrap()
+        .expect("recreated child under live records_trash must be visible");
+    assert_eq!(live_sub.kind, EntryKind::Directory);
+
+    // Case D (concurrent `mkdir` stampede onto deleted cached parent):
+    // 8 concurrent workers must coalesce healing and create exactly ONE new `records_conc`.
+    {
+        let mut g = srv.state.lock().unwrap();
+        g.files.remove("rec_conc");
+        g.changes_by_token.insert(
+            "tok-1".into(),
+            MockChangePage {
+                items: vec![MockChangeItem {
+                    file_id: "rec_conc".into(),
+                    removed: true,
+                    file: None,
+                }],
+                next_page_token: None,
+                new_start_page_token: Some("tok-2".into()),
+            },
+        );
+    }
+    let b4 = Arc::new(make_backend());
+    let target = RelPath::parse("records_conc/a/b").unwrap();
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let b = Arc::clone(&b4);
+        let t = target.clone();
+        handles.push(tokio::spawn(async move { b.mkdir(&t).await }));
+    }
+    for h in handles {
+        h.await.unwrap().expect("concurrent mkdir must succeed");
+    }
+    let live_conc_dirs: usize = {
+        let g = srv.state.lock().unwrap();
+        g.files
+            .values()
+            .filter(|f| {
+                !f.trashed
+                    && f.mime_type == FOLDER_MIME
+                    && f.name == "records_conc"
+                    && f.parents.iter().any(|p| p == "root")
+            })
+            .count()
+    };
+    assert_eq!(
+        live_conc_dirs, 1,
+        "concurrent mkdir healing must create exactly one replacement parent folder"
+    );
+}
+
+#[tokio::test]
+async fn gdrive_stat_and_uploads_heal_stale_changes_feed_inventory_without_corrupting_live_dirs() {
+    let srv = MockGdriveServer::start().await;
+    {
+        let mut g = srv.state.lock().unwrap();
+        g.faults.enforce_parent_exists = true;
+        g.start_page_token = "tok-0".into();
+        for (id, name, parent) in [
+            ("stat_root", "records", "root"),
+            ("stat_sub", "sub", "stat_root"),
+            ("up_root", "up", "root"),
+            ("up_leaf", "leaf", "up_root"),
+            ("cp_root", "cp", "root"),
+            ("cp_leaf", "leaf", "cp_root"),
+            ("ss_root", "ss", "root"),
+            ("ss_leaf", "leaf", "ss_root"),
+        ] {
+            g.files.insert(
+                id.into(),
+                MockFile {
+                    id: id.into(),
+                    name: name.into(),
+                    mime_type: FOLDER_MIME.into(),
+                    parents: vec![parent.into()],
+                    modified_time: "2026-11-28T00:16:39.000Z".into(),
+                    data: vec![],
+                    trashed: false,
+                    shortcut_target: None,
+                    app_properties: HashMap::new(),
+                },
+            );
+        }
+        g.files.insert(
+            "src_file".into(),
+            MockFile {
+                id: "src_file".into(),
+                name: "src.bin".into(),
+                mime_type: "application/octet-stream".into(),
+                parents: vec!["root".into()],
+                modified_time: "2026-11-28T00:16:39.000Z".into(),
+                data: b"copy-payload".to_vec(),
+                trashed: false,
+                shortcut_target: None,
+                app_properties: HashMap::new(),
+            },
+        );
+    }
+
+    let actor = Arc::new(StateActor::open_in_memory().unwrap());
+    let inv: Arc<dyn DeltaInventoryStore> = actor.clone();
+    let make_backend = || {
+        let mut cfg = srv.config("gd-stale-ops");
+        cfg.use_changes_feed = true;
+        let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+        let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
+        GdriveBackend::new(cfg, transport, auth, Some(inv.clone()), None)
+    };
+
+    let b0 = make_backend();
+    b0.bootstrap_inventory().await.unwrap();
+
+    // 1. Missing leaf `stat` under a LIVE cached folder must NOT evict L1 or call `sync_changes`.
+    let changes_before = srv.state.lock().unwrap().counters.change_params.len();
+    assert!(
+        b0.stat(&BackendPath::from_rel(
+            RelPath::parse("records/sub/missing.txt").unwrap()
+        ))
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(
+        srv.state.lock().unwrap().counters.change_params.len(),
+        changes_before,
+        "missing leaf file must not trigger sync_changes"
+    );
+    assert!(
+        actor
+            .get_node("gd-stale-ops", "root", "stat_root")
+            .await
+            .unwrap()
+            .is_some(),
+        "live cached ancestor must remain in persistent inventory"
+    );
+
+    // 2. Deleted & recreated folder chain: `stat` with `use_changes_feed = true` must bypass
+    // stale L1 on retry, locate the file in the new folder, and heal the dead IDs.
+    {
+        let mut g = srv.state.lock().unwrap();
+        g.files.remove("stat_root");
+        g.files.remove("stat_sub");
+        g.files.insert(
+            "stat_root_v2".into(),
+            MockFile {
+                id: "stat_root_v2".into(),
+                name: "records".into(),
+                mime_type: FOLDER_MIME.into(),
+                parents: vec!["root".into()],
+                modified_time: "2026-12-02T12:00:00.000Z".into(),
+                data: vec![],
+                trashed: false,
+                shortcut_target: None,
+                app_properties: HashMap::new(),
+            },
+        );
+        g.files.insert(
+            "stat_sub_v2".into(),
+            MockFile {
+                id: "stat_sub_v2".into(),
+                name: "sub".into(),
+                mime_type: FOLDER_MIME.into(),
+                parents: vec!["stat_root_v2".into()],
+                modified_time: "2026-12-02T12:00:00.000Z".into(),
+                data: vec![],
+                trashed: false,
+                shortcut_target: None,
+                app_properties: HashMap::new(),
+            },
+        );
+        g.files.insert(
+            "hello_v2".into(),
+            MockFile {
+                id: "hello_v2".into(),
+                name: "hello.txt".into(),
+                mime_type: "text/plain".into(),
+                parents: vec!["stat_sub_v2".into()],
+                modified_time: "2026-12-02T12:00:00.000Z".into(),
+                data: b"fresh".to_vec(),
+                trashed: false,
+                shortcut_target: None,
+                app_properties: HashMap::new(),
+            },
+        );
+    }
+    let b1 = make_backend();
+    let found = b1
+        .stat(&BackendPath::from_rel(
+            RelPath::parse("records/sub/hello.txt").unwrap(),
+        ))
+        .await
+        .unwrap()
+        .expect("stat must bypass stale L1 inventory and find file in recreated folder");
+    assert_eq!(
+        found.node_id.as_ref().map(|n| n.0.as_str()),
+        Some("hello_v2")
+    );
+    assert!(
+        actor
+            .get_node("gd-stale-ops", "root", "stat_root")
+            .await
+            .unwrap()
+            .is_none(),
+        "stale replaced ancestor must be evicted from persistent inventory"
+    );
+
+    // 3. `begin_upload` when the ENTIRE parent chain `up/leaf` is cached in L1 and deleted remotely.
+    {
+        let mut g = srv.state.lock().unwrap();
+        g.files.remove("up_root");
+        g.files.remove("up_leaf");
+    }
+    let b2 = make_backend();
+    let init_resumable = UploadInit {
+        op_id: "op-stale-resumable".into(),
+        dst_path: RelPath::parse("up/leaf/big.bin").unwrap(),
+        existing_node_id: None,
+        pregenerated_id: None,
+        total_size: 4,
+        src_mtime_ns: 1_700_000_000_000_000_000,
+        planned_chunk_size: 256 * 1024,
+        checksums: vec![],
+        precondition: DstPrecondition::Absent,
+        src_etag: None,
+    };
+    let session = b2
+        .begin_upload(&init_resumable)
+        .await
+        .expect("begin_upload must heal fully-cached deleted leaf parent transparently");
+    assert!(!session.session_token.is_empty());
+    assert!(
+        actor
+            .get_node("gd-stale-ops", "root", "up_root")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 4. `server_side_copy` when the ENTIRE parent chain `cp/leaf` is cached in L1 and deleted.
+    {
+        let mut g = srv.state.lock().unwrap();
+        g.files.remove("cp_root");
+        g.files.remove("cp_leaf");
+    }
+    let b3 = make_backend();
+    let src_bp = BackendPath::from_rel(RelPath::parse("src.bin").unwrap())
+        .with_node_id(Some(NodeId("src_file".into())));
+    let init_copy = UploadInit {
+        op_id: "op-stale-copy".into(),
+        dst_path: RelPath::parse("cp/leaf/dst.bin").unwrap(),
+        existing_node_id: None,
+        pregenerated_id: None,
+        total_size: 12,
+        src_mtime_ns: 1_700_000_000_000_000_000,
+        planned_chunk_size: 12,
+        checksums: vec![],
+        precondition: DstPrecondition::Absent,
+        src_etag: None,
+    };
+    let copied = b3
+        .server_side_copy(&b3.endpoint_identity(), &src_bp, &init_copy)
+        .await
+        .expect("server_side_copy must heal fully-cached deleted leaf parent")
+        .expect("copy must succeed server-side");
+    assert_eq!(copied.size, 12);
+    assert_eq!(
+        read_gdrive_bytes(&b3, &RelPath::parse("cp/leaf/dst.bin").unwrap()).await,
+        b"copy-payload"
+    );
+
+    // A 404 caused by a missing source (into a LIVE cached parent) must fail cleanly without
+    // retrying `files.copy`.
+    let copy_calls_before = srv.state.lock().unwrap().counters.copy_calls;
+    let missing_src_bp = BackendPath::from_rel(RelPath::parse("gone.bin").unwrap())
+        .with_node_id(Some(NodeId("src_file".into())));
+    srv.state.lock().unwrap().files.remove("src_file");
+    let init_copy_missing = UploadInit {
+        op_id: "op-missing-src-copy".into(),
+        dst_path: RelPath::parse("cp/leaf/dst2.bin").unwrap(),
+        existing_node_id: None,
+        pregenerated_id: None,
+        total_size: 12,
+        src_mtime_ns: 1_700_000_000_000_000_000,
+        planned_chunk_size: 12,
+        checksums: vec![],
+        precondition: DstPrecondition::Absent,
+        src_etag: None,
+    };
+    let missing_res = b3
+        .server_side_copy(&b3.endpoint_identity(), &missing_src_bp, &init_copy_missing)
+        .await;
+    assert!(
+        missing_res
+            .as_ref()
+            .is_err_and(|e| e.kind == rship_core::ErrorKind::NotFound),
+        "missing-source copy must return NotFound (got {missing_res:?})"
+    );
+    assert_eq!(
+        srv.state.lock().unwrap().counters.copy_calls,
+        copy_calls_before,
+        "missing-source 404 must not issue a duplicate files.copy attempt"
+    );
+
+    // 5. `put_single_shot` when the ENTIRE parent chain `ss/leaf` is cached in L1 and deleted:
+    // first call heals stale L1 & returns retryable Network error; retry recreates & succeeds!
+    {
+        let mut g = srv.state.lock().unwrap();
+        g.files.remove("ss_root");
+        g.files.remove("ss_leaf");
+    }
+    let b4 = make_backend();
+    let init_ss = UploadInit {
+        op_id: "op-stale-ss".into(),
+        dst_path: RelPath::parse("ss/leaf/small.txt").unwrap(),
+        existing_node_id: None,
+        pregenerated_id: None,
+        total_size: 5,
+        src_mtime_ns: 1_700_000_000_000_000_000,
+        planned_chunk_size: 5,
+        checksums: vec![],
+        precondition: DstPrecondition::Absent,
+        src_etag: None,
+    };
+    let first_err = b4
+        .put_single_shot(
+            &init_ss,
+            Box::pin(futures::stream::once(async {
+                Ok(Bytes::from_static(b"hello"))
+            })),
+        )
+        .await
+        .expect_err("first single-shot against fully-cached deleted leaf must signal retry");
+    assert_eq!(first_err.kind, rship_core::ErrorKind::Network);
+    assert_eq!(first_err.retry, rship_core::RetryClass::Retryable);
+    assert!(
+        actor
+            .get_node("gd-stale-ops", "root", "ss_root")
+            .await
+            .unwrap()
+            .is_none(),
+        "stale parent must be evicted before engine retries single-shot"
+    );
+
+    let uploaded = b4
+        .put_single_shot(
+            &init_ss,
+            Box::pin(futures::stream::once(async {
+                Ok(Bytes::from_static(b"hello"))
+            })),
+        )
+        .await
+        .expect("retry single-shot must recreate parent and succeed");
+    assert_eq!(uploaded.size, 5);
+    assert_eq!(
+        read_gdrive_bytes(&b4, &RelPath::parse("ss/leaf/small.txt").unwrap()).await,
+        b"hello"
+    );
+}
+
+#[tokio::test]
+async fn gdrive_multi_cli_disk_state_actors_serialize_healing_sync_and_mkdir() {
+    let srv = MockGdriveServer::start().await;
+    {
+        let mut g = srv.state.lock().unwrap();
+        g.faults.enforce_parent_exists = true;
+        g.start_page_token = "tok-0".into();
+        g.files.insert(
+            "rec_old".into(),
+            MockFile {
+                id: "rec_old".into(),
+                name: "records".into(),
+                mime_type: FOLDER_MIME.into(),
+                parents: vec!["root".into()],
+                modified_time: "2026-11-28T00:16:39.000Z".into(),
+                data: vec![],
+                trashed: false,
+                shortcut_target: None,
+                app_properties: HashMap::new(),
+            },
+        );
+    }
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let state_path = state_dir.path().to_path_buf();
+
+    let open_cli_instance = || {
+        let actor = Arc::new(StateActor::open(&state_path).unwrap());
+        let inv: Arc<dyn DeltaInventoryStore> = actor.clone();
+        let mut cfg = srv.config("gd-multi-cli");
+        cfg.use_changes_feed = true;
+        let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+        let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
+        let backend = GdriveBackend::new(cfg, transport, auth, Some(inv), None);
+        (actor, backend)
+    };
+
+    // Bootstrap persistent on-disk SQLite inventory via initial CLI process.
+    {
+        let (actor0, b0) = open_cli_instance();
+        b0.bootstrap_inventory().await.unwrap();
+        actor0.flush().await.unwrap();
+    }
+
+    // Scenario 1: `records` deleted remotely -> 6 separate disk-backed CLI instances hit
+    // the stale SQLite row concurrently. Cross-process locks must coalesce `sync_changes()`
+    // to 1 `changes.list` RPC and create ZERO duplicate folders on Drive.
+    {
+        let mut g = srv.state.lock().unwrap();
+        g.files.remove("rec_old");
+        g.changes_by_token.insert(
+            "tok-0".into(),
+            MockChangePage {
+                items: vec![MockChangeItem {
+                    file_id: "rec_old".into(),
+                    removed: true,
+                    file: None,
+                }],
+                next_page_token: None,
+                new_start_page_token: Some("tok-1".into()),
+            },
+        );
+    }
+
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let (_actor, backend) = open_cli_instance();
+        handles.push(tokio::spawn(async move {
+            backend
+                .mkdir(&RelPath::parse("records/streamer/2026/12/02").unwrap())
+                .await
+        }));
+    }
+    for h in handles {
+        h.await
+            .unwrap()
+            .expect("concurrent multi-CLI mkdir after parent deletion must succeed");
+    }
+
+    {
+        let g = srv.state.lock().unwrap();
+        assert_eq!(
+            g.counters.change_params.len(),
+            1,
+            "6 concurrent CLI processes healing the same stale dir must coalesce to 1 changes.list call"
+        );
+        for name in ["records", "streamer", "2026", "12", "02"] {
+            let count = g
+                .files
+                .values()
+                .filter(|f| !f.trashed && f.mime_type == FOLDER_MIME && f.name == name)
+                .count();
+            assert_eq!(
+                count, 1,
+                "multi-CLI mkdir must create exactly one `{name}` folder (got {count})"
+            );
+        }
+    }
+
+    // Scenario 2: 6 concurrent CLI processes creating sibling streamer paths under a
+    // brand-new shared ancestor `shared_root` must create exactly ONE `shared_root`.
+    let mut handles2 = Vec::new();
+    for idx in 0..6 {
+        let (_actor, backend) = open_cli_instance();
+        let path = if idx % 2 == 0 {
+            RelPath::parse("shared_root/streamer_a/2026/12/03").unwrap()
+        } else {
+            RelPath::parse("shared_root/streamer_b/2026/12/03").unwrap()
+        };
+        handles2.push(tokio::spawn(async move { backend.mkdir(&path).await }));
+    }
+    for h in handles2 {
+        h.await
+            .unwrap()
+            .expect("concurrent multi-CLI sibling mkdir must succeed");
+    }
+    {
+        let g = srv.state.lock().unwrap();
+        for name in ["shared_root", "streamer_a", "streamer_b"] {
+            let count = g
+                .files
+                .values()
+                .filter(|f| !f.trashed && f.mime_type == FOLDER_MIME && f.name == name)
+                .count();
+            assert_eq!(
+                count, 1,
+                "multi-CLI sibling mkdir must create exactly one `{name}` folder (got {count})"
+            );
+        }
+    }
+
+    // Scenario 3: 4 concurrent CLI processes running `sync_changes()` must serialize on
+    // the cross-process `sync` lock so only 1 fetches `tok-1` and subsequent callers
+    // observe the already-advanced `tok-2` (never rolling back `change_tokens`).
+    {
+        let mut g = srv.state.lock().unwrap();
+        let added = MockFile {
+            id: "sync_file_1".into(),
+            name: "added.txt".into(),
+            mime_type: "text/plain".into(),
+            parents: vec!["root".into()],
+            modified_time: "2026-12-02T12:10:00.000Z".into(),
+            data: b"ok".to_vec(),
+            trashed: false,
+            shortcut_target: None,
+            app_properties: HashMap::new(),
+        };
+        g.files.insert(added.id.clone(), added.clone());
+        g.changes_by_token.insert(
+            "tok-1".into(),
+            MockChangePage {
+                items: vec![MockChangeItem {
+                    file_id: added.id.clone(),
+                    removed: false,
+                    file: Some(added),
+                }],
+                next_page_token: None,
+                new_start_page_token: Some("tok-2".into()),
+            },
+        );
+        g.counters.change_params.clear();
+    }
+
+    let mut handles3 = Vec::new();
+    for _ in 0..4 {
+        let (_actor, backend) = open_cli_instance();
+        handles3.push(tokio::spawn(async move { backend.sync_changes().await }));
+    }
+    for h in handles3 {
+        h.await
+            .unwrap()
+            .expect("concurrent multi-CLI sync_changes must succeed");
+    }
+
+    let (check_actor, check_backend) = open_cli_instance();
+    assert_eq!(
+        check_actor
+            .get_change_token(&check_backend.scope())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("tok-2"),
+        "change_token must advance to tok-2 without rollback"
+    );
+    {
+        let g = srv.state.lock().unwrap();
+        let tok1_calls = g
+            .counters
+            .change_params
+            .iter()
+            .filter(|p| p.get("pageToken").map(String::as_str) == Some("tok-1"))
+            .count();
+        assert_eq!(
+            tok1_calls, 1,
+            "cross-process sync lock must ensure only 1 CLI process fetches tok-1 (got {tok1_calls})"
+        );
+    }
+}

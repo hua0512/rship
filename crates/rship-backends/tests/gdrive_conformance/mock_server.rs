@@ -128,6 +128,10 @@ pub(crate) struct MockFaults {
     pub(crate) corrupt_download_body_once: bool,
     /// File/folder IDs that return HTTP `403 insufficientFilePermissions` on `files.get` / `files.list`.
     pub(crate) forbidden_file_ids: HashSet<String>,
+    /// Enforce Drive parent existence on `files.create`, upload POST, and `files.copy`:
+    /// missing parent IDs return HTTP `404 File not found: <parent>.` and trashed parents
+    /// mark newly created children as `trashed: true`.
+    pub(crate) enforce_parent_exists: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -190,6 +194,39 @@ impl MockDriveState {
             .get(http::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v == format!("Bearer {expected}"))
+    }
+
+    fn validate_parents(&self, parents: &[String]) -> Result<bool, Response> {
+        if !self.faults.enforce_parent_exists {
+            return Ok(false);
+        }
+        let mut any_trashed = false;
+        for pid in parents {
+            if matches!(pid.as_str(), "root" | "appDataFolder" | "sharedWithMe") {
+                continue;
+            }
+            let Some(parent) = self.files.get(pid) else {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    Json(json!({
+                        "error": {
+                            "code": 404,
+                            "message": format!("File not found: {pid}."),
+                            "errors": [{
+                                "domain": "global",
+                                "reason": "notFound",
+                                "message": format!("File not found: {pid}.")
+                            }]
+                        }
+                    })),
+                )
+                    .into_response());
+            };
+            if parent.trashed {
+                any_trashed = true;
+            }
+        }
+        Ok(any_trashed)
     }
 }
 
@@ -597,6 +634,10 @@ async fn handle_create_metadata(
                     .collect()
             })
             .unwrap_or_else(|| vec!["root".to_string()]);
+        let parent_trashed = match g.validate_parents(&parents) {
+            Ok(t) => t,
+            Err(resp) => return resp,
+        };
         let file = MockFile {
             id: id.clone(),
             name: body["name"].as_str().unwrap_or("").to_string(),
@@ -607,7 +648,7 @@ async fn handle_create_metadata(
                 .unwrap_or("2026-11-24T00:00:00.000Z")
                 .to_string(),
             data: vec![],
-            trashed: false,
+            trashed: parent_trashed,
             shortcut_target: None,
             app_properties: parse_app_props(&body),
         };
@@ -919,6 +960,10 @@ async fn handle_upload_init_or_multipart(
                             .collect()
                     })
                     .unwrap_or_else(|| vec!["root".to_string()]);
+                let parent_trashed = match g.validate_parents(&parents) {
+                    Ok(t) => t,
+                    Err(resp) => return resp,
+                };
                 let file = MockFile {
                     id: id.clone(),
                     name: meta["name"].as_str().unwrap_or("").to_string(),
@@ -929,7 +974,7 @@ async fn handle_upload_init_or_multipart(
                         .unwrap_or("2026-11-24T00:00:00.000Z")
                         .to_string(),
                     data: media,
-                    trashed: false,
+                    trashed: parent_trashed,
                     shortcut_target: None,
                     app_properties: parse_app_props(&meta),
                 };
@@ -985,6 +1030,9 @@ async fn handle_upload_init_or_multipart(
                             .collect()
                     })
                     .unwrap_or_else(|| vec!["root".to_string()]);
+                if let Err(resp) = g.validate_parents(&parents) {
+                    return resp;
+                }
                 (fid, name, parents, false)
             };
 
@@ -1465,6 +1513,10 @@ async fn handle_copy_file(
                     .collect()
             })
             .unwrap_or_else(|| src.parents.clone());
+        let parent_trashed = match g.validate_parents(&parents) {
+            Ok(t) => t,
+            Err(resp) => return resp,
+        };
         let modified_time = body["modifiedTime"]
             .as_str()
             .unwrap_or(&src.modified_time)
@@ -1484,7 +1536,7 @@ async fn handle_copy_file(
             parents,
             modified_time,
             data: src.data,
-            trashed: false,
+            trashed: parent_trashed,
             shortcut_target: None,
             app_properties,
         };

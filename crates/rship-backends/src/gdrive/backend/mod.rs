@@ -15,7 +15,7 @@ use rship_core::backend::{
 use rship_core::clock::{Clock, SystemClock};
 use rship_core::path::RelPath;
 use rship_core::source::{ByteStream, DataSource};
-use rship_core::state::{DeltaInventoryStore, DeltaScope, OperationRecord};
+use rship_core::state::{DeltaInventoryStore, DeltaScope, InventoryLockGuard, OperationRecord};
 use rship_core::types::{
     ByteRange, Capabilities, Checksum, ChunkAlignment, Entry, HashKind, NodeId, UploadTopology,
 };
@@ -177,6 +177,13 @@ where
     }
 }
 
+/// RAII guard releasing the cross-process lock before the in-process mutex so woken
+/// intra-process tasks immediately observe the OS lock as available.
+pub(super) struct ScopedGdriveLock {
+    _cross_process: Option<InventoryLockGuard>,
+    _local: tokio::sync::OwnedMutexGuard<()>,
+}
+
 /// Google Drive v3 storage backend.
 #[derive(Clone)]
 pub struct GdriveBackend {
@@ -203,6 +210,9 @@ struct GdriveInner {
     shortcut_targets: StdMutex<HashMap<String, (String, String)>>,
     /// Pooled `files.generateIds` IDs keyed by space (`"drive"` or `"appDataFolder"`).
     generated_id_pool: Mutex<(String, Vec<String>)>,
+    /// Serializes in-process change-feed sync and stale-directory cache healing before
+    /// acquiring the cross-process inventory scope lock.
+    sync_lock: Arc<Mutex<()>>,
     /// Lazily discovered canonical folder ID for Google Drive's `"root"` alias
     /// (e.g. `"0AI...PVA"`), learned at zero cost from top-level listings/uploads or
     /// queried once via `files.get("root")` when needed by `changes.list`.
@@ -239,6 +249,7 @@ impl GdriveBackend {
                 dir_id_cache: StdMutex::new(HashMap::new()),
                 shortcut_targets: StdMutex::new(HashMap::new()),
                 generated_id_pool: Mutex::new((String::new(), Vec::new())),
+                sync_lock: Arc::new(Mutex::new(())),
                 actual_root_id: tokio::sync::OnceCell::new(),
             }),
         }
@@ -322,6 +333,42 @@ impl GdriveBackend {
         lock
     }
 
+    /// Acquire the in-process and (when disk-backed) cross-process exclusive lock for
+    /// change-feed synchronization and stale-cache healing on `scope`.
+    pub(super) async fn lock_inventory_sync(&self, scope: &DeltaScope) -> Result<ScopedGdriveLock> {
+        let local = Arc::clone(&self.inner.sync_lock).lock_owned().await;
+        let cross_process = self
+            .inner
+            .inventory
+            .acquire_scope_lock(scope, "sync")
+            .await?;
+        Ok(ScopedGdriveLock {
+            _cross_process: cross_process,
+            _local: local,
+        })
+    }
+
+    /// Acquire the in-process per-prefix mutex and (when disk-backed) cross-process exclusive
+    /// lock before remote lookup/creation of `prefix`, preventing duplicate Drive folders across
+    /// concurrent CLI processes.
+    pub(super) async fn lock_mkdir_prefix(
+        &self,
+        scope: &DeltaScope,
+        prefix: &str,
+    ) -> Result<ScopedGdriveLock> {
+        let local = self.mkdir_lock_for(prefix).lock_owned().await;
+        let purpose = format!("mkdir:{prefix}");
+        let cross_process = self
+            .inner
+            .inventory
+            .acquire_scope_lock(scope, &purpose)
+            .await?;
+        Ok(ScopedGdriveLock {
+            _cross_process: cross_process,
+            _local: local,
+        })
+    }
+
     pub(super) fn lookup_dir_cache(&self, parent_id: &str, name: &str) -> Option<String> {
         lock_unpoisoned(&self.inner.dir_id_cache)
             .get(&(parent_id.to_string(), name.to_string()))
@@ -359,23 +406,184 @@ impl GdriveBackend {
         self.invalidate_shortcut_target(file_id);
     }
 
-    pub(super) async fn evict_cached_dir(&self, dir_id: &str) {
-        self.invalidate_dir_cache_for_id(dir_id);
+    /// Heal potentially stale cached directory IDs across both the in-memory `dir_id_cache`
+    /// (L0) and persistent `inventory` (L1) without corrupting `changes.list` checkpoints.
+    ///
+    /// - Always invalidates `suspect_dir_ids` (and their cached descendants) from L0.
+    /// - When `use_changes_feed` is disabled, evicts their subtrees directly from L1.
+    /// - When `use_changes_feed` is enabled, serializes behind `cache_heal_lock`:
+    ///   1. If a persisted `change_token` exists, runs incremental `sync_changes()` so external
+    ///      deletes, trashes, moves, and renames advance `change_tokens` atomically without
+    ///      ever triggering a full `bootstrap_inventory()` crawl.
+    ///   2. For any suspect IDs still unchanged in L1 (e.g., `changes.list` eventual-consistency
+    ///      lag, `incompleteSearch=true`, or an inventory without a token), probes Drive via
+    ///      `files.get` and evicts only confirmed missing/trashed/non-folder nodes or updates
+    ///      renamed/moved already-tracked directories.
+    ///
+    /// Returns `true` if at least one suspect ID was stale/evicted/updated, or `false` if every
+    /// suspect ID was verified still live and unchanged on Google Drive.
+    pub(super) async fn heal_stale_dir_cache(&self, suspect_dir_ids: &[String]) -> bool {
+        if suspect_dir_ids.is_empty() {
+            return false;
+        }
+
+        let mut unique_ids: Vec<String> = Vec::with_capacity(suspect_dir_ids.len());
+        let mut seen: std::collections::HashSet<&str> =
+            std::collections::HashSet::with_capacity(suspect_dir_ids.len());
+        for id in suspect_dir_ids {
+            if seen.insert(id.as_str()) {
+                unique_ids.push(id.clone());
+            }
+        }
+
+        // Always evict suspect entries (and their cached descendants) from L0.
+        for id in &unique_ids {
+            self.invalidate_dir_cache_for_id(id);
+        }
+
+        let scope = self.scope();
         if !self.inner.cfg.use_changes_feed {
-            let scope = self.scope();
             let _ = self
                 .inner
                 .inventory
                 .apply_change_batch(
                     &scope,
                     rship_core::state::DeltaChangeBatch {
-                        evict_subtree_root_ids: vec![dir_id.to_string()],
+                        evict_subtree_root_ids: unique_ids,
                         updated_at: self.inner.clock.now_unix_secs(),
                         ..Default::default()
                     },
                 )
                 .await;
+            return true;
         }
+
+        // Coalesce concurrent tasks AND concurrent CLI processes hitting the same stale dir.
+        let _local_sync = Arc::clone(&self.inner.sync_lock).lock_owned().await;
+        let _cross_sync = self
+            .inner
+            .inventory
+            .acquire_scope_lock(&scope, "sync")
+            .await
+            .ok()
+            .flatten();
+
+        let before_nodes = self
+            .inner
+            .inventory
+            .get_nodes_batch(&scope.remote_name, &scope.corpus_id, &unique_ids)
+            .await
+            .unwrap_or_default();
+        let had_non_l1_suspect = unique_ids.iter().any(|id| !before_nodes.contains_key(id));
+        if before_nodes.is_empty() {
+            // Already evicted from L1 (e.g. by a sibling worker or CLI process) or L0-only.
+            return true;
+        }
+
+        // Step 1: Prefer incremental `sync_changes_locked()` when a change token is persisted.
+        let mut remaining = before_nodes;
+        let has_token = self
+            .inner
+            .inventory
+            .get_change_token(&scope)
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+        if has_token
+            && let Ok(report) = self.sync_changes_locked().await
+            && !report.incomplete_search
+        {
+            let after_nodes = self
+                .inner
+                .inventory
+                .get_nodes_batch(&scope.remote_name, &scope.corpus_id, &unique_ids)
+                .await
+                .unwrap_or_default();
+            let l1_changed = remaining.iter().any(|(id, old)| {
+                after_nodes.get(id).is_none_or(|cur| {
+                    cur.parent_id != old.parent_id
+                        || cur.raw_name != old.raw_name
+                        || cur.trashed != old.trashed
+                        || cur.kind != old.kind
+                })
+            });
+            if l1_changed {
+                for id in &unique_ids {
+                    self.invalidate_dir_cache_for_id(id);
+                }
+                return true;
+            }
+            remaining = after_nodes;
+        }
+
+        // Step 2: Fallback probe for remaining suspect L1 entries (`changes.list` lag,
+        // `incompleteSearch=true`, sync failure, or inventory without a persisted token).
+        let mut evict_subtrees = Vec::new();
+        let mut upserts = Vec::new();
+
+        for (id, cached) in &remaining {
+            match self.get_file_by_id_tolerating_403(id).await {
+                Ok(tree::ProbeFileOutcome::NotFound | tree::ProbeFileOutcome::Forbidden) => {
+                    evict_subtrees.push(id.clone());
+                }
+                Ok(tree::ProbeFileOutcome::Found(file)) => {
+                    if (!self.inner.cfg.trashed_only && file.trashed)
+                        || file.mime_type != FOLDER_MIME
+                    {
+                        evict_subtrees.push(id.clone());
+                    } else {
+                        if !self.inner.cfg.shared_with_me
+                            && self.inner.cfg.effective_root_id() == "root"
+                            && self.inner.actual_root_id.get().is_none()
+                            && file.parents.first().is_some_and(|p| p != "root")
+                        {
+                            let _ = self.ensure_actual_root_id().await;
+                        }
+                        let fallback_parent = if self.inner.cfg.shared_with_me
+                            && file.shared_with_me_time.is_some()
+                            && cached.parent_id.as_deref() == Some(scope.root_id.as_str())
+                        {
+                            Some(scope.root_id.as_str())
+                        } else {
+                            None
+                        };
+                        let probed = self.drive_file_to_node(&file, fallback_parent);
+                        if probed.parent_id != cached.parent_id
+                            || probed.raw_name != cached.raw_name
+                        {
+                            upserts.push(probed);
+                        }
+                    }
+                }
+                Err(_) => {
+                    // Transient network/auth error while probing: leave L1 untouched.
+                }
+            }
+        }
+
+        if !evict_subtrees.is_empty() || !upserts.is_empty() {
+            let _ = self
+                .inner
+                .inventory
+                .apply_change_batch(
+                    &scope,
+                    rship_core::state::DeltaChangeBatch {
+                        upserts,
+                        evict_subtree_root_ids: evict_subtrees,
+                        updated_at: self.inner.clock.now_unix_secs(),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            // Purge any L0 entry a concurrent worker may have re-promoted before L1 updated.
+            for id in &unique_ids {
+                self.invalidate_dir_cache_for_id(id);
+            }
+            return true;
+        }
+
+        had_non_l1_suspect
     }
 
     pub(super) fn record_shortcut_target(

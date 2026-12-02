@@ -142,6 +142,12 @@ impl GdriveBackend {
 
     pub async fn bootstrap_inventory(&self) -> Result<ChangesSyncReport> {
         let scope = self.scope();
+        let _guard = self.lock_inventory_sync(&scope).await?;
+        self.bootstrap_inventory_locked().await
+    }
+
+    pub(super) async fn bootstrap_inventory_locked(&self) -> Result<ChangesSyncReport> {
+        let scope = self.scope();
         let start_token = self.get_start_page_token().await?;
 
         // Clear any stale inventory before streaming chunks into SQLite so peak RAM
@@ -206,8 +212,14 @@ impl GdriveBackend {
     /// - Detects folders moved **out of** `root_id` and recursively evicts their subtrees.
     pub async fn sync_changes(&self) -> Result<ChangesSyncReport> {
         let scope = self.scope();
+        let _guard = self.lock_inventory_sync(&scope).await?;
+        self.sync_changes_locked().await
+    }
+
+    pub(super) async fn sync_changes_locked(&self) -> Result<ChangesSyncReport> {
+        let scope = self.scope();
         let Some(mut page_token) = self.inner.inventory.get_change_token(&scope).await? else {
-            return self.bootstrap_inventory().await;
+            return self.bootstrap_inventory_locked().await;
         };
 
         let mut report = ChangesSyncReport::default();
@@ -220,7 +232,7 @@ impl GdriveBackend {
                         "Google Drive changes pageToken expired (410/400); clearing inventory and re-bootstrapping"
                     );
                     self.inner.inventory.clear_inventory(&scope).await?;
-                    return self.bootstrap_inventory().await;
+                    return self.bootstrap_inventory_locked().await;
                 }
                 ChangesPageOutcome::Page(page) => {
                     report.pages_processed += 1;
