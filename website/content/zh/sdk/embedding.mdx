@@ -21,13 +21,13 @@ section: sdk
 ```toml
 [dependencies]
 # 默认配置：轻量纯本地 SDK（不引入 HTTP、SQLite 与系统密钥环）
-rship = { git = "https://github.com/hua0512/rship", tag = "v0.1.0" }
+rship = { git = "https://github.com/hua0512/rship", tag = "v0.1.1" }
 
 # 常见服务端场景：本地 + Google Drive + SQLite 持久化断点续传
-rship = { git = "https://github.com/hua0512/rship", tag = "v0.1.0", features = ["gdrive", "sqlite"] }
+rship = { git = "https://github.com/hua0512/rship", tag = "v0.1.1", features = ["gdrive", "sqlite"] }
 
 # 全量功能：全部 10 种后端 + SQLite + 系统密钥环
-rship = { git = "https://github.com/hua0512/rship", tag = "v0.1.0", features = ["all-backends", "sqlite", "keyring"] }
+rship = { git = "https://github.com/hua0512/rship", tag = "v0.1.1", features = ["all-backends", "sqlite", "keyring"] }
 ```
 
 ### 2. `RshipClient`：加载 `rclone.conf`、精准 `move_files`、事件回调与优雅退出

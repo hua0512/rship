@@ -2,6 +2,28 @@
 
 All notable changes to `rship` are documented in this file.
 
+## [0.1.1] - 2026-12-02
+
+### Added
+- **Provider-Agnostic State Maintenance & Enhanced `rship gc` (`rship-state`, `rship-backends`, `rship`, `rship-cli`)**:
+  - Upgraded `journal.db` to schema v2 (`idx_jobs_updated_created`, automatic migration from v0.1.0) with safe covering-index `jobs` pruning and provider-agnostic expired `operations` pruning.
+  - Added cross-process throttled background state maintenance (`.maintenance.lock` with injectable `VirtualClock` support and backward clock-jump self-healing) wired into both SDK (`RshipClient`) and CLI transfer/`bisync` runs.
+  - Added provider-agnostic `inventory/*.db` inspection, `WAL_DMS_LOCK`-safe shard unlinking, immutable UTF-8 dry-run URI reads, and remote-removal/overwrite cleanup.
+  - Extended `rship gc` with `--prune-inventory`, `--older-than`, `--vacuum`, `--dry-run`, and `--all`.
+
+### Fixed
+- **Resumable Session Expiration & Abort Propagation (`rship-backends`)**:
+  - Stamped 7-day resumable session `expires_at` via injectable `Clock` in the GCS and Dropbox backends.
+  - Propagated real `abort_upload` errors across SFTP, WebDAV, and Local backends instead of swallowing failures.
+- **Security**:
+  - Bumped `curve25519-dalek` to `5.1.0` to resolve `RUSTSEC-2026-0620`.
+
+### Changed
+- **Documentation & Website**:
+  - Rewrote Chinese documentation and localized interactive widgets; widened layout and normalized typography scale on large screens.
+- **Dependencies & CI**:
+  - Updated Rust workspace dependencies (`http` 1.6, `jiff` 1.1, `windows-sys` 0.101), website dependencies, and GitHub Actions workflows.
+
 ## [0.1.0] - 2026-11-27
 
 > This 0.1.0 build supersedes the artifacts first published under the `v0.1.0` tag on 2026-11-26, which were built from a commit that had not passed CI. Persisted state from that build (`journal.db`, baselines) is upgraded automatically.
