@@ -903,7 +903,14 @@ impl GcsBackend {
             })
             .to_string(),
             remote_op_id: None,
-            expires_at_unix_secs: None,
+            // GCS resumable upload session URIs are valid for 7 days from initiation.
+            expires_at_unix_secs: Some(
+                self.inner
+                    .control_limiter
+                    .clock()
+                    .now_unix_secs()
+                    .saturating_add(7 * 86_400),
+            ),
         })
     }
 

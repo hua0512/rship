@@ -30,9 +30,12 @@ use memory::InMemoryReadState;
 use run_dir::run_blocking_fs;
 use sqlite::{SpilledReadState, SpilledSide};
 
+pub(crate) use run_dir::ensure_sqlite_tmpdir_exists;
 pub use run_dir::{
-    LazyRunDir, sweep_stale_runs, sweep_stale_runs_async, sweep_stale_runs_with_min_age,
-    sweep_stale_runs_with_min_age_async,
+    DEFAULT_RUN_SWEEP_MIN_AGE, LazyRunDir, count_stale_runs, count_stale_runs_async,
+    count_stale_sqlite_tmp_async, sweep_stale_runs, sweep_stale_runs_async,
+    sweep_stale_runs_with_min_age, sweep_stale_runs_with_min_age_async,
+    sweep_stale_sqlite_tmp_async,
 };
 
 /// Total entry ceiling (`src + dst`) kept in RAM before transparently spilling to SQLite.

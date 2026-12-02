@@ -258,18 +258,28 @@ pub enum Command {
         #[arg(long, help_heading = HEADING_OUTPUT)]
         json: bool,
     },
-    /// Garbage-collect stale/aborted operations from the state journal or remote S3 multipart uploads
+    /// Garbage-collect stale operations, old jobs, locks, runs, inventory shards, or remote multipart uploads
     Gc {
-        /// Delete all stored active operations (aborts their remote/staging sessions)
+        /// Force-delete all stored active/completing/reconciling operations (aborts active
+        /// remote/staging sessions; still preserves `IntegrityFailed` markers), prune old
+        /// non-terminal jobs without active operations, and prune orphan inventory shards
         #[arg(long)]
         all: bool,
         /// Abort stale incomplete multipart uploads on a remote bucket/prefix (e.g. `r2:my-bucket` or `aws:bucket/prefix`)
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["all", "prune_inventory", "vacuum"])]
         remote_multipart: Option<String>,
-        /// Minimum age of incomplete remote multipart uploads to abort (e.g. `7d`, `24h`, `0s`; default: `7d`)
-        #[arg(long, default_value = "7d")]
-        older_than: String,
-        /// Preview remote multipart GC without aborting anything
+        /// Minimum age threshold (e.g. `7d`, `24h`, `0s`; defaults to `7d` for `--remote-multipart`;
+        /// for local GC filters idle inventory shards with `--prune-inventory`, narrows `--all`
+        /// operations, and overrides job/lock retention when `--prune-inventory` is not set)
+        #[arg(long)]
+        older_than: Option<String>,
+        /// Prune orphaned (removed-remote), empty, or idle (`--older-than`) inventory cache shards
+        #[arg(long)]
+        prune_inventory: bool,
+        /// Reclaim fragmented SQLite free pages in `journal.db` via `VACUUM`
+        #[arg(long)]
+        vacuum: bool,
+        /// Preview what would be cleaned without deleting or aborting anything
         #[arg(short = 'n', long)]
         dry_run: bool,
         /// Output machine-readable JSON summary

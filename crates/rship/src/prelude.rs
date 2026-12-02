@@ -38,3 +38,8 @@ pub use rship_core::types::{
     BackendKind, ByteRange, Capabilities, Checksum, Entry, EntryKind, FsyncMode, HashKind, NodeId,
     StorageQuota,
 };
+#[cfg(feature = "sqlite")]
+pub use rship_state::{
+    InventoryPruneReport, JobPrunePolicy, MaintenancePolicy, MaintenanceReport,
+    OperationPrunePolicy,
+};

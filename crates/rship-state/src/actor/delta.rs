@@ -125,6 +125,14 @@ pub(super) fn apply_inventory_write(state: &mut ActorState, cmd: WriteCmd) -> Re
                 .map_err(|e| Error::state_store(format!("clear change token: {e}")))?;
                 tx.commit()
                     .map_err(|e| Error::state_store(format!("commit clear inventory tx: {e}")))?;
+                // Reclaim freed pages in-place without unlinking the DB under concurrent readers.
+                let _ = crate::maintenance::maybe_vacuum_conn(
+                    conn,
+                    64,
+                    0.50,
+                    false,
+                    crate::schema::STATE_DB_BUSY_TIMEOUT,
+                );
             }
             Ok(())
         }

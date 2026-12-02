@@ -84,26 +84,50 @@ impl ProviderAdapter for LocalAdapter {
         "local"
     }
 
-    async fn abort_gc_operation(&self, _ctx: &BuildContext<'_>, op: &OperationRecord) {
+    async fn abort_gc_operation(
+        &self,
+        _ctx: &BuildContext<'_>,
+        op: &OperationRecord,
+    ) -> rship_core::Result<()> {
         if let Some(tok) = op.session_token.clone() {
-            let _ = tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || -> rship_core::Result<()> {
                 let part_path = to_os_path(Path::new(&tok));
                 let mut manifest_os = part_path.as_os_str().to_os_string();
                 manifest_os.push(".parts");
                 let manifest_path = PathBuf::from(manifest_os);
-                let _ = std::fs::remove_file(&part_path);
-                let _ = std::fs::remove_file(&manifest_path);
+                for p in [&part_path, &manifest_path] {
+                    match std::fs::remove_file(p) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(rship_core::Error::io(
+                                format!("remove local staging file `{}`", p.display()),
+                                e,
+                            ));
+                        }
+                    }
+                }
+                Ok(())
             })
-            .await;
+            .await
+            .map_err(|e| rship_core::Error::protocol(format!("local gc abort join: {e}")))??;
         } else if let Some(root_str) = op.dst_endpoint.strip_prefix("local://") {
             let root_owned = root_str.to_string();
-            if let Ok(Ok(lb)) =
+            let lb =
                 tokio::task::spawn_blocking(move || LocalBackend::new("gc-local", root_owned))
                     .await
-            {
-                let _ = lb.abort_upload(op).await;
+                    .map_err(|e| rship_core::Error::protocol(format!("local gc abort join: {e}")))?;
+            match lb {
+                Ok(lb) => match lb.abort_upload(op).await {
+                    Ok(()) => {}
+                    Err(e) if e.is_not_found() || e.is_session_expired() => {}
+                    Err(e) => return Err(e),
+                },
+                Err(e) if e.is_not_found() => {}
+                Err(e) => return Err(e),
             }
         }
+        Ok(())
     }
 }
 
@@ -183,7 +207,7 @@ mod tests {
             Some(part_path.to_string_lossy().into_owned()),
         );
 
-        LocalAdapter.abort_gc_operation(&ctx, &op).await;
+        LocalAdapter.abort_gc_operation(&ctx, &op).await.unwrap();
 
         assert!(!part_path.exists(), "part file must be deleted");
         assert!(!manifest_path.exists(), ".parts manifest must be deleted");
@@ -218,7 +242,7 @@ mod tests {
             None,
         );
 
-        LocalAdapter.abort_gc_operation(&ctx, &op).await;
+        LocalAdapter.abort_gc_operation(&ctx, &op).await.unwrap();
 
         assert!(!part_path.exists(), "fallback part file must be deleted");
         assert!(

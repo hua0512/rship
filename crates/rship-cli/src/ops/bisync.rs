@@ -147,6 +147,9 @@ pub async fn execute_bisync(args: BisyncArgs, rt: &mut CliRuntime<'_>) -> Result
     )
     .with_progress(progress);
 
+    if !args.dry_run {
+        rt.client().maybe_run_maintenance().await;
+    }
     let run_res = engine.run(&cfg, sync_index).await;
     if let Some(d) = dashboard {
         d.stop(run_res.is_ok()).await;

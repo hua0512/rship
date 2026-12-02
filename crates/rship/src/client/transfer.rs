@@ -397,6 +397,10 @@ impl<'a> TransferBuilder<'a> {
         }
 
         let journal = self.client.journal()?;
+        #[cfg(feature = "sqlite")]
+        if !self.dry_run {
+            self.client.maybe_run_maintenance().await;
+        }
         let build_engine = |src_b: Arc<dyn StorageBackend>, dst_b: Arc<dyn StorageBackend>| {
             let mut engine = TransferEngine::new(
                 src_b,

@@ -22,7 +22,7 @@ use std::time::Duration;
 pub const STATE_DB_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Current `PRAGMA user_version` for persistent `journal.db`.
-pub const JOURNAL_SCHEMA_VERSION: u32 = 1;
+pub const JOURNAL_SCHEMA_VERSION: u32 = 2;
 /// Current `PRAGMA user_version` for persistent `baselines/<pair>.db` shards.
 pub const BASELINE_SCHEMA_VERSION: u32 = 1;
 /// Current `PRAGMA user_version` for persistent `inventory/<scope>.db` shards.
@@ -172,6 +172,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     options_json  TEXT,
     resume_cursor TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_jobs_updated_created ON jobs(updated_at, created_at);
 
 CREATE TABLE IF NOT EXISTS operations (
     op_id                 TEXT PRIMARY KEY,
@@ -531,6 +532,12 @@ fn ensure_journal_v1_schema(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+fn migrate_journal_v1_to_v2(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_jobs_updated_created ON jobs(updated_at, created_at);",
+    )
+}
+
 fn configure_wal_db(conn: &Connection, spec: &SchemaSpec<'_>) -> Result<()> {
     let label = spec.label;
     conn.busy_timeout(STATE_DB_BUSY_TIMEOUT)
@@ -661,7 +668,11 @@ const JOURNAL_SPEC: SchemaSpec<'static> = SchemaSpec {
     legacy_tables: &["jobs", "operations", "operation_parts", "bisync_state"],
     ddl: JOURNAL_SCHEMA,
     ensure_v1: Some(ensure_journal_v1_schema),
-    migrations: &[],
+    migrations: &[SchemaMigration {
+        from_version: 1,
+        to_version: 2,
+        apply: migrate_journal_v1_to_v2,
+    }],
 };
 
 const BASELINE_SPEC: SchemaSpec<'static> = SchemaSpec {
@@ -764,7 +775,7 @@ mod tests {
         {
             let conn = Connection::open(&journal_path).unwrap();
             configure_journal_db(&conn).unwrap();
-            assert_eq!(get_user_version(&conn), 1);
+            assert_eq!(get_user_version(&conn), JOURNAL_SCHEMA_VERSION);
         }
 
         // 2. Unversioned v0.1.0 journal.db missing optional legacy column `options_json` & `resume_cursor`.
@@ -796,7 +807,7 @@ mod tests {
             .unwrap();
             assert_eq!(get_user_version(&conn), 0);
             configure_journal_db(&conn).unwrap();
-            assert_eq!(get_user_version(&conn), 1);
+            assert_eq!(get_user_version(&conn), JOURNAL_SCHEMA_VERSION);
             // Must be able to select newly ensured v1 columns without error.
             let count: i64 = conn
                 .query_row(
@@ -806,6 +817,42 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(count, 0);
+        }
+
+        // 2b. Existing v1 journal.db (without `idx_jobs_updated_created`) migrates cleanly to v2.
+        let v1_path = dir.path().join("journal_v1.db");
+        {
+            let conn = Connection::open(&v1_path).unwrap();
+            conn.execute_batch(JOURNAL_SCHEMA).unwrap();
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS idx_jobs_updated_created; PRAGMA user_version = 1;",
+            )
+            .unwrap();
+            configure_journal_db(&conn).unwrap();
+            assert_eq!(get_user_version(&conn), JOURNAL_SCHEMA_VERSION);
+            let plan: Vec<String> = {
+                let mut stmt = conn
+                    .prepare(
+                        "EXPLAIN QUERY PLAN
+                         SELECT job_id FROM jobs
+                         ORDER BY updated_at DESC, created_at DESC, rowid DESC
+                         LIMIT 20",
+                    )
+                    .unwrap();
+                stmt.query_map([], |r| r.get::<_, String>(3))
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .collect()
+            };
+            let joined = plan.join(" | ");
+            assert!(
+                joined.contains("idx_jobs_updated_created"),
+                "list_jobs query must use idx_jobs_updated_created: {joined}"
+            );
+            assert!(
+                !joined.contains("TEMP B-TREE"),
+                "list_jobs query must avoid temp B-tree sort: {joined}"
+            );
         }
 
         // 3. Unversioned baseline & inventory shards also stamp `user_version = 1`.

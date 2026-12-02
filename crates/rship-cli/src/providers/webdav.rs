@@ -353,11 +353,15 @@ impl ProviderAdapter for WebdavAdapter {
         cleanup_webdav_secrets_with(cfg, delete_secret_if_ref);
     }
 
-    async fn abort_gc_operation(&self, ctx: &BuildContext<'_>, op: &OperationRecord) {
+    async fn abort_gc_operation(
+        &self,
+        ctx: &BuildContext<'_>,
+        op: &OperationRecord,
+    ) -> rship_core::Result<()> {
         abort_gc_for_remotes(ctx, op, |rcfg| {
             matches!(rcfg, RemoteConfig::Webdav(_)).then(RelPath::root)
         })
-        .await;
+        .await
     }
 
     fn export_bundle(

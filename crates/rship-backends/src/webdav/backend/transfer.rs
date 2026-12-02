@@ -1091,12 +1091,11 @@ impl WebdavBackend {
 
     pub(super) async fn abort_upload_impl(&self, op: &OperationRecord) -> Result<()> {
         if let Some(staging_url) = op.session_token.as_deref() {
-            let _ = self
-                .delete_reconciled(
-                    "DELETE(abort-chunked-v2)",
-                    &Self::ensure_trailing_slash(staging_url),
-                )
-                .await;
+            self.delete_reconciled(
+                "DELETE(abort-chunked-v2)",
+                &Self::ensure_trailing_slash(staging_url),
+            )
+            .await?;
         }
         Ok(())
     }

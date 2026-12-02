@@ -613,29 +613,51 @@ impl<'a> BuildContext<'a> {
     }
 }
 
-/// Shared best-effort GC upload-session abort helper across configured remotes whose
-/// `sub_for_remote` closure yields a backend sub-path (typically `RelPath::root()` or
-/// an extracted bucket name for bucketless S3/GCS remotes).
+/// Shared GC upload-session abort helper across configured remotes whose `sub_for_remote`
+/// closure yields a backend sub-path (typically `RelPath::root()` or an extracted bucket
+/// name for bucketless S3/GCS remotes).
+///
+/// Treats `NotFound` / `SessionExpired` (remote session already gone) and unconfigured
+/// remotes as `Ok(())`, while propagating transport/auth/permission errors so `rship gc`
+/// retains the journal row instead of silently orphaning remote multipart uploads.
 pub(super) async fn abort_gc_for_remotes<F>(
     ctx: &BuildContext<'_>,
     op: &OperationRecord,
     mut sub_for_remote: F,
-) where
+) -> rship_core::Result<()>
+where
     F: FnMut(&RemoteConfig) -> Option<RelPath>,
 {
     if op.session_token.is_none() {
-        return;
+        return Ok(());
     }
     let rctx = ctx.resolve_ctx();
+    let mut build_err: Option<rship_core::Error> = None;
     for (rname, rcfg) in &ctx.app_cfg.remotes {
-        if let Some(sub) = sub_for_remote(rcfg)
-            && let Ok((b, _)) = rship::factory::build_remote_backend(rname, rcfg, sub, &rctx)
-            && b.endpoint_identity() == op.dst_endpoint
-        {
-            let _ = b.abort_upload(op).await;
-            break;
+        let Some(sub) = sub_for_remote(rcfg) else {
+            continue;
+        };
+        match rship::factory::build_remote_backend(rname, rcfg, sub, &rctx) {
+            Ok((b, _)) => {
+                if b.endpoint_identity() == op.dst_endpoint {
+                    return match b.abort_upload(op).await {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.is_not_found() || e.is_session_expired() => Ok(()),
+                        Err(e) => Err(e),
+                    };
+                }
+            }
+            Err(e) => {
+                if build_err.is_none() {
+                    build_err = Some(e);
+                }
+            }
         }
     }
+    if let Some(e) = build_err {
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Uniform self-describing adapter implemented by each compiled storage provider.
@@ -659,8 +681,15 @@ pub trait ProviderAdapter: Send + Sync {
         cleanup_remote_keyring_secrets(cfg);
     }
 
-    /// Best-effort abort of a stale/orphaned upload session during `rship gc`.
-    async fn abort_gc_operation(&self, _ctx: &BuildContext<'_>, _op: &OperationRecord) {}
+    /// Abort a stale/orphaned upload session during `rship gc`, returning an error if
+    /// remote/staging cleanup failed for a reason other than the session already being gone.
+    async fn abort_gc_operation(
+        &self,
+        _ctx: &BuildContext<'_>,
+        _op: &OperationRecord,
+    ) -> rship_core::Result<()> {
+        Ok(())
+    }
 
     /// Export portable credentials for headless servers (`rship auth export`).
     fn export_bundle(
@@ -777,7 +806,8 @@ pub fn migrate_config_secrets(cfg: &mut AppConfig) -> Result<usize> {
     Ok(total)
 }
 
-/// Clean up OS Keyring entries and sidecar tokens for a removed remote.
+/// Clean up OS Keyring entries, sidecar tokens, and provider-agnostic `<state_dir>/inventory/`
+/// shards for a removed or replaced remote.
 pub fn cleanup_remote_secrets(remote_name: &str, cfg: &RemoteConfig, paths: &AppPaths) {
     let kind = cfg.kind_str();
     if let Some(adapter) = registered_providers()
@@ -786,16 +816,20 @@ pub fn cleanup_remote_secrets(remote_name: &str, cfg: &RemoteConfig, paths: &App
     {
         adapter.cleanup_secrets(remote_name, cfg, paths);
     }
+    let _ = rship_state::delete_remote_inventories_in_dir(&paths.state_dir, remote_name);
 }
 
 /// Abort a stale/orphaned resumable upload session across ANY registered provider (`rship gc`).
+///
+/// Returns `Err` if the remote/local abort failed due to transport/auth/I/O errors so the
+/// caller can retain the journal entry instead of orphaning remote parts.
 pub async fn abort_operation_for_gc(
     op: &OperationRecord,
     app_cfg: &AppConfig,
     paths: &AppPaths,
     transport: Option<&HttpTransport>,
     runtime_options: &rship::RuntimeOptions,
-) {
+) -> rship_core::Result<()> {
     let ctx = BuildContext {
         app_cfg,
         paths,
@@ -804,9 +838,13 @@ pub async fn abort_operation_for_gc(
         allow_changes_feed: false,
         runtime_options,
     };
-    if let Ok(adapter) = find_adapter(&op.backend_kind) {
-        adapter.abort_gc_operation(&ctx, op).await;
-    }
+    let adapter = find_adapter(&op.backend_kind).map_err(|e| {
+        rship_core::Error::unsupported(format!(
+            "cannot abort `{}` operation `{}`: {e}",
+            op.backend_kind, op.op_id
+        ))
+    })?;
+    adapter.abort_gc_operation(&ctx, op).await
 }
 
 #[cfg(test)]

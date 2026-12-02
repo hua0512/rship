@@ -3,12 +3,14 @@
 use rship_core::{Error, Result};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime};
 
 use crate::lock::ProcessLock;
 
 const SWEEP_MIN_AGE: Duration = Duration::from_secs(10);
+/// Default minimum directory age before sweeping an unlocked `run-*` directory.
+pub const DEFAULT_RUN_SWEEP_MIN_AGE: Duration = SWEEP_MIN_AGE;
 const GC_LOCK_MAX_ATTEMPTS: u32 = 40;
 const GC_LOCK_RETRY_DELAY: Duration = Duration::from_millis(25);
 
@@ -38,17 +40,15 @@ pub(super) fn run_blocking_fs<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// Ensure the configured `SQLITE_TMPDIR` directory exists lazily right before opening
-/// any spilled SQLite database (zero syscalls on read-only CLI commands or small runs).
-pub(super) fn ensure_sqlite_tmpdir_exists() {
-    static INIT: OnceLock<()> = OnceLock::new();
-    INIT.get_or_init(|| {
-        if let Some(dir) = std::env::var_os("SQLITE_TMPDIR") {
-            let p = PathBuf::from(dir);
-            if !p.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(&p);
-            }
+/// any spilled SQLite database or running `VACUUM` (zero syscalls on read-only CLI commands
+/// or small runs; re-creates cleanly if removed under a long-running daemon).
+pub(crate) fn ensure_sqlite_tmpdir_exists() {
+    if let Some(dir) = std::env::var_os("SQLITE_TMPDIR") {
+        let p = PathBuf::from(dir);
+        if !p.as_os_str().is_empty() && !p.is_dir() {
+            let _ = std::fs::create_dir_all(&p);
         }
-    });
+    }
 }
 
 enum InitAttempt {
@@ -271,6 +271,193 @@ pub async fn sweep_stale_runs_with_min_age_async(runs_dir: PathBuf, min_age: Dur
     tokio::task::spawn_blocking(move || sweep_stale_runs_blocking(&runs_dir, min_age))
         .await
         .unwrap_or(0)
+}
+
+/// Count orphaned `run-*` directories and legacy `sync-*.db*` files under `runs_dir`
+/// without creating any files or deleting anything (for `--dry-run` preview).
+pub fn count_stale_runs(runs_dir: &Path, min_age: Duration) -> usize {
+    run_blocking_fs(|| count_stale_runs_blocking(runs_dir, min_age))
+}
+
+/// Async version of [`count_stale_runs`] executing on Tokio's blocking pool.
+pub async fn count_stale_runs_async(runs_dir: PathBuf, min_age: Duration) -> usize {
+    tokio::task::spawn_blocking(move || count_stale_runs_blocking(&runs_dir, min_age))
+        .await
+        .unwrap_or(0)
+}
+
+fn count_stale_runs_blocking(runs_dir: &Path, min_age: Duration) -> usize {
+    if !runs_dir.is_dir() {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(runs_dir) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut stale = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if path.is_dir() && name.starts_with("run-") {
+            if !min_age.is_zero()
+                && let Ok(meta) = entry.metadata()
+                && let Ok(modified) = meta.modified()
+                && let Ok(age) = now.duration_since(modified)
+                && age < min_age
+            {
+                continue;
+            }
+            let lock_path = path.join(".run.lock");
+            if !lock_path.exists() {
+                stale += 1;
+            } else if let Ok(file) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                && file.try_lock().is_ok()
+            {
+                stale += 1;
+            }
+        } else if path.is_file()
+            && name.starts_with("sync-")
+            && (name.ends_with(".db")
+                || name.ends_with(".db-journal")
+                || name.ends_with(".db-wal")
+                || name.ends_with(".db-shm"))
+        {
+            stale += 1;
+        }
+    }
+    stale
+}
+
+/// Count orphaned SQLite external-sort temp files under `<runs_dir>/sqlite-tmp`
+/// without creating `.gc.lock` or deleting anything (for `--dry-run` preview).
+pub async fn count_stale_sqlite_tmp_async(runs_dir: PathBuf, min_age: Duration) -> usize {
+    tokio::task::spawn_blocking(move || count_stale_sqlite_tmp_blocking(&runs_dir, min_age))
+        .await
+        .unwrap_or(0)
+}
+
+fn count_stale_sqlite_tmp_blocking(runs_dir: &Path, min_age: Duration) -> usize {
+    let sqlite_tmp_dir = runs_dir.join("sqlite-tmp");
+    if !sqlite_tmp_dir.is_dir() {
+        return 0;
+    }
+    let now = SystemTime::now();
+    if has_any_active_run_dir(runs_dir, now) {
+        return 0;
+    }
+    let Ok(tmp_entries) = std::fs::read_dir(&sqlite_tmp_dir) else {
+        return 0;
+    };
+    let mut stale = 0usize;
+    for entry in tmp_entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if !min_age.is_zero()
+            && let Ok(modified) = meta.modified()
+            && !now.duration_since(modified).is_ok_and(|age| age >= min_age)
+        {
+            continue;
+        }
+        stale += 1;
+    }
+    stale
+}
+
+/// Reclaim orphaned SQLite external-sort temp files under `<runs_dir>/sqlite-tmp`
+/// (used on Unix via `SQLITE_TMPDIR`; SQLite's Windows VFS uses `GetTempPathW` instead).
+///
+/// Skips cleanly whenever any `run-*` directory under `runs_dir` is active or locked, and
+/// skips files younger than `min_age`.
+pub async fn sweep_stale_sqlite_tmp_async(runs_dir: PathBuf, min_age: Duration) -> usize {
+    tokio::task::spawn_blocking(move || sweep_stale_sqlite_tmp_blocking(&runs_dir, min_age))
+        .await
+        .unwrap_or(0)
+}
+
+fn has_any_active_run_dir(runs_dir: &Path, now: SystemTime) -> bool {
+    let Ok(entries) = std::fs::read_dir(runs_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        if !path.is_dir() || !name.starts_with("run-") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata()
+            && let Ok(modified) = meta.modified()
+            && let Ok(age) = now.duration_since(modified)
+            && age < SWEEP_MIN_AGE
+        {
+            return true;
+        }
+        let lock_path = path.join(".run.lock");
+        if lock_path.exists() {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+            {
+                Ok(file) => {
+                    if file.try_lock().is_err() {
+                        return true;
+                    }
+                }
+                Err(_) => return true,
+            }
+        }
+    }
+    false
+}
+
+fn sweep_stale_sqlite_tmp_blocking(runs_dir: &Path, min_age: Duration) -> usize {
+    let sqlite_tmp_dir = runs_dir.join("sqlite-tmp");
+    if !sqlite_tmp_dir.is_dir() {
+        return 0;
+    }
+    let Ok(_gc_lock) = ProcessLock::try_acquire_file(&runs_dir.join(".gc.lock")) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    if has_any_active_run_dir(runs_dir, now) {
+        return 0;
+    }
+    let Ok(tmp_entries) = std::fs::read_dir(&sqlite_tmp_dir) else {
+        return 0;
+    };
+    let mut reclaimed = 0usize;
+    for entry in tmp_entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if !min_age.is_zero()
+            && let Ok(modified) = meta.modified()
+            && !now.duration_since(modified).is_ok_and(|age| age >= min_age)
+        {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            reclaimed += 1;
+        }
+    }
+    reclaimed
 }
 
 fn sweep_stale_runs_blocking(runs_dir: &Path, min_age: Duration) -> usize {

@@ -550,7 +550,11 @@ impl ProviderAdapter for S3Adapter {
         Some("s3")
     }
 
-    async fn abort_gc_operation(&self, ctx: &BuildContext<'_>, op: &OperationRecord) {
+    async fn abort_gc_operation(
+        &self,
+        ctx: &BuildContext<'_>,
+        op: &OperationRecord,
+    ) -> rship_core::Result<()> {
         abort_gc_for_remotes(ctx, op, |rcfg| {
             let RemoteConfig::S3(scfg) = rcfg else {
                 return None;
@@ -562,7 +566,7 @@ impl ProviderAdapter for S3Adapter {
                     .and_then(|b| RelPath::parse(&b).ok())
             }
         })
-        .await;
+        .await
     }
 
     fn export_bundle(

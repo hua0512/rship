@@ -1060,3 +1060,998 @@ exclude = ["*.log"]
     assert!(long_txt.contains("Backend Overrides:"));
     assert!(long_txt.contains("--drive-stop-on-upload-limit"));
 }
+
+#[test]
+fn cli_gc_dry_run_expired_ops_jobs_inventory_vacuum_config_rm_and_bisync_maintenance() {
+    use rship_core::path::RelPath;
+    use rship_core::state::{
+        DeltaChangeBatch, DeltaInventoryStore, DeltaNodeRecord, DeltaScope, DstPrecondition,
+        JobMode, JobRecord, JobStatus, JournalStore, OperationRecord, OperationState,
+        SourceVersion, compute_session_key, integrity_marker_key,
+    };
+    use rship_core::types::EntryKind;
+    use rship_state::{ProcessLock, StateActor};
+    use std::time::{Duration, SystemTime};
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = tmp.path().join("config.toml");
+    let state = tmp.path().join("state");
+    let keep_dir = tmp.path().join("keep_local");
+    let rm_dir = tmp.path().join("rm_local");
+    std::fs::create_dir_all(&keep_dir).unwrap();
+    std::fs::create_dir_all(&rm_dir).unwrap();
+
+    // Configure two local remotes (testing provider-agnostic inventory cleanup on non-gdrive remotes too).
+    std::fs::write(
+        &cfg,
+        format!(
+            "[remotes.keep_rem]\ntype = \"local\"\nroot = {:?}\n\n[remotes.rm_rem]\ntype = \"local\"\nroot = {:?}\n",
+            keep_dir.display().to_string(),
+            rm_dir.display().to_string(),
+        ),
+    )
+    .unwrap();
+
+    let now = rship_core::time::now_unix_secs();
+    let old = now - 60 * 86_400;
+
+    // Seed journal jobs, operations (expired active, live active, integrity marker), and 3 inventory shards
+    // (`keep_rem`, `rm_rem`, and `orphan_rem` not in config.toml).
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let actor = StateActor::open(&state).unwrap();
+        actor
+            .upsert_job(&JobRecord {
+                job_id: "job-old-done".into(),
+                mode: JobMode::Sync,
+                src_spec: "a".into(),
+                dst_spec: "b".into(),
+                status: JobStatus::Completed,
+                files_total: 1,
+                files_done: 1,
+                bytes_total: 10,
+                bytes_done: 10,
+                created_at: old,
+                updated_at: old,
+                options_json: None,
+                resume_cursor: None,
+            })
+            .await
+            .unwrap();
+        actor
+            .upsert_job(&JobRecord {
+                job_id: "job-recent-done".into(),
+                mode: JobMode::Sync,
+                src_spec: "a".into(),
+                dst_spec: "b".into(),
+                status: JobStatus::Completed,
+                files_total: 1,
+                files_done: 1,
+                bytes_total: 10,
+                bytes_done: 10,
+                created_at: now - 30,
+                updated_at: now - 30,
+                options_json: None,
+                resume_cursor: None,
+            })
+            .await
+            .unwrap();
+
+        let mk_op = |id: &str, kind: &str, st: OperationState, upd: i64, exp: Option<i64>| {
+            let rel = RelPath::parse(&format!("{id}.bin")).unwrap();
+            let raw = compute_session_key("local://a", id, &format!("{kind}://b"), &rel);
+            let skey = if st == OperationState::IntegrityFailed {
+                integrity_marker_key(&raw)
+            } else {
+                raw
+            };
+            OperationRecord {
+                op_id: id.into(),
+                session_key: skey,
+                job_id: "job-ops".into(),
+                src_endpoint: "local://a".into(),
+                dst_endpoint: format!("{kind}://b"),
+                src_raw_path: format!("{id}.bin"),
+                dst_raw_path: format!("{id}.bin"),
+                dst_nfc_path: rel,
+                src_version: SourceVersion {
+                    node_id: None,
+                    size: 512,
+                    mtime_ns: 1,
+                    ctime_ns: None,
+                    etag: None,
+                },
+                dst_precondition: DstPrecondition::Absent,
+                existing_dst_node_id: None,
+                remote_op_id: None,
+                backend_kind: kind.into(),
+                session_token: Some(format!("tok-{id}")),
+                backend_meta: "{}".into(),
+                planned_chunk_size: 256,
+                confirmed_offset: 0,
+                state: st,
+                created_at: upd,
+                updated_at: upd,
+                expires_at: exp,
+            }
+        };
+        actor
+            .put_operation(&mk_op(
+                "op-expired-gcs",
+                "gcs",
+                OperationState::Active,
+                now - 10 * 86_400,
+                Some(now - 7200),
+            ))
+            .await
+            .unwrap();
+        actor
+            .put_operation(&mk_op(
+                "op-live-s3",
+                "s3",
+                OperationState::Active,
+                now - 60,
+                None,
+            ))
+            .await
+            .unwrap();
+        actor
+            .put_operation(&mk_op(
+                "op-integrity-keep",
+                "gcs",
+                OperationState::IntegrityFailed,
+                old,
+                Some(old),
+            ))
+            .await
+            .unwrap();
+
+        for remote in ["keep_rem", "rm_rem", "orphan_rem"] {
+            let scope = DeltaScope {
+                remote_name: remote.into(),
+                principal: "p".into(),
+                corpus_id: "root".into(),
+                root_id: "root".into(),
+            };
+            actor
+                .apply_change_batch(
+                    &scope,
+                    DeltaChangeBatch {
+                        upserts: vec![DeltaNodeRecord {
+                            file_id: "f1".into(),
+                            parent_id: Some("root".into()),
+                            raw_name: "a.txt".into(),
+                            nfc_name: "a.txt".into(),
+                            kind: EntryKind::File,
+                            size: 10,
+                            mtime_ns: 1,
+                            md5: None,
+                            trashed: false,
+                            generation: 1,
+                            updated_at: now,
+                        }],
+                        remove_file_ids: vec![],
+                        evict_subtree_root_ids: vec![],
+                        new_start_page_token: Some("tok".into()),
+                        updated_at: now,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        actor.shutdown().await.unwrap();
+    });
+
+    let count_inv_dbs = || -> usize {
+        std::fs::read_dir(state.join("inventory"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("db"))
+            .count()
+    };
+    assert_eq!(count_inv_dbs(), 3);
+
+    // 1. `rship config rm rm_rem` removes `rm_rem`'s inventory shard provider-agnostically.
+    let rm_out = Command::new(rship_bin())
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "config",
+            "rm",
+            "rm_rem",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rm_out.status.success(),
+        "config rm failed: {}",
+        String::from_utf8_lossy(&rm_out.stderr)
+    );
+    assert_eq!(
+        count_inv_dbs(),
+        2,
+        "config rm must delete removed remote's inventory shard"
+    );
+
+    // 2. `rship gc --prune-inventory --older-than 30d --dry-run --json` previews without deleting
+    //    and preserves the default 1,000-job history floor (`pruned_jobs == 0`).
+    let dry_out = Command::new(rship_bin())
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "gc",
+            "--prune-inventory",
+            "--older-than",
+            "30d",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(dry_out.status.success());
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(dry_json["cleaned_operations"], 1); // op-expired-gcs
+    assert_eq!(dry_json["pruned_jobs"], 0); // `--prune-inventory` keeps the 1,000-job floor
+    assert_eq!(dry_json["pruned_inventory_shards"], 1); // orphan_rem
+    assert_eq!(
+        count_inv_dbs(),
+        2,
+        "dry-run must not delete inventory shards"
+    );
+
+    // 3. Real `rship gc --prune-inventory --older-than 30d --vacuum --json` executes cleanly
+    //    while keeping `job-old-done` under the default job-history floor.
+    let gc_out = Command::new(rship_bin())
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "gc",
+            "--prune-inventory",
+            "--older-than",
+            "30d",
+            "--vacuum",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        gc_out.status.success(),
+        "gc failed: {}",
+        String::from_utf8_lossy(&gc_out.stderr)
+    );
+    let gc_json: serde_json::Value = serde_json::from_slice(&gc_out.stdout).unwrap();
+    assert_eq!(gc_json["ok"], true);
+    assert_eq!(gc_json["cleaned_operations"], 1);
+    assert_eq!(gc_json["pruned_jobs"], 0);
+    assert_eq!(gc_json["pruned_inventory_shards"], 1);
+    assert_eq!(
+        count_inv_dbs(),
+        1,
+        "only keep_rem inventory shard must remain"
+    );
+
+    // 3b. Explicit `rship gc --older-than 30d --json` (without `--prune-inventory`) sets
+    //     `keep_recent = 0` and prunes `job-old-done` while preserving `job-recent-done`.
+    let gc_jobs = Command::new(rship_bin())
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "gc",
+            "--older-than",
+            "30d",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(gc_jobs.status.success());
+    let gc_jobs_json: serde_json::Value = serde_json::from_slice(&gc_jobs.stdout).unwrap();
+    assert_eq!(gc_jobs_json["ok"], true);
+    assert_eq!(gc_jobs_json["pruned_jobs"], 1);
+
+    // Verify `op-live-s3` and `op-integrity-keep` survived, and `job-recent-done` survived.
+    let st_out = Command::new(rship_bin())
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "status",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(st_out.status.success());
+    let st_json: serde_json::Value = serde_json::from_slice(&st_out.stdout).unwrap();
+    let op_ids: Vec<&str> = st_json["active_operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|o| o["op_id"].as_str())
+        .collect();
+    assert!(op_ids.contains(&"op-live-s3"));
+    assert!(op_ids.contains(&"op-integrity-keep"));
+    assert!(!op_ids.contains(&"op-expired-gcs"));
+    let job_ids: Vec<&str> = st_json["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|j| j["job_id"].as_str())
+        .collect();
+    assert!(job_ids.contains(&"job-recent-done"));
+    assert!(!job_ids.contains(&"job-old-done"));
+
+    // 4. `rship bisync` also triggers throttled maintenance (sweeping stale locks).
+    let stale_lock = ProcessLock::try_acquire(&state.join("locks"), "stale-bisync-lock").unwrap();
+    let stale_lock_path = stale_lock.path().to_path_buf();
+    drop(stale_lock);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&stale_lock_path)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(48 * 3600))
+        .unwrap();
+
+    let ba = tmp.path().join("bisync_a");
+    let bb = tmp.path().join("bisync_b");
+    std::fs::create_dir_all(&ba).unwrap();
+    std::fs::create_dir_all(&bb).unwrap();
+    std::fs::write(ba.join("hi.txt"), b"hi").unwrap();
+    let bi_out = Command::new(rship_bin())
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "bisync",
+            ba.to_str().unwrap(),
+            bb.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        bi_out.status.success(),
+        "bisync failed: {}",
+        String::from_utf8_lossy(&bi_out.stderr)
+    );
+    assert!(
+        !stale_lock_path.exists(),
+        "bisync must trigger throttled maintenance and sweep >24h stale locks"
+    );
+}
+
+#[test]
+fn cli_gc_safety_invariants_dry_run_parity_wal_preservation_and_conflicts() {
+    use rship_core::path::RelPath;
+    use rship_core::state::{
+        DeltaChangeBatch, DeltaInventoryStore, DeltaNodeRecord, DeltaScope, DstPrecondition,
+        JobMode, JobRecord, JobStatus, JournalStore, OperationRecord, OperationState,
+        SourceVersion, compute_session_key, integrity_marker_key,
+    };
+    use rship_core::types::EntryKind;
+    use rship_state::{ProcessLock, StateActor};
+    use std::time::{Duration, SystemTime};
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = tmp.path().join("config.toml");
+    let state = tmp.path().join("state");
+    let missing_state = tmp.path().join("never_created_state");
+    let keep_dir = tmp.path().join("keep_local");
+    std::fs::create_dir_all(&keep_dir).unwrap();
+    std::fs::write(
+        &cfg,
+        format!(
+            "[remotes.keep_rem]\ntype = \"local\"\nroot = {:?}\n",
+            keep_dir.display().to_string(),
+        ),
+    )
+    .unwrap();
+
+    // 1. `--dry-run` on a non-existent state_dir must not create `state_dir` or `journal.db`.
+    let dry_missing = Command::new(rship_bin())
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--state-dir",
+            missing_state.to_str().unwrap(),
+            "gc",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(dry_missing.status.success());
+    let dry_missing_json: serde_json::Value = serde_json::from_slice(&dry_missing.stdout).unwrap();
+    assert_eq!(dry_missing_json["ok"], true);
+    assert_eq!(dry_missing_json["dry_run"], true);
+    assert_eq!(dry_missing_json["cleaned_operations"], 0);
+    assert!(
+        !missing_state.exists(),
+        "gc --dry-run must never create a non-existent state_dir"
+    );
+
+    // 2. `--remote-multipart` rejects conflicting flags `--all`, `--prune-inventory`, `--vacuum`.
+    for bad_flag in ["--all", "--prune-inventory", "--vacuum"] {
+        let out = Command::new(rship_bin())
+            .args([
+                "--config",
+                cfg.to_str().unwrap(),
+                "--state-dir",
+                missing_state.to_str().unwrap(),
+                "gc",
+                "--remote-multipart",
+                "r2:bucket",
+                bad_flag,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "gc --remote-multipart with {bad_flag} must be rejected by clap"
+        );
+    }
+
+    // 3. Seed `Completing`, `NeedsReconciliation` (old & fresh), non-expiring `Active`,
+    //    `IntegrityFailed`, and an expired `Active` op sharing `job_id == "job-linked-old"`.
+    let now = rship_core::time::now_unix_secs();
+    let old = now - 60 * 86_400;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let actor = StateActor::open(&state).unwrap();
+        actor
+            .upsert_job(&JobRecord {
+                job_id: "job-linked-old".into(),
+                mode: JobMode::Sync,
+                src_spec: "a".into(),
+                dst_spec: "b".into(),
+                status: JobStatus::Completed,
+                files_total: 1,
+                files_done: 1,
+                bytes_total: 10,
+                bytes_done: 10,
+                created_at: old,
+                updated_at: old,
+                options_json: None,
+                resume_cursor: None,
+            })
+            .await
+            .unwrap();
+
+        let mk_op =
+            |id: &str, job_id: &str, kind: &str, st: OperationState, upd: i64, exp: Option<i64>| {
+                let rel = RelPath::parse(&format!("{id}.bin")).unwrap();
+                let raw = compute_session_key("local://a", id, &format!("{kind}://b"), &rel);
+                let skey = if st == OperationState::IntegrityFailed {
+                    integrity_marker_key(&raw)
+                } else {
+                    raw
+                };
+                OperationRecord {
+                    op_id: id.into(),
+                    session_key: skey,
+                    job_id: job_id.into(),
+                    src_endpoint: "local://a".into(),
+                    dst_endpoint: format!("{kind}://b"),
+                    src_raw_path: format!("{id}.bin"),
+                    dst_raw_path: format!("{id}.bin"),
+                    dst_nfc_path: rel,
+                    src_version: SourceVersion {
+                        node_id: None,
+                        size: 512,
+                        mtime_ns: 1,
+                        ctime_ns: None,
+                        etag: None,
+                    },
+                    dst_precondition: DstPrecondition::Absent,
+                    existing_dst_node_id: None,
+                    remote_op_id: None,
+                    backend_kind: kind.into(),
+                    session_token: Some(format!("tok-{id}")),
+                    backend_meta: "{}".into(),
+                    planned_chunk_size: 256,
+                    confirmed_offset: 0,
+                    state: st,
+                    created_at: upd,
+                    updated_at: upd,
+                    expires_at: exp,
+                }
+            };
+
+        for op in [
+            mk_op(
+                "op-completing-old",
+                "job-other",
+                "s3",
+                OperationState::Completing,
+                old,
+                None,
+            ),
+            mk_op(
+                "op-reconcile-old",
+                "job-other",
+                "s3",
+                OperationState::NeedsReconciliation,
+                old,
+                None,
+            ),
+            mk_op(
+                "op-reconcile-fresh",
+                "job-other",
+                "s3",
+                OperationState::NeedsReconciliation,
+                now - 10,
+                None,
+            ),
+            mk_op(
+                "op-nonexp-active-old",
+                "job-other",
+                "s3",
+                OperationState::Active,
+                old,
+                None,
+            ),
+            mk_op(
+                "op-integrity-keep",
+                "job-other",
+                "s3",
+                OperationState::IntegrityFailed,
+                old,
+                None,
+            ),
+            mk_op(
+                "op-expired-linked",
+                "job-linked-old",
+                "gcs",
+                OperationState::Active,
+                old,
+                Some(now - 7200),
+            ),
+        ] {
+            actor.put_operation(&op).await.unwrap();
+        }
+
+        let scope = DeltaScope {
+            remote_name: "keep_rem".into(),
+            principal: "p".into(),
+            corpus_id: "root".into(),
+            root_id: "root".into(),
+        };
+        actor
+            .apply_change_batch(
+                &scope,
+                DeltaChangeBatch {
+                    upserts: vec![DeltaNodeRecord {
+                        file_id: "f1".into(),
+                        parent_id: Some("root".into()),
+                        raw_name: "a.txt".into(),
+                        nfc_name: "a.txt".into(),
+                        kind: EntryKind::File,
+                        size: 10,
+                        mtime_ns: 1,
+                        md5: None,
+                        trashed: false,
+                        generation: 1,
+                        updated_at: old,
+                    }],
+                    remove_file_ids: vec![],
+                    evict_subtree_root_ids: vec![],
+                    new_start_page_token: Some("tok".into()),
+                    updated_at: old,
+                },
+            )
+            .await
+            .unwrap();
+        actor.shutdown().await.unwrap();
+    });
+
+    // Backdate the `keep_rem` inventory shard so it qualifies as idle (>30d), and add an old lock.
+    let inv_db = std::fs::read_dir(state.join("inventory"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().and_then(|x| x.to_str()) == Some("db"))
+        .unwrap();
+    let old_sys = SystemTime::now() - Duration::from_secs(60 * 86_400);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&inv_db)
+        .unwrap()
+        .set_modified(old_sys)
+        .unwrap();
+    let lock = ProcessLock::try_acquire(&state.join("locks"), "preview-stale").unwrap();
+    let lock_path = lock.path().to_path_buf();
+    drop(lock);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&lock_path)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(48 * 3600))
+        .unwrap();
+
+    // 4. `gc --prune-inventory --older-than 30d` without a `config.toml` MUST NOT wipe
+    //    active shards as orphans (only idle check applies if `--older-than` matches).
+    //    First check without `--older-than` and missing `--config`: must prune 0 shards!
+    let missing_cfg = tmp.path().join("missing_config.toml");
+    let no_cfg_gc = Command::new(rship_bin())
+        .args([
+            "--config",
+            missing_cfg.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "gc",
+            "--prune-inventory",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(no_cfg_gc.status.success());
+    let no_cfg_json: serde_json::Value = serde_json::from_slice(&no_cfg_gc.stdout).unwrap();
+    assert_eq!(
+        no_cfg_json["pruned_inventory_shards"], 0,
+        "missing config.toml must never treat existing shards as orphans"
+    );
+
+    // 5. `gc --older-than 0s --dry-run --json` (WITHOUT `--all`) MUST:
+    //    - protect `Completing`, `NeedsReconciliation`, non-expiring `Active`, `IntegrityFailed`
+    //    - count `op-expired-linked` (1) AND accurately preview `job-linked-old` (1) even though
+    //      `op-expired-linked.job_id == "job-linked-old"`
+    //    - preview `swept_locks == 1`
+    let dry_ops = Command::new(rship_bin())
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "gc",
+            "--older-than",
+            "0s",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(dry_ops.status.success());
+    let dry_ops_json: serde_json::Value = serde_json::from_slice(&dry_ops.stdout).unwrap();
+    assert_eq!(dry_ops_json["cleaned_operations"], 1);
+    assert_eq!(dry_ops_json["pruned_jobs"], 1);
+    assert_eq!(dry_ops_json["swept_locks"], 1);
+    assert!(lock_path.exists(), "dry-run must not delete stale lock");
+
+    // 6. Real `gc --older-than 0s --json` matches the dry-run counts and keeps all protected ops!
+    let real_ops = Command::new(rship_bin())
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "gc",
+            "--older-than",
+            "0s",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(real_ops.status.success());
+    let real_ops_json: serde_json::Value = serde_json::from_slice(&real_ops.stdout).unwrap();
+    assert_eq!(real_ops_json["cleaned_operations"], 1);
+    assert_eq!(real_ops_json["pruned_jobs"], 1);
+    assert_eq!(real_ops_json["swept_locks"], 1);
+    assert!(!lock_path.exists());
+
+    let st1 = Command::new(rship_bin())
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "status",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let st1_json: serde_json::Value = serde_json::from_slice(&st1.stdout).unwrap();
+    let ops1: Vec<&str> = st1_json["active_operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|o| o["op_id"].as_str())
+        .collect();
+    assert!(ops1.contains(&"op-completing-old"));
+    assert!(ops1.contains(&"op-reconcile-old"));
+    assert!(ops1.contains(&"op-reconcile-fresh"));
+    assert!(ops1.contains(&"op-nonexp-active-old"));
+    assert!(ops1.contains(&"op-integrity-keep"));
+    assert!(!ops1.contains(&"op-expired-linked"));
+
+    // 7. `--dry-run` on idle shard must preserve its mtime so the immediately following real
+    //    `gc --prune-inventory --older-than 30d` actually deletes it!
+    let mtime_before = std::fs::metadata(&inv_db).unwrap().modified().unwrap();
+    let dry_inv = Command::new(rship_bin())
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "gc",
+            "--prune-inventory",
+            "--older-than",
+            "30d",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(dry_inv.status.success());
+    let dry_inv_json: serde_json::Value = serde_json::from_slice(&dry_inv.stdout).unwrap();
+    assert_eq!(dry_inv_json["pruned_inventory_shards"], 1);
+    assert_eq!(
+        std::fs::metadata(&inv_db).unwrap().modified().unwrap(),
+        mtime_before,
+        "dry-run must never mutate inventory shard mtime"
+    );
+
+    let real_inv = Command::new(rship_bin())
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "gc",
+            "--prune-inventory",
+            "--older-than",
+            "30d",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(real_inv.status.success());
+    let real_inv_json: serde_json::Value = serde_json::from_slice(&real_inv.stdout).unwrap();
+    assert_eq!(real_inv_json["pruned_inventory_shards"], 1);
+    assert!(!inv_db.exists(), "idle inventory shard must be removed");
+
+    // 8. `--all --older-than 30d` narrows `--all`: cleans the 60d-old protected ops
+    //    while keeping `op-reconcile-fresh` (10s old) AND `op-integrity-keep` (never deleted).
+    let gc_all_old = Command::new(rship_bin())
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "gc",
+            "--all",
+            "--older-than",
+            "30d",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        gc_all_old.status.success(),
+        "gc --all --older-than 30d failed: {}",
+        String::from_utf8_lossy(&gc_all_old.stderr)
+    );
+    let gc_all_json: serde_json::Value = serde_json::from_slice(&gc_all_old.stdout).unwrap();
+    assert_eq!(gc_all_json["cleaned_operations"], 3); // completing-old, reconcile-old, nonexp-active-old
+
+    let st2 = Command::new(rship_bin())
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "status",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let st2_json: serde_json::Value = serde_json::from_slice(&st2.stdout).unwrap();
+    let ops2: Vec<&str> = st2_json["active_operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|o| o["op_id"].as_str())
+        .collect();
+    assert!(ops2.contains(&"op-reconcile-fresh"));
+    assert!(ops2.contains(&"op-integrity-keep"));
+    assert_eq!(ops2.len(), 2);
+
+    // 9. Fresh `Intent` protection (with live local `.rship.part.*`), `--older-than` filtering
+    //    on `!all` dead ops, and abort-error retention for unsupported/disabled backends.
+    let live_part = keep_dir.join(".rship.part.op-fresh-intent");
+    std::fs::write(&live_part, b"in-flight-local-bytes").unwrap();
+    rt.block_on(async {
+        let actor = StateActor::open(&state).unwrap();
+        let make_extra = |id: &str,
+                          kind: &str,
+                          dst_ep: &str,
+                          st: OperationState,
+                          upd: i64,
+                          tok: Option<&str>| {
+            let rel = RelPath::parse(&format!("{id}.bin")).unwrap();
+            let skey = compute_session_key("local://a", id, dst_ep, &rel);
+            OperationRecord {
+                op_id: id.into(),
+                session_key: skey,
+                job_id: "job-extra".into(),
+                src_endpoint: "local://a".into(),
+                dst_endpoint: dst_ep.into(),
+                src_raw_path: format!("{id}.bin"),
+                dst_raw_path: format!("{id}.bin"),
+                dst_nfc_path: rel,
+                src_version: SourceVersion {
+                    node_id: None,
+                    size: 128,
+                    mtime_ns: 1,
+                    ctime_ns: None,
+                    etag: None,
+                },
+                dst_precondition: DstPrecondition::Absent,
+                existing_dst_node_id: None,
+                remote_op_id: None,
+                backend_kind: kind.into(),
+                session_token: tok.map(str::to_string),
+                backend_meta: "{}".into(),
+                planned_chunk_size: 128,
+                confirmed_offset: 0,
+                state: st,
+                created_at: upd,
+                updated_at: upd,
+                expires_at: None,
+            }
+        };
+        let local_ep = format!("local://{}", keep_dir.display());
+        actor
+            .put_operation(&make_extra(
+                "op-fresh-intent",
+                "local",
+                &local_ep,
+                OperationState::Intent,
+                now - 5,
+                None,
+            ))
+            .await
+            .unwrap();
+        actor
+            .put_operation(&make_extra(
+                "op-old-intent",
+                "gcs",
+                "gcs://b",
+                OperationState::Intent,
+                now - 25 * 3600,
+                None,
+            ))
+            .await
+            .unwrap();
+        actor
+            .put_operation(&make_extra(
+                "op-recent-aborted",
+                "gcs",
+                "gcs://b",
+                OperationState::Aborted,
+                now - 60,
+                None,
+            ))
+            .await
+            .unwrap();
+        actor
+            .put_operation(&make_extra(
+                "op-unsupported-active",
+                "nonexistent_backend",
+                "nonexistent://b",
+                OperationState::Active,
+                old,
+                Some("tok-unsupported"),
+            ))
+            .await
+            .unwrap();
+        actor.shutdown().await.unwrap();
+    });
+
+    // `gc --older-than 7d` (without `--all`) keeps `op-fresh-intent` (5s old), keeps its
+    // live `.rship.part.op-fresh-intent` file, keeps `op-old-intent` (25h < 7d), AND keeps
+    // `op-recent-aborted` (60s < 7d)!
+    let gc_7d = Command::new(rship_bin())
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "gc",
+            "--older-than",
+            "7d",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(gc_7d.status.success());
+    let gc_7d_json: serde_json::Value = serde_json::from_slice(&gc_7d.stdout).unwrap();
+    assert_eq!(gc_7d_json["cleaned_operations"], 0);
+    assert!(
+        live_part.exists(),
+        "live local staging file for fresh Intent must NOT be unlinked by gc"
+    );
+
+    // `gc --older-than 0s` (without `--all`) cleans `op-old-intent` (>1h floor) and
+    // `op-recent-aborted`, while STILL protecting 5s-old `op-fresh-intent` and `live_part`!
+    let gc_0s = Command::new(rship_bin())
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "gc",
+            "--older-than",
+            "0s",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(gc_0s.status.success());
+    let gc_0s_json: serde_json::Value = serde_json::from_slice(&gc_0s.stdout).unwrap();
+    assert_eq!(gc_0s_json["cleaned_operations"], 2); // op-old-intent + op-recent-aborted
+    assert!(
+        live_part.exists(),
+        "gc --older-than 0s without --all must keep fresh Intent and its local staging file"
+    );
+
+    // `gc --all --older-than 30d` attempts to abort `op-unsupported-active`, fails because
+    // the provider is unsupported/disabled, returns non-zero (`ok: false`), and RETAINS the row!
+    let gc_unsup = Command::new(rship_bin())
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "gc",
+            "--all",
+            "--older-than",
+            "30d",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !gc_unsup.status.success(),
+        "gc --all must exit non-zero when an operation abort fails"
+    );
+    let gc_unsup_json: serde_json::Value = serde_json::from_slice(&gc_unsup.stdout).unwrap();
+    assert_eq!(gc_unsup_json["ok"], false);
+    assert_eq!(gc_unsup_json["cleaned_operations"], 0);
+    assert!(
+        !gc_unsup_json["errors"].as_array().unwrap().is_empty(),
+        "abort failure must be reported in JSON errors"
+    );
+
+    let st3 = Command::new(rship_bin())
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "status",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let st3_json: serde_json::Value = serde_json::from_slice(&st3.stdout).unwrap();
+    let ops3: Vec<&str> = st3_json["active_operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|o| o["op_id"].as_str())
+        .collect();
+    assert!(ops3.contains(&"op-fresh-intent"));
+    assert!(ops3.contains(&"op-unsupported-active"));
+    assert!(ops3.contains(&"op-reconcile-fresh"));
+    assert!(ops3.contains(&"op-integrity-keep"));
+}

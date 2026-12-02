@@ -121,6 +121,11 @@ pub use rship_transport as transport;
 /// Re-export of the durable SQLite `StateActor`, `SqliteSyncIndex`, and `ProcessLock`.
 #[cfg(feature = "sqlite")]
 pub use rship_state as state;
+#[cfg(feature = "sqlite")]
+pub use rship_state::{
+    InventoryPruneReport, JobPrunePolicy, MaintenancePolicy, MaintenanceReport,
+    OperationPrunePolicy,
+};
 
 /// Re-export of the STREAM OAE2 seekable encryption overlay.
 #[cfg(feature = "crypt")]

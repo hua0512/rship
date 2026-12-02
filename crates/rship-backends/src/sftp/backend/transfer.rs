@@ -901,19 +901,17 @@ impl SftpBackend {
             .session_token
             .clone()
             .unwrap_or_else(|| self.staging_remote_path(&final_remote, &op.op_id));
-        let _ = self
-            .with_sftp_retry("abort SFTP upload", |sftp| {
-                let part_remote = part_remote.clone();
-                async move {
-                    match sftp.remove_file(&part_remote).await {
-                        Ok(()) => Ok(()),
-                        Err(e) if is_sftp_not_found(&e) => Ok(()),
-                        Err(e) => Err(SftpOpError::Sftp(e)),
-                    }
+        self.with_sftp_retry("abort SFTP upload", |sftp| {
+            let part_remote = part_remote.clone();
+            async move {
+                match sftp.remove_file(&part_remote).await {
+                    Ok(()) => Ok(()),
+                    Err(e) if is_sftp_not_found(&e) => Ok(()),
+                    Err(e) => Err(SftpOpError::Sftp(e)),
                 }
-            })
-            .await;
-        Ok(())
+            }
+        })
+        .await
     }
 
     pub(super) async fn reconcile_operation_impl(

@@ -503,7 +503,11 @@ impl ProviderAdapter for GcsAdapter {
         let _ = std::fs::remove_file(paths.gcs_service_account_file_for(remote_name));
     }
 
-    async fn abort_gc_operation(&self, ctx: &BuildContext<'_>, op: &OperationRecord) {
+    async fn abort_gc_operation(
+        &self,
+        ctx: &BuildContext<'_>,
+        op: &OperationRecord,
+    ) -> rship_core::Result<()> {
         abort_gc_for_remotes(ctx, op, |rcfg| {
             let RemoteConfig::Gcs(gcfg) = rcfg else {
                 return None;
@@ -515,7 +519,7 @@ impl ProviderAdapter for GcsAdapter {
                     .and_then(|b| RelPath::parse(&b).ok())
             }
         })
-        .await;
+        .await
     }
 
     fn export_bundle(

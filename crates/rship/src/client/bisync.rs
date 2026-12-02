@@ -235,6 +235,10 @@ impl<'a> BisyncBuilder<'a> {
         .with_bwlimit_schedule(self.bwlimit_schedule);
 
         let journal = self.client.journal()?;
+        #[cfg(feature = "sqlite")]
+        if !self.dry_run {
+            self.client.maybe_run_maintenance().await;
+        }
         let mut engine = BisyncEngine::new(
             a_b,
             b_b,

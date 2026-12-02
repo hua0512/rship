@@ -101,6 +101,42 @@ impl ProcessLock {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    pub(crate) fn file_mut(&mut self) -> &mut File {
+        &mut self._file
+    }
+}
+
+/// Count unlocked `.lock` files under `lock_dir` whose modification time is older than
+/// `max_age`, without modifying or unlinking any file (for `--dry-run` preview).
+pub fn count_stale_locks(lock_dir: &Path, max_age: Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(lock_dir) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut stale = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("lock") {
+            continue;
+        }
+        if !max_age.is_zero()
+            && let Ok(meta) = entry.metadata()
+            && let Ok(modified) = meta.modified()
+            && let Ok(age) = now.duration_since(modified)
+            && age < max_age
+        {
+            continue;
+        }
+        let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
+            continue;
+        };
+        if file.try_lock().is_ok() {
+            stale += 1;
+        }
+        drop(file);
+    }
+    stale
 }
 
 /// Remove unlocked `.lock` files under `lock_dir` whose modification time is older

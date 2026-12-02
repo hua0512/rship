@@ -9,6 +9,7 @@
 
 mod baselines;
 mod delta;
+mod prune;
 #[cfg(test)]
 mod tests;
 mod worker;
@@ -26,8 +27,10 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, mpsc as std_mpsc};
+use std::time::Duration;
 use tokio::sync::oneshot;
 
+use crate::maintenance::{InventoryPruneReport, JobPrunePolicy, OperationPrunePolicy};
 use crate::schema::{configure_baseline_db, configure_inventory_db, configure_journal_db};
 
 pub(super) const MAX_GROUP_COMMIT_BATCH: usize = 2048;
@@ -90,6 +93,34 @@ pub(super) enum Cmd {
         oneshot::Sender<Result<Vec<DeltaNodeRecord>>>,
     ),
     Flush(oneshot::Sender<Result<()>>),
+    PruneJobs {
+        policy: JobPrunePolicy,
+        now_unix_secs: i64,
+        dry_run: bool,
+        ignore_op_ids: Vec<String>,
+        reply: oneshot::Sender<Result<usize>>,
+    },
+    PruneExpiredOperations {
+        policy: OperationPrunePolicy,
+        now_unix_secs: i64,
+        reply: oneshot::Sender<Result<usize>>,
+    },
+    VacuumJournal {
+        force: bool,
+        reply: oneshot::Sender<Result<bool>>,
+    },
+    DeleteRemoteInventories {
+        remote_name: String,
+        reply: oneshot::Sender<Result<usize>>,
+    },
+    PruneInventories {
+        active_remotes: Option<HashSet<String>>,
+        max_idle_age: Option<Duration>,
+        empty_min_age: Duration,
+        dry_run: bool,
+        now_unix_secs: i64,
+        reply: oneshot::Sender<Result<InventoryPruneReport>>,
+    },
     #[cfg(test)]
     JournalSynchronousMode(oneshot::Sender<Result<i64>>),
     Shutdown(oneshot::Sender<Result<()>>),
@@ -177,6 +208,15 @@ pub(super) enum OpIndexDelta {
 pub(super) enum StorageMode {
     Disk(PathBuf),
     Memory,
+}
+
+impl StorageMode {
+    pub(super) fn clone_disk_root(&self) -> Option<PathBuf> {
+        match self {
+            Self::Disk(root) => Some(root.clone()),
+            Self::Memory => None,
+        }
+    }
 }
 
 pub(super) struct ShardEntry {
@@ -306,7 +346,7 @@ impl ActorState {
         if !path.exists() {
             return Ok(None);
         }
-        self.open_inventory_conn(remote_name, corpus_id).map(Some)
+        self.open_inventory_conn_inner(remote_name, corpus_id, false)
     }
 
     pub(super) fn open_inventory_conn(
@@ -314,12 +354,22 @@ impl ActorState {
         remote_name: &str,
         corpus_id: &str,
     ) -> Result<&mut Connection> {
+        self.open_inventory_conn_inner(remote_name, corpus_id, true)?
+            .ok_or_else(|| Error::state_store("failed to open inventory shard"))
+    }
+
+    fn open_inventory_conn_inner(
+        &mut self,
+        remote_name: &str,
+        corpus_id: &str,
+        create: bool,
+    ) -> Result<Option<&mut Connection>> {
         let key = inventory_shard_key(remote_name, corpus_id);
         if self.inventories.contains_key(&key) {
             let t = self.next_tick();
             let entry = self.inventories.get_mut(&key).unwrap();
             entry.last_used = t;
-            return Ok(&mut entry.conn);
+            return Ok(Some(&mut entry.conn));
         }
 
         if matches!(self.storage, StorageMode::Disk(_))
@@ -330,18 +380,49 @@ impl ActorState {
 
         let conn = match self.inventory_path(&key) {
             Some(path) => {
-                if let Some(parent) = path.parent() {
+                if create && let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| {
                         Error::io(format!("create inventory dir `{}`", parent.display()), e)
                     })?;
+                }
+                // Coordinate briefly with `<inventory_dir>/.gc.lock` so a concurrent GC pass
+                // cannot unlink this shard between opening it and establishing WAL `-shm` locks.
+                let gc_guard = if let Some(parent) = path.parent()
+                    && parent.is_dir()
+                {
+                    let gc_lock_path = parent.join(".gc.lock");
+                    let mut acquired = None;
+                    for attempt in 0..40u32 {
+                        match crate::lock::ProcessLock::try_acquire_file(&gc_lock_path) {
+                            Ok(lock) => {
+                                acquired = Some(lock);
+                                break;
+                            }
+                            Err(_) if attempt + 1 < 40 => {
+                                std::thread::sleep(Duration::from_millis(25));
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    acquired
+                } else {
+                    None
+                };
+                if !create && !path.exists() {
+                    drop(gc_guard);
+                    return Ok(None);
                 }
                 let c = Connection::open(&path).map_err(|e| {
                     Error::state_store(format!("open inventory db `{}`: {e}", path.display()))
                 })?;
                 configure_inventory_db(&c)?;
+                drop(gc_guard);
                 c
             }
             None => {
+                if !create {
+                    return Ok(None);
+                }
                 let c = Connection::open_in_memory()
                     .map_err(|e| Error::state_store(format!("open mem inventory db: {e}")))?;
                 configure_inventory_db(&c)?;
@@ -352,7 +433,24 @@ impl ActorState {
         let t = self.next_tick();
         self.inventories
             .insert(key.clone(), ShardEntry { conn, last_used: t });
-        Ok(&mut self.inventories.get_mut(&key).unwrap().conn)
+        Ok(Some(&mut self.inventories.get_mut(&key).unwrap().conn))
+    }
+
+    pub(super) fn close_inventory_by_path(&mut self, target: &Path) {
+        let Some(stem) = target.file_stem().and_then(|s| s.to_str()) else {
+            return;
+        };
+        let keys_to_close: Vec<String> = self
+            .inventories
+            .keys()
+            .filter(|k| shard_stem(k) == stem)
+            .cloned()
+            .collect();
+        for key in keys_to_close {
+            if let Some(entry) = self.inventories.remove(&key) {
+                let _ = checkpoint_wal(&entry.conn);
+            }
+        }
     }
 
     pub(super) fn checkpoint_all(&mut self) -> Result<()> {
@@ -381,7 +479,7 @@ impl ActorState {
     }
 }
 
-pub(super) fn checkpoint_wal(conn: &Connection) -> Result<()> {
+pub(crate) fn checkpoint_wal(conn: &Connection) -> Result<()> {
     let busy: i64 = match conn.query_row("PRAGMA wal_checkpoint(PASSIVE);", [], |r| r.get(0)) {
         Ok(b) => b,
         Err(e) if crate::schema::is_sqlite_busy(&e) => return Ok(()),
@@ -414,7 +512,9 @@ fn evict_oldest_shard(map: &mut HashMap<String, ShardEntry>) {
     }
 }
 
-fn remove_sqlite_files(db_path: &Path) -> Result<()> {
+pub(crate) fn remove_sqlite_files_raw(
+    db_path: &Path,
+) -> std::result::Result<(), (PathBuf, std::io::Error)> {
     // Delete companion `-wal` and `-shm` files BEFORE the main `.db` file so a
     // partial failure or concurrent reopen can never replay an orphaned WAL onto
     // a newly created database at the same path.
@@ -429,15 +529,15 @@ fn remove_sqlite_files(db_path: &Path) -> Result<()> {
         match std::fs::remove_file(&p) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(Error::io(
-                    format!("remove sqlite file `{}`", p.display()),
-                    e,
-                ));
-            }
+            Err(e) => return Err((p, e)),
         }
     }
     Ok(())
+}
+
+pub(crate) fn remove_sqlite_files(db_path: &Path) -> Result<()> {
+    remove_sqlite_files_raw(db_path)
+        .map_err(|(p, e)| Error::io(format!("remove sqlite file `{}`", p.display()), e))
 }
 
 fn shard_stem(key: &str) -> String {
@@ -575,6 +675,121 @@ impl StateActor {
         let (otx, orx) = oneshot::channel();
         self.tx
             .send(Cmd::Flush(otx))
+            .map_err(|_| Error::state_store("state actor stopped"))?;
+        orx.await
+            .map_err(|_| Error::state_store("state actor dropped reply"))?
+    }
+
+    /// Prune old rows from `journal.db`'s `jobs` table according to `policy`.
+    pub async fn prune_jobs(&self, policy: &JobPrunePolicy, now_unix_secs: i64) -> Result<usize> {
+        self.prune_jobs_with_dry_run(policy, now_unix_secs, false)
+            .await
+    }
+
+    /// Same as [`Self::prune_jobs`], with optional `dry_run` preview (returns matching row
+    /// count without deleting anything).
+    pub async fn prune_jobs_with_dry_run(
+        &self,
+        policy: &JobPrunePolicy,
+        now_unix_secs: i64,
+        dry_run: bool,
+    ) -> Result<usize> {
+        self.prune_jobs_preview(policy, now_unix_secs, dry_run, Vec::new())
+            .await
+    }
+
+    /// Same as [`Self::prune_jobs_with_dry_run`], additionally ignoring `ignore_op_ids`
+    /// during `dry_run` preview (so `rship gc --dry-run` accurately accounts for jobs whose
+    /// stale operations would be deleted in the same GC pass).
+    pub async fn prune_jobs_preview(
+        &self,
+        policy: &JobPrunePolicy,
+        now_unix_secs: i64,
+        dry_run: bool,
+        ignore_op_ids: Vec<String>,
+    ) -> Result<usize> {
+        let (otx, orx) = oneshot::channel();
+        self.tx
+            .send(Cmd::PruneJobs {
+                policy: *policy,
+                now_unix_secs,
+                dry_run,
+                ignore_op_ids,
+                reply: otx,
+            })
+            .map_err(|_| Error::state_store("state actor stopped"))?;
+        orx.await
+            .map_err(|_| Error::state_store("state actor dropped reply"))?
+    }
+
+    /// Provider-agnostically prune dead rows from `journal.db`'s `operations` table:
+    /// expired `Active` upload sessions (`expires_at <= now - grace`), stale `Intent` rows
+    /// without a remote session token, and stale `Aborted`/`Expired`/`Verified` rows.
+    ///
+    /// Never removes `IntegrityFailed`, `Completing`, `NeedsReconciliation`, or non-expiring
+    /// `Active` rows (`expires_at IS NULL`).
+    pub async fn prune_expired_operations(
+        &self,
+        policy: &OperationPrunePolicy,
+        now_unix_secs: i64,
+    ) -> Result<usize> {
+        let (otx, orx) = oneshot::channel();
+        self.tx
+            .send(Cmd::PruneExpiredOperations {
+                policy: *policy,
+                now_unix_secs,
+                reply: otx,
+            })
+            .map_err(|_| Error::state_store("state actor stopped"))?;
+        orx.await
+            .map_err(|_| Error::state_store("state actor dropped reply"))?
+    }
+
+    /// Run `VACUUM` + WAL truncate on `journal.db` when fragmented (`>= 30%` free pages and
+    /// `>= 64` total pages), or unconditionally when `force` is `true` and free pages exist.
+    pub async fn vacuum_journal(&self, force: bool) -> Result<bool> {
+        let (otx, orx) = oneshot::channel();
+        self.tx
+            .send(Cmd::VacuumJournal { force, reply: otx })
+            .map_err(|_| Error::state_store("state actor stopped"))?;
+        orx.await
+            .map_err(|_| Error::state_store("state actor dropped reply"))?
+    }
+
+    /// Provider-agnostically close and remove any `<state_dir>/inventory/*.db` shard (or
+    /// matching rows) owned by `remote_name`.
+    pub async fn delete_remote_inventories(&self, remote_name: &str) -> Result<usize> {
+        let (otx, orx) = oneshot::channel();
+        self.tx
+            .send(Cmd::DeleteRemoteInventories {
+                remote_name: remote_name.to_string(),
+                reply: otx,
+            })
+            .map_err(|_| Error::state_store("state actor stopped"))?;
+        orx.await
+            .map_err(|_| Error::state_store("state actor dropped reply"))?
+    }
+
+    /// Provider-agnostically inspect and prune empty, orphaned, or idle
+    /// `<state_dir>/inventory/*.db` shards.
+    pub async fn prune_inventories(
+        &self,
+        active_remotes: Option<HashSet<String>>,
+        max_idle_age: Option<Duration>,
+        empty_min_age: Duration,
+        dry_run: bool,
+        now_unix_secs: i64,
+    ) -> Result<InventoryPruneReport> {
+        let (otx, orx) = oneshot::channel();
+        self.tx
+            .send(Cmd::PruneInventories {
+                active_remotes,
+                max_idle_age,
+                empty_min_age,
+                dry_run,
+                now_unix_secs,
+                reply: otx,
+            })
             .map_err(|_| Error::state_store("state actor stopped"))?;
         orx.await
             .map_err(|_| Error::state_store("state actor dropped reply"))?

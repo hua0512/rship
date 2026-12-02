@@ -526,3 +526,376 @@ async fn sdk_fsync_mode_and_max_delete_percent_builders() {
     assert!(brep.is_success(), "{:?}", brep.errors);
     assert_eq!(std::fs::read(bb.join("one.txt")).unwrap(), b"1");
 }
+
+#[cfg(all(feature = "local", feature = "sqlite"))]
+#[tokio::test]
+async fn sdk_fresh_client_run_maintenance_prunes_existing_journal_without_prior_transfer() {
+    use rship::state::{ProcessLock, StateActor};
+    use rship::{
+        InventoryPruneReport, JobPrunePolicy, MaintenancePolicy, MaintenanceReport,
+        OperationPrunePolicy,
+    };
+    use rship_core::state::{
+        DstPrecondition, JobMode, JobRecord, JobStatus, JournalStore, OperationRecord,
+        OperationState, SourceVersion, compute_session_key,
+    };
+    use std::time::{Duration, SystemTime};
+
+    let tmp = TempDir::new().unwrap();
+    let missing_state = tmp.path().join("never_created_state");
+    let cfg_path = tmp.path().join("config.toml");
+
+    // 1. `run_maintenance` on a non-existent state_dir must be a pure no-op and never create it.
+    let empty_client = RshipClient::builder()
+        .paths(AppPaths::new(&cfg_path, &missing_state))
+        .build()
+        .unwrap();
+    let noop_rep: MaintenanceReport = empty_client
+        .run_maintenance(&MaintenancePolicy {
+            min_interval: Duration::ZERO,
+            ..MaintenancePolicy::default()
+        })
+        .await
+        .unwrap();
+    assert!(!noop_rep.ran);
+    assert!(
+        !missing_state.exists(),
+        "run_maintenance must never create a missing state_dir"
+    );
+    empty_client.shutdown().await.unwrap();
+
+    // 2. Seed existing `journal.db`, an old unlocked `.lock` file, and an empty inventory shard,
+    //    then call `run_maintenance` on a brand-new `RshipClient` BEFORE any transfer.
+    let state_dir = tmp.path().join("state");
+    let now = rship_core::time::now_unix_secs();
+    {
+        let actor = StateActor::open(&state_dir).unwrap();
+        actor
+            .upsert_job(&JobRecord {
+                job_id: "fresh-old-job".into(),
+                mode: JobMode::Copy,
+                src_spec: "a".into(),
+                dst_spec: "b".into(),
+                status: JobStatus::Completed,
+                files_total: 1,
+                files_done: 1,
+                bytes_total: 5,
+                bytes_done: 5,
+                created_at: now - 90 * 86_400,
+                updated_at: now - 90 * 86_400,
+                options_json: None,
+                resume_cursor: None,
+            })
+            .await
+            .unwrap();
+        let rel = RelPath::parse("expired-fresh.bin").unwrap();
+        actor
+            .put_operation(&OperationRecord {
+                op_id: "fresh-exp-op".into(),
+                session_key: compute_session_key("local://a", "expired-fresh.bin", "gcs://b", &rel),
+                job_id: "other".into(),
+                src_endpoint: "local://a".into(),
+                dst_endpoint: "gcs://b".into(),
+                src_raw_path: "expired-fresh.bin".into(),
+                dst_raw_path: "expired-fresh.bin".into(),
+                dst_nfc_path: rel,
+                src_version: SourceVersion {
+                    node_id: None,
+                    size: 100,
+                    mtime_ns: 1,
+                    ctime_ns: None,
+                    etag: None,
+                },
+                dst_precondition: DstPrecondition::Absent,
+                existing_dst_node_id: None,
+                remote_op_id: None,
+                backend_kind: "gcs".into(),
+                session_token: Some("sess-old".into()),
+                backend_meta: "{}".into(),
+                planned_chunk_size: 64,
+                confirmed_offset: 0,
+                state: OperationState::Active,
+                created_at: now - 10 * 86_400,
+                updated_at: now - 10 * 86_400,
+                expires_at: Some(now - 7200),
+            })
+            .await
+            .unwrap();
+        actor.shutdown().await.unwrap();
+    }
+
+    let stale_lock = ProcessLock::try_acquire(&state_dir.join("locks"), "fresh-stale").unwrap();
+    let stale_lock_path = stale_lock.path().to_path_buf();
+    drop(stale_lock);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&stale_lock_path)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(48 * 3600))
+        .unwrap();
+
+    let fresh_client = RshipClient::builder()
+        .paths(AppPaths::new(&cfg_path, &state_dir))
+        .build()
+        .unwrap();
+    let _type_check: InventoryPruneReport = InventoryPruneReport::default();
+    let mrep = fresh_client
+        .run_maintenance(&MaintenancePolicy {
+            min_interval: Duration::ZERO,
+            run_min_age: Duration::ZERO,
+            lock_max_age: Duration::from_secs(24 * 3600),
+            jobs: JobPrunePolicy {
+                max_age: Duration::from_secs(30 * 86_400),
+                keep_recent: 0,
+                include_non_terminal: false,
+            },
+            operations: OperationPrunePolicy::default(),
+            prune_empty_inventories: true,
+            empty_inventory_min_age: Duration::ZERO,
+        })
+        .await
+        .unwrap();
+    assert!(mrep.ran);
+    assert_eq!(mrep.pruned_operations, 1);
+    assert_eq!(mrep.pruned_jobs, 1);
+    assert_eq!(mrep.swept_locks, 1);
+    assert!(!stale_lock_path.exists());
+
+    let actor = fresh_client.state_actor().unwrap().unwrap();
+    assert!(actor.list_active_operations().await.unwrap().is_empty());
+    assert!(actor.get_job("fresh-old-job").await.unwrap().is_none());
+    fresh_client.shutdown().await.unwrap();
+}
+
+#[cfg(all(feature = "local", feature = "sqlite"))]
+#[tokio::test]
+async fn sdk_persistent_client_runs_throttled_maintenance_on_transfer_and_explicit_call() {
+    use rship::state::{
+        JobPrunePolicy, MaintenancePolicy, OperationPrunePolicy, ProcessLock, StateActor,
+    };
+    use rship_core::state::{
+        DstPrecondition, JobMode, JobRecord, JobStatus, JournalStore, OperationRecord,
+        OperationState, SourceVersion, compute_session_key,
+    };
+    use std::time::{Duration, SystemTime};
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let state_dir = tmp.path().join("state");
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&dst).unwrap();
+    std::fs::write(src.join("a.txt"), b"hello").unwrap();
+
+    // Seed an unlocked stale `.lock` file (> 24h old — regular file so `set_modified` works
+    // on both Unix and Windows), an unlocked `run-*` dir (swept on explicit `run_min_age: 0`),
+    // plus an expired operation + old job before opening the client.
+    let stale_run = state_dir.join("runs").join("run-sdk-crashed");
+    std::fs::create_dir_all(&stale_run).unwrap();
+    std::fs::write(stale_run.join("sync.db"), b"junk").unwrap();
+
+    let stale_lock = ProcessLock::try_acquire(&state_dir.join("locks"), "sdk-stale-lock").unwrap();
+    let stale_lock_path = stale_lock.path().to_path_buf();
+    drop(stale_lock);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&stale_lock_path)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(48 * 3600))
+        .unwrap();
+
+    let now = rship_core::time::now_unix_secs();
+    {
+        let actor = StateActor::open(&state_dir).unwrap();
+        actor
+            .upsert_job(&JobRecord {
+                job_id: "sdk-old-job".into(),
+                mode: JobMode::Copy,
+                src_spec: "a".into(),
+                dst_spec: "b".into(),
+                status: JobStatus::Completed,
+                files_total: 1,
+                files_done: 1,
+                bytes_total: 5,
+                bytes_done: 5,
+                created_at: now - 90 * 86_400,
+                updated_at: now - 90 * 86_400,
+                options_json: None,
+                resume_cursor: None,
+            })
+            .await
+            .unwrap();
+        let rel = RelPath::parse("expired.bin").unwrap();
+        actor
+            .put_operation(&OperationRecord {
+                op_id: "sdk-exp-op".into(),
+                session_key: compute_session_key("local://a", "expired.bin", "dropbox://b", &rel),
+                job_id: "other".into(),
+                src_endpoint: "local://a".into(),
+                dst_endpoint: "dropbox://b".into(),
+                src_raw_path: "expired.bin".into(),
+                dst_raw_path: "expired.bin".into(),
+                dst_nfc_path: rel,
+                src_version: SourceVersion {
+                    node_id: None,
+                    size: 100,
+                    mtime_ns: 1,
+                    ctime_ns: None,
+                    etag: None,
+                },
+                dst_precondition: DstPrecondition::Absent,
+                existing_dst_node_id: None,
+                remote_op_id: None,
+                backend_kind: "dropbox".into(),
+                session_token: Some("sess-old".into()),
+                backend_meta: "/expired.bin".into(),
+                planned_chunk_size: 64,
+                confirmed_offset: 0,
+                state: OperationState::Active,
+                created_at: now - 10 * 86_400,
+                updated_at: now - 10 * 86_400,
+                expires_at: Some(now - 7200),
+            })
+            .await
+            .unwrap();
+        actor.shutdown().await.unwrap();
+    }
+
+    let client = RshipClient::builder()
+        .paths(AppPaths::new(&cfg_path, &state_dir))
+        .build()
+        .unwrap();
+
+    // First transfer triggers throttled maintenance automatically (sweeping expired op & stale lock).
+    let rep = client
+        .copy(src.as_path(), dst.as_path())
+        .run()
+        .await
+        .unwrap();
+    assert!(rep.is_success(), "{:?}", rep.errors);
+    assert!(
+        state_dir.join(".maintenance.lock").exists(),
+        "throttled maintenance marker must be written after first pass"
+    );
+    assert!(
+        !stale_lock_path.exists(),
+        "stale >24h lock file must be swept during SDK transfer maintenance"
+    );
+    let actor = client.state_actor().unwrap().unwrap();
+    assert!(
+        actor.list_active_operations().await.unwrap().is_empty(),
+        "expired Active operation must be cleaned during SDK transfer maintenance"
+    );
+
+    // Explicit `run_maintenance` with zero min_interval & keep_recent=0 prunes `sdk-old-job` and `stale_run`.
+    let mrep = client
+        .run_maintenance(&MaintenancePolicy {
+            min_interval: Duration::ZERO,
+            run_min_age: Duration::ZERO,
+            lock_max_age: Duration::ZERO,
+            jobs: JobPrunePolicy {
+                max_age: Duration::from_secs(30 * 86_400),
+                keep_recent: 0,
+                include_non_terminal: false,
+            },
+            operations: OperationPrunePolicy::default(),
+            prune_empty_inventories: true,
+            empty_inventory_min_age: Duration::ZERO,
+        })
+        .await
+        .unwrap();
+    assert!(mrep.ran);
+    assert_eq!(mrep.pruned_jobs, 1);
+    assert_eq!(mrep.swept_runs, 1);
+    assert!(actor.get_job("sdk-old-job").await.unwrap().is_none());
+    assert!(!stale_run.exists());
+
+    client.shutdown().await.unwrap();
+}
+
+#[cfg(all(feature = "local", feature = "sqlite"))]
+#[tokio::test]
+async fn sdk_client_maintenance_honors_injected_virtual_clock() {
+    use rship::MaintenancePolicy;
+    use rship::state::StateActor;
+    use rship_core::clock::VirtualClock;
+    use rship_core::state::{
+        DstPrecondition, JournalStore, OperationRecord, OperationState, SourceVersion,
+        compute_session_key,
+    };
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let state_dir = tmp.path().join("state");
+    let vstart = 1_700_000_000i64;
+    let vclock = Arc::new(VirtualClock::new(vstart));
+
+    {
+        let actor = StateActor::open(&state_dir).unwrap();
+        let rel = RelPath::parse("virtual-live.bin").unwrap();
+        actor
+            .put_operation(&OperationRecord {
+                op_id: "sdk-virtual-op".into(),
+                session_key: compute_session_key("local://a", "virtual-live.bin", "gcs://b", &rel),
+                job_id: "job-v".into(),
+                src_endpoint: "local://a".into(),
+                dst_endpoint: "gcs://b".into(),
+                src_raw_path: "virtual-live.bin".into(),
+                dst_raw_path: "virtual-live.bin".into(),
+                dst_nfc_path: rel,
+                src_version: SourceVersion {
+                    node_id: None,
+                    size: 100,
+                    mtime_ns: 1,
+                    ctime_ns: None,
+                    etag: None,
+                },
+                dst_precondition: DstPrecondition::Absent,
+                existing_dst_node_id: None,
+                remote_op_id: None,
+                backend_kind: "gcs".into(),
+                session_token: Some("sess-v".into()),
+                backend_meta: "{}".into(),
+                planned_chunk_size: 64,
+                confirmed_offset: 0,
+                state: OperationState::Active,
+                created_at: vstart - 10,
+                updated_at: vstart - 10,
+                expires_at: Some(vstart + 7 * 86_400),
+            })
+            .await
+            .unwrap();
+        actor.shutdown().await.unwrap();
+    }
+
+    let client = RshipClient::builder()
+        .paths(AppPaths::new(&cfg_path, &state_dir))
+        .clock(vclock.clone())
+        .build()
+        .unwrap();
+
+    // First pass at `vstart`: preserves virtual-future op even though real wall time is far ahead.
+    let policy = MaintenancePolicy::default();
+    let r1 = client.run_maintenance(&policy).await.unwrap();
+    assert!(r1.ran);
+    assert_eq!(r1.pruned_operations, 0);
+
+    // Within virtual `min_interval` (+60s): throttled.
+    vclock.advance(Duration::from_secs(60));
+    let r2 = client.run_maintenance(&policy).await.unwrap();
+    assert!(!r2.ran);
+
+    // Advance virtual clock past 7d expiry + 1h grace: runs again and prunes the now-expired op.
+    vclock.advance(Duration::from_secs(8 * 86_400));
+    client.maybe_run_maintenance().await;
+    let actor = client.state_actor().unwrap().unwrap();
+    assert!(
+        actor.list_active_operations().await.unwrap().is_empty(),
+        "advancing VirtualClock past expiry must let maybe_run_maintenance prune expired op"
+    );
+
+    client.shutdown().await.unwrap();
+}

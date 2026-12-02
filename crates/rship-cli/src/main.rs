@@ -441,15 +441,21 @@ async fn run_runtime_command(cmd: Command, rt: &mut CliRuntime<'_>) -> Result<Ex
             all,
             remote_multipart,
             older_than,
+            prune_inventory,
+            vacuum,
             dry_run,
             json,
         } => {
             Box::pin(execute_gc(
-                all,
-                remote_multipart,
-                older_than,
-                dry_run,
-                json,
+                crate::ops::jobs::GcRequest {
+                    all,
+                    remote_multipart,
+                    older_than,
+                    prune_inventory,
+                    vacuum,
+                    dry_run,
+                    json,
+                },
                 rt,
             ))
             .await

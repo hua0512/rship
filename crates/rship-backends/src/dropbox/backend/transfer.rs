@@ -452,7 +452,14 @@ impl DropboxBackend {
             session_token: resp.session_id,
             backend_meta: self.inner.cfg.api_path(init.dst_path.as_str()),
             remote_op_id: Some(init.op_id.clone()),
-            expires_at_unix_secs: None,
+            // Dropbox upload sessions remain valid for 7 days (168 hours) from start.
+            expires_at_unix_secs: Some(
+                self.inner
+                    .control_limiter
+                    .clock()
+                    .now_unix_secs()
+                    .saturating_add(7 * 86_400),
+            ),
         })
     }
 

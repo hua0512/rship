@@ -21,7 +21,12 @@ use super::delta::{
     apply_inventory_write, query_all_gdrive_nodes, query_change_token, query_gdrive_children,
     query_gdrive_children_by_name, query_gdrive_node, query_gdrive_nodes_batch,
 };
+use super::prune::{
+    delete_remote_inventories_in_memory, execute_prune_expired_operations, execute_prune_jobs,
+    prune_inventories_in_memory,
+};
 use super::{ActiveOpIndex, ActorState, Cmd, MAX_GROUP_COMMIT_BATCH, OpIndexDelta, WriteCmd};
+use crate::maintenance::{delete_remote_inventories_inner, maybe_vacuum_conn, prune_inventory_dir};
 
 enum JournalWrite {
     UpsertJob(Box<JobRecord>),
@@ -160,6 +165,81 @@ pub(super) fn actor_loop(
             }
             Cmd::Flush(reply) => {
                 let _ = reply.send(state.checkpoint_all());
+            }
+            Cmd::PruneJobs {
+                policy,
+                now_unix_secs,
+                dry_run,
+                ignore_op_ids,
+                reply,
+            } => {
+                let _ = reply.send(execute_prune_jobs(
+                    &mut state.journal,
+                    policy,
+                    now_unix_secs,
+                    dry_run,
+                    &ignore_op_ids,
+                ));
+            }
+            Cmd::PruneExpiredOperations {
+                policy,
+                now_unix_secs,
+                reply,
+            } => {
+                let _ = reply.send(execute_prune_expired_operations(
+                    &mut state.journal,
+                    policy,
+                    now_unix_secs,
+                    &active_ops,
+                ));
+            }
+            Cmd::VacuumJournal { force, reply } => {
+                let _ = reply.send(maybe_vacuum_conn(
+                    &state.journal,
+                    64,
+                    0.30,
+                    force,
+                    crate::schema::STATE_DB_BUSY_TIMEOUT,
+                ));
+            }
+            Cmd::DeleteRemoteInventories { remote_name, reply } => {
+                let res = match state.storage.clone_disk_root() {
+                    Some(root) => delete_remote_inventories_inner(
+                        &root.join("inventory"),
+                        &remote_name,
+                        |p| state.close_inventory_by_path(p),
+                    ),
+                    None => delete_remote_inventories_in_memory(&mut state, &remote_name),
+                };
+                let _ = reply.send(res);
+            }
+            Cmd::PruneInventories {
+                active_remotes,
+                max_idle_age,
+                empty_min_age,
+                dry_run,
+                now_unix_secs,
+                reply,
+            } => {
+                let res = match state.storage.clone_disk_root() {
+                    Some(root) => prune_inventory_dir(
+                        &root.join("inventory"),
+                        active_remotes.as_ref(),
+                        max_idle_age,
+                        empty_min_age,
+                        dry_run,
+                        now_unix_secs,
+                        |p| state.close_inventory_by_path(p),
+                    ),
+                    None => prune_inventories_in_memory(
+                        &mut state,
+                        active_remotes.as_ref(),
+                        max_idle_age,
+                        dry_run,
+                        now_unix_secs,
+                    ),
+                };
+                let _ = reply.send(res);
             }
             #[cfg(test)]
             Cmd::JournalSynchronousMode(reply) => {

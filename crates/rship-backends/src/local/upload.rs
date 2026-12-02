@@ -702,8 +702,18 @@ impl LocalBackend {
         tokio::task::spawn_blocking(move || {
             ensure_no_symlink_escape(&root, &part_path)?;
             ensure_no_symlink_escape(&root, &manifest_path)?;
-            let _ = std::fs::remove_file(&part_path);
-            let _ = std::fs::remove_file(&manifest_path);
+            for p in [&part_path, &manifest_path] {
+                match std::fs::remove_file(p) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(Error::io(
+                            format!("remove local staging file `{}`", p.display()),
+                            e,
+                        ));
+                    }
+                }
+            }
             Ok::<_, Error>(())
         })
         .await

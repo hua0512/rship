@@ -568,11 +568,9 @@ pub async fn execute_resolved_transfer(
         engine = engine.with_event_sink(JsonErrorEventSink::new(mode.as_str()));
     }
 
-    let _ = rship_state::sweep_stale_runs(&paths.ephemeral_dir());
-    let _ = rship_state::sweep_stale_locks(
-        &paths.locks_dir(),
-        std::time::Duration::from_secs(24 * 3600),
-    );
+    if !req.dry_run {
+        rt.client().maybe_run_maintenance().await;
+    }
     let run_res = if let Some((src_path, dst_rel)) = single_file_targets {
         engine.run_single_file(&cfg, &src_path, &dst_rel).await
     } else {

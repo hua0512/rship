@@ -25,6 +25,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 #[cfg(any(feature = "http", feature = "sqlite"))]
 use std::sync::Mutex;
+#[cfg(feature = "sqlite")]
+use std::sync::atomic::AtomicI64;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::sync::Notify;
@@ -260,6 +262,8 @@ struct ClientInner {
     memory_journal: Option<Arc<dyn JournalStore>>,
     #[cfg(feature = "sqlite")]
     state_actor: LazyResource<Arc<rship_state::StateActor>>,
+    #[cfg(feature = "sqlite")]
+    last_maintenance_check_secs: AtomicI64,
     #[cfg(feature = "http")]
     transport_config: rship_transport::TransportConfig,
     #[cfg(feature = "http")]
@@ -325,6 +329,8 @@ impl RshipClient {
                 memory_journal: parts.memory_journal,
                 #[cfg(feature = "sqlite")]
                 state_actor: LazyResource::new(None),
+                #[cfg(feature = "sqlite")]
+                last_maintenance_check_secs: AtomicI64::new(i64::MIN),
                 #[cfg(feature = "http")]
                 transport_config: parts.transport_config,
                 #[cfg(feature = "http")]
@@ -446,6 +452,98 @@ impl RshipClient {
             actor.flush().await?;
         }
         Ok(())
+    }
+
+    /// Run a throttled, provider-agnostic state-directory housekeeping pass using `policy`
+    /// (sweeping stale `runs/`, `locks/`, expired `operations`, old terminal `jobs`, and
+    /// empty leftover `inventory/` shards).
+    ///
+    /// No-op in ephemeral mode (except sweeping `ephemeral_index_dir` when configured) or
+    /// when a pass ran within `policy.min_interval`.
+    #[cfg(feature = "sqlite")]
+    pub async fn run_maintenance(
+        &self,
+        policy: &rship_state::MaintenancePolicy,
+    ) -> Result<rship_state::MaintenanceReport> {
+        if self.inner.shutting_down.load(Ordering::Acquire) {
+            return Ok(rship_state::MaintenanceReport::default());
+        }
+        if self.inner.ephemeral {
+            if let Some(dir) = &self.inner.ephemeral_index_dir {
+                let swept_runs = rship_state::sync_index::sweep_stale_runs_with_min_age_async(
+                    dir.clone(),
+                    policy.run_min_age,
+                )
+                .await;
+                let mut report = rship_state::MaintenanceReport::default();
+                report.ran = true;
+                report.swept_runs = swept_runs;
+                return Ok(report);
+            }
+            return Ok(rship_state::MaintenanceReport::default());
+        }
+        // Lazily attach to an already-existing `journal.db` so `client.run_maintenance(...)`
+        // on a fresh `RshipClient` still prunes `jobs`/`operations` without creating `state_dir`
+        // when no state exists yet.
+        let actor = match self.inner.state_actor.get_if_init() {
+            Some(a) => Some(a),
+            None if self.inner.paths.journal_db_path().is_file() => self.state_actor()?,
+            None => None,
+        };
+        let mut report = rship_state::run_throttled_maintenance_with_clock(
+            &self.inner.paths.state_dir,
+            actor.as_deref(),
+            policy,
+            self.inner.clock.as_ref(),
+        )
+        .await?;
+        if report.ran
+            && let Some(dir) = &self.inner.ephemeral_index_dir
+            && dir != &self.inner.paths.ephemeral_dir()
+        {
+            report.swept_runs += rship_state::sync_index::sweep_stale_runs_with_min_age_async(
+                dir.clone(),
+                policy.run_min_age,
+            )
+            .await;
+        }
+        Ok(report)
+    }
+
+    /// Best-effort in-process and cross-process throttled housekeeping using
+    /// [`rship_state::MaintenancePolicy::default`].
+    ///
+    /// Uses an in-process atomic timestamp check so high-frequency workloads pay zero
+    /// syscalls between hourly passes, and never fails the enclosing operation on error.
+    #[cfg(feature = "sqlite")]
+    pub async fn maybe_run_maintenance(&self) {
+        if self.inner.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        if self.inner.ephemeral && self.inner.ephemeral_index_dir.is_none() {
+            return;
+        }
+        let policy = rship_state::MaintenancePolicy::default();
+        let interval_secs = i64::try_from(policy.min_interval.as_secs()).unwrap_or(3600);
+        let now_secs = self.inner.clock.now_unix_secs();
+        let prev = self
+            .inner
+            .last_maintenance_check_secs
+            .load(Ordering::Acquire);
+        // Treat future timestamps (`prev > now_secs`, e.g. backward clock jump) as stale so
+        // the check heals instead of wedging until wall time catches up.
+        if prev != i64::MIN && prev <= now_secs && now_secs - prev < interval_secs {
+            return;
+        }
+        if self
+            .inner
+            .last_maintenance_check_secs
+            .compare_exchange(prev, now_secs, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let _ = self.run_maintenance(&policy).await;
     }
 
     /// Gracefully reject new jobs, wait for all in-flight transfers and bisync runs to

@@ -241,11 +241,15 @@ impl ProviderAdapter for OnedriveAdapter {
         let _ = std::fs::remove_file(paths.onedrive_token_file_for(remote_name));
     }
 
-    async fn abort_gc_operation(&self, ctx: &BuildContext<'_>, op: &OperationRecord) {
+    async fn abort_gc_operation(
+        &self,
+        ctx: &BuildContext<'_>,
+        op: &OperationRecord,
+    ) -> rship_core::Result<()> {
         abort_gc_for_remotes(ctx, op, |rcfg| {
             matches!(rcfg, RemoteConfig::Onedrive(_)).then(RelPath::root)
         })
-        .await;
+        .await
     }
 
     fn export_bundle(
