@@ -81,7 +81,8 @@ impl GcsBackend {
             .as_ref()
             .map(|a| a.principal().to_string())
             .unwrap_or_else(|| "anonymous".to_string());
-        let scope = LimiterScope::new(&cfg.remote_name, principal);
+        let scope = LimiterScope::new(&cfg.remote_name, principal)
+            .with_opt_quota_group(cfg.quota_group.clone());
         let limiter_cfg = transport.config().default_rate_limit.clone();
         let control_limiter =
             transport.control_limiter_for_with_config(scope.clone(), limiter_cfg.clone());

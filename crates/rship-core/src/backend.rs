@@ -693,6 +693,12 @@ pub trait StorageBackend: Send + Sync {
             self.kind()
         )))
     }
+
+    /// Optional runtime downcast handle for inspecting concrete backend implementations
+    /// (e.g., unwrapping layered overlays such as `CryptoBackend` in tests or diagnostics).
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
 }
 
 #[cfg(test)]

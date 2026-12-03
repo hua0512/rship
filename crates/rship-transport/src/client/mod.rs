@@ -368,6 +368,12 @@ impl HttpTransport {
         &self.limiters
     }
 
+    /// Wait for any in-flight background shared-cooldown writes dispatched by limiters
+    /// in this transport (primarily useful in deterministic tests).
+    pub async fn flush_shared_cooldown_writes(&self) {
+        self.limiters.flush_shared_cooldown_writes().await;
+    }
+
     /// Obtain or initialize the isolated rate limiter for `(remote, principal)`.
     pub fn limiter_for(&self, scope: LimiterScope) -> Arc<ScopedLimiter> {
         self.limiters.get_or_create(scope)

@@ -109,10 +109,56 @@ rship auth gdrive corp \
 | `--impersonate` | 无 | 域内委派要模拟的用户邮箱（`sub`） |
 | `--guide` | `false` | 在终端打印 Cloud Console 配置步骤并退出 |
 
-## 协议细节、配额切号与去重
+## 元数据缓存模式与调优参数
 
-- **分片对齐与 `308 resumable` 断点续传**：不超过 `5 MiB` 的文件走单次 `uploadType=multipart`；更大的文件按 `256 KiB` 对齐分片（默认分片大小 `256 MiB`）流式上传，并通过 SQLite WAL 持久化 `Content-Range` 续传位置。
-- **`changes.list` 增量目录缓存**：目录树和 `changes.list` 分页游标都会缓存在 SQLite（`gdrive_nodes`）中，日常重复 `sync` 无需全盘递归扫描。需要绕过缓存实时拉取目录时，传入全局参数 `--no-changes-feed`。
-- **写入限速与 750 GiB/日配额上限**：默认使用 `8.0 creates/s` 令牌桶平滑建文件速率，遇到 `403` / `429` 自动触发 CUBIC 退避。传入 `--drive-stop-on-upload-limit`（或 `RSHIP_DRIVE_STOP_ON_UPLOAD_LIMIT=1`）后，触及 750 GiB 每日上传上限（`403 userRateLimitExceeded`）会立刻返回 `ErrorKind::QuotaExceeded`，方便搭配 Rust SDK 的 `FailoverPool` 自动切换备用账号。
+由于 Google Drive 是允许同级重名的纯 ID 图文件系统，`rship` 结合了进程内 **L0 `IndexedDirLru`**（容量 `16,384`，支持级联子树失效）与可选的持久化 **L1 SQLite 目录索引**（`<state_dir>/inventory/*.db`，schema v3 `delta_nodes` + `scope_meta`），并通过 `changes.list` 与租约化 Shadow Generation MVCC 保持同步。
+
+### `metadata_cache` 缓存模式
+
+可在 `[remotes.<name>]` 中设置 `metadata_cache`，或通过全局参数 `--metadata-cache <auto|sparse|full|off>` 及环境变量 `RSHIP_METADATA_CACHE` 覆盖：
+
+| 模式 | 何时构建 L1 `delta_nodes` 镜像 | 适用场景 |
+| :--- | :--- | :--- |
+| **`auto`** *（默认）* | **仅**在全树比对命令（`sync`、`bisync`、`check`、`dedupe`）扫描浅层前缀（深度 `<= 1`）且未处于溢出冷却期时触发冷启动构建。冷启动 `ls`、`ls -R \| head`、`tree`、`copy`、`move` 以及深层子目录 `sync`（深度 `> 1`）均直接实时流式遍历，不调用 `changes.list` 全盘抓取。镜像建立后，热查询会自动按 `O(Δ)` 增量复用。 | 绝大多数日常混合使用场景（`ls` / `copy` / `sync`） |
+| **`sparse`** | **永不**构建或读取持久化 L1 `delta_nodes`；仅启用进程内 L0 LRU 与实时流式遍历。持久化模式下跨进程 `mkdir` 互斥锁（`FileScopeLocker`）依然生效，且不打开 SQLite。传入全局 `--no-changes-feed` 会始终强制进入 `sparse` 模式。 | 超大共享云端硬盘（> 50 万节点）或一次性传输 |
+| **`full`** | 列举时始终维护并按需冷启动构建 L1 `delta_nodes`（忽略前缀深度与 `max_inventory_nodes` 溢出熔断）。 | 高频重复全盘 `sync` / `bisync` 任务 |
+| **`off`** | 同时关闭 L0 内存缓存与 L1 持久化索引（纯无状态远端查询；持久化模式下 `mkdir` 互斥仍生效）。 | 故障排查或严格要求无缓存查询 |
+
+- **旧配置 `use_changes_feed` 映射**：`use_changes_feed = true` 现已映射为 `metadata_cache = "auto"`，`use_changes_feed = false` 映射为 `metadata_cache = "sparse"`。显式配置 `metadata_cache` 会覆盖 `use_changes_feed`；全局参数 `--no-changes-feed` 优先级最高，始终强制为 `sparse`。
+- **无阻塞 bootstrap 租约**：全量构建通过 SQLite 租约（TTL `120s`，每 `30s` 心跳续期）协调，不再持有长耗时文件锁。若另一进程正在构建同一目录作用域，其他进程不会阻塞等待，而是立刻回退到实时流式遍历。
+- **点操作 L1 时效校验（`l1_validation_ttl`）**：点操作（`stat`、`mkdir`、`delete`、单文件读写）在 `now - validated_at <= l1_validation_ttl`（默认 `"60s"`；设为 `"0s"` 可关闭）期间直接零锁、零 RPC 信任 L1。超过 TTL 后仅执行一次非阻塞试锁与最多 `10` 页增量 `changes.list`（绝不触发全盘重建）；锁忙或积压过大时立即退回实时查询 + L0 LRU。
+
+### 远程调优与多进程协作配置
+
+```toml
+[remotes.gdrive]
+type = "gdrive"
+client_id = "<CLIENT_ID>.apps.googleusercontent.com"
+client_secret = "keyring://rship/gdrive.gdrive.client_secret"
+metadata_cache = "auto"           # auto | sparse | full | off
+max_inventory_nodes = 500000      # auto 模式冷启动节点数熔断上限（> 0）
+overflow_cooldown = "7d"          # 触发溢出后跳过重复 auto 冷启动的冷却期
+sync_changes_mem_cap = 20000      # 增量同步内存上限，超出切换流式重建（> 0）
+l1_validation_ttl = "60s"         # 点操作信任 L1 游标的 TTL（"0s" 关闭）
+quota_group = "corp-drive-acct"   # 多别名共享 429 冷却与进程槽位组
+max_concurrent_processes = 2      # 可选跨进程并发槽位上限（>= 1；未设不限）
+stop_on_upload_limit = true
+```
+
+| 配置键 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `metadata_cache` | `"auto"` | 缓存模式（`auto`、`sparse`、`full`、`off`），可透传给 `crypt` 包装的内层远程。 |
+| `max_inventory_nodes` | `500000` | `auto` 模式冷启动节点上限；超限时中止暂存代、记录 `overflowed_at` 并回退为实时流式遍历。 |
+| `overflow_cooldown` | `"7d"` | 触发 `max_inventory_nodes` 后跳过重复 `auto` 冷启动的冷却时长（`>= 1s` 或 `"0s"`）。 |
+| `sync_changes_mem_cap` | `20000` | 增量 `changes.list` 追平允许在内存中缓冲的最大变更/移入节点数，超出后切换有界流式重建（确保 release 峰值 RSS `<= 64 MiB`）。 |
+| `l1_validation_ttl` | `"60s"` | 点操作在无需重查 `changes.list` 前信任 `scope_meta.validated_at` 的时长。 |
+| `quota_group` | 远端别名 | 逻辑配额组名，让指向同一账号的多个别名共享 `<state_dir>/cooldowns/*.json` 与进程槽位（全部 7 个 HTTP 后端均支持）。 |
+| `max_concurrent_processes` | 未设置 | 可选的同 `quota_group` 最大并发 `rship` 进程数，基于 `<state_dir>/locks/slots/` 实现；未设置时零文件系统活动。 |
+
+## 协议细节、锁等待通知、配额切号与去重
+
+- **分片对齐与 `308 resumable` 断点续传**：不超过 `5 MiB` 的文件走单次 `uploadType=multipart`；更大的文件按 `256 KiB` 对齐分片（默认分片大小 `256 MiB`）流式上传，并通过 SQLite WAL（`journal.db`）持久化 `Content-Range` 续传位置。
+- **锁等待通知与超时**：并发 `mkdir` 慢路径锁（`FileScopeLocker`）与 OAuth2 `<token_file>.lock` 刷新锁采用有界抖动轮询（`5..=50ms`），响应 `SIGINT`/`SIGTERM` 即时取消，超时时间为 `300s`（返回 `LockBusy`，退出码 `9`）。进程并发槽位（`max_concurrent_processes`）无超时限制且可随时取消。任意等待超过 **`1.5s`** 时，会在 `stderr` 输出一条提示（实时 `--tui` 期间静默；`--json-progress` 模式下输出 `{"event":"notice","kind":"lock_wait",...}` JSONL 行）。
+- **写入限速、跨进程 429 冷却与 750 GiB/日配额上限**：默认使用 `8.0 creates/s` 令牌桶平滑建文件速率，遇到 `403` / `429` 自动触发 CUBIC 退避并通过 `<state_dir>/cooldowns/` 在同机多进程间共享冷却窗口（上限 `30s`、下限 `1s`）。传入 `--drive-stop-on-upload-limit`（或 `RSHIP_DRIVE_STOP_ON_UPLOAD_LIMIT=1`）后，触及 750 GiB 每日上传上限（`403 userRateLimitExceeded`）会立刻返回 `ErrorKind::QuotaExceeded`，方便搭配 Rust SDK 的 `FailoverPool` 自动切换备用账号。
 - **同名文件去重（`rship dedupe`）**：Google Drive 允许同目录下存在多个同名文件，可用 `rship dedupe gdrive:photos --mode newest`（支持 `newest`、`oldest`、`largest`、`rename`、`skip`）按节点 ID 安全清理。
 - **服务端拷贝与范围下载**：同远端拷贝直接调用 `files.copy`，`rship cat` 支持 HTTP `Range` 分段下载。

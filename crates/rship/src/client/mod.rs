@@ -16,7 +16,8 @@ use rship_core::failover::FailoverPool;
 use rship_core::path::{RelPath, TargetPath};
 use rship_core::source::DataSource;
 use rship_core::state::{
-    DeltaInventoryStore, JobMode, JournalStore, MemoryJournalStore, MemorySyncIndex, SyncDiffIndex,
+    DeltaInventoryStore, InProcessScopeLocker, JobMode, JournalStore, MemoryJournalStore,
+    MemorySyncIndex, ScopeLocker, SyncDiffIndex,
 };
 use rship_core::types::{ByteRange, Entry, EntryKind, FsyncMode, StorageQuota};
 use rship_core::{Error, Result};
@@ -264,11 +265,18 @@ struct ClientInner {
     #[cfg(feature = "sqlite")]
     state_actor: LazyResource<Arc<rship_state::StateActor>>,
     #[cfg(feature = "sqlite")]
+    file_scope_locker: LazyResource<Arc<rship_state::FileScopeLocker>>,
+    ephemeral_scope_locker: Arc<InProcessScopeLocker>,
+    #[cfg(feature = "sqlite")]
     last_maintenance_check_secs: AtomicI64,
     #[cfg(feature = "http")]
     transport_config: rship_transport::TransportConfig,
     #[cfg(feature = "http")]
     transport: LazyResource<rship_transport::HttpTransport>,
+    #[cfg(feature = "http")]
+    process_slots: Mutex<HashMap<String, rship_transport::ProcessSlotGuard>>,
+    #[cfg(feature = "http")]
+    process_slot_acquirers: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     custom_backends: BTreeMap<String, Arc<dyn StorageBackend>>,
     backend_cache: RwLock<HashMap<BackendCacheKey, Arc<dyn StorageBackend>>>,
     shutting_down: AtomicBool,
@@ -331,11 +339,18 @@ impl RshipClient {
                 #[cfg(feature = "sqlite")]
                 state_actor: LazyResource::new(None),
                 #[cfg(feature = "sqlite")]
+                file_scope_locker: LazyResource::new(None),
+                ephemeral_scope_locker: Arc::new(InProcessScopeLocker::new()),
+                #[cfg(feature = "sqlite")]
                 last_maintenance_check_secs: AtomicI64::new(i64::MIN),
                 #[cfg(feature = "http")]
                 transport_config: parts.transport_config,
                 #[cfg(feature = "http")]
                 transport: LazyResource::new(parts.explicit_transport),
+                #[cfg(feature = "http")]
+                process_slots: Mutex::new(HashMap::new()),
+                #[cfg(feature = "http")]
+                process_slot_acquirers: Mutex::new(HashMap::new()),
                 custom_backends: parts.custom_backends,
                 backend_cache: RwLock::new(HashMap::new()),
                 shutting_down: AtomicBool::new(false),
@@ -420,16 +435,6 @@ impl RshipClient {
         Ok(Arc::new(MemoryJournalStore::new()))
     }
 
-    fn delta_inventory(&self) -> Result<Option<Arc<dyn DeltaInventoryStore>>> {
-        #[cfg(feature = "sqlite")]
-        {
-            if let Some(actor) = self.state_actor()? {
-                return Ok(Some(actor));
-            }
-        }
-        Ok(None)
-    }
-
     /// Lazily initialize and return a cheaply cloned handle to the shared split-plane
     /// HTTP transport.
     #[cfg(feature = "http")]
@@ -437,10 +442,9 @@ impl RshipClient {
         self.inner.transport.get_or_try_init(|| {
             let mut cfg = self.inner.transport_config.clone();
             if cfg.shared_cooldown.is_none() && !self.inner.ephemeral {
-                cfg = cfg.with_shared_cooldown(Arc::new(
-                    rship_transport::FileCooldownStore::new(self.inner.paths.state_dir.clone())
-                        .with_read_only(self.inner.runtime_options.read_only_state),
-                ));
+                cfg = cfg.with_shared_cooldown(Arc::new(rship_transport::FileCooldownStore::new(
+                    self.inner.paths.state_dir.clone(),
+                )));
             }
             rship_transport::HttpTransport::new_with_clock(cfg, self.inner.clock.clone())
         })
@@ -571,7 +575,17 @@ impl RshipClient {
             }
             notified.await;
         }
+        #[cfg(feature = "http")]
+        rship_transport::oauth::drain_inflight_refreshes(std::time::Duration::from_secs(10)).await;
         self.clear_backend_cache();
+        #[cfg(feature = "http")]
+        {
+            self.inner
+                .process_slots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
         #[cfg(feature = "sqlite")]
         if let Some(actor) = self.inner.state_actor.get_if_init() {
             actor.shutdown().await?;
@@ -595,10 +609,29 @@ impl RshipClient {
         })
     }
 
+    fn scope_locker_without_inventory(&self) -> Result<Arc<dyn ScopeLocker>> {
+        if self.inner.ephemeral {
+            return Ok(self.inner.ephemeral_scope_locker.clone());
+        }
+        #[cfg(feature = "sqlite")]
+        {
+            let locker = self.inner.file_scope_locker.get_or_try_init(|| {
+                Ok(Arc::new(
+                    rship_state::FileScopeLocker::new(&self.inner.paths.state_dir)
+                        .with_clock(self.inner.clock.clone()),
+                ))
+            })?;
+            Ok(locker)
+        }
+        #[cfg(not(feature = "sqlite"))]
+        Ok(self.inner.ephemeral_scope_locker.clone())
+    }
+
     fn resolve_ctx_with<'a>(
         &'a self,
         #[cfg(feature = "http")] transport: Option<&'a rship_transport::HttpTransport>,
         inventory: Option<Arc<dyn DeltaInventoryStore>>,
+        scope_locker: Option<Arc<dyn ScopeLocker>>,
         pool_override: Option<BufferPool>,
         copy_links: bool,
         fsync_mode: FsyncMode,
@@ -608,6 +641,7 @@ impl RshipClient {
         rt_opts.fsync_mode = fsync_mode;
         let ctx = ResolveContext::new(&self.inner.app_cfg, &self.inner.paths)
             .with_inventory(inventory)
+            .with_scope_locker(scope_locker)
             .with_allow_changes_feed(self.inner.allow_changes_feed)
             .with_custom_backends(&self.inner.custom_backends)
             .with_clock(self.inner.clock.clone())
@@ -623,7 +657,148 @@ impl RshipClient {
         ctx
     }
 
+    async fn ensure_process_slots_async(&self, remote: &str) -> Result<()> {
+        #[cfg(feature = "http")]
+        {
+            let reqs =
+                crate::factory::collect_process_slot_requirements(&self.inner.app_cfg, remote)?;
+            if reqs.is_empty() || self.inner.ephemeral {
+                return Ok(());
+            }
+            for (rname, quota_group, max_slots) in reqs {
+                if self
+                    .inner
+                    .process_slots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&quota_group)
+                {
+                    continue;
+                }
+                let acq = {
+                    let mut acqs = self
+                        .inner
+                        .process_slot_acquirers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    acqs.entry(quota_group.clone())
+                        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                        .clone()
+                };
+                let _acq_guard = acq.lock().await;
+                if self
+                    .inner
+                    .process_slots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&quota_group)
+                {
+                    continue;
+                }
+                if self.inner.shutting_down.load(Ordering::Acquire) {
+                    return Err(Error::cancelled("rship client is shutting down"));
+                }
+                let guard = rship_transport::acquire_process_slot(
+                    &self.inner.paths.state_dir,
+                    &quota_group,
+                    &rname,
+                    max_slots,
+                    self.inner.clock.as_ref(),
+                )
+                .await?;
+                self.inner
+                    .process_slots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(quota_group, guard);
+            }
+        }
+        #[cfg(not(feature = "http"))]
+        let _ = remote;
+        Ok(())
+    }
+
+    fn try_ensure_process_slots_sync(&self, remote: &str) -> Result<()> {
+        #[cfg(feature = "http")]
+        {
+            let reqs =
+                crate::factory::collect_process_slot_requirements(&self.inner.app_cfg, remote)?;
+            if reqs.is_empty() || self.inner.ephemeral {
+                return Ok(());
+            }
+            for (rname, quota_group, max_slots) in reqs {
+                let mut held = self
+                    .inner
+                    .process_slots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if held.contains_key(&quota_group) {
+                    continue;
+                }
+                if self.inner.shutting_down.load(Ordering::Acquire) {
+                    return Err(Error::cancelled("rship client is shutting down"));
+                }
+                let Some(guard) = rship_transport::try_acquire_process_slot_once(
+                    &self.inner.paths.state_dir,
+                    &quota_group,
+                    max_slots,
+                )?
+                else {
+                    return Err(Error::lock_busy(format!(
+                        "all {max_slots} process slots for remote `{rname}` (quota group `{quota_group}`) are currently busy; use async resolution (`resolve_async`) to wait"
+                    )));
+                };
+                held.insert(quota_group, guard);
+            }
+        }
+        #[cfg(not(feature = "http"))]
+        let _ = remote;
+        Ok(())
+    }
+
     fn resolve_cached_remote(
+        &self,
+        remote: &str,
+        path: RelPath,
+        pool_override: Option<BufferPool>,
+        copy_links_override: Option<bool>,
+        fsync_mode_override: Option<FsyncMode>,
+    ) -> Result<(Arc<dyn StorageBackend>, RelPath)> {
+        if let Some(custom) = self.inner.custom_backends.get(remote) {
+            return Ok((custom.clone(), path));
+        }
+        self.try_ensure_process_slots_sync(remote)?;
+        self.resolve_cached_remote_unlocked(
+            remote,
+            path,
+            pool_override,
+            copy_links_override,
+            fsync_mode_override,
+        )
+    }
+
+    async fn resolve_cached_remote_async(
+        &self,
+        remote: &str,
+        path: RelPath,
+        pool_override: Option<BufferPool>,
+        copy_links_override: Option<bool>,
+        fsync_mode_override: Option<FsyncMode>,
+    ) -> Result<(Arc<dyn StorageBackend>, RelPath)> {
+        if let Some(custom) = self.inner.custom_backends.get(remote) {
+            return Ok((custom.clone(), path));
+        }
+        self.ensure_process_slots_async(remote).await?;
+        self.resolve_cached_remote_unlocked(
+            remote,
+            path,
+            pool_override,
+            copy_links_override,
+            fsync_mode_override,
+        )
+    }
+
+    fn resolve_cached_remote_unlocked(
         &self,
         remote: &str,
         path: RelPath,
@@ -674,15 +849,32 @@ impl RshipClient {
         };
         #[cfg(not(feature = "http"))]
         let _ = need_transport;
-        let inventory = if need_inventory {
-            self.delta_inventory()?
+        let inventory: Option<Arc<dyn DeltaInventoryStore>>;
+        let scope_locker: Option<Arc<dyn ScopeLocker>>;
+        #[cfg(feature = "sqlite")]
+        if need_inventory {
+            if let Some(actor) = self.state_actor()? {
+                inventory = Some(actor.clone());
+                scope_locker = Some(actor);
+            } else {
+                inventory = None;
+                scope_locker = Some(self.inner.ephemeral_scope_locker.clone());
+            }
         } else {
-            None
-        };
+            inventory = None;
+            scope_locker = Some(self.scope_locker_without_inventory()?);
+        }
+        #[cfg(not(feature = "sqlite"))]
+        {
+            let _ = need_inventory;
+            inventory = None;
+            scope_locker = Some(self.scope_locker_without_inventory()?);
+        }
         let ctx = self.resolve_ctx_with(
             #[cfg(feature = "http")]
             transport_guard.as_ref(),
             inventory,
+            scope_locker,
             pool_override,
             copy_links,
             fsync_mode,
@@ -725,6 +917,91 @@ impl RshipClient {
         self.resolve_target(&target.into(), pool_override, copy_links, fsync_mode)
     }
 
+    /// Asynchronously resolve a target (string spec, [`Path`], [`TargetPath`], or pre-resolved
+    /// backend) to its shared [`StorageBackend`] handle and backend-relative [`RelPath`] prefix.
+    ///
+    /// When the target remote configures `max_concurrent_processes`, waits cancellably for an
+    /// available cross-process slot (emitting [`rship_core::notice::Notice::LockWait`] after 1.5s)
+    /// and holds the slot until this client is dropped or shut down.
+    pub async fn resolve_async(
+        &self,
+        target: impl Into<TransferTarget>,
+    ) -> Result<(Arc<dyn StorageBackend>, RelPath)> {
+        self.resolve_target_async(&target.into(), None, None, None)
+            .await
+    }
+
+    /// Asynchronously resolve a target with optional per-call [`BufferPool`] and `copy_links`
+    /// overrides, waiting cancellably for any configured `max_concurrent_processes` slot.
+    pub async fn resolve_with_options_async(
+        &self,
+        target: impl Into<TransferTarget>,
+        pool_override: Option<BufferPool>,
+        copy_links: Option<bool>,
+    ) -> Result<(Arc<dyn StorageBackend>, RelPath)> {
+        self.resolve_target_async(&target.into(), pool_override, copy_links, None)
+            .await
+    }
+
+    /// Asynchronously resolve a target with optional per-call [`BufferPool`], `copy_links`,
+    /// and [`FsyncMode`] overrides, waiting cancellably for any configured
+    /// `max_concurrent_processes` slot.
+    pub async fn resolve_with_fsync_async(
+        &self,
+        target: impl Into<TransferTarget>,
+        pool_override: Option<BufferPool>,
+        copy_links: Option<bool>,
+        fsync_mode: Option<FsyncMode>,
+    ) -> Result<(Arc<dyn StorageBackend>, RelPath)> {
+        self.resolve_target_async(&target.into(), pool_override, copy_links, fsync_mode)
+            .await
+    }
+
+    pub(super) async fn resolve_target_async(
+        &self,
+        target: &TransferTarget,
+        pool_override: Option<BufferPool>,
+        copy_links: Option<bool>,
+        fsync_mode: Option<FsyncMode>,
+    ) -> Result<(Arc<dyn StorageBackend>, RelPath)> {
+        match target {
+            TransferTarget::Backend { backend, path } => Ok((backend.clone(), path.clone())),
+            TransferTarget::Spec(spec) => {
+                let parsed = TargetPath::parse(spec)?;
+                self.resolve_parsed_async(&parsed, pool_override, copy_links, fsync_mode)
+                    .await
+            }
+            TransferTarget::Parsed(parsed) => {
+                self.resolve_parsed_async(parsed, pool_override, copy_links, fsync_mode)
+                    .await
+            }
+        }
+    }
+
+    async fn resolve_parsed_async(
+        &self,
+        parsed: &TargetPath,
+        pool_override: Option<BufferPool>,
+        copy_links: Option<bool>,
+        fsync_mode: Option<FsyncMode>,
+    ) -> Result<(Arc<dyn StorageBackend>, RelPath)> {
+        match parsed {
+            TargetPath::Local(_) => {
+                self.resolve_parsed(parsed, pool_override, copy_links, fsync_mode)
+            }
+            TargetPath::Remote { remote, path } => {
+                self.resolve_cached_remote_async(
+                    remote,
+                    path.clone(),
+                    pool_override,
+                    copy_links,
+                    fsync_mode,
+                )
+                .await
+            }
+        }
+    }
+
     pub(super) fn resolve_target(
         &self,
         target: &TransferTarget,
@@ -757,6 +1034,7 @@ impl RshipClient {
                 let eff_fsync_mode = fsync_mode.unwrap_or(self.inner.runtime_options.fsync_mode);
                 let ctx = self.resolve_ctx_with(
                     #[cfg(feature = "http")]
+                    None,
                     None,
                     None,
                     pool_override,
@@ -820,6 +1098,116 @@ impl RshipClient {
         )
     }
 
+    /// Asynchronously resolve an explicit single-file target specification, waiting
+    /// cancellably for any configured `max_concurrent_processes` slot.
+    pub async fn resolve_file_async(
+        &self,
+        target: impl Into<TransferTarget>,
+        create_local_parent: bool,
+    ) -> Result<(Arc<dyn StorageBackend>, RelPath)> {
+        self.resolve_file_target_async(&target.into(), create_local_parent, None, None, None)
+            .await
+    }
+
+    /// Asynchronously resolve an explicit single-file target with optional per-call
+    /// [`BufferPool`], `copy_links`, and [`FsyncMode`] overrides, waiting cancellably
+    /// for any configured `max_concurrent_processes` slot.
+    pub async fn resolve_file_with_fsync_async(
+        &self,
+        target: impl Into<TransferTarget>,
+        create_local_parent: bool,
+        pool_override: Option<BufferPool>,
+        copy_links: Option<bool>,
+        fsync_mode: Option<FsyncMode>,
+    ) -> Result<(Arc<dyn StorageBackend>, RelPath)> {
+        self.resolve_file_target_async(
+            &target.into(),
+            create_local_parent,
+            pool_override,
+            copy_links,
+            fsync_mode,
+        )
+        .await
+    }
+
+    pub(super) async fn resolve_file_target_async(
+        &self,
+        target: &TransferTarget,
+        create_local_parent: bool,
+        pool_override: Option<BufferPool>,
+        copy_links: Option<bool>,
+        fsync_mode: Option<FsyncMode>,
+    ) -> Result<(Arc<dyn StorageBackend>, RelPath)> {
+        match target {
+            TransferTarget::Backend { backend, path } => {
+                if path.is_root() {
+                    return Err(Error::invalid_path(format!(
+                        "file target `{}:` must specify a file path, not backend root",
+                        backend.name()
+                    )));
+                }
+                Ok((backend.clone(), path.clone()))
+            }
+            TransferTarget::Spec(spec) => {
+                let parsed = TargetPath::parse(spec)?;
+                self.resolve_file_parsed_async(
+                    &parsed,
+                    create_local_parent,
+                    pool_override,
+                    copy_links,
+                    fsync_mode,
+                )
+                .await
+            }
+            TransferTarget::Parsed(parsed) => {
+                self.resolve_file_parsed_async(
+                    parsed,
+                    create_local_parent,
+                    pool_override,
+                    copy_links,
+                    fsync_mode,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn resolve_file_parsed_async(
+        &self,
+        parsed: &TargetPath,
+        create_local_parent: bool,
+        pool_override: Option<BufferPool>,
+        copy_links: Option<bool>,
+        fsync_mode: Option<FsyncMode>,
+    ) -> Result<(Arc<dyn StorageBackend>, RelPath)> {
+        match parsed {
+            TargetPath::Local(_) => self.resolve_file_parsed(
+                parsed,
+                create_local_parent,
+                pool_override,
+                copy_links,
+                fsync_mode,
+            ),
+            TargetPath::Remote { remote, path } => {
+                let (backend, rel) = self
+                    .resolve_cached_remote_async(
+                        remote,
+                        path.clone(),
+                        pool_override,
+                        copy_links,
+                        fsync_mode,
+                    )
+                    .await?;
+                if rel.is_root() {
+                    return Err(Error::invalid_path(format!(
+                        "file target `{parsed}` must specify a file path, not remote root"
+                    )));
+                }
+                Ok((backend, rel))
+            }
+        }
+    }
+
     pub(super) fn resolve_file_target(
         &self,
         target: &TransferTarget,
@@ -874,6 +1262,7 @@ impl RshipClient {
                     #[cfg(feature = "http")]
                     None,
                     None,
+                    None,
                     pool_override,
                     eff_copy_links,
                     eff_fsync_mode,
@@ -923,8 +1312,9 @@ impl RshipClient {
         if let Some(ref p) = local_path
             && std::fs::symlink_metadata(p).is_ok_and(|m| !m.is_dir())
         {
-            let (backend, rel) =
-                self.resolve_file_target(&target, false, pool_override, copy_links, None)?;
+            let (backend, rel) = self
+                .resolve_file_target_async(&target, false, pool_override, copy_links, None)
+                .await?;
             let single_file = backend.stat(&BackendPath::from_rel(rel.clone())).await?;
             return Ok(ResolvedTarget {
                 backend,
@@ -933,7 +1323,9 @@ impl RshipClient {
             });
         }
 
-        let (backend, prefix) = self.resolve_target(&target, pool_override, copy_links, None)?;
+        let (backend, prefix) = self
+            .resolve_target_async(&target, pool_override, copy_links, None)
+            .await?;
         if !prefix.is_root()
             && let Some(entry) = backend.stat(&BackendPath::from_rel(prefix.clone())).await?
             && entry.kind == EntryKind::File
@@ -961,6 +1353,7 @@ impl RshipClient {
                 "remote `{remote}` is not configured"
             )));
         };
+        self.ensure_process_slots_async(remote).await?;
         let target = TargetPath::Remote {
             remote: remote.to_string(),
             path: RelPath::root(),
@@ -977,6 +1370,7 @@ impl RshipClient {
         let ctx = self.resolve_ctx_with(
             #[cfg(feature = "http")]
             transport_guard.as_ref(),
+            None,
             None,
             None,
             self.inner.runtime_options.copy_links,
@@ -1132,9 +1526,13 @@ impl RshipClient {
     /// Query metadata for a single local or remote path.
     pub async fn stat(&self, target: impl Into<TransferTarget>) -> Result<Option<Entry>> {
         let target = target.into();
-        let (backend, rel) = self
-            .resolve_file_target(&target, false, None, None, None)
-            .or_else(|_| self.resolve_target(&target, None, None, None))?;
+        let (backend, rel) = match self
+            .resolve_file_target_async(&target, false, None, None, None)
+            .await
+        {
+            Ok(pair) => pair,
+            Err(_) => self.resolve_target_async(&target, None, None, None).await?,
+        };
         backend.stat(&BackendPath::from_rel(rel)).await
     }
 
@@ -1144,34 +1542,38 @@ impl RshipClient {
         target: impl Into<TransferTarget>,
         options: &ListOptions,
     ) -> Result<EntryStream> {
-        let (backend, prefix) = self.resolve(target)?;
+        let (backend, prefix) = self.resolve_async(target).await?;
         backend.list_with_options(&prefix, options).await
     }
 
     /// Ensure directory path `target` exists (idempotent).
     pub async fn mkdir(&self, target: impl Into<TransferTarget>) -> Result<()> {
-        let (backend, rel) = self.resolve(target)?;
+        let (backend, rel) = self.resolve_async(target).await?;
         backend.mkdir(&rel).await
     }
 
     /// Delete a single file or empty directory at `target`.
     pub async fn delete(&self, target: impl Into<TransferTarget>) -> Result<()> {
         let target = target.into();
-        let (backend, rel) = self
-            .resolve_file_target(&target, false, None, None, None)
-            .or_else(|_| self.resolve_target(&target, None, None, None))?;
+        let (backend, rel) = match self
+            .resolve_file_target_async(&target, false, None, None, None)
+            .await
+        {
+            Ok(pair) => pair,
+            Err(_) => self.resolve_target_async(&target, None, None, None).await?,
+        };
         backend.delete(&BackendPath::from_rel(rel)).await
     }
 
     /// Perform a zero-data-transfer server-side rename within the same parent directory.
     pub async fn rename(&self, target: impl Into<TransferTarget>, new_name: &str) -> Result<Entry> {
-        let (backend, rel) = self.resolve_file(target, false)?;
+        let (backend, rel) = self.resolve_file_async(target, false).await?;
         backend.rename(&BackendPath::from_rel(rel), new_name).await
     }
 
     /// Query storage capacity and quota information for `target` (if supported by the backend).
     pub async fn about(&self, target: impl Into<TransferTarget>) -> Result<Option<StorageQuota>> {
-        let (backend, _) = self.resolve(target)?;
+        let (backend, _) = self.resolve_async(target).await?;
         backend.about().await
     }
 
@@ -1181,7 +1583,7 @@ impl RshipClient {
         target: impl Into<TransferTarget>,
         range: Option<ByteRange>,
     ) -> Result<DataSource> {
-        let (backend, rel) = self.resolve_file(target, false)?;
+        let (backend, rel) = self.resolve_file_async(target, false).await?;
         backend.open_read(&BackendPath::from_rel(rel), range).await
     }
 

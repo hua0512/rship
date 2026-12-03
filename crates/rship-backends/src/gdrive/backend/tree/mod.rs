@@ -906,6 +906,16 @@ impl GdriveBackend {
         rel: &RelPath,
         resolve_terminal_target: bool,
     ) -> Result<Option<ResolvedDriveNode>> {
+        self.resolve_rel_path_raw_opts(rel, resolve_terminal_target, true)
+            .await
+    }
+
+    pub(super) async fn resolve_rel_path_raw_opts(
+        &self,
+        rel: &RelPath,
+        resolve_terminal_target: bool,
+        allow_l1: bool,
+    ) -> Result<Option<ResolvedDriveNode>> {
         let root_id = self.inner.cfg.effective_root_id().to_string();
         if rel.is_root() {
             return Ok(Some(ResolvedDriveNode {
@@ -929,7 +939,7 @@ impl GdriveBackend {
         }
 
         let segments: Vec<&str> = rel.segments().collect();
-        self.resolve_rel_path_from_id(&root_id, &segments, resolve_terminal_target)
+        self.resolve_rel_path_from_id_opts(&root_id, &segments, resolve_terminal_target, allow_l1)
             .await
     }
 
@@ -938,6 +948,17 @@ impl GdriveBackend {
         start_id: &str,
         segments: &[&str],
         resolve_terminal_target: bool,
+    ) -> Result<Option<ResolvedDriveNode>> {
+        self.resolve_rel_path_from_id_opts(start_id, segments, resolve_terminal_target, true)
+            .await
+    }
+
+    async fn resolve_rel_path_from_id_opts(
+        &self,
+        start_id: &str,
+        segments: &[&str],
+        resolve_terminal_target: bool,
+        allow_l1: bool,
     ) -> Result<Option<ResolvedDriveNode>> {
         if segments.is_empty() {
             return match self.get_file_by_id(start_id).await? {
@@ -957,6 +978,7 @@ impl GdriveBackend {
                 segments,
                 resolve_terminal_target,
                 true,
+                allow_l1,
                 &mut cached_ancestors,
                 &mut ignored_live,
             )
@@ -980,6 +1002,7 @@ impl GdriveBackend {
                 start_id,
                 segments,
                 resolve_terminal_target,
+                false,
                 false,
                 &mut ignored_cached,
                 &mut live_ancestors,
@@ -1019,17 +1042,19 @@ impl GdriveBackend {
         fresh_res
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn resolve_rel_path_once(
         &self,
         start_id: &str,
         segments: &[&str],
         resolve_terminal_target: bool,
         use_cache: bool,
+        allow_l1: bool,
         cached_ancestors: &mut Vec<(usize, String)>,
         live_ancestors: &mut Vec<(usize, String, String, String)>,
     ) -> Result<Option<ResolvedDriveNode>> {
         let scope = self.scope();
-        let use_l1 = if use_cache {
+        let use_l1 = if use_cache && allow_l1 {
             self.ensure_l1_ready_for_point_op(&scope).await?
         } else {
             false

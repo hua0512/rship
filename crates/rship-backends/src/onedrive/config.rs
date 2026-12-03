@@ -127,6 +127,8 @@ pub struct OnedriveConfig {
     pub max_retries: u32,
     pub base_retry_delay: Duration,
     pub max_retry_delay: Duration,
+    /// Optional cross-process quota group name (defaults to `remote_name`).
+    pub quota_group: Option<String>,
 }
 
 impl OnedriveConfig {
@@ -145,7 +147,13 @@ impl OnedriveConfig {
             max_retries: 5,
             base_retry_delay: Duration::from_millis(250),
             max_retry_delay: rship_core::engine::DEFAULT_MAX_RETRY_DELAY,
+            quota_group: None,
         }
+    }
+
+    pub fn with_quota_group(mut self, quota_group: impl Into<String>) -> Self {
+        self.quota_group = Some(quota_group.into());
+        self
     }
 
     pub fn with_region(mut self, region: OnedriveRegion) -> Self {

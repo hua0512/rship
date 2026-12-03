@@ -83,7 +83,7 @@ impl TransferEngine {
         let mut observed_dst_files = 0u64;
         let mut protected_dst_dirs = ProtectedDirs::default();
         let list_opts = ListOptions::recursive()
-            .with_prefer_full_sync(true)
+            .with_prefer_full_sync(crate::engine::mode_prefers_full_sync(cfg.mode))
             .with_filter_pruning(&cfg.filter, &cfg.dst_prefix);
         let stream_res = tokio::select! {
             biased;
@@ -295,7 +295,7 @@ impl TransferEngine {
                             self.observe_side(
                                 &self.src,
                                 &cfg.src_prefix,
-                                &cfg.filter,
+                                cfg,
                                 scan_started_ns,
                                 true,
                                 index,
@@ -454,7 +454,7 @@ impl TransferEngine {
 
         let producer_res: Result<()> = async {
             let list_opts = ListOptions::recursive()
-                .with_prefer_full_sync(true)
+                .with_prefer_full_sync(crate::engine::mode_prefers_full_sync(cfg.mode))
                 .with_filter_pruning(&cfg.filter, &cfg.src_prefix);
             let src_stream_res = tokio::select! {
                 biased;

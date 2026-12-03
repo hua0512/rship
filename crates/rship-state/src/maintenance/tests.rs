@@ -427,6 +427,7 @@ async fn provider_agnostic_inventory_cleanup_handles_custom_provider_tables_and_
                     remove_file_ids: vec![],
                     evict_subtree_root_ids: vec![],
                     new_start_page_token: Some("tok-1".into()),
+                    validated_at: None,
                     updated_at: ts,
                 },
             )
@@ -467,7 +468,7 @@ async fn provider_agnostic_inventory_cleanup_handles_custom_provider_tables_and_
     let empty_path = inv_dir.join("empty_shard.db");
     {
         let c = Connection::open(&empty_path).unwrap();
-        c.execute_batch("CREATE TABLE change_tokens (remote_name TEXT NOT NULL);")
+        c.execute_batch("CREATE TABLE custom_empty_cache (remote_name TEXT NOT NULL);")
             .unwrap();
     }
     {
@@ -576,6 +577,7 @@ async fn concurrent_open_idle_wal_inventory_shard_is_skipped_not_unlinked() {
                 remove_file_ids: vec![],
                 evict_subtree_root_ids: vec![],
                 new_start_page_token: Some("tok".into()),
+                validated_at: None,
                 updated_at: 100,
             },
         )
@@ -675,6 +677,7 @@ async fn clear_inventory_and_vacuum_journal_reclaim_freed_pages() {
                 remove_file_ids: vec![],
                 evict_subtree_root_ids: vec![],
                 new_start_page_token: Some("tok-big".into()),
+                validated_at: None,
                 updated_at: now,
             },
         )
@@ -851,6 +854,7 @@ async fn in_memory_state_actor_supports_prune_inventories_parity() {
                 remove_file_ids: vec![],
                 evict_subtree_root_ids: vec![],
                 new_start_page_token: Some("tok".into()),
+                validated_at: None,
                 updated_at: 10,
             },
         )
@@ -992,6 +996,148 @@ async fn throttled_maintenance_with_virtual_clock_preserves_virtual_future_ops_a
     assert!(r3.ran, "advancing VirtualClock past min_interval must run");
     assert_eq!(r3.pruned_operations, 1);
     assert!(actor.list_active_operations().await.unwrap().is_empty());
+
+    actor.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn phase3_r11_legacy_v1_shard_cleanup_auto_manual_dry_run_and_busy_lock() {
+    let dir = TempDir::new().unwrap();
+    let inv_dir = dir.path().join("inventory");
+    std::fs::create_dir_all(&inv_dir).unwrap();
+
+    // 1. Seed a populated active v3 shard (`scope_meta` + `delta_nodes`) that MUST survive.
+    let actor = StateActor::open(dir.path()).unwrap();
+    let now = 2_000_000_000i64;
+    let active_scope = DeltaScope::new("gd_active", "u@example.com", "root", "root");
+    actor
+        .apply_change_batch(
+            &active_scope,
+            DeltaChangeBatch {
+                expected_token: None,
+                upserts: vec![DeltaNodeRecord {
+                    file_id: "f-v3".into(),
+                    parent_id: Some("root".into()),
+                    raw_name: "keep.txt".into(),
+                    nfc_name: "keep.txt".into(),
+                    kind: EntryKind::File,
+                    size: 128,
+                    mtime_ns: 1,
+                    md5: None,
+                    trashed: false,
+                    generation: 1,
+                    updated_at: now,
+                }],
+                remove_file_ids: vec![],
+                evict_subtree_root_ids: vec![],
+                new_start_page_token: Some("tok-v3".into()),
+                validated_at: Some(now),
+                updated_at: now,
+            },
+        )
+        .await
+        .unwrap();
+    actor.flush().await.unwrap();
+
+    // 2. Create a populated legacy v1 shard (`gdrive_nodes` + `change_tokens`, NO `scope_meta`)
+    //    belonging to the STILL-ACTIVE remote `gd_active` (with fresh mtime!).
+    let legacy_path = inv_dir.join("legacy_v1_shard.db");
+    {
+        let c = Connection::open(&legacy_path).unwrap();
+        c.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE change_tokens (remote_name TEXT NOT NULL, token TEXT);
+             CREATE TABLE gdrive_nodes (remote_name TEXT NOT NULL, file_id TEXT PRIMARY KEY);
+             INSERT INTO change_tokens VALUES ('gd_active', 'old-tok-1');
+             INSERT INTO gdrive_nodes VALUES ('gd_active', 'old-file-1');",
+        )
+        .unwrap();
+    }
+    let legacy_mtime_before = std::fs::metadata(&legacy_path).unwrap().modified().unwrap();
+
+    // 3. Dry-run reports `removed_legacy == 1`, `total_removed() == 1`, and leaves file & mtime untouched.
+    let active_set: HashSet<String> = ["gd_active".into()].into_iter().collect();
+    let dry = prune_inventory_dir_standalone(
+        dir.path(),
+        Some(&active_set),
+        None,
+        Duration::from_secs(3600),
+        true,
+        now,
+    )
+    .unwrap();
+    assert_eq!(dry.removed_legacy, 1);
+    assert_eq!(dry.total_removed(), 1);
+    assert!(dry.reclaimed_bytes > 0);
+    assert!(legacy_path.exists(), "dry-run must not delete legacy shard");
+    assert_eq!(
+        std::fs::metadata(&legacy_path).unwrap().modified().unwrap(),
+        legacy_mtime_before,
+        "dry-run must not mutate legacy shard mtime"
+    );
+
+    // 4. Holding `<inventory_dir>/.gc.lock` skips legacy removal cleanly (`skipped_busy == 1`).
+    let gc_lock = ProcessLock::try_acquire_file(&inv_dir.join(".gc.lock")).unwrap();
+    let busy_gc = prune_inventory_dir_standalone(
+        dir.path(),
+        Some(&active_set),
+        None,
+        Duration::from_secs(3600),
+        false,
+        now,
+    )
+    .unwrap();
+    assert_eq!(busy_gc.removed_legacy, 0);
+    assert_eq!(busy_gc.skipped_busy, 1);
+    assert!(legacy_path.exists());
+    drop(gc_lock);
+
+    // 5. Holding an open WAL connection to the legacy shard also skips it (`skipped_busy == 1`).
+    let open_conn = Connection::open_with_flags(
+        &legacy_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .unwrap();
+    // Execute one read so SQLite attaches the connection to WAL `-shm` (`WAL_DMS_LOCK`).
+    let _: i64 = open_conn
+        .query_row("SELECT COUNT(*) FROM gdrive_nodes", [], |r| r.get(0))
+        .unwrap();
+    let busy_wal = prune_inventory_dir_standalone(
+        dir.path(),
+        Some(&active_set),
+        None,
+        Duration::from_secs(3600),
+        false,
+        now,
+    )
+    .unwrap();
+    assert_eq!(busy_wal.removed_legacy, 0);
+    assert_eq!(busy_wal.skipped_busy, 1);
+    assert!(legacy_path.exists());
+    drop(open_conn);
+
+    // 6. Automatic maintenance (even with default 1h `empty_inventory_min_age` and active remote)
+    //    deletes the populated legacy v1 shard while keeping the active v3 shard intact!
+    let clock = VirtualClock::new(now);
+    let mrep = run_throttled_maintenance_with_clock(
+        dir.path(),
+        Some(&actor),
+        &MaintenancePolicy::default(),
+        &clock,
+    )
+    .await
+    .unwrap();
+    assert!(mrep.ran);
+    assert_eq!(mrep.pruned_legacy_inventories, 1);
+    assert!(
+        !legacy_path.exists(),
+        "automatic maintenance must delete legacy v1 shard"
+    );
+    assert_eq!(
+        actor.list_all_nodes(&active_scope).await.unwrap().len(),
+        1,
+        "active v3 shard must remain intact"
+    );
 
     actor.shutdown().await.unwrap();
 }

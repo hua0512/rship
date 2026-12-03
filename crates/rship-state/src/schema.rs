@@ -26,7 +26,7 @@ pub const JOURNAL_SCHEMA_VERSION: u32 = 2;
 /// Current `PRAGMA user_version` for persistent `baselines/<pair>.db` shards.
 pub const BASELINE_SCHEMA_VERSION: u32 = 1;
 /// Current `PRAGMA user_version` for persistent `inventory/<scope>.db` shards.
-pub const INVENTORY_SCHEMA_VERSION: u32 = 2;
+pub const INVENTORY_SCHEMA_VERSION: u32 = 3;
 
 const FLAG_HASH_RAW_BYTES: i64 = 1 << 5;
 const FLAG_ETAG_QUOTED_HASH: i64 = 1 << 6;
@@ -244,7 +244,11 @@ CREATE TABLE IF NOT EXISTS scope_meta (
     active_generation  INTEGER NOT NULL DEFAULT 0,
     last_allocated_gen INTEGER NOT NULL DEFAULT 0,
     overflowed_at      INTEGER,
-    updated_at         INTEGER NOT NULL
+    updated_at         INTEGER NOT NULL,
+    lease_generation   INTEGER,
+    lease_owner        TEXT,
+    lease_heartbeat_at INTEGER,
+    validated_at       INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS delta_nodes (
@@ -698,6 +702,22 @@ fn migrate_inventory_v1_to_v2(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(INVENTORY_SCHEMA)
 }
 
+fn migrate_inventory_v2_to_v3(conn: &Connection) -> rusqlite::Result<()> {
+    if table_exists(conn, "scope_meta")? {
+        for (col, ty) in [
+            ("lease_generation", "INTEGER"),
+            ("lease_owner", "TEXT"),
+            ("lease_heartbeat_at", "INTEGER"),
+            ("validated_at", "INTEGER"),
+        ] {
+            if !table_has_column(conn, "scope_meta", col)? {
+                conn.execute_batch(&format!("ALTER TABLE scope_meta ADD COLUMN {col} {ty};"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 const INVENTORY_SPEC: SchemaSpec<'static> = SchemaSpec {
     label: "inventory.db",
     current_version: INVENTORY_SCHEMA_VERSION,
@@ -706,11 +726,18 @@ const INVENTORY_SPEC: SchemaSpec<'static> = SchemaSpec {
     legacy_tables: &["gdrive_nodes", "change_tokens", "scope_meta", "delta_nodes"],
     ddl: INVENTORY_SCHEMA,
     ensure_v1: None,
-    migrations: &[SchemaMigration {
-        from_version: 1,
-        to_version: 2,
-        apply: migrate_inventory_v1_to_v2,
-    }],
+    migrations: &[
+        SchemaMigration {
+            from_version: 1,
+            to_version: 2,
+            apply: migrate_inventory_v1_to_v2,
+        },
+        SchemaMigration {
+            from_version: 2,
+            to_version: 3,
+            apply: migrate_inventory_v2_to_v3,
+        },
+    ],
 };
 
 pub fn configure_journal_db(conn: &Connection) -> Result<()> {

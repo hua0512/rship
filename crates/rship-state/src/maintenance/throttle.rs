@@ -139,7 +139,8 @@ pub async fn run_throttled_maintenance(
 ///   process is already running maintenance, skips immediately without waiting.
 /// - Safe scope: never creates `state_dir`, never deletes `IntegrityFailed`/`Completing`/
 ///   `NeedsReconciliation`/non-expiring `Active` operations, never deletes `baselines/`,
-///   and never deletes non-empty `inventory/` shards.
+///   and never deletes non-empty v2/v3 `inventory/` shards (only empty leftover shards and
+///   obsolete legacy v1 shards lacking `scope_meta`).
 pub async fn run_throttled_maintenance_with_clock(
     state_dir: &Path,
     actor: Option<&StateActor>,
@@ -202,6 +203,7 @@ pub async fn run_throttled_maintenance_with_clock(
     let mut pruned_operations = 0usize;
     let mut pruned_jobs = 0usize;
     let mut pruned_empty_inventories = 0usize;
+    let mut pruned_legacy_inventories = 0usize;
     let mut skipped_existing_journal = false;
 
     if let Some(actor) = actor {
@@ -211,17 +213,18 @@ pub async fn run_throttled_maintenance_with_clock(
             .unwrap_or(0);
         pruned_jobs = actor.prune_jobs(&policy.jobs, now_secs).await.unwrap_or(0);
         if policy.prune_empty_inventories {
-            pruned_empty_inventories = actor
+            let inv = actor
                 .prune_inventories(None, None, policy.empty_inventory_min_age, false, now_secs)
                 .await
-                .map(|r| r.removed_empty)
-                .unwrap_or(0);
+                .unwrap_or_default();
+            pruned_empty_inventories = inv.removed_empty;
+            pruned_legacy_inventories = inv.removed_legacy;
         }
     } else {
         if policy.prune_empty_inventories {
             let state_dir_inv = state_dir.to_path_buf();
             let empty_min_age = policy.empty_inventory_min_age;
-            pruned_empty_inventories = tokio::task::spawn_blocking(move || {
+            let inv = tokio::task::spawn_blocking(move || {
                 prune_inventory_dir_standalone(
                     &state_dir_inv,
                     None,
@@ -230,11 +233,12 @@ pub async fn run_throttled_maintenance_with_clock(
                     false,
                     now_secs,
                 )
-                .map(|r| r.removed_empty)
-                .unwrap_or(0)
+                .unwrap_or_default()
             })
             .await
-            .unwrap_or(0);
+            .unwrap_or_default();
+            pruned_empty_inventories = inv.removed_empty;
+            pruned_legacy_inventories = inv.removed_legacy;
         }
         skipped_existing_journal = state_dir.join("journal.db").is_file();
     }
@@ -260,5 +264,6 @@ pub async fn run_throttled_maintenance_with_clock(
         pruned_jobs,
         pruned_operations,
         pruned_empty_inventories,
+        pruned_legacy_inventories,
     })
 }

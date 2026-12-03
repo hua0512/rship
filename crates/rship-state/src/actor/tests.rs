@@ -164,6 +164,7 @@ async fn state_actor_applies_gdrive_change_batch_and_evicts_subtrees_atomically(
                 remove_file_ids: vec![],
                 evict_subtree_root_ids: vec![],
                 new_start_page_token: Some("tok-100".into()),
+                validated_at: None,
                 updated_at: 10,
             },
         )
@@ -185,6 +186,7 @@ async fn state_actor_applies_gdrive_change_batch_and_evicts_subtrees_atomically(
                 remove_file_ids: vec![],
                 evict_subtree_root_ids: vec!["d1".into()],
                 new_start_page_token: Some("tok-101".into()),
+                validated_at: None,
                 updated_at: 11,
             },
         )
@@ -539,7 +541,13 @@ async fn phase3_shadow_generation_mvcc_cas_isolation_and_chunked_prune() {
     };
 
     // Bootstrap gen 1 for scope_a (with > 5000 nodes to exercise chunked 5000-row prune!)
-    let s1 = actor.begin_bootstrap(&scope_a, 100).await.unwrap();
+    let BootstrapBegin::Started(s1) = actor
+        .begin_bootstrap(&scope_a, 100, "test-owner")
+        .await
+        .unwrap()
+    else {
+        panic!("fresh scope must start bootstrap");
+    };
     assert_eq!(s1.generation, 1);
     assert_eq!(s1.expected_active_generation, 0);
     assert_eq!(s1.expected_token, None);
@@ -558,9 +566,10 @@ async fn phase3_shadow_generation_mvcc_cas_isolation_and_chunked_prune() {
     batch_nodes.push(mk_node("a_dir_1", "folder_a", "sub", EntryKind::Directory));
     batch_nodes.push(mk_node("a_dir_1", "folder_a", "sub", EntryKind::Directory));
     let chunk_res = actor
-        .write_bootstrap_chunk(&scope_a, s1.generation, batch_nodes)
+        .write_bootstrap_chunk(&scope_a, s1.generation, batch_nodes, 100)
         .await
         .unwrap();
+    assert!(chunk_res.lease_held);
     assert_eq!(chunk_res.inserted, 5_201);
     assert_eq!(chunk_res.new_dir_ids, vec!["a_dir_1".to_string()]);
 
@@ -581,15 +590,21 @@ async fn phase3_shadow_generation_mvcc_cas_isolation_and_chunked_prune() {
         (&scope_b, "b_file", "tok-b1"),
         (&scope_swm, "swm_file", "tok-s1"),
     ] {
-        let sess = actor.begin_bootstrap(sc, 100).await.unwrap();
-        actor
+        let BootstrapBegin::Started(sess) =
+            actor.begin_bootstrap(sc, 100, "test-owner").await.unwrap()
+        else {
+            panic!("fresh scope must start bootstrap");
+        };
+        let chunk = actor
             .write_bootstrap_chunk(
                 sc,
                 sess.generation,
                 vec![mk_node(fid, &sc.root_id, "x.txt", EntryKind::File)],
+                100,
             )
             .await
             .unwrap();
+        assert!(chunk.lease_held);
         assert_eq!(
             actor
                 .commit_bootstrap(sc, &sess, Some(tok.into()), 101)
@@ -609,9 +624,15 @@ async fn phase3_shadow_generation_mvcc_cas_isolation_and_chunked_prune() {
     );
 
     // 2. Shadow Generation crash/abort + monotonic `last_allocated_gen` + CAS rejection:
-    let s2 = actor.begin_bootstrap(&scope_a, 102).await.unwrap();
+    let BootstrapBegin::Started(s2) = actor
+        .begin_bootstrap(&scope_a, 102, "test-owner")
+        .await
+        .unwrap()
+    else {
+        panic!("released lease must start gen 2");
+    };
     assert_eq!(s2.generation, 2);
-    actor
+    let c2 = actor
         .write_bootstrap_chunk(
             &scope_a,
             s2.generation,
@@ -621,9 +642,11 @@ async fn phase3_shadow_generation_mvcc_cas_isolation_and_chunked_prune() {
                 "tmp.txt",
                 EntryKind::File,
             )],
+            102,
         )
         .await
         .unwrap();
+    assert!(c2.lease_held);
     // Active snapshot is completely untouched while gen 2 is staged or aborted!
     assert!(
         actor
@@ -639,10 +662,16 @@ async fn phase3_shadow_generation_mvcc_cas_isolation_and_chunked_prune() {
     assert_eq!(actor.list_all_nodes(&scope_a).await.unwrap().len(), 5_201);
 
     // Next bootstrap MUST get gen 3 (monotonic `last_allocated_gen`, never reuses aborted gen 2!).
-    let s3 = actor.begin_bootstrap(&scope_a, 103).await.unwrap();
+    let BootstrapBegin::Started(s3) = actor
+        .begin_bootstrap(&scope_a, 103, "test-owner")
+        .await
+        .unwrap()
+    else {
+        panic!("aborted lease must start gen 3");
+    };
     assert_eq!(s3.generation, 3);
     assert_eq!(s3.expected_token.as_deref(), Some("tok-1"));
-    actor
+    let c3 = actor
         .write_bootstrap_chunk(
             &scope_a,
             s3.generation,
@@ -652,9 +681,11 @@ async fn phase3_shadow_generation_mvcc_cas_isolation_and_chunked_prune() {
                 "raced.txt",
                 EntryKind::File,
             )],
+            103,
         )
         .await
         .unwrap();
+    assert!(c3.lease_held);
 
     // Concurrent incremental writer advances token from `tok-1` -> `tok-2` before s3 commits.
     let cas_ok = actor
@@ -666,6 +697,7 @@ async fn phase3_shadow_generation_mvcc_cas_isolation_and_chunked_prune() {
                 remove_file_ids: vec![],
                 evict_subtree_root_ids: vec![],
                 new_start_page_token: Some("tok-2".into()),
+                validated_at: None,
                 updated_at: 104,
             },
         )
@@ -688,6 +720,7 @@ async fn phase3_shadow_generation_mvcc_cas_isolation_and_chunked_prune() {
                 remove_file_ids: vec![],
                 evict_subtree_root_ids: vec![],
                 new_start_page_token: Some("tok-rewind".into()),
+                validated_at: None,
                 updated_at: 105,
             },
         )
@@ -779,16 +812,23 @@ async fn phase3_shadow_generation_mvcc_cas_isolation_and_chunked_prune() {
         "pinned generation read must return None once active_generation is invalidated"
     );
 
-    let s4 = actor.begin_bootstrap(&scope_a, 107).await.unwrap();
+    let BootstrapBegin::Started(s4) = actor
+        .begin_bootstrap(&scope_a, 107, "test-owner")
+        .await
+        .unwrap()
+    else {
+        panic!("after s3 cas miss, lease must be free for gen 4");
+    };
     assert_eq!(s4.generation, 4);
     assert_eq!(s4.expected_active_generation, 0);
     assert_eq!(s4.expected_token, None);
     let mut v4_node = mk_node("fresh_v4", "folder_a", "caf\u{00e9}.txt", EntryKind::File);
     v4_node.raw_name = "cafe\u{0301}.txt".into();
-    actor
-        .write_bootstrap_chunk(&scope_a, s4.generation, vec![v4_node])
+    let c4 = actor
+        .write_bootstrap_chunk(&scope_a, s4.generation, vec![v4_node], 107)
         .await
         .unwrap();
+    assert!(c4.lease_held);
     assert_eq!(
         actor
             .commit_bootstrap(&scope_a, &s4, Some("tok-4".into()), 108)
@@ -814,7 +854,10 @@ async fn phase3_shadow_generation_mvcc_cas_isolation_and_chunked_prune() {
     assert_eq!(found_nfc.len(), 1);
     assert_eq!(found_nfc[0].file_id, "fresh_v4");
 
-    let pruned = actor.prune_inactive_generations(&scope_a).await.unwrap();
+    let pruned = actor
+        .prune_inactive_generations(&scope_a, 108)
+        .await
+        .unwrap();
     assert_eq!(
         pruned, 5_202,
         "chunked prune must reclaim all 5202 rows from inactive generation 1"
@@ -828,7 +871,7 @@ async fn phase3_shadow_generation_mvcc_cas_isolation_and_chunked_prune() {
     assert_eq!(actor.list_all_nodes(&scope_swm).await.unwrap().len(), 1);
 
     // 4. Clearing scope_a deactivates snapshot atomically, preserves monotonic `last_allocated_gen`,
-    //    and leaves a bare v2 scope_meta row (token=NULL, overflowed_at=NULL, 0 nodes)
+    //    and leaves a bare v3 scope_meta row (token=NULL, overflowed_at=NULL, no lease, 0 nodes)
     //    which `prune_inventories` MUST treat as empty and reclaim!
     actor.clear_inventory(&scope_a).await.unwrap();
     assert_eq!(
@@ -838,7 +881,13 @@ async fn phase3_shadow_generation_mvcc_cas_isolation_and_chunked_prune() {
             .unwrap(),
         None
     );
-    let s5 = actor.begin_bootstrap(&scope_a, 109).await.unwrap();
+    let BootstrapBegin::Started(s5) = actor
+        .begin_bootstrap(&scope_a, 109, "test-owner")
+        .await
+        .unwrap()
+    else {
+        panic!("lease must be free for gen 5");
+    };
     assert_eq!(
         s5.generation, 5,
         "clear_inventory must preserve monotonic last_allocated_gen"
@@ -861,10 +910,801 @@ async fn phase3_shadow_generation_mvcc_cas_isolation_and_chunked_prune() {
         .unwrap();
     assert_eq!(
         rep.removed_empty, 1,
-        "cleared v2 shard with bare scope_meta row must be reclaimed as empty"
+        "cleared v3 shard with bare scope_meta row must be reclaimed as empty"
     );
     assert_eq!(actor.list_all_nodes(&scope_b).await.unwrap().len(), 1);
     assert_eq!(actor.list_all_nodes(&scope_swm).await.unwrap().len(), 1);
+
+    actor.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn phase1_bootstrap_lease_contention_takeover_and_heartbeat() {
+    use rship_core::state::BOOTSTRAP_LEASE_TTL_SECS;
+
+    let dir = TempDir::new().unwrap();
+    let actor = StateActor::open(dir.path()).unwrap();
+    let scope = DeltaScope::new("gd-lease", "alice@example.com", "root", "root");
+
+    let mk_node = |id: &str, name: &str| DeltaNodeRecord {
+        file_id: id.into(),
+        parent_id: Some("root".into()),
+        raw_name: name.into(),
+        nfc_name: name.into(),
+        kind: EntryKind::File,
+        size: 10,
+        mtime_ns: 1,
+        md5: None,
+        trashed: false,
+        generation: 0,
+        updated_at: 1_000,
+    };
+
+    // 1. Owner A acquires bootstrap lease at t=1000.
+    let BootstrapBegin::Started(s1) = actor
+        .begin_bootstrap(&scope, 1_000, "hostA:10:aaa")
+        .await
+        .unwrap()
+    else {
+        panic!("initial begin_bootstrap must succeed");
+    };
+    assert_eq!(s1.generation, 1);
+
+    // 2. While lease is live (including exact boundary now == heartbeat + TTL), Owner B sees Busy.
+    assert_eq!(
+        actor
+            .begin_bootstrap(&scope, 1_050, "hostB:20:bbb")
+            .await
+            .unwrap(),
+        BootstrapBegin::Busy {
+            lease_generation: 1,
+            lease_owner: Some("hostA:10:aaa".into()),
+            heartbeat_at: 1_000,
+        }
+    );
+    assert_eq!(
+        actor
+            .begin_bootstrap(&scope, 1_000 + BOOTSTRAP_LEASE_TTL_SECS, "hostB:20:bbb")
+            .await
+            .unwrap(),
+        BootstrapBegin::Busy {
+            lease_generation: 1,
+            lease_owner: Some("hostA:10:aaa".into()),
+            heartbeat_at: 1_000,
+        }
+    );
+
+    // 3. Owner A refreshes heartbeat at t=1060 -> extends live window to 1060 + 120 = 1180.
+    assert!(
+        actor
+            .heartbeat_bootstrap(&scope, s1.generation, 1_060)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        actor
+            .begin_bootstrap(&scope, 1_060 + BOOTSTRAP_LEASE_TTL_SECS, "hostB:20:bbb")
+            .await
+            .unwrap(),
+        BootstrapBegin::Busy {
+            lease_generation: 1,
+            lease_owner: Some("hostA:10:aaa".into()),
+            heartbeat_at: 1_060,
+        }
+    );
+
+    // 4. Once expired (heartbeat + 121), Owner B takes over cleanly with generation 2!
+    let takeover_ts = 1_060 + BOOTSTRAP_LEASE_TTL_SECS + 1;
+    let BootstrapBegin::Started(s2) = actor
+        .begin_bootstrap(&scope, takeover_ts, "hostB:20:bbb")
+        .await
+        .unwrap()
+    else {
+        panic!("expired lease must allow takeover");
+    };
+    assert_eq!(s2.generation, 2);
+
+    // 5. Old owner A's heartbeat returns false, chunk write reports lease_held=false, commit fails.
+    assert!(
+        !actor
+            .heartbeat_bootstrap(&scope, s1.generation, takeover_ts + 1)
+            .await
+            .unwrap()
+    );
+    let lost_chunk = actor
+        .write_bootstrap_chunk(
+            &scope,
+            s1.generation,
+            vec![mk_node("stale_a", "a.txt")],
+            takeover_ts + 1,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !lost_chunk.lease_held,
+        "taken-over owner's write_bootstrap_chunk must report lease_held = false"
+    );
+    assert_eq!(lost_chunk.inserted, 0);
+
+    let lost_commit = actor
+        .commit_bootstrap(&scope, &s1, Some("tok-a".into()), takeover_ts + 2)
+        .await
+        .unwrap();
+    assert!(
+        matches!(lost_commit, DeltaCommitOutcome::StaleToken { .. }),
+        "taken-over owner's commit_bootstrap must fail with StaleToken, got {lost_commit:?}"
+    );
+
+    // 6. Owner B still holds its lease, writes its chunk, and commits cleanly.
+    let b_chunk = actor
+        .write_bootstrap_chunk(
+            &scope,
+            s2.generation,
+            vec![mk_node("live_b", "b.txt")],
+            takeover_ts + 3,
+        )
+        .await
+        .unwrap();
+    assert!(b_chunk.lease_held);
+    assert_eq!(b_chunk.inserted, 1);
+    assert_eq!(
+        actor
+            .commit_bootstrap(&scope, &s2, Some("tok-b".into()), takeover_ts + 4)
+            .await
+            .unwrap(),
+        DeltaCommitOutcome::Applied
+    );
+    let nodes = actor.list_all_nodes(&scope).await.unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].file_id, "live_b");
+
+    actor.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn phase1_prune_and_clear_keep_live_leased_generation_and_reclaim_expired() {
+    use rship_core::state::BOOTSTRAP_LEASE_TTL_SECS;
+
+    let dir = TempDir::new().unwrap();
+    let actor = StateActor::open(dir.path()).unwrap();
+    let scope = DeltaScope::new("gd-prune-lease", "alice@example.com", "root", "root");
+
+    let mk_node = |id: &str, name: &str| DeltaNodeRecord {
+        file_id: id.into(),
+        parent_id: Some("root".into()),
+        raw_name: name.into(),
+        nfc_name: name.into(),
+        kind: EntryKind::File,
+        size: 7,
+        mtime_ns: 1,
+        md5: None,
+        trashed: false,
+        generation: 0,
+        updated_at: 100,
+    };
+
+    // Commit gen 1, then gen 2 (leaving gen 1 as inactive garbage).
+    let BootstrapBegin::Started(s1) = actor.begin_bootstrap(&scope, 100, "o1").await.unwrap()
+    else {
+        panic!("start gen 1");
+    };
+    actor
+        .write_bootstrap_chunk(&scope, s1.generation, vec![mk_node("g1", "1.txt")], 100)
+        .await
+        .unwrap();
+    assert_eq!(
+        actor
+            .commit_bootstrap(&scope, &s1, Some("tok-1".into()), 101)
+            .await
+            .unwrap(),
+        DeltaCommitOutcome::Applied
+    );
+
+    let BootstrapBegin::Started(s2) = actor.begin_bootstrap(&scope, 102, "o2").await.unwrap()
+    else {
+        panic!("start gen 2");
+    };
+    actor
+        .write_bootstrap_chunk(&scope, s2.generation, vec![mk_node("g2", "2.txt")], 102)
+        .await
+        .unwrap();
+    assert_eq!(
+        actor
+            .commit_bootstrap(&scope, &s2, Some("tok-2".into()), 103)
+            .await
+            .unwrap(),
+        DeltaCommitOutcome::Applied
+    );
+
+    // Start gen 3 at t=200 and stage rows while lease is live.
+    let BootstrapBegin::Started(s3) = actor.begin_bootstrap(&scope, 200, "o3").await.unwrap()
+    else {
+        panic!("start gen 3");
+    };
+    actor
+        .write_bootstrap_chunk(
+            &scope,
+            s3.generation,
+            vec![mk_node("g3_a", "3a.txt"), mk_node("g3_b", "3b.txt")],
+            200,
+        )
+        .await
+        .unwrap();
+
+    // Prune at t=250 (within TTL of gen 3): MUST delete gen 1 (1 row) and KEEP gen 2 + gen 3!
+    let pruned_live = actor.prune_inactive_generations(&scope, 250).await.unwrap();
+    assert_eq!(
+        pruned_live, 1,
+        "prune must reclaim dead gen 1 while preserving active gen 2 and live leased gen 3"
+    );
+
+    // Verify gen 3 rows survived by committing gen 3 and reading active nodes!
+    assert_eq!(
+        actor
+            .commit_bootstrap(&scope, &s3, Some("tok-3".into()), 251)
+            .await
+            .unwrap(),
+        DeltaCommitOutcome::Applied
+    );
+    let active_after_s3 = actor.list_all_nodes(&scope).await.unwrap();
+    assert_eq!(
+        active_after_s3.len(),
+        2,
+        "live leased gen 3 rows must survive concurrent prune_inactive_generations"
+    );
+
+    // Start gen 4 at t=500, stage 2 rows, and simulate a crash (never commit/abort).
+    let BootstrapBegin::Started(s4) = actor.begin_bootstrap(&scope, 500, "o4").await.unwrap()
+    else {
+        panic!("start gen 4");
+    };
+    actor
+        .write_bootstrap_chunk(
+            &scope,
+            s4.generation,
+            vec![mk_node("g4_a", "4a.txt"), mk_node("g4_b", "4b.txt")],
+            500,
+        )
+        .await
+        .unwrap();
+
+    // `clear_inventory` while gen 4 holds lease must deactivate active snapshot WITHOUT deleting gen 4!
+    actor.clear_inventory(&scope).await.unwrap();
+    assert!(actor.list_all_nodes(&scope).await.unwrap().is_empty());
+
+    // While gen 4 is still live (t=550), prune deletes 0 rows (gen 2 was deleted by clear, gen 4 is live).
+    assert_eq!(
+        actor.prune_inactive_generations(&scope, 550).await.unwrap(),
+        0,
+        "gen 4 must remain protected by live lease even after clear_inventory"
+    );
+
+    // Once gen 4's lease expires (t = 500 + 121), prune reclaims gen 4's 2 staging rows!
+    let pruned_expired = actor
+        .prune_inactive_generations(&scope, 500 + BOOTSTRAP_LEASE_TTL_SECS + 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        pruned_expired, 2,
+        "expired lease generation rows must be reclaimed by prune_inactive_generations"
+    );
+
+    actor.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn phase1_maintenance_preserves_live_lease_shard_and_reclaims_expired_empty_shard() {
+    use crate::maintenance::prune_inventory_dir_standalone;
+    use rship_core::state::BOOTSTRAP_LEASE_TTL_SECS;
+
+    let dir = TempDir::new().unwrap();
+    let actor = StateActor::open(dir.path()).unwrap();
+    let scope = DeltaScope::new("gd-maint-lease", "alice@example.com", "root", "root");
+
+    // Acquire a bootstrap lease at t=1000 with 0 delta_nodes rows and no token/overflow.
+    let BootstrapBegin::Started(_sess) = actor
+        .begin_bootstrap(&scope, 1_000, "host:1:lease")
+        .await
+        .unwrap()
+    else {
+        panic!("fresh shard must acquire lease");
+    };
+    actor.flush().await.unwrap();
+
+    // Dry-run while live (t=1050) must NOT classify shard as empty.
+    let dry_live = actor
+        .prune_inventories(None, None, Duration::ZERO, true, 1_050)
+        .await
+        .unwrap();
+    assert_eq!(dry_live.scanned, 1);
+    assert_eq!(
+        dry_live.removed_empty, 0,
+        "shard holding a live bootstrap lease is NOT empty even with 0 rows"
+    );
+
+    // Shut down the actor so no WAL handle causes `skipped_busy`, then run standalone prune:
+    // - At t=1050 (lease live): MUST keep shard (removed_empty == 0, skipped_busy == 0).
+    // - At t=1121 (lease expired): MUST reclaim shard as empty (removed_empty == 1).
+    actor.shutdown().await.unwrap();
+
+    let live_rep =
+        prune_inventory_dir_standalone(dir.path(), None, None, Duration::ZERO, false, 1_050)
+            .unwrap();
+    assert_eq!(live_rep.scanned, 1);
+    assert_eq!(live_rep.removed_empty, 0);
+    assert_eq!(live_rep.skipped_busy, 0);
+
+    let expired_rep = prune_inventory_dir_standalone(
+        dir.path(),
+        None,
+        None,
+        Duration::ZERO,
+        false,
+        1_000 + BOOTSTRAP_LEASE_TTL_SECS + 1,
+    )
+    .unwrap();
+    assert_eq!(expired_rep.scanned, 1);
+    assert_eq!(
+        expired_rep.removed_empty, 1,
+        "empty shard whose lease has expired must be reclaimed by maintenance"
+    );
+}
+
+#[tokio::test]
+async fn phase1_validated_at_updated_by_commit_and_batch_not_by_cas_miss() {
+    let dir = TempDir::new().unwrap();
+    let actor = StateActor::open(dir.path()).unwrap();
+    let scope = DeltaScope::new("gd-val", "alice@example.com", "root", "root");
+
+    assert_eq!(actor.get_validation_state(&scope).await.unwrap(), None);
+
+    // 1. commit_bootstrap sets validated_at = now.
+    let BootstrapBegin::Started(s1) = actor.begin_bootstrap(&scope, 500, "o1").await.unwrap()
+    else {
+        panic!("start gen 1");
+    };
+    assert_eq!(
+        actor
+            .commit_bootstrap(&scope, &s1, Some("tok-1".into()), 510)
+            .await
+            .unwrap(),
+        DeltaCommitOutcome::Applied
+    );
+    assert_eq!(
+        actor.get_validation_state(&scope).await.unwrap(),
+        Some(ValidationState {
+            token: Some("tok-1".into()),
+            validated_at: Some(510),
+            active_generation: Some(1),
+        })
+    );
+
+    // 2. Empty batch with validated_at = Some(600) updates validated_at in the same tx.
+    assert_eq!(
+        actor
+            .apply_change_batch_cas(
+                &scope,
+                DeltaChangeBatch {
+                    expected_token: Some("tok-1".into()),
+                    upserts: vec![],
+                    remove_file_ids: vec![],
+                    evict_subtree_root_ids: vec![],
+                    new_start_page_token: Some("tok-1".into()),
+                    validated_at: Some(600),
+                    updated_at: 600,
+                },
+            )
+            .await
+            .unwrap(),
+        DeltaCommitOutcome::Applied
+    );
+    assert_eq!(
+        actor.get_validation_state(&scope).await.unwrap(),
+        Some(ValidationState {
+            token: Some("tok-1".into()),
+            validated_at: Some(600),
+            active_generation: Some(1),
+        })
+    );
+
+    // 3. Stale batch CAS miss MUST NOT change validated_at!
+    assert_eq!(
+        actor
+            .apply_change_batch_cas(
+                &scope,
+                DeltaChangeBatch {
+                    expected_token: Some("tok-stale".into()),
+                    upserts: vec![],
+                    remove_file_ids: vec![],
+                    evict_subtree_root_ids: vec![],
+                    new_start_page_token: Some("tok-bad".into()),
+                    validated_at: Some(999),
+                    updated_at: 999,
+                },
+            )
+            .await
+            .unwrap(),
+        DeltaCommitOutcome::StaleToken {
+            current_token: Some("tok-1".into()),
+        }
+    );
+    assert_eq!(
+        actor
+            .get_validation_state(&scope)
+            .await
+            .unwrap()
+            .and_then(|v| v.validated_at),
+        Some(600),
+        "CAS miss on apply_change_batch_cas must not alter validated_at"
+    );
+
+    // 4. Stale commit_bootstrap CAS miss MUST NOT change validated_at!
+    let BootstrapBegin::Started(s2) = actor.begin_bootstrap(&scope, 610, "o2").await.unwrap()
+    else {
+        panic!("start gen 2");
+    };
+    assert_eq!(
+        actor
+            .apply_change_batch_cas(
+                &scope,
+                DeltaChangeBatch {
+                    expected_token: Some("tok-1".into()),
+                    upserts: vec![DeltaNodeRecord {
+                        file_id: "f1".into(),
+                        parent_id: Some("root".into()),
+                        raw_name: "a.txt".into(),
+                        nfc_name: "a.txt".into(),
+                        kind: EntryKind::File,
+                        size: 1,
+                        mtime_ns: 1,
+                        md5: None,
+                        trashed: false,
+                        generation: 1,
+                        updated_at: 650,
+                    }],
+                    remove_file_ids: vec![],
+                    evict_subtree_root_ids: vec![],
+                    new_start_page_token: Some("tok-2".into()),
+                    validated_at: Some(650),
+                    updated_at: 650,
+                },
+            )
+            .await
+            .unwrap(),
+        DeltaCommitOutcome::Applied
+    );
+    assert_eq!(
+        actor
+            .commit_bootstrap(&scope, &s2, Some("tok-from-s2".into()), 700)
+            .await
+            .unwrap(),
+        DeltaCommitOutcome::StaleToken {
+            current_token: Some("tok-2".into()),
+        }
+    );
+    assert_eq!(
+        actor.get_validation_state(&scope).await.unwrap(),
+        Some(ValidationState {
+            token: Some("tok-2".into()),
+            validated_at: Some(650),
+            active_generation: Some(1),
+        }),
+        "CAS miss on commit_bootstrap must preserve existing token and validated_at"
+    );
+
+    actor.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn phase1_v2_inventory_shard_migrates_to_v3_preserving_rows_and_token() {
+    let dir = TempDir::new().unwrap();
+    let scope = DeltaScope::new("gd-v2-mig", "alice@example.com", "root", "root");
+    let shard_key = delta::inventory_shard_key(&scope);
+    let inv_dir = dir.path().join("inventory");
+    std::fs::create_dir_all(&inv_dir).unwrap();
+    let shard_path = inv_dir.join(format!("{shard_key}.db"));
+
+    // Create an authentic v2 shard (without lease_* and validated_at columns).
+    {
+        let conn = Connection::open(&shard_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE scope_meta (
+                 id                 INTEGER PRIMARY KEY CHECK (id = 1),
+                 remote_name        TEXT NOT NULL,
+                 scope_fingerprint  TEXT NOT NULL,
+                 token              TEXT,
+                 active_generation  INTEGER NOT NULL DEFAULT 0,
+                 last_allocated_gen INTEGER NOT NULL DEFAULT 0,
+                 overflowed_at      INTEGER,
+                 updated_at         INTEGER NOT NULL
+             );
+             CREATE TABLE delta_nodes (
+                 generation  INTEGER NOT NULL,
+                 file_id     TEXT NOT NULL,
+                 parent_id   TEXT,
+                 nfc_name    TEXT NOT NULL,
+                 raw_name    TEXT,
+                 flags       INTEGER NOT NULL,
+                 size        INTEGER NOT NULL DEFAULT 0,
+                 mtime_ns    INTEGER NOT NULL DEFAULT 0,
+                 etag        TEXT,
+                 hash_blob   BLOB,
+                 extra_meta  TEXT,
+                 updated_at  INTEGER NOT NULL,
+                 PRIMARY KEY (generation, file_id)
+             );
+             CREATE INDEX idx_delta_nodes_parent ON delta_nodes(generation, parent_id, nfc_name);
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO scope_meta (id, remote_name, scope_fingerprint, token, active_generation, last_allocated_gen, overflowed_at, updated_at)
+             VALUES (1, 'gd-v2-mig', ?1, 'tok-v2-kept', 1, 1, NULL, 1700000000)",
+            [&shard_key],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO delta_nodes (generation, file_id, parent_id, nfc_name, raw_name, flags, size, mtime_ns, etag, hash_blob, extra_meta, updated_at)
+             VALUES (1, 'v2_file_1', 'root', 'kept.bin', NULL, 0, 1234, 42, NULL, NULL, NULL, 1700000000)",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Open through StateActor -> must migrate v2 -> v3 seamlessly, keeping rows and token!
+    let actor = StateActor::open(dir.path()).unwrap();
+    assert_eq!(
+        actor.get_change_token(&scope).await.unwrap().as_deref(),
+        Some("tok-v2-kept")
+    );
+    let nodes = actor.list_all_nodes(&scope).await.unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].file_id, "v2_file_1");
+    assert_eq!(nodes[0].nfc_name, "kept.bin");
+    assert_eq!(nodes[0].size, 1234);
+    assert_eq!(
+        actor.get_validation_state(&scope).await.unwrap(),
+        Some(ValidationState {
+            token: Some("tok-v2-kept".into()),
+            validated_at: None,
+            active_generation: Some(1),
+        })
+    );
+
+    // New v3 lease operations must work cleanly on the migrated shard.
+    let BootstrapBegin::Started(sess) = actor
+        .begin_bootstrap(&scope, 1_700_000_500, "mig-owner")
+        .await
+        .unwrap()
+    else {
+        panic!("migrated v2 shard must support begin_bootstrap");
+    };
+    assert_eq!(sess.generation, 2);
+    assert_eq!(sess.expected_active_generation, 1);
+    assert_eq!(sess.expected_token.as_deref(), Some("tok-v2-kept"));
+    actor
+        .abort_bootstrap(&scope, sess.generation)
+        .await
+        .unwrap();
+    actor.shutdown().await.unwrap();
+
+    // Confirm user_version was stamped to v3 on disk.
+    let conn = Connection::open(&shard_path).unwrap();
+    let ver: u32 = conn
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, crate::schema::INVENTORY_SCHEMA_VERSION);
+}
+
+#[tokio::test]
+async fn phase1_try_acquire_scope_lock_non_blocking_across_actors_and_timeout_names_resource() {
+    use rship_core::ErrorKind;
+    use rship_core::clock::VirtualClock;
+
+    let dir = TempDir::new().unwrap();
+    let vclock = Arc::new(VirtualClock::new_instant_sleep(1_700_000_000));
+    let actor_a = StateActor::open(dir.path()).unwrap();
+    let actor_b = StateActor::open(dir.path())
+        .unwrap()
+        .with_clock(vclock.clone());
+    let scope = DeltaScope::new("gd-lock", "alice@example.com", "root", "root");
+
+    // 1. Non-blocking try_acquire succeeds on A, then immediately returns None for both
+    //    same-actor (in-process tier) and second-actor (cross-process OS lock tier).
+    let guard_a = actor_a
+        .try_acquire_scope_lock(&scope, "mkdir:records/2026")
+        .await
+        .unwrap()
+        .expect("uncontended try_acquire must succeed");
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            actor_a.try_acquire_scope_lock(&scope, "mkdir:records/2026"),
+        )
+        .await
+        .expect("in-process try_acquire_scope_lock must not wait on held lock")
+        .unwrap()
+        .is_none(),
+        "in-process contention must return Ok(None) immediately"
+    );
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            actor_b.try_acquire_scope_lock(&scope, "mkdir:records/2026"),
+        )
+        .await
+        .expect("cross-process try_acquire_scope_lock must not wait on held lock")
+        .unwrap()
+        .is_none(),
+        "cross-process contention must return Ok(None) immediately"
+    );
+
+    // 2. Blocking acquire_scope_lock on B hits default 300s timeout (VirtualClock instant-sleep)
+    //    and reports a clear resource-named LockBusy message.
+    let start_ns = vclock.now_unix_nanos();
+    let err = actor_b
+        .acquire_scope_lock(&scope, "mkdir:records/2026")
+        .await
+        .err()
+        .expect("contended acquire_scope_lock must time out");
+    assert_eq!(err.kind, ErrorKind::LockBusy);
+    assert_eq!(
+        (vclock.now_unix_nanos() - start_ns) / 1_000_000,
+        300_000,
+        "DEFAULT_SCOPE_LOCK_TIMEOUT must be 300s"
+    );
+    assert!(
+        err.message().contains("300s") && err.message().contains("records/2026"),
+        "scope lock timeout must name the resource and 300s timeout: {}",
+        err.message()
+    );
+
+    // 3. Releasing A makes try_acquire succeed on B immediately.
+    drop(guard_a);
+    let guard_b = actor_b
+        .try_acquire_scope_lock(&scope, "mkdir:records/2026")
+        .await
+        .unwrap()
+        .expect("released lock must be acquirable via try_acquire");
+    drop(guard_b);
+
+    actor_a.shutdown().await.unwrap();
+    actor_b.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn phase1_expired_lease_cannot_be_revived_after_peer_prune() {
+    use rship_core::state::BOOTSTRAP_LEASE_TTL_SECS;
+
+    let dir = TempDir::new().unwrap();
+    let actor = StateActor::open(dir.path()).unwrap();
+    let scope = DeltaScope::new("gd-lease-revive", "alice@example.com", "root", "root");
+
+    let mk_node = |id: &str, name: &str| DeltaNodeRecord {
+        file_id: id.into(),
+        parent_id: Some("root".into()),
+        raw_name: name.into(),
+        nfc_name: name.into(),
+        kind: EntryKind::File,
+        size: 10,
+        mtime_ns: 1,
+        md5: None,
+        trashed: false,
+        generation: 0,
+        updated_at: 100,
+    };
+
+    // Seed an active generation 1 with token `tok-v1` so we verify it remains intact.
+    let BootstrapBegin::Started(s1) = actor.begin_bootstrap(&scope, 1_000, "b0").await.unwrap()
+    else {
+        panic!("initial begin must start");
+    };
+    let c1 = actor
+        .write_bootstrap_chunk(
+            &scope,
+            s1.generation,
+            vec![mk_node("active_f1", "v1.txt")],
+            1_000,
+        )
+        .await
+        .unwrap();
+    assert!(c1.lease_held);
+    assert_eq!(
+        actor
+            .commit_bootstrap(&scope, &s1, Some("tok-v1".into()), 1_001)
+            .await
+            .unwrap(),
+        DeltaCommitOutcome::Applied
+    );
+
+    // 1. Stalled builder B1 begins generation 2 at t0 and writes a staging chunk.
+    let t0 = 2_000;
+    let BootstrapBegin::Started(s2) = actor.begin_bootstrap(&scope, t0, "b1").await.unwrap() else {
+        panic!("gen 2 begin must start");
+    };
+    assert_eq!(s2.generation, 2);
+    let c2 = actor
+        .write_bootstrap_chunk(
+            &scope,
+            s2.generation,
+            vec![mk_node("staged_f2", "v2_part1.txt")],
+            t0,
+        )
+        .await
+        .unwrap();
+    assert!(c2.lease_held);
+    assert_eq!(c2.inserted, 1);
+
+    // 2. At t0 + 121 (lease expired, nobody took over), a peer prunes; gen 2's rows are deleted.
+    let t_prune = t0 + BOOTSTRAP_LEASE_TTL_SECS + 1;
+    let pruned = actor
+        .prune_inactive_generations(&scope, t_prune)
+        .await
+        .unwrap();
+    assert_eq!(
+        pruned, 1,
+        "peer prune must reclaim expired gen 2 staging rows"
+    );
+
+    // 3. At t0 + 122, stale builder B1 wakes up: heartbeat, chunk write, and commit MUST all fail
+    //    without reviving the expired lease or activating a torn generation.
+    let t_wake = t0 + BOOTSTRAP_LEASE_TTL_SECS + 2;
+    assert!(
+        !actor
+            .heartbeat_bootstrap(&scope, s2.generation, t_wake)
+            .await
+            .unwrap(),
+        "expired lease must never be revived by heartbeat_bootstrap"
+    );
+    let late_chunk = actor
+        .write_bootstrap_chunk(
+            &scope,
+            s2.generation,
+            vec![mk_node("late_f2", "v2_part2.txt")],
+            t_wake,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !late_chunk.lease_held,
+        "expired lease must report lease_held = false on write_bootstrap_chunk"
+    );
+    assert_eq!(
+        late_chunk.inserted, 0,
+        "expired lease must not insert any rows on write_bootstrap_chunk"
+    );
+    let commit_res = actor
+        .commit_bootstrap(&scope, &s2, Some("tok-v2".into()), t_wake)
+        .await
+        .unwrap();
+    assert_eq!(
+        commit_res,
+        DeltaCommitOutcome::StaleToken {
+            current_token: Some("tok-v1".into()),
+        },
+        "expired lease must fail commit_bootstrap with StaleToken instead of activating a torn snapshot"
+    );
+
+    // 4. Active generation, token, validation state, and active rows are completely unchanged.
+    assert_eq!(
+        actor.get_validation_state(&scope).await.unwrap(),
+        Some(ValidationState {
+            token: Some("tok-v1".into()),
+            validated_at: Some(1_001),
+            active_generation: Some(1),
+        })
+    );
+    let nodes = actor.list_all_nodes(&scope).await.unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].file_id, "active_f1");
+    assert_eq!(
+        actor
+            .prune_inactive_generations(&scope, t_wake + 1)
+            .await
+            .unwrap(),
+        0
+    );
 
     actor.shutdown().await.unwrap();
 }

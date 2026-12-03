@@ -43,7 +43,7 @@ async fn gdrive_resumable_308_missing_range_and_patch_overwrite_no_duplicates() 
 
     let transport = HttpTransport::new(TransportConfig::default()).unwrap();
     let auth = Arc::new(StaticBearerAuth::new("alice", "tok"));
-    let gdrive = Arc::new(GdriveBackend::new(cfg, transport, auth, None, None));
+    let gdrive = Arc::new(GdriveBackend::new(cfg, transport, auth, None, None, None));
 
     // Verify missing `Range` on 308 immediately after `begin_upload` parses as offset `0`!
     let path = RelPath::parse("big/video.bin").unwrap();
@@ -239,7 +239,7 @@ async fn gdrive_308_no_progress_loop_aborts_bounded() {
 
     let transport = HttpTransport::new(TransportConfig::default()).unwrap();
     let auth = Arc::new(StaticBearerAuth::new("alice", "tok"));
-    let gdrive = Arc::new(GdriveBackend::new(cfg, transport, auth, None, None));
+    let gdrive = Arc::new(GdriveBackend::new(cfg, transport, auth, None, None, None));
 
     let tmp = tempfile::TempDir::new().unwrap();
     std::fs::write(tmp.path().join("stuck.bin"), vec![0x5Au8; 256 * 1024 + 128]).unwrap();
@@ -453,7 +453,7 @@ async fn gdrive_default_delete_moves_to_trash_and_false_permanently_deletes() {
     let perm_cfg = srv.config("gd-perm").with_use_trash_on_delete(false);
     let transport = HttpTransport::new(TransportConfig::default()).unwrap();
     let auth = Arc::new(StaticBearerAuth::new("test-user", "test-token"));
-    let perm_backend = GdriveBackend::new(perm_cfg, transport, auth, None, None);
+    let perm_backend = GdriveBackend::new(perm_cfg, transport, auth, None, None, None);
     perm_backend
         .delete(&BackendPath::from_rel(
             RelPath::parse("to_delete.txt").unwrap(),
@@ -501,6 +501,7 @@ async fn gdrive_cross_drive_server_side_copy_and_cross_root_none_node_id_fallbac
         auth.clone(),
         None,
         None,
+        None,
     );
     let shared_drive = GdriveBackend::new(
         srv.config("shared").with_shared_drive_id("0ASharedDriveA"),
@@ -508,11 +509,13 @@ async fn gdrive_cross_drive_server_side_copy_and_cross_root_none_node_id_fallbac
         auth.clone(),
         None,
         None,
+        None,
     );
     let other_user = GdriveBackend::new(
         srv.config("bob").with_shared_drive_id("0ASharedDriveA"),
         transport,
         Arc::new(StaticBearerAuth::new("bob@example.com", "tok")),
+        None,
         None,
         None,
     );

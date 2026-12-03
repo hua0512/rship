@@ -26,7 +26,7 @@ fn test_backend(api_base_url: String) -> GdriveBackend {
     cfg.max_retry_delay = Duration::from_millis(20);
     let transport = HttpTransport::new(TransportConfig::default()).unwrap();
     let auth = Arc::new(StaticBearerAuth::new("test-user", "test-token"));
-    GdriveBackend::new(cfg, transport, auth, None, None)
+    GdriveBackend::new(cfg, transport, auth, None, None, None)
 }
 
 fn parse_parent_id(q: &str) -> String {
@@ -331,7 +331,7 @@ async fn list_stream_resolves_file_shortcuts_concurrently_with_dedup_and_cache()
     cfg.use_changes_feed = true;
     let transport = HttpTransport::new(TransportConfig::default()).unwrap();
     let auth = Arc::new(StaticBearerAuth::new("test-user", "test-token"));
-    let backend = GdriveBackend::new(cfg, transport, auth, None, None);
+    let backend = GdriveBackend::new(cfg, transport, auth, None, None, None);
     // Pre-populate `target-cached` in a cursor-validated delta inventory so
     // `get_nodes_batch` resolves it during remote shortcut-target listing.
     backend

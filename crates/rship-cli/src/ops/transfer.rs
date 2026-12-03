@@ -321,51 +321,25 @@ pub async fn execute_resolved_transfer(
         },
     }
 
-    let resolution = if opts.single_file_rename {
-        let (src_backend, src_rel) = rt.resolve_file_target_with_copy_links(
-            &req.src,
-            false,
-            Some(pool.clone()),
-            opts.copy_links,
-        )?;
-        let (dst_backend, dst_rel) = rt.resolve_file_target_with_options(
-            &req.dst,
-            !req.dry_run,
-            Some(pool.clone()),
-            false,
-            Some(fsync_mode),
-        )?;
-        TransferResolution::SingleFile {
-            src_backend,
-            src_path: BackendPath::from_rel(src_rel),
-            dst_backend,
-            dst_rel,
-        }
-    } else {
-        let parsed_src =
-            TargetPath::parse(&req.src).with_context(|| format!("invalid path `{}`", req.src))?;
-        let is_local_file = matches!(&parsed_src, TargetPath::Local(p) if if opts.copy_links { std::fs::metadata(p) } else { std::fs::symlink_metadata(p) }.is_ok_and(|m| m.is_file()));
-
-        if is_local_file && !matches!(mode, JobMode::Sync) {
-            let (src_backend, src_rel) = rt.resolve_file_target_with_copy_links(
-                &req.src,
-                false,
-                Some(pool.clone()),
-                opts.copy_links,
-            )?;
-            if !req.dry_run
-                && let Ok(TargetPath::Local(dst_dir)) = TargetPath::parse(&req.dst)
-            {
-                std::fs::create_dir_all(&dst_dir)
-                    .with_context(|| format!("create destination `{}`", dst_dir.display()))?;
-            }
-            let (dst_backend, dst_prefix) = rt.resolve_backend_with_options(
-                &req.dst,
-                Some(pool.clone()),
-                false,
-                Some(fsync_mode),
-            )?;
-            let dst_rel = dst_prefix.join_path(&src_rel);
+    let (resolution, backup_target) = super::run_with_interrupt_signal(async {
+        let resolution = if opts.single_file_rename {
+            let (src_backend, src_rel) = rt
+                .resolve_file_target_with_copy_links(
+                    &req.src,
+                    false,
+                    Some(pool.clone()),
+                    opts.copy_links,
+                )
+                .await?;
+            let (dst_backend, dst_rel) = rt
+                .resolve_file_target_with_options(
+                    &req.dst,
+                    !req.dry_run,
+                    Some(pool.clone()),
+                    false,
+                    Some(fsync_mode),
+                )
+                .await?;
             TransferResolution::SingleFile {
                 src_backend,
                 src_path: BackendPath::from_rel(src_rel),
@@ -373,76 +347,115 @@ pub async fn execute_resolved_transfer(
                 dst_rel,
             }
         } else {
-            let (src_backend, src_prefix) =
-                rt.resolve_backend_with_copy_links(&req.src, Some(pool.clone()), opts.copy_links)?;
-            let remote_single_file = if !matches!(mode, JobMode::Sync) && !src_prefix.is_root() {
-                let stat_path = BackendPath::from_rel(src_prefix.clone());
-                let stat_res = tokio::select! {
-                    biased;
-                    sig = super::wait_for_interrupt_signal() => {
-                        crate::tui::restore_cursor_if_hidden();
-                        return Err(crate::errors::cancelled_err(format!(
-                            "operation interrupted by {sig}"
-                        )));
-                    }
-                    res = src_backend.stat(&stat_path) => res?,
-                };
-                match stat_res {
-                    Some(e) if e.kind == EntryKind::File => Some(e),
-                    _ => None,
-                }
-            } else {
-                None
-            };
+            let parsed_src = TargetPath::parse(&req.src)
+                .with_context(|| format!("invalid path `{}`", req.src))?;
+            let is_local_file = matches!(&parsed_src, TargetPath::Local(p) if if opts.copy_links { std::fs::metadata(p) } else { std::fs::symlink_metadata(p) }.is_ok_and(|m| m.is_file()));
 
-            if let Some(src_entry) = remote_single_file {
-                let file_name = src_prefix
-                    .segments()
-                    .last()
-                    .ok_or_else(|| anyhow::anyhow!("invalid single-file source `{}`", req.src))?;
+            if is_local_file && !matches!(mode, JobMode::Sync) {
+                let (src_backend, src_rel) = rt
+                    .resolve_file_target_with_copy_links(
+                        &req.src,
+                        false,
+                        Some(pool.clone()),
+                        opts.copy_links,
+                    )
+                    .await?;
                 if !req.dry_run
                     && let Ok(TargetPath::Local(dst_dir)) = TargetPath::parse(&req.dst)
                 {
                     std::fs::create_dir_all(&dst_dir)
                         .with_context(|| format!("create destination `{}`", dst_dir.display()))?;
                 }
-                let (dst_backend, dst_prefix) = rt.resolve_backend_with_options(
-                    &req.dst,
-                    Some(pool.clone()),
-                    false,
-                    Some(fsync_mode),
-                )?;
-                let dst_rel = dst_prefix.join_path(&RelPath::parse(file_name)?);
+                let (dst_backend, dst_prefix) = rt
+                    .resolve_backend_with_options(
+                        &req.dst,
+                        Some(pool.clone()),
+                        false,
+                        Some(fsync_mode),
+                    )
+                    .await?;
+                let dst_rel = dst_prefix.join_path(&src_rel);
                 TransferResolution::SingleFile {
                     src_backend,
-                    src_path: BackendPath::from_entry(&src_entry),
+                    src_path: BackendPath::from_rel(src_rel),
                     dst_backend,
                     dst_rel,
                 }
             } else {
-                let (dst_backend, dst_prefix) = rt.resolve_backend_with_options(
-                    &req.dst,
-                    Some(pool.clone()),
-                    false,
-                    Some(fsync_mode),
-                )?;
-                TransferResolution::Directory {
-                    src_backend,
-                    src_prefix,
-                    dst_backend,
-                    dst_prefix,
+                let (src_backend, src_prefix) = rt
+                    .resolve_backend_with_copy_links(&req.src, Some(pool.clone()), opts.copy_links)
+                    .await?;
+                let remote_single_file = if !matches!(mode, JobMode::Sync) && !src_prefix.is_root()
+                {
+                    let stat_path = BackendPath::from_rel(src_prefix.clone());
+                    let stat_res = src_backend
+                        .stat(&stat_path)
+                        .await
+                        .map_err(anyhow::Error::from)?;
+                    match stat_res {
+                        Some(e) if e.kind == EntryKind::File => Some(e),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(src_entry) = remote_single_file {
+                    let file_name = src_prefix.segments().last().ok_or_else(|| {
+                        anyhow::anyhow!("invalid single-file source `{}`", req.src)
+                    })?;
+                    if !req.dry_run
+                        && let Ok(TargetPath::Local(dst_dir)) = TargetPath::parse(&req.dst)
+                    {
+                        std::fs::create_dir_all(&dst_dir).with_context(|| {
+                            format!("create destination `{}`", dst_dir.display())
+                        })?;
+                    }
+                    let (dst_backend, dst_prefix) = rt
+                        .resolve_backend_with_options(
+                            &req.dst,
+                            Some(pool.clone()),
+                            false,
+                            Some(fsync_mode),
+                        )
+                        .await?;
+                    let dst_rel = dst_prefix.join_path(&RelPath::parse(file_name)?);
+                    TransferResolution::SingleFile {
+                        src_backend,
+                        src_path: BackendPath::from_entry(&src_entry),
+                        dst_backend,
+                        dst_rel,
+                    }
+                } else {
+                    let (dst_backend, dst_prefix) = rt
+                        .resolve_backend_with_options(
+                            &req.dst,
+                            Some(pool.clone()),
+                            false,
+                            Some(fsync_mode),
+                        )
+                        .await?;
+                    TransferResolution::Directory {
+                        src_backend,
+                        src_prefix,
+                        dst_backend,
+                        dst_prefix,
+                    }
                 }
             }
-        }
-    };
+        };
 
-    let backup_target = if let Some(ref bd) = opts.backup_dir {
-        let (bk_backend, bk_prefix) =
-            rt.resolve_backend_with_options(bd, Some(pool.clone()), false, Some(fsync_mode))?;
-        Some((bk_backend, bk_prefix))
-    } else {
-        None
-    };
+        let backup_target = if let Some(ref bd) = opts.backup_dir {
+            let (bk_backend, bk_prefix) = rt
+                .resolve_backend_with_options(bd, Some(pool.clone()), false, Some(fsync_mode))
+                .await?;
+            Some((bk_backend, bk_prefix))
+        } else {
+            None
+        };
+        Ok((resolution, backup_target))
+    })
+    .await?;
 
     let state_actor = rt.state_actor()?;
     let paths = rt.paths;
@@ -511,7 +524,7 @@ pub async fn execute_resolved_transfer(
     });
 
     let cancel = CancelFlag::new();
-    spawn_signal_handler(cancel.clone());
+    let signal_tracker = spawn_signal_handler(cancel.clone());
 
     let mut cfg = EngineConfig::new(job_id.clone(), mode, &req.src, &req.dst);
     cfg.src_prefix = src_prefix;
@@ -592,14 +605,28 @@ pub async fn execute_resolved_transfer(
     if let Some(d) = dashboard {
         d.stop(run_res.is_ok()).await;
     }
-    let report = run_res?;
+    let report = match run_res {
+        Ok(report) => report,
+        Err(err) => {
+            if err.is_cancelled()
+                && let Some(code) = signal_tracker.recorded_exit_code()
+            {
+                return Err(crate::errors::signal_cancelled_err(err.to_string(), code));
+            }
+            return Err(err.into());
+        }
+    };
     state_actor.flush().await?;
 
     let stats = pool.stats();
     let error_category = report.primary_error_category();
-    let exit_code = error_category
-        .map(exit_code_for_category)
-        .unwrap_or(EXIT_OK);
+    let exit_code = match error_category {
+        Some(rship_core::ErrorCategory::Cancelled) => {
+            signal_tracker.exit_code_or(crate::errors::EXIT_CANCELLED)
+        }
+        Some(cat) => exit_code_for_category(cat),
+        None => EXIT_OK,
+    };
 
     if req.json {
         println!(

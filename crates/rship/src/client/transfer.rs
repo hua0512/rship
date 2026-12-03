@@ -390,9 +390,10 @@ impl<'a> TransferBuilder<'a> {
         .with_baseline_mode(self.baseline_mode);
 
         if let Some(bk_target) = &self.backup_dir {
-            let (bk_b, bk_prefix) =
-                self.client
-                    .resolve_target(bk_target, None, None, self.fsync_mode)?;
+            let (bk_b, bk_prefix) = self
+                .client
+                .resolve_target_async(bk_target, None, None, self.fsync_mode)
+                .await?;
             cfg = cfg.with_backup_dir(bk_b, bk_prefix);
         }
 
@@ -423,14 +424,18 @@ impl<'a> TransferBuilder<'a> {
             TransferShape::SingleFile => {
                 let (src_b, src_rel) = self
                     .client
-                    .resolve_file_target(&self.src, false, None, None, None)?;
-                let (dst_b, dst_rel) = self.client.resolve_file_target(
-                    &self.dst,
-                    !self.dry_run,
-                    None,
-                    None,
-                    self.fsync_mode,
-                )?;
+                    .resolve_file_target_async(&self.src, false, None, None, None)
+                    .await?;
+                let (dst_b, dst_rel) = self
+                    .client
+                    .resolve_file_target_async(
+                        &self.dst,
+                        !self.dry_run,
+                        None,
+                        None,
+                        self.fsync_mode,
+                    )
+                    .await?;
                 let engine = build_engine(src_b, dst_b);
                 engine
                     .run_single_file(&cfg, &BackendPath::from_rel(src_rel), &dst_rel)
@@ -444,11 +449,14 @@ impl<'a> TransferBuilder<'a> {
                         rels.push(rel);
                     }
                 }
-                let (src_b, src_prefix) =
-                    self.client.resolve_target(&self.src, None, None, None)?;
-                let (dst_b, dst_prefix) =
-                    self.client
-                        .resolve_target(&self.dst, None, None, self.fsync_mode)?;
+                let (src_b, src_prefix) = self
+                    .client
+                    .resolve_target_async(&self.src, None, None, None)
+                    .await?;
+                let (dst_b, dst_prefix) = self
+                    .client
+                    .resolve_target_async(&self.dst, None, None, self.fsync_mode)
+                    .await?;
                 cfg = cfg
                     .with_prefixes(src_prefix, dst_prefix)
                     .with_no_traverse(true);
@@ -456,11 +464,14 @@ impl<'a> TransferBuilder<'a> {
                 engine.run_file_list(&cfg, &rels).await?
             }
             TransferShape::Directory => {
-                let (src_b, src_prefix) =
-                    self.client.resolve_target(&self.src, None, None, None)?;
-                let (dst_b, dst_prefix) =
-                    self.client
-                        .resolve_target(&self.dst, None, None, self.fsync_mode)?;
+                let (src_b, src_prefix) = self
+                    .client
+                    .resolve_target_async(&self.src, None, None, None)
+                    .await?;
+                let (dst_b, dst_prefix) = self
+                    .client
+                    .resolve_target_async(&self.dst, None, None, self.fsync_mode)
+                    .await?;
                 cfg = cfg.with_prefixes(src_prefix, dst_prefix);
                 let engine = build_engine(src_b, dst_b);
                 let index = self.client.open_sync_index(&job_id)?;

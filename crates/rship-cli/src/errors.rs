@@ -17,6 +17,36 @@ pub fn cancelled_err(msg: impl Into<String>) -> anyhow::Error {
     Error::cancelled(msg).into()
 }
 
+/// Wrapper around a cancelled [`Error`] carrying the exact POSIX signal exit code
+/// (`130` for `SIGINT`, `143` for `SIGTERM`).
+#[derive(Debug)]
+struct SignalCancelledError {
+    exit_code: u8,
+    source: Error,
+}
+
+impl std::fmt::Display for SignalCancelledError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.source.fmt(f)
+    }
+}
+
+impl std::error::Error for SignalCancelledError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Construct a strongly-typed signal-cancellation error carrying the exact exit code
+/// (`130` for `SIGINT`, `143` for `SIGTERM`).
+pub fn signal_cancelled_err(msg: impl Into<String>, exit_code: u8) -> anyhow::Error {
+    SignalCancelledError {
+        exit_code,
+        source: Error::cancelled(msg),
+    }
+    .into()
+}
+
 /// Construct a strongly-typed unsupported-feature error (`EXIT_CONFIG = 7`).
 pub fn unsupported_err(msg: impl Into<String>) -> anyhow::Error {
     Error::unsupported(msg).into()
@@ -39,8 +69,11 @@ pub const EXIT_CONFIG: u8 = 7;
 pub const EXIT_QUOTA_EXCEEDED: u8 = 8;
 /// Exclusive destination advisory process lock is held by another `rship` process.
 pub const EXIT_LOCK_BUSY: u8 = 9;
-/// Interrupted / cancelled by signal (`SIGINT` / `SIGTERM`).
+/// Interrupted / cancelled by signal (`SIGINT` / Ctrl-C).
 pub const EXIT_CANCELLED: u8 = 130;
+/// Terminated by `SIGTERM` (128 + 15).
+#[cfg(unix)]
+pub const EXIT_SIGTERM: u8 = 143;
 
 /// Map a machine-readable [`ErrorCategory`] to its deterministic process exit code.
 pub fn exit_code_for_category(category: ErrorCategory) -> u8 {
@@ -90,6 +123,21 @@ pub fn classify_anyhow_error(err: &anyhow::Error) -> ClassifiedError {
     let hint = crate::ui::infer_error_hint(&full_msg);
 
     for cause in err.chain() {
+        if let Some(sig_err) = cause.downcast_ref::<SignalCancelledError>() {
+            let core_err = &sig_err.source;
+            let category = core_err.category();
+            return ClassifiedError {
+                kind: core_err.kind,
+                category,
+                retry_class: core_err.retry,
+                retry_after_ms: None,
+                exit_code: sig_err.exit_code,
+                message,
+                detail_message: core_err.to_string(),
+                causes,
+                hint,
+            };
+        }
         if let Some(core_err) = cause.downcast_ref::<Error>() {
             let category = core_err.category();
             let retry_after_ms = core_err
@@ -238,8 +286,74 @@ pub fn format_error_jsonl(
     .to_string()
 }
 
+/// Format a human-readable line describing a [`rship_core::notice::Notice`].
+pub fn format_notice_message(notice: &rship_core::notice::Notice) -> String {
+    match notice {
+        rship_core::notice::Notice::LockWait {
+            resource,
+            remote,
+            waited,
+            timeout,
+        } => {
+            let waited_secs = waited.as_secs_f64();
+            let target = match remote {
+                Some(r) if !r.is_empty() => format!("`{resource}` on `{r}`"),
+                _ => format!("`{resource}`"),
+            };
+            if timeout.is_zero() {
+                format!(
+                    "waiting for another rship process holding {target} ({waited_secs:.1}s elapsed)"
+                )
+            } else {
+                format!(
+                    "waiting for another rship process holding {target} ({waited_secs:.1}s elapsed, timeout {}s)",
+                    timeout.as_secs()
+                )
+            }
+        }
+        other => format!("runtime notice: {other:?}"),
+    }
+}
+
+/// Format one structured newline-delimited JSON (`"event": "notice"`) line for `stderr`
+/// under `--json-progress`, matching the serialization style of [`format_error_jsonl`]
+/// and [`crate::tui::format_progress_jsonl`].
+pub fn format_notice_jsonl(notice: &rship_core::notice::Notice) -> String {
+    let ts_unix_ms = rship_core::time::now_unix_ms();
+    let message = format_notice_message(notice);
+    match notice {
+        rship_core::notice::Notice::LockWait {
+            resource,
+            remote,
+            waited,
+            timeout,
+        } => {
+            let waited_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
+            let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+            serde_json::json!({
+                "event": "notice",
+                "ts_unix_ms": ts_unix_ms,
+                "kind": "lock_wait",
+                "resource": resource,
+                "remote": remote,
+                "waited_ms": waited_ms,
+                "timeout_ms": timeout_ms,
+                "message": message,
+            })
+            .to_string()
+        }
+        _ => serde_json::json!({
+            "event": "notice",
+            "ts_unix_ms": ts_unix_ms,
+            "kind": "unknown",
+            "message": message,
+        })
+        .to_string(),
+    }
+}
+
 /// Atomically write one complete JSONL line to `stderr` under the global stderr lock so
-/// concurrent progress ticks and real-time error events never interleave mid-line.
+/// concurrent progress ticks, notices, and real-time error events never interleave mid-line.
 pub fn write_jsonl_stderr(line: &str) {
     let stderr = io::stderr();
     let mut guard = stderr.lock();
@@ -319,5 +433,50 @@ mod tests {
             assert_eq!(json["error_category"], expected_cat.as_str());
             assert_eq!(json["exit_code"], expected_exit);
         }
+    }
+
+    #[test]
+    fn phase3_r7_signal_cancelled_err_maps_sigint_130_and_sigterm_143() {
+        let sigint = signal_cancelled_err("operation interrupted by SIGINT", EXIT_CANCELLED);
+        let c_int = classify_anyhow_error(&sigint);
+        assert_eq!(c_int.kind, ErrorKind::Cancelled);
+        assert_eq!(c_int.category, ErrorCategory::Cancelled);
+        assert_eq!(c_int.exit_code, 130);
+
+        let sigterm = signal_cancelled_err("operation interrupted by SIGTERM", 143);
+        let c_term = classify_anyhow_error(&sigterm);
+        assert_eq!(c_term.kind, ErrorKind::Cancelled);
+        assert_eq!(c_term.category, ErrorCategory::Cancelled);
+        assert_eq!(c_term.exit_code, 143);
+    }
+
+    #[test]
+    fn phase3_r12_notice_jsonl_shape_and_message_formatting() {
+        let notice = rship_core::notice::Notice::LockWait {
+            resource: "mkdir:2026-12-03".to_string(),
+            remote: Some("gdrive".to_string()),
+            waited: Duration::from_millis(1500),
+            timeout: Duration::from_secs(300),
+        };
+        let line = format_notice_jsonl(&notice);
+        assert!(
+            !line.contains('\n'),
+            "JSONL notice must be a single line: {line}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(parsed["event"], "notice");
+        assert_eq!(parsed["kind"], "lock_wait");
+        assert_eq!(parsed["resource"], "mkdir:2026-12-03");
+        assert_eq!(parsed["remote"], "gdrive");
+        assert_eq!(parsed["waited_ms"], 1500);
+        assert_eq!(parsed["timeout_ms"], 300_000);
+        assert!(parsed["ts_unix_ms"].as_i64().is_some());
+        let msg = parsed["message"].as_str().unwrap();
+        assert!(
+            msg.starts_with("waiting for another rship process"),
+            "unexpected notice message: {msg}"
+        );
+        assert!(msg.contains("mkdir:2026-12-03"));
+        assert!(msg.contains("gdrive"));
     }
 }

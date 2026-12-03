@@ -244,7 +244,8 @@ impl OnedriveBackend {
     ) -> Result<Self> {
         let cfg = cfg.with_resolved_region_endpoints();
         let drive_base = cfg.drive_base_url();
-        let scope = LimiterScope::new(&cfg.remote_name, auth.principal());
+        let scope = LimiterScope::new(&cfg.remote_name, auth.principal())
+            .with_opt_quota_group(cfg.quota_group.clone());
         let rate_cfg = transport.config().default_rate_limit.clone();
         let control_limiter =
             transport.control_limiter_for_with_config(scope.clone(), rate_cfg.clone());

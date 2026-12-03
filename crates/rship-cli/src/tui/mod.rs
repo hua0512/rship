@@ -40,6 +40,16 @@ pub const MAX_ACTIVE_SLOTS: usize = 8;
 /// enabling forced-exit signal handlers (second Ctrl+C) to immediately restore `\x1b[?25h`.
 static HIDDEN_CURSOR_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+/// Global reference count of active interactive ANSI live displays (`MultiTaskTui` or
+/// `SingleLine`) so plain-text stderr notices are suppressed while the TUI owns stderr.
+static ACTIVE_LIVE_DISPLAY_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns `true` while an interactive ANSI live display (`MultiTaskTui` or `SingleLine`)
+/// is actively rendering onto `stderr`.
+pub fn is_live_display_active() -> bool {
+    ACTIVE_LIVE_DISPLAY_COUNT.load(Ordering::Acquire) > 0
+}
+
 /// Best-effort immediate cursor restore for forced-exit signal handlers.
 pub fn restore_cursor_if_hidden() {
     if HIDDEN_CURSOR_COUNT.swap(0, Ordering::AcqRel) > 0 {
@@ -60,6 +70,7 @@ pub enum LiveDisplayMode {
 struct TerminalRenderState {
     stopped: bool,
     cursor_hidden: bool,
+    live_display_counted: bool,
     prev_line_widths: Vec<usize>,
 }
 
@@ -84,7 +95,17 @@ impl LiveDashboardHandle {
         let st_err = crate::ui::Style::stderr();
         let use_color = st_err.has_color();
         let is_tty = st_err.is_tty() && crate::ui::stderr_supports_ansi();
-        let render_state = Arc::new(Mutex::new(TerminalRenderState::default()));
+        let tracks_live_display = matches!(
+            mode,
+            LiveDisplayMode::MultiTaskTui | LiveDisplayMode::SingleLine
+        );
+        if tracks_live_display {
+            ACTIVE_LIVE_DISPLAY_COUNT.fetch_add(1, Ordering::AcqRel);
+        }
+        let render_state = Arc::new(Mutex::new(TerminalRenderState {
+            live_display_counted: tracks_live_display,
+            ..TerminalRenderState::default()
+        }));
         let render_state_task = render_state.clone();
         let (done_tx, mut done_rx) = tokio::sync::watch::channel::<Option<bool>>(None);
 
@@ -209,6 +230,10 @@ impl LiveDashboardHandle {
     fn cleanup_terminal(&self) {
         let mut guard = self.render_state.lock().unwrap_or_else(|e| e.into_inner());
         guard.stopped = true;
+        if guard.live_display_counted {
+            guard.live_display_counted = false;
+            ACTIVE_LIVE_DISPLAY_COUNT.fetch_sub(1, Ordering::AcqRel);
+        }
         let restore_cursor = if guard.cursor_hidden {
             guard.cursor_hidden = false;
             HIDDEN_CURSOR_COUNT.fetch_sub(1, Ordering::AcqRel);

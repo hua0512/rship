@@ -35,7 +35,7 @@ secret_access_key = "keyring://rship/s3.r2.secret_access_key"
 type = "gdrive"
 client_id = "<CLIENT_ID>.apps.googleusercontent.com"
 client_secret = "keyring://rship/gdrive.gdrive.client_secret"
-use_changes_feed = true
+metadata_cache = "auto"
 stop_on_upload_limit = true
 
 [remotes.vps]
@@ -55,16 +55,21 @@ filename_encryption = "standard"
 
 Supported `[remotes.<alias>]` `type` values are `"local"`, `"gdrive"`, `"s3"`, `"onedrive"`, `"webdav"`, `"sftp"`, `"dropbox"`, `"gcs"`, `"azureblob"`, and `"crypt"`.
 
+> **Legacy `use_changes_feed` mapping (Google Drive)**: Older configs with `use_changes_feed = true` now map to `metadata_cache = "auto"` (building the L1 `delta_nodes` mirror only on shallow `sync`/`bisync`/`check`/`dedupe` runs), and `use_changes_feed = false` maps to `metadata_cache = "sparse"`. Setting `metadata_cache` explicitly overrides `use_changes_feed`; passing global `--no-changes-feed` always forces `sparse`. See [Google Drive Metadata Cache Modes](/providers/gdrive#metadata-cache-modes--tuning) for `max_inventory_nodes`, `overflow_cooldown`, `sync_changes_mem_cap`, `l1_validation_ttl`, `quota_group`, and `max_concurrent_processes`.
+
 ## State Directory Layout
 
 By default, `rship` resolves OS-standard application directories (`ProjectDirs::from("dev", "rship", "rship")`, overridable via `--config` / `RSHIP_CONFIG` and `--state-dir` / `RSHIP_STATE_DIR`):
 
 | Entry inside `state_dir` | Purpose |
 | :--- | :--- |
-| `state.db` (`-wal`, `-shm`) | WAL-mode SQLite persistence storing job history, `Intent` records, resumable upload URIs/ETags, `bisync` baselines (`sync_baseline`), and Google Drive `changes.list` inventory caches. |
-| `locks/<sha256_prefix>.lock` | Exclusive non-blocking advisory `ProcessLock` files scoped per destination target so concurrent `rship` invocations cannot corrupt shared destinations or multipart state. |
-| `runs/` | Ephemeral per-run `sync-<job_id>.db` (`SqliteSyncIndex`) databases and `--strict-source` private file snapshots (cleaned up when runs finish). |
-| `tokens/` | OAuth2 access/refresh token JSON files (`<remote>.json`, `<remote>.dropbox.json`, `<remote>.gcs.json`, `<remote>.onedrive.json`) and extracted Service Account JSON keys (`0600`). |
+| `journal.db` (`-wal`, `-shm`) | `WAL + FULL` SQLite journal storing job history, `Intent` records, active resumable upload URIs/ETags, and `bisync_state`. |
+| `baselines/<pair_key>.db` | Lazily sharded `WAL + NORMAL` `WITHOUT ROWID` SQLite databases storing dual-side `sync_baseline` rows. |
+| `inventory/<scope>.db` | Lazily sharded `WAL + NORMAL` schema v3 SQLite inventory (`scope_meta` + `delta_nodes`) for delta-capable remotes such as Google Drive, managed on a dedicated `rship-inventory-actor` thread (prune idle/legacy shards with `rship gc --prune-inventory`). |
+| `cooldowns/<hash>.json` | Cross-process 429/throttle cooldown markers keyed by `(quota_group, plane)` (capped at `30s`, `1s` floor; created only when `state_dir` already exists on disk). |
+| `locks/` & `locks/slots/` | Exclusive advisory `ProcessLock` / `FileScopeLocker` files (`<sha256>.lock`) for destinations and Google Drive `mkdir` slow paths, plus opt-in `max_concurrent_processes` slot locks under `locks/slots/`. |
+| `runs/` | Ephemeral per-run `run-<job_id>/` (`SqliteSyncIndex`) directories, `sqlite-tmp/`, `s3-spool/`, and `--strict-source` private file snapshots (cleaned up when runs finish). |
+| `tokens/` | OAuth2 access/refresh token JSON files (`<remote>.json`, `<remote>.dropbox.json`, `<remote>.gcs.json`, `<remote>.onedrive.json`), sibling `<token_file>.lock` refresh locks, and extracted Service Account JSON keys (`0600`). |
 
 ## Environment Variables
 
@@ -74,23 +79,25 @@ Every common runtime flag can also be supplied via environment variables in syst
 | :--- | :--- | :--- |
 | `RSHIP_PROFILE` | `-p, --profile <NAME>` | Default `[profiles.<NAME>]` preset to apply |
 | `RSHIP_CONFIG` | `--config <PATH>` | Override path to `config.toml` |
-| `RSHIP_STATE_DIR` | `--state-dir <PATH>` | Override state directory (`state.db`, `locks/`, `runs/`, `tokens/`) |
+| `RSHIP_STATE_DIR` | `--state-dir <PATH>` | Override state directory (`journal.db`, `baselines/`, `inventory/`, `cooldowns/`, `locks/`, `runs/`, `tokens/`) |
 | `RSHIP_CA_CERT` | `--ca-cert <PATH>` | Custom PEM CA certificate bundle for corporate/proxy TLS roots |
 | `RSHIP_PROXY` | `--proxy <URL>` | Proxy (`http://`, `https://`, `socks5://`, `socks5h://`) for Control & Data Planes |
 | `RSHIP_TPSLIMIT` | `--tpslimit <N>` | Proactive global API requests-per-second ceiling |
+| `RSHIP_METADATA_CACHE` | `--metadata-cache <MODE>` | Override delta metadata cache mode (`auto`, `sparse`, `full`, `off`) |
 | `RSHIP_DRIVE_STOP_ON_UPLOAD_LIMIT` | `--drive-stop-on-upload-limit` | Fail fast with `QuotaExceeded` on Google Drive 750 GiB/day cap |
 | `RSHIP_LOW_LEVEL_RETRIES` | `--low-level-retries <N>` | Per-HTTP-request retry ceiling on cloud backends |
 | `NO_COLOR` / `CLICOLOR_FORCE` | — | Control ANSI color emission (`TERM=dumb` also disables colors) |
 
 ## Common Issues & Recovery
 
-### 1. Exclusive ProcessLock Contention
+### 1. Exclusive ProcessLock, Scope Lock & Slot Contention
 
-**Symptom**: `another rship process already holds exclusive lock ...`
+**Symptom**: `another rship process already holds exclusive lock ...` or `timed out after 300s waiting for ...` (exit code `9`)
 
-- `rship` acquires an advisory exclusive lock (`LockFileEx` on Windows, `File::try_lock` on Unix) keyed by destination identity before mutating a target.
-- Inspect active or paused jobs with `rship status`. Under overlapping cron schedules, wrap your cron invocation with `flock -n` or wait for the previous run to finish.
-- Pass `--no-lock` **only** when an external coordinator guarantees strictly serialized access to the same destination.
+- Destination transfers acquire a non-blocking exclusive advisory lock (`LockFileEx` on Windows, `File::try_lock` on Unix) keyed by destination identity before mutating a target.
+- Google Drive `mkdir` slow paths (`FileScopeLocker`) and OAuth2 `<token_file>.lock` refreshes poll asynchronously (`5..=50ms` bounded jitter), cancel immediately on `SIGINT`/`SIGTERM` (exit `130`/`143`), emit a `stderr` notice after `1.5s` (`{"event":"notice","kind":"lock_wait",...}` under `--json-progress`), and time out after `300s` with exit code `9`.
+- Opt-in `max_concurrent_processes` slots wait cancellably without timeout in the CLI and async SDK calls (emitting the same notice after `1.5s`).
+- Inspect active or paused jobs with `rship status`. Pass `--no-lock` **only** when an external coordinator guarantees strictly serialized access to the same destination.
 
 ### 2. Corporate Proxies & Self-Signed TLS Certificates
 
@@ -117,8 +124,9 @@ Interrupted uploads preserve multipart / resumable sessions so `rship resume <jo
 # Inspect active/paused jobs first
 rship status
 
-# Abort abandoned sessions tracked in state.db (--all clears all active records)
+# Abort abandoned sessions tracked in journal.db (--all clears all active records; --prune-inventory cleans orphan/idle/legacy v1 inventory shards)
 rship gc
+rship gc --prune-inventory
 rship gc --all
 ```
 

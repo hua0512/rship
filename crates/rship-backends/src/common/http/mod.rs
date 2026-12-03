@@ -529,9 +529,7 @@ where
                                     }
                                     let ra = err.retry_after;
                                     if err.is_throttled() {
-                                        limiter.record_throttle_with_retry_after(
-                                            ra.map(|d| d.min(cfg.max_delay)),
-                                        );
+                                        limiter.record_throttle();
                                     }
                                     (err, false, ra)
                                 }
@@ -547,16 +545,14 @@ where
                     PolicyDecision::Reconcile(err) => {
                         let ra = err.retry_after.or(header_retry_after);
                         if err.is_throttled() {
-                            limiter
-                                .record_throttle_with_retry_after(ra.map(|d| d.min(cfg.max_delay)));
+                            limiter.record_throttle();
                         }
                         (err, true, ra)
                     }
                     PolicyDecision::Retry(err) => {
                         let ra = err.retry_after.or(header_retry_after);
                         if err.is_throttled() {
-                            limiter
-                                .record_throttle_with_retry_after(ra.map(|d| d.min(cfg.max_delay)));
+                            limiter.record_throttle();
                         }
                         // RFC 6585: a `429` means the request was NOT processed, so even a
                         // non-idempotent request can be resent without reconciling first
@@ -576,7 +572,7 @@ where
                 }
                 let ra = err.retry_after;
                 if err.is_throttled() {
-                    limiter.record_throttle_with_retry_after(ra.map(|d| d.min(cfg.max_delay)));
+                    limiter.record_throttle();
                 }
                 (err, false, ra)
             }
@@ -586,7 +582,7 @@ where
                 }
                 let ra = err.retry_after;
                 if err.is_throttled() {
-                    limiter.record_throttle_with_retry_after(ra.map(|d| d.min(cfg.max_delay)));
+                    limiter.record_throttle();
                 }
                 (err, idempotency == Idempotency::NonIdempotent, ra)
             }
@@ -600,8 +596,26 @@ where
                     limiter.record_success(attempt > 0, had_timeout);
                     return Ok(val);
                 }
-                Ok(ReconcileAction::Fail(e)) => return Err(e.with_retries_exhausted()),
-                Err(e) => return Err(e.with_retries_exhausted()),
+                Ok(ReconcileAction::Fail(e)) => {
+                    if is_throttled {
+                        let window = retry_after
+                            .unwrap_or(Duration::ZERO)
+                            .max(rship_transport::MIN_SHARED_THROTTLE_COOLDOWN)
+                            .min(cfg.max_delay);
+                        limiter.record_shared_cooldown(window);
+                    }
+                    return Err(e.with_retries_exhausted());
+                }
+                Err(e) => {
+                    if is_throttled {
+                        let window = retry_after
+                            .unwrap_or(Duration::ZERO)
+                            .max(rship_transport::MIN_SHARED_THROTTLE_COOLDOWN)
+                            .min(cfg.max_delay);
+                        limiter.record_shared_cooldown(window);
+                    }
+                    return Err(e.with_retries_exhausted());
+                }
                 // Keep the hook's error intact (kind, message AND `source` chain).
                 Ok(ReconcileAction::Retry(e)) => match (e.retry_after, retry_after) {
                     (None, Some(ra)) => e.with_retry_after(ra),
@@ -619,7 +633,11 @@ where
             attempt += 1;
             let delay = limiter.backoff_delay(attempt, cfg.base_delay, cfg.max_delay, retry_after);
             if is_throttled {
-                limiter.record_shared_cooldown(delay);
+                let signal = retry_after.unwrap_or(delay);
+                let window = signal
+                    .max(rship_transport::MIN_SHARED_THROTTLE_COOLDOWN)
+                    .min(cfg.max_delay);
+                limiter.record_shared_cooldown(window);
             }
             // Sleep through the limiter's injectable clock (identical to `tokio::time::sleep`
             // in production; virtualised under DST).
@@ -627,6 +645,13 @@ where
             continue;
         }
 
+        if is_throttled {
+            let window = retry_after
+                .unwrap_or(Duration::ZERO)
+                .max(rship_transport::MIN_SHARED_THROTTLE_COOLDOWN)
+                .min(cfg.max_delay);
+            limiter.record_shared_cooldown(window);
+        }
         return Err(err_for_exhausted.with_retries_exhausted());
     }
 }

@@ -71,6 +71,16 @@ pub struct TransferEngine {
     events: Option<Arc<dyn EventSink>>,
 }
 
+/// Whether a transfer job in `mode` should request a full persistent mirror sync
+/// (`ListOptions::prefer_full_sync`) when listing endpoints.
+///
+/// Only [`JobMode::Sync`] sets `prefer_full_sync = true`; [`JobMode::Copy`] and
+/// [`JobMode::Move`] stream directly without triggering a cold full-drive bootstrap.
+#[inline]
+pub(crate) fn mode_prefers_full_sync(mode: JobMode) -> bool {
+    matches!(mode, JobMode::Sync)
+}
+
 impl TransferEngine {
     /// Build an engine copying `src` to `dst`.
     ///
@@ -437,17 +447,18 @@ impl TransferEngine {
         &self,
         backend: &Arc<dyn StorageBackend>,
         prefix: &RelPath,
-        filter: &FilterSet,
+        cfg: &EngineConfig,
         scan_started_ns: i64,
         is_src: bool,
         index: &Arc<dyn SyncDiffIndex>,
     ) -> (bool, u64, Vec<TransferErrorInfo>, ProtectedDirs) {
+        let filter = &cfg.filter;
         let mut errors = Vec::new();
         let mut complete = true;
         let mut files_observed = 0u64;
         let mut protected_dirs = ProtectedDirs::default();
         let list_opts = ListOptions::recursive()
-            .with_prefer_full_sync(true)
+            .with_prefer_full_sync(mode_prefers_full_sync(cfg.mode))
             .with_filter_pruning(filter, prefix);
         let stream_res = tokio::select! {
             biased;

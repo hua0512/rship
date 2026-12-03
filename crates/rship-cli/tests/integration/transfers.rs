@@ -1229,6 +1229,7 @@ fn cli_gc_dry_run_expired_ops_jobs_inventory_vacuum_config_rm_and_bisync_mainten
                         remove_file_ids: vec![],
                         evict_subtree_root_ids: vec![],
                         new_start_page_token: Some("tok".into()),
+                        validated_at: None,
                         updated_at: now,
                     },
                 )
@@ -1637,6 +1638,7 @@ fn cli_gc_safety_invariants_dry_run_parity_wal_preservation_and_conflicts() {
                     remove_file_ids: vec![],
                     evict_subtree_root_ids: vec![],
                     new_start_page_token: Some("tok".into()),
+                    validated_at: None,
                     updated_at: old,
                 },
             )

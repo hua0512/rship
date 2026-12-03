@@ -211,12 +211,14 @@ impl<'a> BisyncBuilder<'a> {
             None => FilterSet::from_options(&self.filter_opts)?,
         };
         let job_id = self.job_id.unwrap_or_else(|| next_job_id("bisync"));
-        let (a_b, a_prefix) =
-            self.client
-                .resolve_target(&self.side_a, None, None, self.fsync_mode)?;
-        let (b_b, b_prefix) =
-            self.client
-                .resolve_target(&self.side_b, None, None, self.fsync_mode)?;
+        let (a_b, a_prefix) = self
+            .client
+            .resolve_target_async(&self.side_a, None, None, self.fsync_mode)
+            .await?;
+        let (b_b, b_prefix) = self
+            .client
+            .resolve_target_async(&self.side_b, None, None, self.fsync_mode)
+            .await?;
         let cfg = BisyncConfig::new(
             job_id.clone(),
             self.side_a.display_label(),

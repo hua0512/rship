@@ -5,7 +5,7 @@ use rship_backends::gdrive::{FOLDER_MIME, GdriveBackend, SHORTCUT_MIME, StaticBe
 use rship_core::backend::{BackendPath, ListOptions, StorageBackend, UploadInit};
 use rship_core::path::RelPath;
 use rship_core::source::ByteStream;
-use rship_core::state::{DeltaInventoryStore, DstPrecondition};
+use rship_core::state::{DeltaInventoryStore, DstPrecondition, ScopeLocker};
 use rship_core::types::{EntryKind, HashKind, NodeId};
 use rship_state::StateActor;
 use rship_transport::{HttpTransport, TransportConfig};
@@ -16,7 +16,7 @@ use std::sync::Arc;
 use crate::common::InjectedFault;
 
 use crate::mock_server::{
-    MockChangeItem, MockChangePage, MockFile, MockGdriveServer, read_gdrive_bytes,
+    MockChangeItem, MockChangePage, MockFile, MockGdriveServer, MockListGate, read_gdrive_bytes,
 };
 
 // =========================================================================
@@ -310,6 +310,7 @@ async fn gdrive_changes_list_handles_move_in_move_out_removed_and_incomplete_sea
         transport,
         auth,
         Some(state_actor.clone()),
+        Some(state_actor.clone()),
         None,
     );
 
@@ -498,7 +499,7 @@ async fn gdrive_shared_drive_sets_corpora_and_drive_id_params() {
         "bot@proj.iam.gserviceaccount.com",
         "tok",
     ));
-    let backend = GdriveBackend::new(cfg, transport, auth, None, None);
+    let backend = GdriveBackend::new(cfg, transport, auth, None, None, None);
 
     let boot = backend.bootstrap_inventory().await.unwrap();
     assert_eq!(boot.upserted_nodes, 1);
@@ -561,11 +562,12 @@ async fn gdrive_list_stream_with_changes_feed_uses_delta_not_full_recrawl() {
 
     let actor = Arc::new(StateActor::open_in_memory().unwrap());
     let inv: Arc<dyn DeltaInventoryStore> = actor.clone();
-    let mut cfg = srv.config("gd-feed");
-    cfg.use_changes_feed = true;
+    let cfg = srv
+        .config("gd-feed")
+        .with_metadata_cache(rship_core::state::MetadataCacheMode::Full);
     let transport = HttpTransport::new(TransportConfig::default()).unwrap();
     let auth = Arc::new(StaticBearerAuth::new("user@example.com", "tok"));
-    let backend = GdriveBackend::new(cfg, transport, auth, Some(inv), None);
+    let backend = GdriveBackend::new(cfg, transport, auth, Some(inv), None, None);
 
     // 1. Cold `list_stream` bootstraps the inventory via `files.list` and saves `startPageToken`.
     let first: Vec<_> = backend
@@ -1002,7 +1004,7 @@ async fn gdrive_p0_changes_feed_atomic_gate_410_400_reset_403_parent_and_shortcu
     cfg.use_changes_feed = true;
     let transport = HttpTransport::new(TransportConfig::default()).unwrap();
     let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
-    let backend = GdriveBackend::new(cfg, transport, auth, Some(inv), None);
+    let backend = GdriveBackend::new(cfg, transport, auth, Some(inv), None, None);
 
     // Cold bootstrap.
     let boot = backend.bootstrap_inventory().await.unwrap();
@@ -1374,7 +1376,8 @@ async fn gdrive_app_data_folder_params_and_non_changes_feed_cache_eviction() {
     // 1. `drive.appfolder` scope wires `spaces=appDataFolder` & `space=appDataFolder`!
     let app_cfg = srv.config("gd-app").with_scope("drive.appfolder");
     assert!(app_cfg.is_app_data_folder());
-    let app_backend = GdriveBackend::new(app_cfg, transport.clone(), auth.clone(), None, None);
+    let app_backend =
+        GdriveBackend::new(app_cfg, transport.clone(), auth.clone(), None, None, None);
 
     app_backend
         .mkdir(&RelPath::parse("app_cfg").unwrap())
@@ -1562,7 +1565,7 @@ async fn gdrive_external_shortcut_max_depth_1_does_not_cache_dir_before_move_in(
     cfg.use_changes_feed = true;
     let transport = HttpTransport::new(TransportConfig::default()).unwrap();
     let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
-    let backend = GdriveBackend::new(cfg, transport, auth, Some(inv), None);
+    let backend = GdriveBackend::new(cfg, transport, auth, Some(inv), None, None);
 
     // 1. List `ext_link` at `with_max_depth(1)` under `use_changes_feed = true`.
     let d1: Vec<String> = backend
@@ -2094,11 +2097,12 @@ async fn gdrive_chained_folder_shortcuts_in_changes_feed_mode() {
 
     let actor = Arc::new(StateActor::open_in_memory().unwrap());
     let inv: Arc<dyn DeltaInventoryStore> = actor;
-    let mut cfg = srv.config("gd-chain-feed");
-    cfg.use_changes_feed = true;
+    let cfg = srv
+        .config("gd-chain-feed")
+        .with_metadata_cache(rship_core::state::MetadataCacheMode::Full);
     let transport = HttpTransport::new(TransportConfig::default()).unwrap();
     let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
-    let backend = GdriveBackend::new(cfg, transport, auth, Some(inv), None);
+    let backend = GdriveBackend::new(cfg, transport, auth, Some(inv), None, None);
 
     let mut root_paths: Vec<String> = backend
         .list_stream(&RelPath::root(), true)
@@ -2260,6 +2264,7 @@ async fn gdrive_server_side_copy_on_cached_chained_shortcut_and_folder_rejection
         auth.clone(),
         Some(inv.clone()),
         None,
+        None,
     );
     let _ = b1
         .list_stream(&RelPath::root(), true)
@@ -2269,7 +2274,7 @@ async fn gdrive_server_side_copy_on_cached_chained_shortcut_and_folder_rejection
         .await;
 
     // Backend 2 has cold `shortcut_targets` sharing `StateActor` inventory!
-    let b2 = GdriveBackend::new(cfg, transport, auth, Some(inv), None);
+    let b2 = GdriveBackend::new(cfg, transport, auth, Some(inv), None, None);
     let copied = b2
         .server_side_copy(
             &b2.endpoint_identity(),
@@ -2393,7 +2398,7 @@ async fn gdrive_shared_with_me_changes_feed_no_root_poison_and_incremental_sync(
     cfg.use_changes_feed = true;
     let transport = HttpTransport::new(TransportConfig::default()).unwrap();
     let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
-    let backend = GdriveBackend::new(cfg, transport, auth, Some(inv), None);
+    let backend = GdriveBackend::new(cfg, transport, auth, Some(inv), None, None);
 
     backend.bootstrap_inventory().await.unwrap();
 
@@ -2663,7 +2668,7 @@ async fn gdrive_sync_changes_prunes_moved_in_then_removed_dir_across_pages() {
     cfg.use_changes_feed = true;
     let transport = HttpTransport::new(TransportConfig::default()).unwrap();
     let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
-    let backend = GdriveBackend::new(cfg, transport, auth, Some(inv), None);
+    let backend = GdriveBackend::new(cfg, transport, auth, Some(inv), None, None);
 
     backend.bootstrap_inventory().await.unwrap();
     backend.sync_changes().await.unwrap();
@@ -2800,7 +2805,7 @@ async fn gdrive_sync_changes_mid_crawl_500_on_large_subtree_leaves_db_untouched(
     cfg.max_retries = 1;
     let transport = HttpTransport::new(TransportConfig::default()).unwrap();
     let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
-    let backend = GdriveBackend::new(cfg, transport, auth, Some(inv), None);
+    let backend = GdriveBackend::new(cfg, transport, auth, Some(inv), None, None);
 
     backend.bootstrap_inventory().await.unwrap();
     // Move `big_moved` into `root` before `sync_changes`.
@@ -2897,7 +2902,7 @@ async fn gdrive_is_under_root_401_triggers_token_refresh_and_fails_when_unrecove
     );
     let actor = Arc::new(StateActor::open_in_memory().unwrap());
     let inv: Arc<dyn DeltaInventoryStore> = actor.clone();
-    let backend = GdriveBackend::new(cfg, transport.clone(), auth, Some(inv), None);
+    let backend = GdriveBackend::new(cfg, transport.clone(), auth, Some(inv), None, None);
 
     // Bootstrap first so `actual_root_id` is already populated (`"root"`).
     backend.bootstrap_inventory().await.unwrap();
@@ -2971,7 +2976,7 @@ async fn gdrive_is_under_root_401_triggers_token_refresh_and_fails_when_unrecove
     cfg_b.use_changes_feed = true;
     let actor_b = Arc::new(StateActor::open_in_memory().unwrap());
     let inv_b: Arc<dyn DeltaInventoryStore> = actor_b.clone();
-    let backend_b = GdriveBackend::new(cfg_b, transport, static_auth, Some(inv_b), None);
+    let backend_b = GdriveBackend::new(cfg_b, transport, static_auth, Some(inv_b), None, None);
     {
         let mut g = srv.state.lock().unwrap();
         g.faults.valid_token = None;
@@ -3083,7 +3088,7 @@ async fn gdrive_shared_with_me_changes_feed_folder_modified_with_children() {
     cfg.use_changes_feed = true;
     let transport = HttpTransport::new(TransportConfig::default()).unwrap();
     let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
-    let backend = GdriveBackend::new(cfg, transport, auth, Some(inv), None);
+    let backend = GdriveBackend::new(cfg, transport, auth, Some(inv), None, None);
 
     backend.bootstrap_inventory().await.unwrap();
 
@@ -3391,7 +3396,7 @@ async fn gdrive_prefix_over_8_hop_shortcut_chain_returns_empty() {
     cfg.use_changes_feed = true;
     let transport = HttpTransport::new(TransportConfig::default()).unwrap();
     let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
-    let backend = GdriveBackend::new(cfg, transport, auth, Some(inv), None);
+    let backend = GdriveBackend::new(cfg, transport, auth, Some(inv), None, None);
 
     backend.bootstrap_inventory().await.unwrap();
 
@@ -3444,7 +3449,7 @@ async fn gdrive_mkdir_heals_stale_changes_feed_inventory_on_deleted_and_trashed_
         cfg.use_changes_feed = true;
         let transport = HttpTransport::new(TransportConfig::default()).unwrap();
         let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
-        GdriveBackend::new(cfg, transport, auth, Some(inv.clone()), None)
+        GdriveBackend::new(cfg, transport, auth, Some(inv.clone()), None, None)
     };
 
     // Bootstrap persistent SQLite inventory (all 4 folders cached with token `tok-0`).
@@ -3663,7 +3668,7 @@ async fn gdrive_stat_and_uploads_heal_stale_changes_feed_inventory_without_corru
         cfg.use_changes_feed = true;
         let transport = HttpTransport::new(TransportConfig::default()).unwrap();
         let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
-        GdriveBackend::new(cfg, transport, auth, Some(inv.clone()), None)
+        GdriveBackend::new(cfg, transport, auth, Some(inv.clone()), None, None)
     };
 
     let b0 = make_backend();
@@ -3945,11 +3950,12 @@ async fn gdrive_multi_cli_disk_state_actors_serialize_healing_sync_and_mkdir() {
     let open_cli_instance = || {
         let actor = Arc::new(StateActor::open(&state_path).unwrap());
         let inv: Arc<dyn DeltaInventoryStore> = actor.clone();
+        let locker: Arc<dyn ScopeLocker> = actor.clone();
         let mut cfg = srv.config("gd-multi-cli");
         cfg.use_changes_feed = true;
         let transport = HttpTransport::new(TransportConfig::default()).unwrap();
         let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
-        let backend = GdriveBackend::new(cfg, transport, auth, Some(inv), None);
+        let backend = GdriveBackend::new(cfg, transport, auth, Some(inv), Some(locker), None);
         (actor, backend)
     };
 
@@ -4209,6 +4215,7 @@ async fn gdrive_metadata_cache_auto_skips_cold_bootstrap_for_ls_and_bootstraps_o
         auth.clone(),
         Some(inv.clone()),
         None,
+        None,
     );
 
     // 1. Cold narrow `ls` (`prefer_full_sync = false`) must NOT trigger `bootstrap_inventory`
@@ -4303,6 +4310,7 @@ async fn gdrive_metadata_cache_auto_skips_cold_bootstrap_for_ls_and_bootstraps_o
         auth.clone(),
         Some(sparse_inv),
         None,
+        None,
     );
     let _sparse_entries: Vec<_> = sparse_backend
         .list_with_options(
@@ -4326,7 +4334,7 @@ async fn gdrive_metadata_cache_auto_skips_cold_bootstrap_for_ls_and_bootstraps_o
     let off_cfg = srv
         .config("gd-off")
         .with_metadata_cache(MetadataCacheMode::Off);
-    let off_backend = GdriveBackend::new(off_cfg, transport, auth, None, None);
+    let off_backend = GdriveBackend::new(off_cfg, transport, auth, None, None, None);
     let before_off = srv.state.lock().unwrap().counters.list_queries.len();
     assert!(
         off_backend
@@ -4404,6 +4412,7 @@ async fn phase3_shared_drive_distinct_root_folders_and_views_isolate_inventory_s
             auth.clone(),
             Some(inv.clone()),
             None,
+            None,
         )
     };
 
@@ -4476,6 +4485,7 @@ async fn phase3_auto_max_inventory_nodes_circuit_breaker_and_sync_changes_mem_ca
         auth.clone(),
         Some(inv.clone()),
         None,
+        None,
     );
 
     let first_entries: Vec<rship_core::types::Entry> = auto_backend
@@ -4541,6 +4551,7 @@ async fn phase3_auto_max_inventory_nodes_circuit_breaker_and_sync_changes_mem_ca
         transport.clone(),
         auth.clone(),
         Some(inv.clone()),
+        None,
         None,
     );
     let boot = full_backend.bootstrap_inventory().await.unwrap();
@@ -4611,26 +4622,45 @@ async fn phase1_transfer_engine_cancels_contended_locked_list_with_options_immed
     use rship_core::buffer::BufferPool;
     use rship_core::clock::SystemClock;
     use rship_core::engine::{CancelFlag, EngineConfig, TransferEngine};
-    use rship_core::state::{DeltaScope, JobMode};
+    use rship_core::state::{DeltaChangeBatch, DeltaScope, JobMode};
     use rship_state::SqliteSyncIndex;
 
     let srv = MockGdriveServer::start().await;
     srv.state.lock().unwrap().start_page_token = "tok-cancel-0".into();
 
     let tmp = tempfile::TempDir::new().unwrap();
+    let holder_actor = Arc::new(StateActor::open(tmp.path()).unwrap());
     let actor = Arc::new(StateActor::open(tmp.path()).unwrap());
     let inv: Arc<dyn DeltaInventoryStore> = actor.clone();
+    let locker: Arc<dyn ScopeLocker> = actor.clone();
     let mut cfg = srv.config("gd-cancel");
     cfg.use_changes_feed = true;
     let transport = HttpTransport::new(TransportConfig::default()).unwrap();
     let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
-    let src: Arc<dyn StorageBackend> =
-        Arc::new(GdriveBackend::new(cfg, transport, auth, Some(inv), None));
+    let src: Arc<dyn StorageBackend> = Arc::new(GdriveBackend::new(
+        cfg,
+        transport,
+        auth,
+        Some(inv),
+        Some(locker),
+        None,
+    ));
 
-    // Hold this scope's cross-process `sync` lock externally so `src.list_with_options`
-    // enters the 60s async lock wait!
+    // Seed a persisted change token so `list_with_options` enters `catch_up` and waits on the
+    // cross-process `"sync"` lock held by an independent `StateActor` (`holder_actor`).
     let scope = DeltaScope::new("gd-cancel", "alice@example.com", "root", "root");
-    let _held_lock = actor
+    holder_actor
+        .apply_change_batch(
+            &scope,
+            DeltaChangeBatch {
+                new_start_page_token: Some("tok-cancel-0".into()),
+                updated_at: 100,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let _held_lock = holder_actor
         .acquire_scope_lock(&scope, "sync")
         .await
         .unwrap()
@@ -4661,8 +4691,8 @@ async fn phase1_transfer_engine_cancels_contended_locked_list_with_options_immed
     let started = std::time::Instant::now();
     let res = engine.run(&engine_cfg, idx).await;
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(2),
-        "cancellation during contended lock wait must complete immediately, took {:?}",
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "cancellation during contended cross-process sync lock wait must complete immediately, took {:?}",
         started.elapsed()
     );
     match res {
@@ -4674,12 +4704,16 @@ async fn phase1_transfer_engine_cancels_contended_locked_list_with_options_immed
     }
 
     drop(_held_lock);
+    holder_actor.shutdown().await.unwrap();
     actor.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn phase3_p0_point_ops_validate_l1_cursor_before_trusting_renamed_cached_dir_and_stream_pins_gen()
  {
+    use rship_core::clock::VirtualClock;
+    use std::time::Duration;
+
     let srv = MockGdriveServer::start().await;
     {
         let mut g = srv.state.lock().unwrap();
@@ -4712,6 +4746,7 @@ async fn phase3_p0_point_ops_validate_l1_cursor_before_trusting_renamed_cached_d
         }
     }
 
+    let clock = Arc::new(VirtualClock::new(1_700_000_000));
     let tmp = tempfile::TempDir::new().unwrap();
     let actor = Arc::new(StateActor::open(tmp.path()).unwrap());
     let inv: Arc<dyn DeltaInventoryStore> = actor.clone();
@@ -4720,12 +4755,22 @@ async fn phase3_p0_point_ops_validate_l1_cursor_before_trusting_renamed_cached_d
         cfg.use_changes_feed = true;
         let transport = HttpTransport::new(TransportConfig::default()).unwrap();
         let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
-        GdriveBackend::new(cfg, transport, auth, Some(inv.clone()), None)
+        GdriveBackend::new(
+            cfg,
+            transport,
+            auth,
+            Some(inv.clone()),
+            Some(actor.clone()),
+            Some(clock.clone()),
+        )
     };
 
     // Process 1: warm persistent SQLite L1 inventory with `records/current -> cur_old`.
     let b0 = make_backend();
     b0.bootstrap_inventory().await.unwrap();
+
+    // Advance virtual clock past `l1_validation_ttl` (60s) so Process 2 re-validates L1.
+    clock.advance(Duration::from_secs(61));
 
     // External Drive UI mutation: rename `records/current` -> `records/2026-12-01` AND
     // create a fresh `records/current` (`cur_new`)!
@@ -4769,9 +4814,10 @@ async fn phase3_p0_point_ops_validate_l1_cursor_before_trusting_renamed_cached_d
         );
     }
 
-    // Process 2 (fresh cold L0, persisted L1): upload `records/current/manifest.json` directly
-    // WITHOUT calling `list_with_options` first! Must lazily validate L1 cursor via `changes.list`,
-    // discover the rename, and upload into `cur_new` — leaving `records/2026-12-01/manifest.json` untouched!
+    // Process 2 (fresh cold L0, stale TTL on persisted L1): upload `records/current/manifest.json`
+    // directly WITHOUT calling `list_with_options` first! Must lazily validate L1 cursor via
+    // `changes.list`, discover the rename, and upload into `cur_new` — leaving
+    // `records/2026-12-01/manifest.json` untouched!
     let b1 = make_backend();
     let payload = b"{\"v\":2}".to_vec();
     let uploaded = b1
@@ -4826,6 +4872,1854 @@ async fn phase3_p0_point_ops_validate_l1_cursor_before_trusting_renamed_cached_d
         .err()
         .expect("stream_cached_entries must fail closed when active generation was cleared");
     assert_eq!(torn_err.kind, rship_core::ErrorKind::StateStore);
+
+    actor.shutdown().await.unwrap();
+}
+
+// =========================================================================
+// Phase 1 Review Fixes (1.11 a–h): Lease bootstrap, catch_up, listing matrix,
+// point-op TTL & negative cache, non-rebuilding heal, CAS race, cancellation
+// =========================================================================
+
+#[tokio::test]
+async fn phase1_a_concurrent_crawl_never_blocks_peer_listing_or_point_op() {
+    use rship_core::state::MetadataCacheMode;
+
+    let srv = MockGdriveServer::start().await;
+    let gate = MockListGate::new(Some("dir_sub"), Some("tok-a"));
+    {
+        let mut g = srv.state.lock().unwrap();
+        g.start_page_token = "tok-p1a-0".into();
+        g.faults.list_gate = Some(gate.clone());
+        g.files.insert(
+            "dir_sub".into(),
+            MockFile {
+                id: "dir_sub".into(),
+                name: "sub".into(),
+                mime_type: FOLDER_MIME.into(),
+                parents: vec!["root".into()],
+                modified_time: "2026-12-03T00:00:00.000Z".into(),
+                data: vec![],
+                trashed: false,
+                shortcut_target: None,
+                app_properties: HashMap::new(),
+            },
+        );
+        g.files.insert(
+            "f_sub".into(),
+            MockFile {
+                id: "f_sub".into(),
+                name: "file.txt".into(),
+                mime_type: "text/plain".into(),
+                parents: vec!["dir_sub".into()],
+                modified_time: "2026-12-03T00:00:00.000Z".into(),
+                data: b"inside".to_vec(),
+                trashed: false,
+                shortcut_target: None,
+                app_properties: HashMap::new(),
+            },
+        );
+        g.files.insert(
+            "f_top".into(),
+            MockFile {
+                id: "f_top".into(),
+                name: "top.txt".into(),
+                mime_type: "text/plain".into(),
+                parents: vec!["root".into()],
+                modified_time: "2026-12-03T00:00:00.000Z".into(),
+                data: b"top".to_vec(),
+                trashed: false,
+                shortcut_target: None,
+                app_properties: HashMap::new(),
+            },
+        );
+    }
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let actor_a = Arc::new(StateActor::open(tmp.path()).unwrap());
+    let actor_b = Arc::new(StateActor::open(tmp.path()).unwrap());
+    let inv_a: Arc<dyn DeltaInventoryStore> = actor_a.clone();
+    let inv_b: Arc<dyn DeltaInventoryStore> = actor_b.clone();
+    let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+
+    let cfg_a = srv
+        .config("gd-p1a")
+        .with_metadata_cache(MetadataCacheMode::Auto);
+    let cfg_b = srv
+        .config("gd-p1a")
+        .with_metadata_cache(MetadataCacheMode::Auto);
+    let backend_a = GdriveBackend::new(
+        cfg_a,
+        transport.clone(),
+        Arc::new(StaticBearerAuth::new("alice@example.com", "tok-a")),
+        Some(inv_a),
+        Some(actor_a.clone()),
+        None,
+    );
+    let backend_b = GdriveBackend::new(
+        cfg_b,
+        transport,
+        Arc::new(StaticBearerAuth::new("alice@example.com", "tok-b")),
+        Some(inv_b),
+        Some(actor_b.clone()),
+        None,
+    );
+
+    // A starts a cold `prefer_full_sync` root listing and blocks mid-crawl on `dir_sub`.
+    let a_clone = backend_a.clone();
+    let handle_a = tokio::spawn(async move {
+        let entries: Vec<String> = a_clone
+            .list_with_options(
+                &RelPath::root(),
+                &ListOptions::recursive().with_prefer_full_sync(true),
+            )
+            .await
+            .unwrap()
+            .map(|r| r.unwrap().nfc_path.as_str().to_string())
+            .collect()
+            .await;
+        entries
+    });
+    gate.wait_until_hit().await;
+
+    // While A is blocked mid-crawl, B's `prefer_full_sync` root listing MUST complete
+    // promptly by streaming live (BootstrapBegin::Busy -> bootstrap_busy = true), zero waiting!
+    let mut b_live: Vec<String> = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        backend_b
+            .list_with_options(
+                &RelPath::root(),
+                &ListOptions::recursive().with_prefer_full_sync(true),
+            )
+            .await
+            .expect("peer listing during active crawl must not fail with lock_busy")
+            .map(|r| r.unwrap().nfc_path.as_str().to_string())
+            .collect()
+            .await
+    })
+    .await
+    .expect("peer listing must not wait on the peer's crawl");
+    b_live.sort();
+    assert_eq!(b_live, vec!["sub", "sub/file.txt", "top.txt"]);
+
+    // B's point operation (`stat`) also completes promptly without waiting on A.
+    let stat_b = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        backend_b.stat(&BackendPath::from_rel(
+            RelPath::parse("sub/file.txt").unwrap(),
+        )),
+    )
+    .await
+    .expect("peer point op must not wait on the peer's crawl")
+    .expect("peer point op during active crawl must not fail with lock_busy")
+    .expect("sub/file.txt must be found live");
+    assert_eq!(stat_b.node_id.as_ref().map(|n| n.0.as_str()), Some("f_sub"));
+
+    // Release gate -> A finishes crawl and commits snapshot.
+    gate.release();
+    let mut a_res = handle_a.await.unwrap();
+    a_res.sort();
+    assert_eq!(a_res, vec!["sub", "sub/file.txt", "top.txt"]);
+    assert_eq!(
+        actor_a
+            .get_change_token(&backend_a.scope())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("tok-p1a-0")
+    );
+
+    // B's next listing serves from the committed snapshot after 1 catch-up (ZERO files.list!).
+    let lists_before = srv.state.lock().unwrap().counters.list_queries.len();
+    let changes_before = srv.state.lock().unwrap().counters.change_params.len();
+    let mut b_cached: Vec<String> = backend_b
+        .list_with_options(
+            &RelPath::root(),
+            &ListOptions::recursive().with_prefer_full_sync(true),
+        )
+        .await
+        .unwrap()
+        .map(|r| r.unwrap().nfc_path.as_str().to_string())
+        .collect()
+        .await;
+    b_cached.sort();
+    assert_eq!(b_cached, vec!["sub", "sub/file.txt", "top.txt"]);
+    {
+        let g = srv.state.lock().unwrap();
+        assert_eq!(
+            g.counters.list_queries.len(),
+            lists_before,
+            "after A commits, B's listing must serve from snapshot with zero files.list calls"
+        );
+        assert_eq!(
+            g.counters.change_params.len(),
+            changes_before + 1,
+            "B should issue 1 incremental changes.list catch-up before reading snapshot"
+        );
+    }
+
+    actor_a.shutdown().await.unwrap();
+    actor_b.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn phase1_b_ls_with_expired_token_streams_live_and_never_rebuilds() {
+    use rship_core::state::MetadataCacheMode;
+
+    let srv = MockGdriveServer::start().await;
+    {
+        let mut g = srv.state.lock().unwrap();
+        g.start_page_token = "tok-expired".into();
+        for (id, name, parent, mime, data) in [
+            ("dir_a", "dir_a", "root", FOLDER_MIME, b"".as_slice()),
+            ("dir_b", "dir_b", "root", FOLDER_MIME, b"".as_slice()),
+            ("fa", "a.txt", "dir_a", "text/plain", b"aaa".as_slice()),
+            ("fb", "b.txt", "dir_b", "text/plain", b"bbb".as_slice()),
+        ] {
+            g.files.insert(
+                id.into(),
+                MockFile {
+                    id: id.into(),
+                    name: name.into(),
+                    mime_type: mime.into(),
+                    parents: vec![parent.into()],
+                    modified_time: "2026-12-03T00:00:00.000Z".into(),
+                    data: data.to_vec(),
+                    trashed: false,
+                    shortcut_target: None,
+                    app_properties: HashMap::new(),
+                },
+            );
+        }
+    }
+
+    let actor = Arc::new(StateActor::open_in_memory().unwrap());
+    let inv: Arc<dyn DeltaInventoryStore> = actor.clone();
+    let cfg = srv
+        .config("gd-p1b")
+        .with_metadata_cache(MetadataCacheMode::Auto);
+    let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+    let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
+    let backend = GdriveBackend::new(cfg, transport, auth, Some(inv), None, None);
+
+    // Seed warm snapshot with token `tok-expired`.
+    backend.bootstrap_inventory().await.unwrap();
+    assert_eq!(
+        actor
+            .get_change_token(&backend.scope())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("tok-expired")
+    );
+
+    // Expire token (410 Gone on `changes.list`), and construct fresh backend (cold L0).
+    srv.fault_injector().push(
+        "changes.list",
+        InjectedFault::json_error(
+            StatusCode::GONE,
+            json!({ "error": { "code": 410, "message": "Token expired" } }).to_string(),
+        ),
+    );
+    srv.state.lock().unwrap().start_page_token = "tok-new-unused".into();
+    let list_before = srv.state.lock().unwrap().counters.list_queries.len();
+    let spt_before = srv.state.lock().unwrap().counters.start_page_token_calls;
+
+    let backend2 = GdriveBackend::new(
+        srv.config("gd-p1b")
+            .with_metadata_cache(MetadataCacheMode::Auto),
+        HttpTransport::new(TransportConfig::default()).unwrap(),
+        Arc::new(StaticBearerAuth::new("alice@example.com", "tok")),
+        Some(actor.clone() as Arc<dyn DeltaInventoryStore>),
+        Some(actor.clone() as Arc<dyn ScopeLocker>),
+        None,
+    );
+
+    // `ls` (`prefer_full_sync = false`) on `dir_a` MUST stream live and NEVER rebuild!
+    let entries: Vec<String> = backend2
+        .list_with_options(&RelPath::parse("dir_a").unwrap(), &ListOptions::shallow())
+        .await
+        .unwrap()
+        .map(|r| r.unwrap().nfc_path.as_str().to_string())
+        .collect()
+        .await;
+    assert_eq!(entries, vec!["dir_a/a.txt"]);
+
+    {
+        let g = srv.state.lock().unwrap();
+        let new_queries = &g.counters.list_queries[list_before..];
+        assert_eq!(
+            new_queries.len(),
+            2,
+            "live shallow ls of dir_a must make exactly 2 files.list calls (find dir_a + list dir_a), got: {new_queries:?}"
+        );
+        assert!(
+            new_queries
+                .iter()
+                .all(|q| !q.contains("'dir_b' in parents")),
+            "ls with expired token must never crawl unrelated dir_b: {new_queries:?}"
+        );
+        assert_eq!(
+            g.counters.start_page_token_calls, spt_before,
+            "ls with expired token must never call getStartPageToken to rebuild"
+        );
+    }
+    assert_eq!(
+        actor
+            .get_change_token(&backend2.scope())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("tok-expired"),
+        "expired token must remain unchanged when ls streams live"
+    );
+
+    actor.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn phase1_c_auto_prefix_depth_policy_deep_streams_live_shallow_bootstraps() {
+    use rship_core::state::MetadataCacheMode;
+
+    let srv = MockGdriveServer::start().await;
+    {
+        let mut g = srv.state.lock().unwrap();
+        g.start_page_token = "tok-p1c-0".into();
+        for (id, name, parent, mime, data) in [
+            ("d_a", "a", "root", FOLDER_MIME, b"".as_slice()),
+            ("d_b", "b", "d_a", FOLDER_MIME, b"".as_slice()),
+            ("d_c", "c", "d_b", FOLDER_MIME, b"".as_slice()),
+            ("f_leaf", "leaf.txt", "d_c", "text/plain", b"hi".as_slice()),
+        ] {
+            g.files.insert(
+                id.into(),
+                MockFile {
+                    id: id.into(),
+                    name: name.into(),
+                    mime_type: mime.into(),
+                    parents: vec![parent.into()],
+                    modified_time: "2026-12-03T00:00:00.000Z".into(),
+                    data: data.to_vec(),
+                    trashed: false,
+                    shortcut_target: None,
+                    app_properties: HashMap::new(),
+                },
+            );
+        }
+    }
+
+    let actor = Arc::new(StateActor::open_in_memory().unwrap());
+    let inv: Arc<dyn DeltaInventoryStore> = actor.clone();
+    let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+    let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
+
+    let backend_d3 = GdriveBackend::new(
+        srv.config("gd-p1c-d3")
+            .with_metadata_cache(MetadataCacheMode::Auto),
+        transport.clone(),
+        auth.clone(),
+        Some(inv.clone()),
+        None,
+        None,
+    );
+
+    // 1. Depth 3 (`a/b/c`) + prefer_full_sync + no token -> live, ZERO change-feed calls!
+    let d3_entries: Vec<String> = backend_d3
+        .list_with_options(
+            &RelPath::parse("a/b/c").unwrap(),
+            &ListOptions::recursive().with_prefer_full_sync(true),
+        )
+        .await
+        .unwrap()
+        .map(|r| r.unwrap().nfc_path.as_str().to_string())
+        .collect()
+        .await;
+    assert_eq!(d3_entries, vec!["a/b/c/leaf.txt"]);
+    {
+        let g = srv.state.lock().unwrap();
+        assert_eq!(
+            g.counters.start_page_token_calls, 0,
+            "depth-3 cold sync in Auto must make zero getStartPageToken calls"
+        );
+        assert_eq!(
+            g.counters.change_params.len(),
+            0,
+            "depth-3 cold sync in Auto must make zero changes.list calls"
+        );
+    }
+    assert_eq!(
+        actor.get_change_token(&backend_d3.scope()).await.unwrap(),
+        None
+    );
+
+    // 2. Depth 1 (`a`) + prefer_full_sync + no token -> bootstraps!
+    let mut d1_entries: Vec<String> = backend_d3
+        .list_with_options(
+            &RelPath::parse("a").unwrap(),
+            &ListOptions::recursive().with_prefer_full_sync(true),
+        )
+        .await
+        .unwrap()
+        .map(|r| r.unwrap().nfc_path.as_str().to_string())
+        .collect()
+        .await;
+    d1_entries.sort();
+    assert_eq!(d1_entries, vec!["a/b", "a/b/c", "a/b/c/leaf.txt"]);
+    assert_eq!(srv.state.lock().unwrap().counters.start_page_token_calls, 1);
+    assert_eq!(
+        actor
+            .get_change_token(&backend_d3.scope())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("tok-p1c-0")
+    );
+
+    // 3. Depth 0 (root) on fresh scope + prefer_full_sync + no token -> bootstraps!
+    let backend_d0 = GdriveBackend::new(
+        srv.config("gd-p1c-d0")
+            .with_metadata_cache(MetadataCacheMode::Auto),
+        transport,
+        auth,
+        Some(inv),
+        None,
+        None,
+    );
+    let mut d0_entries: Vec<String> = backend_d0
+        .list_with_options(
+            &RelPath::root(),
+            &ListOptions::recursive().with_prefer_full_sync(true),
+        )
+        .await
+        .unwrap()
+        .map(|r| r.unwrap().nfc_path.as_str().to_string())
+        .collect()
+        .await;
+    d0_entries.sort();
+    assert_eq!(d0_entries, vec!["a", "a/b", "a/b/c", "a/b/c/leaf.txt"]);
+    assert_eq!(srv.state.lock().unwrap().counters.start_page_token_calls, 2);
+    assert_eq!(
+        actor
+            .get_change_token(&backend_d0.scope())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("tok-p1c-0")
+    );
+
+    actor.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn phase1_d_point_op_stale_validated_at_oversized_backlog_backs_off_30s() {
+    use rship_core::clock::VirtualClock;
+    use rship_core::state::MetadataCacheMode;
+    use std::time::Duration;
+
+    let srv = MockGdriveServer::start().await;
+    {
+        let mut g = srv.state.lock().unwrap();
+        g.start_page_token = "tok-p1d-0".into();
+        g.files.insert(
+            "rec_dir".into(),
+            MockFile {
+                id: "rec_dir".into(),
+                name: "records".into(),
+                mime_type: FOLDER_MIME.into(),
+                parents: vec!["root".into()],
+                modified_time: "2026-12-03T00:00:00.000Z".into(),
+                data: vec![],
+                trashed: false,
+                shortcut_target: None,
+                app_properties: HashMap::new(),
+            },
+        );
+        g.files.insert(
+            "f_live".into(),
+            MockFile {
+                id: "f_live".into(),
+                name: "live.txt".into(),
+                mime_type: "text/plain".into(),
+                parents: vec!["rec_dir".into()],
+                modified_time: "2026-12-03T00:00:00.000Z".into(),
+                data: b"live".to_vec(),
+                trashed: false,
+                shortcut_target: None,
+                app_properties: HashMap::new(),
+            },
+        );
+        // Build a 12-page change backlog (> MAX_POINT_OP_CHANGE_PAGES = 10).
+        for p in 0..12usize {
+            let cur = if p == 0 {
+                "tok-p1d-0".to_string()
+            } else {
+                format!("tok-p1d-page-{p}")
+            };
+            let next = if p + 1 < 12 {
+                Some(format!("tok-p1d-page-{}", p + 1))
+            } else {
+                None
+            };
+            let final_tok = if p + 1 == 12 {
+                Some("tok-p1d-end".to_string())
+            } else {
+                None
+            };
+            g.changes_by_token.insert(
+                cur,
+                MockChangePage {
+                    items: vec![],
+                    next_page_token: next,
+                    new_start_page_token: final_tok,
+                },
+            );
+        }
+    }
+
+    let clock = Arc::new(VirtualClock::new(1_700_000_000));
+    let actor = Arc::new(StateActor::open_in_memory().unwrap());
+    let inv: Arc<dyn DeltaInventoryStore> = actor.clone();
+    let cfg = srv
+        .config("gd-p1d")
+        .with_metadata_cache(MetadataCacheMode::Auto);
+    let backend = GdriveBackend::new(
+        cfg,
+        HttpTransport::new(TransportConfig::default()).unwrap(),
+        Arc::new(StaticBearerAuth::new("alice@example.com", "tok")),
+        Some(inv),
+        None,
+        Some(clock.clone()),
+    );
+    backend.bootstrap_inventory().await.unwrap();
+
+    // Advance past 60s TTL so `validated_at` is stale.
+    clock.advance(Duration::from_secs(65));
+
+    // First point op hits >10-page backlog -> returns live result and sets 30s negative cache.
+    let first = backend
+        .stat(&BackendPath::from_rel(
+            RelPath::parse("records/live.txt").unwrap(),
+        ))
+        .await
+        .unwrap()
+        .expect("live fallback must find records/live.txt");
+    assert_eq!(first.node_id.as_ref().map(|n| n.0.as_str()), Some("f_live"));
+    let changes_after_first = srv.state.lock().unwrap().counters.change_params.len();
+    assert!(
+        (1..=10).contains(&changes_after_first),
+        "point op must stop at MAX_POINT_OP_CHANGE_PAGES=10, got {changes_after_first}"
+    );
+
+    // Second point op within 30s MUST make ZERO `changes.list` calls!
+    clock.advance(Duration::from_secs(10));
+    let second = backend
+        .stat(&BackendPath::from_rel(
+            RelPath::parse("records/live.txt").unwrap(),
+        ))
+        .await
+        .unwrap()
+        .expect("second point op must still resolve live");
+    assert_eq!(
+        second.node_id.as_ref().map(|n| n.0.as_str()),
+        Some("f_live")
+    );
+    assert_eq!(
+        srv.state.lock().unwrap().counters.change_params.len(),
+        changes_after_first,
+        "second point op within 30s negative-cache window must make ZERO changes.list calls"
+    );
+
+    // After 30s backoff expires, next point op retries `changes.list` cleanly.
+    srv.state.lock().unwrap().changes_by_token.insert(
+        "tok-p1d-0".into(),
+        MockChangePage {
+            items: vec![],
+            next_page_token: None,
+            new_start_page_token: Some("tok-p1d-short".into()),
+        },
+    );
+    clock.advance(Duration::from_secs(25));
+    let third = backend
+        .stat(&BackendPath::from_rel(
+            RelPath::parse("records/live.txt").unwrap(),
+        ))
+        .await
+        .unwrap()
+        .expect("third point op must succeed");
+    assert_eq!(third.node_id.as_ref().map(|n| n.0.as_str()), Some("f_live"));
+    assert_eq!(
+        srv.state.lock().unwrap().counters.change_params.len(),
+        changes_after_first + 1
+    );
+    assert_eq!(
+        actor
+            .get_change_token(&backend.scope())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("tok-p1d-short")
+    );
+
+    actor.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn phase1_e_point_op_fresh_validated_at_makes_zero_changes_calls_and_takes_no_lock() {
+    use rship_core::clock::VirtualClock;
+    use rship_core::state::MetadataCacheMode;
+    use std::time::Duration;
+
+    let srv = MockGdriveServer::start().await;
+    {
+        let mut g = srv.state.lock().unwrap();
+        g.start_page_token = "tok-p1e-0".into();
+        g.files.insert(
+            "rec_dir".into(),
+            MockFile {
+                id: "rec_dir".into(),
+                name: "records".into(),
+                mime_type: FOLDER_MIME.into(),
+                parents: vec!["root".into()],
+                modified_time: "2026-12-03T00:00:00.000Z".into(),
+                data: vec![],
+                trashed: false,
+                shortcut_target: None,
+                app_properties: HashMap::new(),
+            },
+        );
+        g.files.insert(
+            "f_doc".into(),
+            MockFile {
+                id: "f_doc".into(),
+                name: "doc.txt".into(),
+                mime_type: "text/plain".into(),
+                parents: vec!["rec_dir".into()],
+                modified_time: "2026-12-03T00:00:00.000Z".into(),
+                data: b"hello".to_vec(),
+                trashed: false,
+                shortcut_target: None,
+                app_properties: HashMap::new(),
+            },
+        );
+    }
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let clock = Arc::new(VirtualClock::new(1_700_000_000));
+    let actor_a = Arc::new(StateActor::open(tmp.path()).unwrap());
+    let actor_b = Arc::new(StateActor::open(tmp.path()).unwrap());
+    let lock_holder = Arc::new(StateActor::open(tmp.path()).unwrap());
+    let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+    let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
+
+    let backend_a = GdriveBackend::new(
+        srv.config("gd-p1e")
+            .with_metadata_cache(MetadataCacheMode::Auto),
+        transport.clone(),
+        auth.clone(),
+        Some(actor_a.clone() as Arc<dyn DeltaInventoryStore>),
+        Some(actor_a.clone() as Arc<dyn ScopeLocker>),
+        Some(clock.clone()),
+    );
+    backend_a.bootstrap_inventory().await.unwrap();
+
+    // Hold the cross-process `"sync"` lock externally on a third StateActor.
+    let _held_sync = lock_holder
+        .acquire_scope_lock(&backend_a.scope(), "sync")
+        .await
+        .unwrap()
+        .expect("disk actor must hold cross-process sync lock");
+
+    // Advance 30s (within 60s l1_validation_ttl).
+    clock.advance(Duration::from_secs(30));
+
+    let lists_before = srv.state.lock().unwrap().counters.list_queries.len();
+    let changes_before = srv.state.lock().unwrap().counters.change_params.len();
+
+    // Fresh backend B (cold L0, independent StateActor): point op trusts fresh validated_at
+    // with ZERO changes.list calls, ZERO lock waits, and L1 hit for `records`!
+    let backend_b = GdriveBackend::new(
+        srv.config("gd-p1e")
+            .with_metadata_cache(MetadataCacheMode::Auto),
+        transport,
+        auth,
+        Some(actor_b.clone() as Arc<dyn DeltaInventoryStore>),
+        Some(actor_b.clone() as Arc<dyn ScopeLocker>),
+        Some(clock),
+    );
+    let found = tokio::time::timeout(
+        Duration::from_secs(10),
+        backend_b.stat(&BackendPath::from_rel(
+            RelPath::parse("records/doc.txt").unwrap(),
+        )),
+    )
+    .await
+    .expect("point op with fresh validated_at must not wait on the peer's sync lock")
+    .unwrap()
+    .expect("doc.txt must be found");
+    assert_eq!(found.node_id.as_ref().map(|n| n.0.as_str()), Some("f_doc"));
+
+    {
+        let g = srv.state.lock().unwrap();
+        assert_eq!(
+            g.counters.change_params.len(),
+            changes_before,
+            "fresh validated_at must make ZERO changes.list calls"
+        );
+        let new_queries = &g.counters.list_queries[lists_before..];
+        assert_eq!(
+            new_queries.len(),
+            1,
+            "L1 must satisfy `records` so only leaf `doc.txt` is queried remotely, got: {new_queries:?}"
+        );
+        assert!(new_queries[0].contains("'rec_dir' in parents"));
+    }
+
+    drop(_held_sync);
+    lock_holder.shutdown().await.unwrap();
+    actor_a.shutdown().await.unwrap();
+    actor_b.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn phase1_f_healing_with_expired_token_never_bootstraps() {
+    use rship_core::state::MetadataCacheMode;
+
+    let srv = MockGdriveServer::start().await;
+    {
+        let mut g = srv.state.lock().unwrap();
+        g.faults.enforce_parent_exists = true;
+        g.start_page_token = "tok-heal-expired".into();
+        for (id, name, parent, mime) in [
+            ("rec_old", "records", "root", FOLDER_MIME),
+            ("dir_archive", "archive", "root", FOLDER_MIME),
+            (
+                "f_huge",
+                "huge.bin",
+                "dir_archive",
+                "application/octet-stream",
+            ),
+        ] {
+            g.files.insert(
+                id.into(),
+                MockFile {
+                    id: id.into(),
+                    name: name.into(),
+                    mime_type: mime.into(),
+                    parents: vec![parent.into()],
+                    modified_time: "2026-12-03T00:00:00.000Z".into(),
+                    data: if mime == FOLDER_MIME {
+                        vec![]
+                    } else {
+                        b"huge".to_vec()
+                    },
+                    trashed: false,
+                    shortcut_target: None,
+                    app_properties: HashMap::new(),
+                },
+            );
+        }
+    }
+
+    let actor = Arc::new(StateActor::open_in_memory().unwrap());
+    let inv: Arc<dyn DeltaInventoryStore> = actor.clone();
+    let cfg = srv
+        .config("gd-p1f")
+        .with_metadata_cache(MetadataCacheMode::Auto);
+    let backend = GdriveBackend::new(
+        cfg,
+        HttpTransport::new(TransportConfig::default()).unwrap(),
+        Arc::new(StaticBearerAuth::new("alice@example.com", "tok")),
+        Some(inv),
+        None,
+        None,
+    );
+    backend.bootstrap_inventory().await.unwrap();
+
+    // Delete `rec_old` remotely and make `changes.list` return 410 Gone (expired token).
+    srv.state.lock().unwrap().files.remove("rec_old");
+    srv.state.lock().unwrap().start_page_token = "tok-must-not-rebuild".into();
+    srv.fault_injector().push(
+        "changes.list",
+        InjectedFault::json_error(
+            StatusCode::GONE,
+            json!({ "error": { "code": 410, "message": "Token expired" } }).to_string(),
+        ),
+    );
+    let spt_before = srv.state.lock().unwrap().counters.start_page_token_calls;
+    let lists_before = srv.state.lock().unwrap().counters.list_queries.len();
+
+    // `mkdir("records/sub")` hits 404 on cached `rec_old`, heals via Step 2 `files.get`
+    // (NOT bootstrap!), and recreates `records/sub`.
+    backend
+        .mkdir(&RelPath::parse("records/sub").unwrap())
+        .await
+        .expect("healing with expired token must succeed via files.get fallback");
+
+    {
+        let g = srv.state.lock().unwrap();
+        assert_eq!(
+            g.counters.start_page_token_calls, spt_before,
+            "healing path with expired token MUST NEVER call getStartPageToken / bootstrap"
+        );
+        let new_queries = &g.counters.list_queries[lists_before..];
+        assert!(
+            new_queries
+                .iter()
+                .all(|q| !q.contains("'dir_archive' in parents")),
+            "healing path must never crawl unrelated archive subtree: {new_queries:?}"
+        );
+    }
+    assert_eq!(
+        actor
+            .get_change_token(&backend.scope())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("tok-heal-expired"),
+        "healing path must not overwrite expired token with a rebuild"
+    );
+    assert!(
+        actor
+            .get_node(&backend.scope(), "rec_old")
+            .await
+            .unwrap()
+            .is_none(),
+        "stale deleted rec_old must be evicted from L1 by Step 2 files.get probe"
+    );
+
+    actor.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn phase1_g_concurrent_catch_ups_race_cleanly_without_err_or_token_rewind() {
+    use rship_core::clock::VirtualClock;
+    use rship_core::state::MetadataCacheMode;
+
+    let srv = MockGdriveServer::start().await;
+    let gate_a = MockListGate::new(None, Some("tok-a"));
+    {
+        let mut g = srv.state.lock().unwrap();
+        g.start_page_token = "tok-race-0".into();
+        let f1 = MockFile {
+            id: "f_race_1".into(),
+            name: "r1.txt".into(),
+            mime_type: "text/plain".into(),
+            parents: vec!["root".into()],
+            modified_time: "2026-12-03T00:00:00.000Z".into(),
+            data: b"1".to_vec(),
+            trashed: false,
+            shortcut_target: None,
+            app_properties: HashMap::new(),
+        };
+        let f2 = MockFile {
+            id: "f_race_2".into(),
+            name: "r2.txt".into(),
+            mime_type: "text/plain".into(),
+            parents: vec!["root".into()],
+            modified_time: "2026-12-03T00:00:00.000Z".into(),
+            data: b"2".to_vec(),
+            trashed: false,
+            shortcut_target: None,
+            app_properties: HashMap::new(),
+        };
+        g.files.insert(f1.id.clone(), f1.clone());
+        g.files.insert(f2.id.clone(), f2.clone());
+        g.changes_by_token.insert(
+            "tok-race-0".into(),
+            MockChangePage {
+                items: vec![MockChangeItem {
+                    file_id: f1.id.clone(),
+                    removed: false,
+                    file: Some(f1),
+                }],
+                next_page_token: None,
+                new_start_page_token: Some("tok-race-1".into()),
+            },
+        );
+        g.changes_by_token.insert(
+            "tok-race-1".into(),
+            MockChangePage {
+                items: vec![MockChangeItem {
+                    file_id: f2.id.clone(),
+                    removed: false,
+                    file: Some(f2),
+                }],
+                next_page_token: None,
+                new_start_page_token: Some("tok-race-2".into()),
+            },
+        );
+    }
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let vclock = Arc::new(VirtualClock::new_instant_sleep(1_700_000_000));
+    let actor_a = Arc::new(StateActor::open(tmp.path()).unwrap());
+    let actor_b = Arc::new(StateActor::open(tmp.path()).unwrap());
+    let lock_holder = Arc::new(StateActor::open(tmp.path()).unwrap());
+    let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+
+    let backend_a = GdriveBackend::new(
+        srv.config("gd-p1g")
+            .with_metadata_cache(MetadataCacheMode::Auto),
+        transport.clone(),
+        Arc::new(StaticBearerAuth::new("alice@example.com", "tok-a")),
+        Some(actor_a.clone() as Arc<dyn DeltaInventoryStore>),
+        Some(actor_a.clone() as Arc<dyn ScopeLocker>),
+        Some(vclock.clone()),
+    );
+    let backend_b = GdriveBackend::new(
+        srv.config("gd-p1g")
+            .with_metadata_cache(MetadataCacheMode::Auto),
+        transport,
+        Arc::new(StaticBearerAuth::new("alice@example.com", "tok-b")),
+        Some(actor_b.clone() as Arc<dyn DeltaInventoryStore>),
+        Some(actor_b.clone() as Arc<dyn ScopeLocker>),
+        Some(vclock),
+    );
+    backend_a.bootstrap_inventory().await.unwrap();
+
+    // Hold `"sync"` lock externally on `lock_holder` so BOTH A and B exhaust the 2s coalescing
+    // budget (instantly via VirtualClock::new_instant_sleep) and race directly on token CAS!
+    let _held = lock_holder
+        .acquire_scope_lock(&backend_a.scope(), "sync")
+        .await
+        .unwrap()
+        .expect("disk actor must hold cross-process sync lock");
+
+    // Gate A's `changes.list` so A fetches `tok-race-0` and pauses before CAS commit, while B
+    // runs ahead and commits `tok-race-1` -> `tok-race-2`!
+    srv.state.lock().unwrap().faults.changes_gate = Some(gate_a.clone());
+
+    let a_task = {
+        let ba = backend_a.clone();
+        tokio::spawn(async move { ba.sync_changes().await })
+    };
+    gate_a.wait_until_hit().await;
+
+    // B catches up from `tok-race-0` -> `tok-race-1`, then `tok-race-1` -> `tok-race-2`.
+    tokio::time::timeout(std::time::Duration::from_secs(10), backend_b.sync_changes())
+        .await
+        .expect("peer catch-up must not wait indefinitely on contended sync lock")
+        .expect("backend B catch-up must succeed without Err");
+    assert_eq!(
+        actor_b
+            .get_change_token(&backend_b.scope())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("tok-race-1")
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(10), backend_b.sync_changes())
+        .await
+        .expect("peer second catch-up must not wait indefinitely on contended sync lock")
+        .expect("backend B second catch-up must succeed");
+    assert_eq!(
+        actor_b
+            .get_change_token(&backend_b.scope())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("tok-race-2")
+    );
+
+    // Release A: A's stale CAS (expected `tok-race-0`) MUST NOT rewind to `tok-race-1`;
+    // A retries from `tok-race-2` and succeeds with Ok!
+    gate_a.release();
+    a_task
+        .await
+        .unwrap()
+        .expect("backend A racing catch-up must retry CAS cleanly and return Ok");
+
+    assert_eq!(
+        actor_a
+            .get_change_token(&backend_a.scope())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("tok-race-2"),
+        "token must never rewind after racing catch-ups"
+    );
+    assert!(
+        actor_a
+            .get_node(&backend_a.scope(), "f_race_1")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        actor_a
+            .get_node(&backend_a.scope(), "f_race_2")
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    drop(_held);
+    lock_holder.shutdown().await.unwrap();
+    actor_a.shutdown().await.unwrap();
+    actor_b.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn phase1_h_dropped_bootstrap_leaves_active_snapshot_intact_and_reclaims_after_expiry() {
+    use rship_core::clock::{Clock, VirtualClock};
+    use rship_core::state::{BOOTSTRAP_LEASE_TTL_SECS, MetadataCacheMode};
+    use std::time::Duration;
+
+    let srv = MockGdriveServer::start().await;
+    {
+        let mut g = srv.state.lock().unwrap();
+        g.start_page_token = "tok-v1".into();
+        for (id, name, parent, mime, data) in [
+            ("d_sub", "sub", "root", FOLDER_MIME, b"".as_slice()),
+            ("f_v1", "v1.txt", "root", "text/plain", b"v1".as_slice()),
+            ("f_in", "in.txt", "d_sub", "text/plain", b"in".as_slice()),
+        ] {
+            g.files.insert(
+                id.into(),
+                MockFile {
+                    id: id.into(),
+                    name: name.into(),
+                    mime_type: mime.into(),
+                    parents: vec![parent.into()],
+                    modified_time: "2026-12-03T00:00:00.000Z".into(),
+                    data: data.to_vec(),
+                    trashed: false,
+                    shortcut_target: None,
+                    app_properties: HashMap::new(),
+                },
+            );
+        }
+    }
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let clock = Arc::new(VirtualClock::new(1_700_000_000));
+    let actor = Arc::new(StateActor::open(tmp.path()).unwrap());
+    let inv: Arc<dyn DeltaInventoryStore> = actor.clone();
+    let backend = GdriveBackend::new(
+        srv.config("gd-p1h")
+            .with_metadata_cache(MetadataCacheMode::Full),
+        HttpTransport::new(TransportConfig::default()).unwrap(),
+        Arc::new(StaticBearerAuth::new("alice@example.com", "tok")),
+        Some(inv),
+        Some(actor.clone()),
+        Some(clock.clone()),
+    );
+
+    // 1. Commit valid active snapshot (gen 1, tok-v1).
+    let rep1 = backend.bootstrap_inventory().await.unwrap();
+    assert!(rep1.bootstrapped && !rep1.bootstrap_busy);
+    assert_eq!(
+        actor.get_active_generation(&backend.scope()).await.unwrap(),
+        Some(1)
+    );
+
+    // 2. Add `v2.txt` remotely and gate `d_sub` so gen 2 flushes `root`'s staging rows
+    //    into SQLite and then pauses mid-crawl.
+    let gate = MockListGate::new(Some("d_sub"), None);
+    {
+        let mut g = srv.state.lock().unwrap();
+        g.start_page_token = "tok-v2".into();
+        g.faults.list_gate = Some(gate.clone());
+        g.files.insert(
+            "f_v2".into(),
+            MockFile {
+                id: "f_v2".into(),
+                name: "v2.txt".into(),
+                mime_type: "text/plain".into(),
+                parents: vec!["root".into()],
+                modified_time: "2026-12-03T01:00:00.000Z".into(),
+                data: b"v2".to_vec(),
+                trashed: false,
+                shortcut_target: None,
+                app_properties: HashMap::new(),
+            },
+        );
+    }
+
+    let cancelled_handle = {
+        let b = backend.clone();
+        tokio::spawn(async move { b.bootstrap_inventory().await })
+    };
+    gate.wait_until_hit().await;
+
+    // Drop/cancel the in-flight bootstrap mid-crawl!
+    cancelled_handle.abort();
+    let _ = cancelled_handle.await;
+
+    // Active snapshot (gen 1) MUST remain 100% intact!
+    assert_eq!(
+        actor.get_active_generation(&backend.scope()).await.unwrap(),
+        Some(1)
+    );
+    assert_eq!(
+        actor
+            .get_change_token(&backend.scope())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("tok-v1")
+    );
+    assert!(
+        actor
+            .get_node(&backend.scope(), "f_v2")
+            .await
+            .unwrap()
+            .is_none(),
+        "dropped bootstrap must leave active gen 1 untouched"
+    );
+
+    // While gen 2's lease is still live, another bootstrap immediately sees bootstrap_busy = true.
+    let busy_rep = tokio::time::timeout(Duration::from_secs(10), backend.bootstrap_inventory())
+        .await
+        .expect("contended bootstrap must not wait on the peer's lease")
+        .unwrap();
+    assert!(
+        busy_rep.bootstrap_busy,
+        "dropped bootstrap leaves an expiring lease until TTL elapses"
+    );
+
+    // 3. Advance VirtualClock past BOOTSTRAP_LEASE_TTL_SECS (121s), release gate, and verify
+    //    the next bootstrap takes over (gen 3), commits cleanly, and reclaims gen 1 + dead gen 2!
+    clock.advance(Duration::from_secs((BOOTSTRAP_LEASE_TTL_SECS + 1) as u64));
+    gate.release();
+
+    let rep3 = backend.bootstrap_inventory().await.unwrap();
+    assert!(rep3.bootstrapped && !rep3.bootstrap_busy);
+    assert_eq!(
+        actor.get_active_generation(&backend.scope()).await.unwrap(),
+        Some(3)
+    );
+    assert_eq!(
+        actor
+            .get_change_token(&backend.scope())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("tok-v2")
+    );
+    assert!(
+        actor
+            .get_node(&backend.scope(), "f_v2")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // Commit already pruned dead gens 1 and 2, so an explicit prune now finds 0 remaining rows.
+    assert_eq!(
+        actor
+            .prune_inactive_generations(&backend.scope(), clock.now_unix_secs())
+            .await
+            .unwrap(),
+        0,
+        "commit_bootstrap must have reclaimed gen 1 and abandoned gen 2 rows after lease expiry"
+    );
+
+    actor.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn phase1_mkdir_lock_timeout_names_gdrive_folder_creation_resource() {
+    use rship_core::clock::VirtualClock;
+    use rship_core::state::MetadataCacheMode;
+
+    let srv = MockGdriveServer::start().await;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let vclock = Arc::new(VirtualClock::new_instant_sleep(1_700_000_000));
+    let holder = Arc::new(StateActor::open(tmp.path()).unwrap());
+    let waiter = Arc::new(
+        StateActor::open(tmp.path())
+            .unwrap()
+            .with_clock(vclock.clone()),
+    );
+    let backend = GdriveBackend::new(
+        srv.config("gd-mkdir-lock")
+            .with_metadata_cache(MetadataCacheMode::Auto),
+        HttpTransport::new(TransportConfig::default()).unwrap(),
+        Arc::new(StaticBearerAuth::new("alice@example.com", "tok")),
+        Some(waiter.clone() as Arc<dyn DeltaInventoryStore>),
+        Some(waiter.clone() as Arc<dyn ScopeLocker>),
+        Some(vclock),
+    );
+
+    let _held = holder
+        .acquire_scope_lock(&backend.scope(), "mkdir:records/2026")
+        .await
+        .unwrap()
+        .expect("holder must acquire cross-process mkdir prefix lock");
+
+    let err = backend
+        .mkdir(&RelPath::parse("records/2026").unwrap())
+        .await
+        .expect_err("contended mkdir prefix lock must time out with LockBusy");
+    assert_eq!(err.kind, rship_core::ErrorKind::LockBusy);
+    assert_eq!(
+        err.message(),
+        "timed out after 300s waiting for the Google Drive folder-creation lock for `records/2026` held by another rship process"
+    );
+
+    drop(_held);
+    holder.shutdown().await.unwrap();
+    waiter.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn phase2_sparse_mode_parallel_uploads_across_file_scope_lockers_create_single_folder() {
+    use rship_core::state::MetadataCacheMode;
+    use rship_state::FileScopeLocker;
+
+    let srv = MockGdriveServer::start().await;
+    // Pause the first backend's initial lookup of `records` inside `root` just long enough
+    // for the second backend to start concurrently, ensuring genuine contention on mkdir!
+    // Even without a gate, parallel `tokio::join!` with two independent `FileScopeLocker`s
+    // exercises cross-process OS lock serialization; adding a 20ms artificial folder-list
+    // delay on `MockListGate` would stall if we didn't release it, so we run a multi-round
+    // parallel barrier across 2 distinct process lockers + gate on the 1st lookup of `root`
+    // for `tok-a` while `tok-b` tries to create the exact same folder path concurrently!
+    let gate_a = MockListGate::new(Some("root"), Some("tok-a"));
+    srv.state.lock().unwrap().faults.list_gate = Some(gate_a.clone());
+
+    let state_dir = tempfile::TempDir::new().unwrap();
+    let locker_a: Arc<dyn ScopeLocker> = Arc::new(FileScopeLocker::new(state_dir.path()));
+    let locker_b: Arc<dyn ScopeLocker> = Arc::new(FileScopeLocker::new(state_dir.path()));
+
+    let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+    let backend_a = GdriveBackend::new(
+        srv.config("gd-sparse-mkdir")
+            .with_metadata_cache(MetadataCacheMode::Sparse),
+        transport.clone(),
+        Arc::new(StaticBearerAuth::new("alice@example.com", "tok-a")),
+        None,
+        Some(locker_a),
+        None,
+    );
+    let backend_b = GdriveBackend::new(
+        srv.config("gd-sparse-mkdir")
+            .with_metadata_cache(MetadataCacheMode::Sparse),
+        transport,
+        Arc::new(StaticBearerAuth::new("alice@example.com", "tok-b")),
+        None,
+        Some(locker_b),
+        None,
+    );
+
+    let upload_one = |b: GdriveBackend,
+                      op_id: &'static str,
+                      path: &'static str,
+                      body: &'static [u8]| async move {
+        let init = UploadInit {
+            op_id: op_id.into(),
+            dst_path: RelPath::parse(path).unwrap(),
+            existing_node_id: None,
+            pregenerated_id: None,
+            total_size: body.len() as u64,
+            src_mtime_ns: 1_700_000_000_000_000_000,
+            planned_chunk_size: 256 * 1024,
+            checksums: vec![],
+            precondition: DstPrecondition::Any,
+            src_etag: None,
+        };
+        let stream: ByteStream = Box::pin(futures::stream::once(async move {
+            Ok(Bytes::from_static(body))
+        }));
+        b.put_single_shot(&init, stream).await.unwrap()
+    };
+
+    // Start A's upload into brand-new `records/2026-12-03/a.bin` -> A acquires the cross-process
+    // FileScopeLocker for `records` and hits `gate_a` on `files.list('root')`.
+    let handle_a = tokio::spawn(upload_one(
+        backend_a.clone(),
+        "op-sparse-a",
+        "records/2026-12-03/a.bin",
+        b"payload-a",
+    ));
+    gate_a.wait_until_hit().await;
+
+    // Now start B's upload into the EXACT SAME brand-new folder `records/2026-12-03/b.bin`
+    // while A is mid-lookup/create. Because both Sparse backends share `<state_dir>/locks/`
+    // via independent `FileScopeLocker`s, B serializes on `records`, sees A's newly created
+    // folder once A releases the lock, and NEVER creates a duplicate folder!
+    let handle_b = tokio::spawn(upload_one(
+        backend_b.clone(),
+        "op-sparse-b",
+        "records/2026-12-03/b.bin",
+        b"payload-b",
+    ));
+
+    // Give B a moment to contend on the OS lock, then release A's gate.
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    gate_a.release();
+
+    let (entry_a, entry_b) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        (handle_a.await.unwrap(), handle_b.await.unwrap())
+    })
+    .await
+    .expect("parallel sparse uploads must complete promptly");
+
+    assert_eq!(entry_a.nfc_path.as_str(), "records/2026-12-03/a.bin");
+    assert_eq!(entry_b.nfc_path.as_str(), "records/2026-12-03/b.bin");
+
+    // Verify zero duplicate folders created: exactly ONE `records` + ONE `2026-12-03` = 2!
+    {
+        let g = srv.state.lock().unwrap();
+        assert_eq!(
+            g.counters.folder_creates, 2,
+            "two parallel Sparse uploads into records/2026-12-03 must create exactly 2 folders total (no duplicates), got {}",
+            g.counters.folder_creates
+        );
+        let rec_folders: Vec<_> = g
+            .files
+            .values()
+            .filter(|f| f.mime_type == FOLDER_MIME && f.name == "records")
+            .collect();
+        let day_folders: Vec<_> = g
+            .files
+            .values()
+            .filter(|f| f.mime_type == FOLDER_MIME && f.name == "2026-12-03")
+            .collect();
+        assert_eq!(
+            rec_folders.len(),
+            1,
+            "must have exactly one `records` folder"
+        );
+        assert_eq!(
+            day_folders.len(),
+            1,
+            "must have exactly one `2026-12-03` folder"
+        );
+    }
+
+    // Verify FileScopeLocker created `<state_dir>/locks/` without touching SQLite!
+    assert!(state_dir.path().join("locks").is_dir());
+    assert!(!state_dir.path().join("journal.db").exists());
+    assert!(!state_dir.path().join("inventory").exists());
+}
+
+#[tokio::test]
+async fn phase3_r9_pinned_generation_lookups_and_prefix_walk_fail_closed() {
+    use async_trait::async_trait;
+    use rship_backends::gdrive::{GdriveConfig, InMemoryGdriveStore};
+    use rship_core::state::{
+        BootstrapBegin, BootstrapChunkResult, BootstrapSession, DeltaChangeBatch,
+        DeltaCommitOutcome, DeltaNodeRecord, DeltaScope, InventoryLockGuard, MetadataCacheMode,
+        ValidationState,
+    };
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // 1. Verify pinned-generation lookups on BOTH StateActor and InMemoryGdriveStore.
+    let tmp = tempfile::TempDir::new().unwrap();
+    let actor = Arc::new(rship_state::StateActor::open(tmp.path()).unwrap());
+    let mem = Arc::new(InMemoryGdriveStore::new());
+    let scope = DeltaScope::new("gd-r9", "alice@example.com", "root", "root");
+
+    for (label, store) in [
+        ("StateActor", actor.clone() as Arc<dyn DeltaInventoryStore>),
+        (
+            "InMemoryGdriveStore",
+            mem.clone() as Arc<dyn DeltaInventoryStore>,
+        ),
+    ] {
+        store
+            .apply_change_batch(
+                &scope,
+                DeltaChangeBatch {
+                    upserts: vec![
+                        DeltaNodeRecord {
+                            file_id: "dir-1".into(),
+                            parent_id: Some("root".into()),
+                            raw_name: "nested".into(),
+                            nfc_name: "nested".into(),
+                            kind: EntryKind::Directory,
+                            size: 0,
+                            mtime_ns: 1,
+                            md5: None,
+                            trashed: false,
+                            generation: 1,
+                            updated_at: 100,
+                        },
+                        DeltaNodeRecord {
+                            file_id: "file-1".into(),
+                            parent_id: Some("dir-1".into()),
+                            raw_name: "data.bin".into(),
+                            nfc_name: "data.bin".into(),
+                            kind: EntryKind::File,
+                            size: 42,
+                            mtime_ns: 1,
+                            md5: None,
+                            trashed: false,
+                            generation: 1,
+                            updated_at: 100,
+                        },
+                    ],
+                    new_start_page_token: Some("tok-1".into()),
+                    validated_at: Some(100),
+                    updated_at: 100,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let gen1 = store
+            .get_active_generation(&scope)
+            .await
+            .unwrap()
+            .expect("active generation must exist");
+
+        let kids = store
+            .find_children_by_name_at_generation(&scope, gen1, "root", "nested")
+            .await
+            .unwrap()
+            .expect("pinned generation must match");
+        assert_eq!(kids.len(), 1, "{label}");
+        assert_eq!(
+            store
+                .get_node_at_generation(&scope, gen1, "file-1")
+                .await
+                .unwrap()
+                .expect("pinned generation must match")
+                .expect("file-1 must exist")
+                .size,
+            42,
+            "{label}"
+        );
+        assert!(
+            store
+                .get_node_at_generation(&scope, gen1, "missing-id")
+                .await
+                .unwrap()
+                .expect("pinned generation must match")
+                .is_none(),
+            "{label}"
+        );
+        let batch = store
+            .get_nodes_batch_at_generation(&scope, gen1, &["file-1".into()])
+            .await
+            .unwrap()
+            .expect("pinned generation must match");
+        assert_eq!(batch.len(), 1, "{label}");
+
+        // Wrong generation or deactivated snapshot MUST return `Ok(None)`.
+        assert!(
+            store
+                .find_children_by_name_at_generation(&scope, gen1 + 1, "root", "nested")
+                .await
+                .unwrap()
+                .is_none(),
+            "{label}"
+        );
+        assert!(
+            store
+                .get_node_at_generation(&scope, gen1 + 1, "file-1")
+                .await
+                .unwrap()
+                .is_none(),
+            "{label}"
+        );
+        assert!(
+            store
+                .get_nodes_batch_at_generation(&scope, gen1 + 1, &["file-1".into()])
+                .await
+                .unwrap()
+                .is_none(),
+            "{label}"
+        );
+
+        store.mark_overflowed(&scope, 200).await.unwrap();
+        assert!(
+            store
+                .find_children_by_name_at_generation(&scope, gen1, "root", "nested")
+                .await
+                .unwrap()
+                .is_none(),
+            "{label}: mark_overflowed must invalidate find_children_by_name_at_generation"
+        );
+        assert!(
+            store
+                .get_node_at_generation(&scope, gen1, "file-1")
+                .await
+                .unwrap()
+                .is_none(),
+            "{label}: mark_overflowed must invalidate get_node_at_generation"
+        );
+        assert!(
+            store
+                .get_nodes_batch_at_generation(&scope, gen1, &["file-1".into()])
+                .await
+                .unwrap()
+                .is_none(),
+            "{label}: mark_overflowed must invalidate get_nodes_batch_at_generation"
+        );
+    }
+
+    // 2. Store wrapper that deactivates the snapshot right after `get_active_generation`
+    //    returns `Some(gen)` (before `find_children_by_name_at_generation` runs):
+    //    `stream_cached_entries` MUST return `Err(ErrorKind::StateStore)`, never `Ok(empty)`.
+    struct DeactivateAfterPinStore {
+        inner: Arc<dyn DeltaInventoryStore>,
+        deactivated: AtomicBool,
+    }
+
+    #[async_trait]
+    impl DeltaInventoryStore for DeactivateAfterPinStore {
+        async fn get_change_token(&self, scope: &DeltaScope) -> rship_core::Result<Option<String>> {
+            self.inner.get_change_token(scope).await
+        }
+        async fn apply_change_batch_cas(
+            &self,
+            scope: &DeltaScope,
+            batch: DeltaChangeBatch,
+        ) -> rship_core::Result<DeltaCommitOutcome> {
+            self.inner.apply_change_batch_cas(scope, batch).await
+        }
+        async fn get_node(
+            &self,
+            scope: &DeltaScope,
+            file_id: &str,
+        ) -> rship_core::Result<Option<DeltaNodeRecord>> {
+            self.inner.get_node(scope, file_id).await
+        }
+        async fn get_nodes_batch(
+            &self,
+            scope: &DeltaScope,
+            file_ids: &[String],
+        ) -> rship_core::Result<HashMap<String, DeltaNodeRecord>> {
+            self.inner.get_nodes_batch(scope, file_ids).await
+        }
+        async fn list_children(
+            &self,
+            scope: &DeltaScope,
+            parent_id: &str,
+        ) -> rship_core::Result<Vec<DeltaNodeRecord>> {
+            self.inner.list_children(scope, parent_id).await
+        }
+        async fn get_active_generation(
+            &self,
+            scope: &DeltaScope,
+        ) -> rship_core::Result<Option<i64>> {
+            let active_gen = self.inner.get_active_generation(scope).await?;
+            if active_gen.is_some() && !self.deactivated.swap(true, Ordering::SeqCst) {
+                // Deactivate the snapshot right between pinning and the prefix walk lookup!
+                self.inner.mark_overflowed(scope, 500).await?;
+            }
+            Ok(active_gen)
+        }
+        async fn list_children_at_generation(
+            &self,
+            scope: &DeltaScope,
+            generation: i64,
+            parent_id: &str,
+        ) -> rship_core::Result<Option<Vec<DeltaNodeRecord>>> {
+            self.inner
+                .list_children_at_generation(scope, generation, parent_id)
+                .await
+        }
+        async fn find_children_by_name(
+            &self,
+            scope: &DeltaScope,
+            parent_id: &str,
+            name: &str,
+        ) -> rship_core::Result<Vec<DeltaNodeRecord>> {
+            self.inner
+                .find_children_by_name(scope, parent_id, name)
+                .await
+        }
+        async fn find_children_by_name_at_generation(
+            &self,
+            scope: &DeltaScope,
+            generation: i64,
+            parent_id: &str,
+            name: &str,
+        ) -> rship_core::Result<Option<Vec<DeltaNodeRecord>>> {
+            self.inner
+                .find_children_by_name_at_generation(scope, generation, parent_id, name)
+                .await
+        }
+        async fn get_node_at_generation(
+            &self,
+            scope: &DeltaScope,
+            generation: i64,
+            file_id: &str,
+        ) -> rship_core::Result<Option<Option<DeltaNodeRecord>>> {
+            self.inner
+                .get_node_at_generation(scope, generation, file_id)
+                .await
+        }
+        async fn get_nodes_batch_at_generation(
+            &self,
+            scope: &DeltaScope,
+            generation: i64,
+            file_ids: &[String],
+        ) -> rship_core::Result<Option<HashMap<String, DeltaNodeRecord>>> {
+            self.inner
+                .get_nodes_batch_at_generation(scope, generation, file_ids)
+                .await
+        }
+        async fn list_all_nodes(
+            &self,
+            scope: &DeltaScope,
+        ) -> rship_core::Result<Vec<DeltaNodeRecord>> {
+            self.inner.list_all_nodes(scope).await
+        }
+        async fn clear_inventory(&self, scope: &DeltaScope) -> rship_core::Result<()> {
+            self.inner.clear_inventory(scope).await
+        }
+        async fn begin_bootstrap(
+            &self,
+            scope: &DeltaScope,
+            now_unix_secs: i64,
+            owner: &str,
+        ) -> rship_core::Result<BootstrapBegin> {
+            self.inner
+                .begin_bootstrap(scope, now_unix_secs, owner)
+                .await
+        }
+        async fn heartbeat_bootstrap(
+            &self,
+            scope: &DeltaScope,
+            generation: i64,
+            now_unix_secs: i64,
+        ) -> rship_core::Result<bool> {
+            self.inner
+                .heartbeat_bootstrap(scope, generation, now_unix_secs)
+                .await
+        }
+        async fn write_bootstrap_chunk(
+            &self,
+            scope: &DeltaScope,
+            generation: i64,
+            nodes: Vec<DeltaNodeRecord>,
+            now_unix_secs: i64,
+        ) -> rship_core::Result<BootstrapChunkResult> {
+            self.inner
+                .write_bootstrap_chunk(scope, generation, nodes, now_unix_secs)
+                .await
+        }
+        async fn commit_bootstrap(
+            &self,
+            scope: &DeltaScope,
+            session: &BootstrapSession,
+            start_page_token: Option<String>,
+            now_unix_secs: i64,
+        ) -> rship_core::Result<DeltaCommitOutcome> {
+            self.inner
+                .commit_bootstrap(scope, session, start_page_token, now_unix_secs)
+                .await
+        }
+        async fn abort_bootstrap(
+            &self,
+            scope: &DeltaScope,
+            generation: i64,
+        ) -> rship_core::Result<()> {
+            self.inner.abort_bootstrap(scope, generation).await
+        }
+        async fn prune_inactive_generations(
+            &self,
+            scope: &DeltaScope,
+            now_unix_secs: i64,
+        ) -> rship_core::Result<usize> {
+            self.inner
+                .prune_inactive_generations(scope, now_unix_secs)
+                .await
+        }
+        async fn get_validation_state(
+            &self,
+            scope: &DeltaScope,
+        ) -> rship_core::Result<Option<ValidationState>> {
+            self.inner.get_validation_state(scope).await
+        }
+        async fn get_overflowed_at(&self, scope: &DeltaScope) -> rship_core::Result<Option<i64>> {
+            self.inner.get_overflowed_at(scope).await
+        }
+        async fn mark_overflowed(
+            &self,
+            scope: &DeltaScope,
+            now_unix_secs: i64,
+        ) -> rship_core::Result<()> {
+            self.inner.mark_overflowed(scope, now_unix_secs).await
+        }
+        async fn acquire_scope_lock(
+            &self,
+            scope: &DeltaScope,
+            purpose: &str,
+        ) -> rship_core::Result<Option<InventoryLockGuard>> {
+            self.inner.acquire_scope_lock(scope, purpose).await
+        }
+        async fn try_acquire_scope_lock(
+            &self,
+            scope: &DeltaScope,
+            purpose: &str,
+        ) -> rship_core::Result<Option<InventoryLockGuard>> {
+            self.inner.try_acquire_scope_lock(scope, purpose).await
+        }
+    }
+
+    // Re-seed `actor` with a populated nested directory snapshot.
+    actor
+        .apply_change_batch(
+            &scope,
+            DeltaChangeBatch {
+                upserts: vec![
+                    DeltaNodeRecord {
+                        file_id: "dir-nested".into(),
+                        parent_id: Some("root".into()),
+                        raw_name: "nested".into(),
+                        nfc_name: "nested".into(),
+                        kind: EntryKind::Directory,
+                        size: 0,
+                        mtime_ns: 1,
+                        md5: None,
+                        trashed: false,
+                        generation: 2,
+                        updated_at: 300,
+                    },
+                    DeltaNodeRecord {
+                        file_id: "file-inner".into(),
+                        parent_id: Some("dir-nested".into()),
+                        raw_name: "clip.mp4".into(),
+                        nfc_name: "clip.mp4".into(),
+                        kind: EntryKind::File,
+                        size: 1024,
+                        mtime_ns: 1,
+                        md5: None,
+                        trashed: false,
+                        generation: 2,
+                        updated_at: 300,
+                    },
+                ],
+                new_start_page_token: Some("tok-2".into()),
+                validated_at: Some(300),
+                updated_at: 300,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let wrapped: Arc<dyn DeltaInventoryStore> = Arc::new(DeactivateAfterPinStore {
+        inner: actor.clone(),
+        deactivated: AtomicBool::new(false),
+    });
+    let mut cfg = GdriveConfig::new("gd-r9").with_metadata_cache(MetadataCacheMode::Auto);
+    cfg.api_base_url = "http://127.0.0.1:9/drive/v3".into();
+    cfg.upload_base_url = "http://127.0.0.1:9/upload/drive/v3".into();
+    let backend = GdriveBackend::new(
+        cfg,
+        HttpTransport::new(TransportConfig::default()).unwrap(),
+        Arc::new(StaticBearerAuth::new("alice@example.com", "tok")),
+        Some(wrapped),
+        None,
+        None,
+    );
+
+    let res = backend
+        .stream_cached_entries(
+            &RelPath::parse("nested").unwrap(),
+            &ListOptions::recursive(),
+        )
+        .await;
+    let err = match res {
+        Ok(_) => panic!(
+            "deactivating snapshot between pinning and prefix walk MUST return Err(StateStore), never Ok(empty)"
+        ),
+        Err(e) => e,
+    };
+    assert_eq!(err.kind, rship_core::ErrorKind::StateStore);
+
+    actor.shutdown().await.unwrap();
+}
+
+/// Phase 5 (5.5 / R15): Cold `ls -R | head` — dropping a recursive root listing stream
+/// (`prefer_full_sync = false`, cold `MetadataCacheMode::Auto` with no token) after `N`
+/// entries makes zero `changes.list` / `changes.getStartPageToken` calls and persists no
+/// change token or inventory nodes.
+#[tokio::test]
+async fn phase5_cold_recursive_root_ls_head_drop_makes_zero_changes_feed_calls_and_stores_no_token()
+{
+    use rship_core::state::MetadataCacheMode;
+    use rship_core::types::Entry;
+
+    let srv = MockGdriveServer::start().await;
+    {
+        let mut g = srv.state.lock().unwrap();
+        g.start_page_token = "tok-head-never-used".into();
+        for d in 0..4 {
+            let dir_id = format!("dir_{d}");
+            g.files.insert(
+                dir_id.clone(),
+                MockFile {
+                    id: dir_id.clone(),
+                    name: format!("folder_{d}"),
+                    mime_type: "application/vnd.google-apps.folder".into(),
+                    parents: vec!["root".into()],
+                    modified_time: "2026-12-03T01:00:00.000Z".into(),
+                    data: vec![],
+                    trashed: false,
+                    shortcut_target: None,
+                    app_properties: HashMap::new(),
+                },
+            );
+            for f in 0..10 {
+                let fid = format!("file_{d}_{f}");
+                g.files.insert(
+                    fid.clone(),
+                    MockFile {
+                        id: fid,
+                        name: format!("item_{f:02}.bin"),
+                        mime_type: "application/octet-stream".into(),
+                        parents: vec![dir_id.clone()],
+                        modified_time: "2026-12-03T01:05:00.000Z".into(),
+                        data: b"hello".to_vec(),
+                        trashed: false,
+                        shortcut_target: None,
+                        app_properties: HashMap::new(),
+                    },
+                );
+            }
+        }
+    }
+
+    let actor = Arc::new(StateActor::open_in_memory().unwrap());
+    let inv: Arc<dyn DeltaInventoryStore> = actor.clone();
+    let cfg = srv
+        .config("gd-ls-head")
+        .with_metadata_cache(MetadataCacheMode::Auto);
+    let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+    let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
+    let backend = GdriveBackend::new(cfg, transport, auth, Some(inv), None, None);
+
+    // Cold recursive root listing (`prefer_full_sync = false`), dropped after 5 entries
+    // (equivalent to `rship ls -R gdrive: | head -n 5`).
+    let stream = backend
+        .list_with_options(&RelPath::root(), &ListOptions::recursive())
+        .await
+        .unwrap();
+    let head_entries: Vec<Entry> = stream.take(5).map(|r| r.unwrap()).collect().await;
+    assert_eq!(head_entries.len(), 5, "expected 5 streamed head entries");
+
+    assert_eq!(
+        actor.get_change_token(&backend.scope()).await.unwrap(),
+        None,
+        "cold `ls -R | head` must not persist any change token"
+    );
+    assert!(
+        actor
+            .list_all_nodes(&backend.scope())
+            .await
+            .unwrap()
+            .is_empty(),
+        "cold `ls -R | head` must not populate delta_nodes"
+    );
+    {
+        let g = srv.state.lock().unwrap();
+        assert_eq!(
+            g.counters.start_page_token_calls, 0,
+            "cold `ls -R | head` must make zero changes.getStartPageToken calls"
+        );
+        assert!(
+            g.counters.change_params.is_empty(),
+            "cold `ls -R | head` must make zero changes.list calls: {:?}",
+            g.counters.change_params
+        );
+    }
 
     actor.shutdown().await.unwrap();
 }

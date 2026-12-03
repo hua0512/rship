@@ -227,24 +227,26 @@ impl<'a> CliRuntime<'a> {
         Ok(())
     }
 
-    pub fn resolve_backend(
+    pub async fn resolve_backend(
         &self,
         spec: &str,
         pool: Option<BufferPool>,
     ) -> Result<(Arc<dyn StorageBackend>, RelPath)> {
         self.resolve_backend_with_copy_links(spec, pool, false)
+            .await
     }
 
-    pub fn resolve_backend_with_copy_links(
+    pub async fn resolve_backend_with_copy_links(
         &self,
         spec: &str,
         pool: Option<BufferPool>,
         copy_links: bool,
     ) -> Result<(Arc<dyn StorageBackend>, RelPath)> {
         self.resolve_backend_with_options(spec, pool, copy_links, None)
+            .await
     }
 
-    pub fn resolve_backend_with_options(
+    pub async fn resolve_backend_with_options(
         &self,
         spec: &str,
         pool: Option<BufferPool>,
@@ -254,19 +256,21 @@ impl<'a> CliRuntime<'a> {
         self.ensure_remote_configured(spec)?;
         Ok(self
             .client
-            .resolve_with_fsync(spec, pool, Some(copy_links), fsync_mode)?)
+            .resolve_with_fsync_async(spec, pool, Some(copy_links), fsync_mode)
+            .await?)
     }
 
-    pub fn resolve_file_target(
+    pub async fn resolve_file_target(
         &self,
         spec: &str,
         create_local_parent: bool,
         pool: Option<BufferPool>,
     ) -> Result<(Arc<dyn StorageBackend>, RelPath)> {
         self.resolve_file_target_with_options(spec, create_local_parent, pool, false, None)
+            .await
     }
 
-    pub fn resolve_file_target_with_copy_links(
+    pub async fn resolve_file_target_with_copy_links(
         &self,
         spec: &str,
         create_local_parent: bool,
@@ -274,9 +278,10 @@ impl<'a> CliRuntime<'a> {
         copy_links: bool,
     ) -> Result<(Arc<dyn StorageBackend>, RelPath)> {
         self.resolve_file_target_with_options(spec, create_local_parent, pool, copy_links, None)
+            .await
     }
 
-    pub fn resolve_file_target_with_options(
+    pub async fn resolve_file_target_with_options(
         &self,
         spec: &str,
         create_local_parent: bool,
@@ -285,13 +290,16 @@ impl<'a> CliRuntime<'a> {
         fsync_mode: Option<FsyncMode>,
     ) -> Result<(Arc<dyn StorageBackend>, RelPath)> {
         self.ensure_remote_configured(spec)?;
-        Ok(self.client.resolve_file_with_fsync(
-            spec,
-            create_local_parent,
-            pool,
-            Some(copy_links),
-            fsync_mode,
-        )?)
+        Ok(self
+            .client
+            .resolve_file_with_fsync_async(
+                spec,
+                create_local_parent,
+                pool,
+                Some(copy_links),
+                fsync_mode,
+            )
+            .await?)
     }
 
     /// Resolve a CLI target that may be either a directory/prefix OR a single file
@@ -341,82 +349,235 @@ pub fn build_transport(opts: &TransportOverrides) -> Result<HttpTransport> {
     HttpTransport::new(opts.to_transport_config()?).context("failed to initialize HTTP transport")
 }
 
-/// Wait until `SIGINT` (Ctrl-C) or, on Unix, `SIGTERM` arrives. Used to wrap
-/// non-transfer commands (`ls`, `mkdir`, `check`, `dedupe`, `delete`, etc.) in a
-/// top-level `tokio::select!` so dropping the command future immediately cancels
-/// in-flight async lock waits, HTTP calls, and streams.
-pub async fn wait_for_interrupt_signal() -> &'static str {
+/// OS termination signal caught by the CLI signal handler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterruptSignal {
+    SigInt,
+    #[cfg(unix)]
+    SigTerm,
+}
+
+impl InterruptSignal {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SigInt => "SIGINT",
+            #[cfg(unix)]
+            Self::SigTerm => "SIGTERM",
+        }
+    }
+
+    pub fn exit_code(self) -> u8 {
+        match self {
+            Self::SigInt => crate::errors::EXIT_CANCELLED,
+            #[cfg(unix)]
+            Self::SigTerm => crate::errors::EXIT_SIGTERM,
+        }
+    }
+}
+
+/// Records which termination signal first triggered cooperative cancellation so
+/// transfer and bisync paths exit with `130` for `SIGINT` and `143` for `SIGTERM`.
+#[derive(Clone, Default)]
+pub struct SignalExitTracker {
+    code: Arc<std::sync::atomic::AtomicU8>,
+}
+
+impl SignalExitTracker {
+    fn record(&self, sig: InterruptSignal) {
+        let _ = self.code.compare_exchange(
+            0,
+            sig.exit_code(),
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        );
+    }
+
+    pub fn recorded_exit_code(&self) -> Option<u8> {
+        match self.code.load(std::sync::atomic::Ordering::Acquire) {
+            0 => None,
+            code => Some(code),
+        }
+    }
+
+    pub fn exit_code_or(&self, fallback: u8) -> u8 {
+        self.recorded_exit_code().unwrap_or(fallback)
+    }
+}
+
+/// Wait until `SIGINT` (Ctrl-C) or, on Unix, `SIGTERM` arrives.
+pub async fn wait_for_interrupt_signal() -> InterruptSignal {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
+        let mut sigint = signal(SignalKind::interrupt()).ok();
         let mut sigterm = signal(SignalKind::terminate()).ok();
         tokio::select! {
-            res = tokio::signal::ctrl_c() => {
-                if res.is_ok() {
-                    "SIGINT"
-                } else {
-                    std::future::pending::<&'static str>().await
-                }
-            }
             _ = async {
-                if let Some(ref mut s) = sigterm
-                    && s.recv().await.is_some()
-                {
+                if let Some(ref mut s) = sigint {
+                    if s.recv().await.is_none() {
+                        std::future::pending::<()>().await;
+                    }
                 } else {
                     std::future::pending::<()>().await;
                 }
-            } => "SIGTERM",
+            } => InterruptSignal::SigInt,
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    if s.recv().await.is_none() {
+                        std::future::pending::<()>().await;
+                    }
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => InterruptSignal::SigTerm,
         }
     }
     #[cfg(not(unix))]
     {
         if tokio::signal::ctrl_c().await.is_ok() {
-            "SIGINT"
+            InterruptSignal::SigInt
         } else {
-            std::future::pending::<&'static str>().await
+            std::future::pending::<InterruptSignal>().await
         }
+    }
+}
+
+/// Run `fut` while listening for `SIGINT` (and `SIGTERM` on Unix).
+///
+/// Signal streams are registered BEFORE `fut` is polled. On the first signal, `fut` is
+/// dropped immediately, cursor visibility is restored, a background second-signal hard-exit
+/// watcher is armed on the SAME signal handles (matching the transfer path), and a typed
+/// cancellation error carrying `130` (`SIGINT`) or `143` (`SIGTERM`) is returned so the
+/// caller still runs `rt.shutdown().await` and `drain_inflight_refreshes`.
+pub async fn run_with_interrupt_signal<T, F>(fut: F) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigint = signal(SignalKind::interrupt()).ok();
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        let sig = tokio::select! {
+            res = fut => return res,
+            _ = async {
+                if let Some(ref mut s) = sigint {
+                    if s.recv().await.is_none() {
+                        std::future::pending::<()>().await;
+                    }
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => InterruptSignal::SigInt,
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    if s.recv().await.is_none() {
+                        std::future::pending::<()>().await;
+                    }
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => InterruptSignal::SigTerm,
+        };
+        crate::tui::restore_cursor_if_hidden();
+        tokio::spawn(async move {
+            let next = tokio::select! {
+                _ = async {
+                    if let Some(ref mut s) = sigint {
+                        if s.recv().await.is_none() {
+                            std::future::pending::<()>().await;
+                        }
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => InterruptSignal::SigInt,
+                _ = async {
+                    if let Some(ref mut s) = sigterm {
+                        if s.recv().await.is_none() {
+                            std::future::pending::<()>().await;
+                        }
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => InterruptSignal::SigTerm,
+            };
+            crate::tui::restore_cursor_if_hidden();
+            std::process::exit(i32::from(next.exit_code()));
+        });
+        Err(crate::errors::signal_cancelled_err(
+            format!("operation interrupted by {}", sig.as_str()),
+            sig.exit_code(),
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::select! {
+            res = fut => return res,
+            _ = async {
+                if tokio::signal::ctrl_c().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+        crate::tui::restore_cursor_if_hidden();
+        tokio::spawn(async {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                crate::tui::restore_cursor_if_hidden();
+                std::process::exit(i32::from(InterruptSignal::SigInt.exit_code()));
+            }
+        });
+        Err(crate::errors::signal_cancelled_err(
+            format!(
+                "operation interrupted by {}",
+                InterruptSignal::SigInt.as_str()
+            ),
+            InterruptSignal::SigInt.exit_code(),
+        ))
     }
 }
 
 /// Spawn a cooperative cancellation task listening to both `SIGINT` (Ctrl-C) and,
 /// on Unix containers/supervisors, `SIGTERM` so `rship` flushes SQLite WAL, preserves
-/// resumable upload sessions, and exits cleanly (`130`) without deleting source files.
-pub fn spawn_signal_handler(cancel: CancelFlag) {
+/// resumable upload sessions, and exits cleanly (`130` for `SIGINT`, `143` for `SIGTERM`)
+/// without deleting source files. A second signal forces immediate exit.
+pub fn spawn_signal_handler(cancel: CancelFlag) -> SignalExitTracker {
+    let tracker = SignalExitTracker::default();
+    let tracker_task = tracker.clone();
     tokio::spawn(async move {
         #[cfg(unix)]
         {
             use tokio::signal::unix::{SignalKind, signal};
+            let mut sigint = signal(SignalKind::interrupt()).ok();
             let mut sigterm = signal(SignalKind::terminate()).ok();
             let mut interrupted_once = false;
             loop {
-                tokio::select! {
-                    res = tokio::signal::ctrl_c() => {
-                        if res.is_err() {
-                            break;
-                        }
-                        if !interrupted_once {
-                            interrupted_once = true;
-                            cancel.cancel();
-                        } else {
-                            crate::tui::restore_cursor_if_hidden();
-                            std::process::exit(130);
-                        }
-                    }
+                let sig = tokio::select! {
                     _ = async {
-                        if let Some(ref mut s) = sigterm {
-                            s.recv().await;
+                        if let Some(ref mut s) = sigint {
+                            if s.recv().await.is_none() {
+                                std::future::pending::<()>().await;
+                            }
                         } else {
                             std::future::pending::<()>().await;
                         }
-                    } => {
-                        if !interrupted_once {
-                            interrupted_once = true;
-                            cancel.cancel();
+                    } => InterruptSignal::SigInt,
+                    _ = async {
+                        if let Some(ref mut s) = sigterm {
+                            if s.recv().await.is_none() {
+                                std::future::pending::<()>().await;
+                            }
                         } else {
-                            crate::tui::restore_cursor_if_hidden();
-                            std::process::exit(143);
+                            std::future::pending::<()>().await;
                         }
-                    }
+                    } => InterruptSignal::SigTerm,
+                };
+                if !interrupted_once {
+                    interrupted_once = true;
+                    tracker_task.record(sig);
+                    cancel.cancel();
+                } else {
+                    crate::tui::restore_cursor_if_hidden();
+                    std::process::exit(i32::from(sig.exit_code()));
                 }
             }
         }
@@ -426,14 +587,16 @@ pub fn spawn_signal_handler(cancel: CancelFlag) {
             while tokio::signal::ctrl_c().await.is_ok() {
                 if !interrupted_once {
                     interrupted_once = true;
+                    tracker_task.record(InterruptSignal::SigInt);
                     cancel.cancel();
                 } else {
                     crate::tui::restore_cursor_if_hidden();
-                    std::process::exit(130);
+                    std::process::exit(i32::from(InterruptSignal::SigInt.exit_code()));
                 }
             }
         }
     });
+    tracker
 }
 
 pub fn resolve_display_mode(

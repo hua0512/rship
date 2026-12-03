@@ -16,12 +16,13 @@ mod worker;
 
 use async_trait::async_trait;
 use rship_core::backend::CompletedPart;
-use rship_core::clock::{Clock, SystemClock};
+use rship_core::clock::Clock;
 use rship_core::path::RelPath;
 use rship_core::state::{
-    BaselineRecord, BisyncPairState, BootstrapChunkResult, BootstrapSession, DeltaChangeBatch,
-    DeltaCommitOutcome, DeltaInventoryStore, DeltaNodeRecord, DeltaScope, InventoryLockGuard,
-    JobRecord, JournalStore, OperationRecord,
+    BaselineRecord, BisyncPairState, BootstrapBegin, BootstrapChunkResult, BootstrapSession,
+    DeltaChangeBatch, DeltaCommitOutcome, DeltaInventoryStore, DeltaNodeRecord, DeltaScope,
+    InProcessScopeLocker, InventoryLockGuard, JobRecord, JournalStore, OperationRecord,
+    ScopeLocker, ValidationState, delta_scope_lock_key,
 };
 use rship_core::{Error, Result};
 use rusqlite::Connection;
@@ -39,16 +40,11 @@ use delta::{InvCmd, InventoryActorState, inventory_actor_loop};
 pub(super) const MAX_GROUP_COMMIT_BATCH: usize = 2048;
 const ACTOR_CHANNEL_CAPACITY: usize = 4096;
 const MAX_OPEN_SHARD_CONNS: usize = 8;
-const MAX_SCOPE_LOCKS_SOFT_CAP: usize = 1024;
-const DEFAULT_SCOPE_LOCK_TIMEOUT: Duration = Duration::from_secs(60);
 
-type ScopeLockMap = std::sync::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>;
-
-/// Holds the cross-process OS file lock (released first) and the in-process async mutex
-/// guard (released second so woken intra-process tasks immediately see the OS lock free).
-struct InventoryScopeGuard {
-    _process_lock: Option<crate::lock::ProcessLock>,
-    _local_guard: tokio::sync::OwnedMutexGuard<()>,
+#[derive(Clone)]
+enum ActorScopeLocker {
+    Disk(crate::lock::FileScopeLocker),
+    Memory(InProcessScopeLocker),
 }
 
 pub(super) enum Cmd {
@@ -412,10 +408,7 @@ pub struct StateActor {
     inv_tx: std_mpsc::SyncSender<InvCmd>,
     active_ops: Arc<RwLock<ActiveOpIndex>>,
     known_baseline_pairs: Arc<RwLock<HashSet<String>>>,
-    locks_dir: Option<PathBuf>,
-    scope_locks: Arc<ScopeLockMap>,
-    clock: Arc<dyn Clock>,
-    scope_lock_timeout: Duration,
+    scope_locker: ActorScopeLocker,
     join_handle: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
     inv_join_handle: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
 }
@@ -462,10 +455,7 @@ impl StateActor {
             inv_tx,
             active_ops,
             known_baseline_pairs,
-            locks_dir: Some(state_dir.join("locks")),
-            scope_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            clock: SystemClock::shared(),
-            scope_lock_timeout: DEFAULT_SCOPE_LOCK_TIMEOUT,
+            scope_locker: ActorScopeLocker::Disk(crate::lock::FileScopeLocker::new(state_dir)),
             join_handle: Arc::new(std::sync::Mutex::new(Some(handle))),
             inv_join_handle: Arc::new(std::sync::Mutex::new(Some(inv_handle))),
         })
@@ -505,10 +495,7 @@ impl StateActor {
             inv_tx,
             active_ops,
             known_baseline_pairs,
-            locks_dir: None,
-            scope_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            clock: SystemClock::shared(),
-            scope_lock_timeout: DEFAULT_SCOPE_LOCK_TIMEOUT,
+            scope_locker: ActorScopeLocker::Memory(InProcessScopeLocker::new()),
             join_handle: Arc::new(std::sync::Mutex::new(Some(handle))),
             inv_join_handle: Arc::new(std::sync::Mutex::new(Some(inv_handle))),
         })
@@ -516,27 +503,18 @@ impl StateActor {
 
     /// Inject a custom [`Clock`] (e.g. `VirtualClock` in DST tests) used by async scope locks.
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
-        self.clock = clock;
+        if let ActorScopeLocker::Disk(locker) = self.scope_locker {
+            self.scope_locker = ActorScopeLocker::Disk(locker.with_clock(clock));
+        }
         self
     }
 
-    /// Override the maximum wait duration for cross-process scope locks (default: 60s).
+    /// Override the maximum wait duration for cross-process scope locks (default: 300s).
     pub fn with_scope_lock_timeout(mut self, timeout: Duration) -> Self {
-        self.scope_lock_timeout = timeout;
+        if let ActorScopeLocker::Disk(locker) = self.scope_locker {
+            self.scope_locker = ActorScopeLocker::Disk(locker.with_timeout(timeout));
+        }
         self
-    }
-
-    fn local_scope_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut map = self.scope_locks.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = map.get(key).and_then(std::sync::Weak::upgrade) {
-            return existing;
-        }
-        if map.len() >= MAX_SCOPE_LOCKS_SOFT_CAP {
-            map.retain(|_, weak| weak.strong_count() > 0);
-        }
-        let lock = Arc::new(tokio::sync::Mutex::new(()));
-        map.insert(key.to_string(), Arc::downgrade(&lock));
-        lock
     }
 
     fn has_baseline_shard(&self, pair_key: &str) -> bool {
@@ -1070,6 +1048,65 @@ impl DeltaInventoryStore for StateActor {
             .map_err(|_| Error::state_store("inventory actor dropped reply"))?
     }
 
+    async fn find_children_by_name_at_generation(
+        &self,
+        scope: &DeltaScope,
+        generation: i64,
+        parent_id: &str,
+        name: &str,
+    ) -> Result<Option<Vec<DeltaNodeRecord>>> {
+        let (otx, orx) = oneshot::channel();
+        self.inv_tx
+            .send(InvCmd::FindChildrenByNameAtGeneration(
+                scope.clone(),
+                generation,
+                parent_id.to_string(),
+                name.to_string(),
+                otx,
+            ))
+            .map_err(|_| Error::state_store("inventory actor stopped"))?;
+        orx.await
+            .map_err(|_| Error::state_store("inventory actor dropped reply"))?
+    }
+
+    async fn get_node_at_generation(
+        &self,
+        scope: &DeltaScope,
+        generation: i64,
+        file_id: &str,
+    ) -> Result<Option<Option<DeltaNodeRecord>>> {
+        let (otx, orx) = oneshot::channel();
+        self.inv_tx
+            .send(InvCmd::GetNodeAtGeneration(
+                scope.clone(),
+                generation,
+                file_id.to_string(),
+                otx,
+            ))
+            .map_err(|_| Error::state_store("inventory actor stopped"))?;
+        orx.await
+            .map_err(|_| Error::state_store("inventory actor dropped reply"))?
+    }
+
+    async fn get_nodes_batch_at_generation(
+        &self,
+        scope: &DeltaScope,
+        generation: i64,
+        file_ids: &[String],
+    ) -> Result<Option<HashMap<String, DeltaNodeRecord>>> {
+        let (otx, orx) = oneshot::channel();
+        self.inv_tx
+            .send(InvCmd::GetNodesBatchAtGeneration(
+                scope.clone(),
+                generation,
+                file_ids.to_vec(),
+                otx,
+            ))
+            .map_err(|_| Error::state_store("inventory actor stopped"))?;
+        orx.await
+            .map_err(|_| Error::state_store("inventory actor dropped reply"))?
+    }
+
     async fn list_all_nodes(&self, scope: &DeltaScope) -> Result<Vec<DeltaNodeRecord>> {
         let (otx, orx) = oneshot::channel();
         self.inv_tx
@@ -1091,11 +1128,36 @@ impl DeltaInventoryStore for StateActor {
     async fn begin_bootstrap(
         &self,
         scope: &DeltaScope,
-        updated_at: i64,
-    ) -> Result<BootstrapSession> {
+        now_unix_secs: i64,
+        owner: &str,
+    ) -> Result<BootstrapBegin> {
         let (otx, orx) = oneshot::channel();
         self.inv_tx
-            .send(InvCmd::BeginBootstrap(scope.clone(), updated_at, otx))
+            .send(InvCmd::BeginBootstrap {
+                scope: scope.clone(),
+                now_unix_secs,
+                owner: owner.to_string(),
+                reply: otx,
+            })
+            .map_err(|_| Error::state_store("inventory actor stopped"))?;
+        orx.await
+            .map_err(|_| Error::state_store("inventory actor dropped reply"))?
+    }
+
+    async fn heartbeat_bootstrap(
+        &self,
+        scope: &DeltaScope,
+        generation: i64,
+        now_unix_secs: i64,
+    ) -> Result<bool> {
+        let (otx, orx) = oneshot::channel();
+        self.inv_tx
+            .send(InvCmd::HeartbeatBootstrap {
+                scope: scope.clone(),
+                generation,
+                now_unix_secs,
+                reply: otx,
+            })
             .map_err(|_| Error::state_store("inventory actor stopped"))?;
         orx.await
             .map_err(|_| Error::state_store("inventory actor dropped reply"))?
@@ -1106,15 +1168,17 @@ impl DeltaInventoryStore for StateActor {
         scope: &DeltaScope,
         generation: i64,
         nodes: Vec<DeltaNodeRecord>,
+        now_unix_secs: i64,
     ) -> Result<BootstrapChunkResult> {
         let (otx, orx) = oneshot::channel();
         self.inv_tx
-            .send(InvCmd::WriteBootstrapChunk(
-                scope.clone(),
+            .send(InvCmd::WriteBootstrapChunk {
+                scope: scope.clone(),
                 generation,
                 nodes,
-                otx,
-            ))
+                now_unix_secs,
+                reply: otx,
+            })
             .map_err(|_| Error::state_store("inventory actor stopped"))?;
         orx.await
             .map_err(|_| Error::state_store("inventory actor dropped reply"))?
@@ -1125,7 +1189,7 @@ impl DeltaInventoryStore for StateActor {
         scope: &DeltaScope,
         session: &BootstrapSession,
         start_page_token: Option<String>,
-        updated_at: i64,
+        now_unix_secs: i64,
     ) -> Result<DeltaCommitOutcome> {
         let (otx, orx) = oneshot::channel();
         self.inv_tx
@@ -1133,7 +1197,7 @@ impl DeltaInventoryStore for StateActor {
                 scope: scope.clone(),
                 session: session.clone(),
                 start_page_token,
-                updated_at,
+                now_unix_secs,
                 reply: otx,
             })
             .map_err(|_| Error::state_store("inventory actor stopped"))?;
@@ -1150,10 +1214,27 @@ impl DeltaInventoryStore for StateActor {
             .map_err(|_| Error::state_store("inventory actor dropped reply"))?
     }
 
-    async fn prune_inactive_generations(&self, scope: &DeltaScope) -> Result<usize> {
+    async fn prune_inactive_generations(
+        &self,
+        scope: &DeltaScope,
+        now_unix_secs: i64,
+    ) -> Result<usize> {
         let (otx, orx) = oneshot::channel();
         self.inv_tx
-            .send(InvCmd::PruneInactiveGenerations(scope.clone(), otx))
+            .send(InvCmd::PruneInactiveGenerations(
+                scope.clone(),
+                now_unix_secs,
+                otx,
+            ))
+            .map_err(|_| Error::state_store("inventory actor stopped"))?;
+        orx.await
+            .map_err(|_| Error::state_store("inventory actor dropped reply"))?
+    }
+
+    async fn get_validation_state(&self, scope: &DeltaScope) -> Result<Option<ValidationState>> {
+        let (otx, orx) = oneshot::channel();
+        self.inv_tx
+            .send(InvCmd::GetValidationState(scope.clone(), otx))
             .map_err(|_| Error::state_store("inventory actor stopped"))?;
         orx.await
             .map_err(|_| Error::state_store("inventory actor dropped reply"))?
@@ -1182,33 +1263,33 @@ impl DeltaInventoryStore for StateActor {
         scope: &DeltaScope,
         purpose: &str,
     ) -> Result<Option<InventoryLockGuard>> {
-        let lock_key = format!(
-            "inventory::{}::{}::{}::{}::{}::{}",
-            scope.remote_name,
-            scope.principal,
-            scope.corpus_id,
-            scope.root_id,
-            scope.view_flags,
-            purpose
-        );
-        // Serialize intra-process callers asynchronously first so waiting tasks never pin
-        // Tokio blocking threads before acquiring the OS file lock.
-        let local_guard = self.local_scope_lock(&lock_key).lock_owned().await;
-        let process_lock = if let Some(locks_dir) = &self.locks_dir {
-            let lock = crate::lock::ProcessLock::acquire_async(
-                locks_dir,
-                &lock_key,
-                self.clock.as_ref(),
-                self.scope_lock_timeout,
-            )
-            .await?;
-            Some(lock)
-        } else {
-            None
-        };
-        Ok(Some(Box::new(InventoryScopeGuard {
-            _process_lock: process_lock,
-            _local_guard: local_guard,
-        })))
+        let lock_key = delta_scope_lock_key(scope, purpose);
+        Ok(Some(ScopeLocker::acquire(self, &lock_key).await?))
+    }
+
+    async fn try_acquire_scope_lock(
+        &self,
+        scope: &DeltaScope,
+        purpose: &str,
+    ) -> Result<Option<InventoryLockGuard>> {
+        let lock_key = delta_scope_lock_key(scope, purpose);
+        ScopeLocker::try_acquire(self, &lock_key).await
+    }
+}
+
+#[async_trait]
+impl ScopeLocker for StateActor {
+    async fn acquire(&self, key: &str) -> Result<InventoryLockGuard> {
+        match &self.scope_locker {
+            ActorScopeLocker::Disk(locker) => locker.acquire(key).await,
+            ActorScopeLocker::Memory(locker) => locker.acquire(key).await,
+        }
+    }
+
+    async fn try_acquire(&self, key: &str) -> Result<Option<InventoryLockGuard>> {
+        match &self.scope_locker {
+            ActorScopeLocker::Disk(locker) => locker.try_acquire(key).await,
+            ActorScopeLocker::Memory(locker) => locker.try_acquire(key).await,
+        }
     }
 }

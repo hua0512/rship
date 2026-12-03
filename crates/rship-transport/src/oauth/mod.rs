@@ -9,12 +9,13 @@ mod tests;
 
 use async_trait::async_trait;
 use rship_core::clock::Clock;
+use rship_core::notice::{Notice, emit_notice};
 use rship_core::{Error, ErrorKind, Result, RetryClass};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard};
 
 use crate::{HttpTransport, LimiterScope, parse_retry_after};
 
@@ -24,9 +25,60 @@ pub use store::{FileTokenStore, InMemoryTokenStore, TokenLockAttempt, TokenStore
 /// Proactive refresh window before token expiry (seconds).
 pub const PROACTIVE_REFRESH_MARGIN_SECS: i64 = 60;
 
-const OAUTH_LOCK_TIMEOUT: Duration = Duration::from_secs(60);
+const OAUTH_LOCK_TIMEOUT: Duration = Duration::from_secs(300);
 const OAUTH_LOCK_WAIT_NOTICE_AFTER: Duration = Duration::from_millis(1500);
 const MAX_OAUTH_TRANSIENT_OPEN_RETRIES: u32 = 16;
+
+struct InflightRefreshRegistry {
+    count: AtomicUsize,
+    notify: Notify,
+}
+
+static INFLIGHT_REFRESHES: LazyLock<InflightRefreshRegistry> =
+    LazyLock::new(|| InflightRefreshRegistry {
+        count: AtomicUsize::new(0),
+        notify: Notify::new(),
+    });
+
+struct InflightRefreshGuard;
+
+impl InflightRefreshGuard {
+    fn enter() -> Self {
+        INFLIGHT_REFRESHES.count.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for InflightRefreshGuard {
+    fn drop(&mut self) {
+        if INFLIGHT_REFRESHES.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            INFLIGHT_REFRESHES.notify.notify_waiters();
+        }
+    }
+}
+
+/// Wait up to `timeout` for any in-flight shielded OAuth2 refresh tasks in this
+/// process to finish persisting their rotated refresh tokens and releasing their
+/// `<token_file>.lock` guards.
+///
+/// Idempotent and safe to call when no refresh is in flight (returns immediately).
+pub async fn drain_inflight_refreshes(timeout: Duration) {
+    if INFLIGHT_REFRESHES.count.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let wait = async {
+        loop {
+            let notified = INFLIGHT_REFRESHES.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if INFLIGHT_REFRESHES.count.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            notified.await;
+        }
+    };
+    let _ = tokio::time::timeout(timeout, wait).await;
+}
 
 fn default_bearer() -> String {
     "Bearer".to_string()
@@ -284,11 +336,11 @@ impl RefreshLockGuard {
 
 /// Single-flight OAuth2 refresh manager usable by any OAuth2 cloud provider.
 pub struct OAuth2TokenManager {
-    cfg: OAuth2RefreshConfig,
+    cfg: Arc<OAuth2RefreshConfig>,
     transport: HttpTransport,
     store: Arc<dyn TokenStore>,
     clock: Arc<dyn Clock>,
-    cached: Mutex<CachedState>,
+    cached: Arc<Mutex<CachedState>>,
     max_retries: u32,
     base_delay: Duration,
     max_delay: Duration,
@@ -302,11 +354,11 @@ impl OAuth2TokenManager {
         clock: Arc<dyn Clock>,
     ) -> Result<Self> {
         Ok(Self {
-            cfg,
+            cfg: Arc::new(cfg),
             transport,
             store,
             clock,
-            cached: Mutex::new(CachedState::Unloaded),
+            cached: Arc::new(Mutex::new(CachedState::Unloaded)),
             max_retries: 4,
             base_delay: Duration::from_millis(200),
             max_delay: Duration::from_secs(30),
@@ -328,22 +380,7 @@ impl OAuth2TokenManager {
     }
 
     async fn load_store(&self) -> Result<Option<CachedToken>> {
-        let store = Arc::clone(&self.store);
-        let loaded = tokio::task::spawn_blocking(move || store.load_with_margin())
-            .await
-            .map_err(|e| Error::protocol(format!("OAuth2 token store load task failed: {e}")))??;
-        Ok(loaded.map(|(token, refresh_margin_secs)| CachedToken {
-            token,
-            refresh_margin_secs,
-            unpersisted: false,
-        }))
-    }
-
-    async fn save_store(&self, token: OAuthToken, refresh_margin_secs: Option<i64>) -> Result<()> {
-        let store = Arc::clone(&self.store);
-        tokio::task::spawn_blocking(move || store.save_with_margin(&token, refresh_margin_secs))
-            .await
-            .map_err(|e| Error::protocol(format!("OAuth2 token store save task failed: {e}")))?
+        load_token_store(&self.store).await
     }
 
     async fn lock_store_refresh(&self) -> Result<RefreshLockGuard> {
@@ -364,6 +401,20 @@ impl OAuth2TokenManager {
             match outcome {
                 TokenLockAttempt::NotNeeded => return Ok(RefreshLockGuard(None)),
                 TokenLockAttempt::Acquired(lock) => return Ok(RefreshLockGuard(Some(lock))),
+                TokenLockAttempt::Unsupported => {
+                    // Custom store only implements blocking `lock_refresh`: acquire it off
+                    // the async worker pool so worker threads never block. Note that
+                    // dropping the caller future cannot interrupt a blocking `lock_refresh`.
+                    let store = Arc::clone(&self.store);
+                    let guard = tokio::task::spawn_blocking(move || store.lock_refresh())
+                        .await
+                        .map_err(|e| {
+                            Error::protocol(format!(
+                                "OAuth2 token store blocking lock task failed: {e}"
+                            ))
+                        })??;
+                    return Ok(RefreshLockGuard(guard));
+                }
                 TokenLockAttempt::TransientContention(err) => {
                     consecutive_transient = consecutive_transient.saturating_add(1);
                     if consecutive_transient >= MAX_OAUTH_TRANSIENT_OPEN_RETRIES {
@@ -391,21 +442,24 @@ impl OAuth2TokenManager {
                     } else {
                         start.elapsed().max(waited)
                     };
-                    if !noticed
-                        && !self.clock.is_instant_sleep()
-                        && elapsed >= OAUTH_LOCK_WAIT_NOTICE_AFTER
-                    {
+                    if !noticed && elapsed >= OAUTH_LOCK_WAIT_NOTICE_AFTER {
                         noticed = true;
                         tracing::info!(
                             principal = %self.cfg.principal,
                             waited_ms = elapsed.as_millis() as u64,
                             "waiting for another rship process refreshing OAuth2 token"
                         );
+                        emit_notice(&Notice::LockWait {
+                            resource: "oauth2_refresh".to_string(),
+                            remote: Some(self.cfg.principal.clone()),
+                            waited: elapsed,
+                            timeout: OAUTH_LOCK_TIMEOUT,
+                        });
                     }
                     if elapsed >= OAUTH_LOCK_TIMEOUT {
                         return Err(Error::lock_busy(format!(
-                            "timed out after {}ms waiting for OAuth2 refresh lock for `{}`",
-                            OAUTH_LOCK_TIMEOUT.as_millis(),
+                            "timed out after {}s waiting for the OAuth2 token refresh lock for `{}` held by another rship process",
+                            OAUTH_LOCK_TIMEOUT.as_secs(),
                             self.cfg.principal
                         )));
                     }
@@ -422,232 +476,295 @@ impl OAuth2TokenManager {
 
     async fn refresh_locked(
         &self,
-        guard: &mut CachedState,
+        guard: OwnedMutexGuard<CachedState>,
         rejected_token: Option<&str>,
     ) -> Result<String> {
         let lock_guard = self.lock_store_refresh().await?;
-        let res = self.refresh_with_store_lock(guard, rejected_token).await;
-        lock_guard.release().await;
-        res
+
+        // Shield the entire critical section (re-read, token POST, body read, parse,
+        // store persist, shared cache update, and `<token_file>.lock` release) inside a
+        // spawned task so dropping/cancelling the caller future can never strand a
+        // rotated refresh token or drop `<token_file>.lock` before persistence completes.
+        let inflight_guard = InflightRefreshGuard::enter();
+        let cfg = Arc::clone(&self.cfg);
+        let transport = self.transport.clone();
+        let store = Arc::clone(&self.store);
+        let clock = Arc::clone(&self.clock);
+        let rejected_owned = rejected_token.map(str::to_string);
+        let max_retries = self.max_retries;
+        let base_delay = self.base_delay;
+        let max_delay = self.max_delay;
+
+        let handle = tokio::spawn(async move {
+            let _inflight = inflight_guard;
+            let mut guard = guard;
+            let res = refresh_with_store_lock(
+                &cfg,
+                &transport,
+                &store,
+                &clock,
+                max_retries,
+                base_delay,
+                max_delay,
+                &mut guard,
+                rejected_owned.as_deref(),
+            )
+            .await;
+            lock_guard.release().await;
+            drop(guard);
+            res
+        });
+
+        handle
+            .await
+            .map_err(|e| Error::protocol(format!("OAuth2 refresh task failed: {e}")))?
     }
+}
 
-    async fn refresh_with_store_lock(
-        &self,
-        guard: &mut CachedState,
-        rejected_token: Option<&str>,
-    ) -> Result<String> {
-        // A previous refresh could not persist its (possibly rotated) token: retry the save
-        // first. While it still fails, keep using the in-memory token and do NOT adopt the
-        // stale persisted record, whose refresh_token the IdP may already have revoked.
-        let mut memory_is_authoritative = false;
-        if let CachedState::Loaded(Some(cached)) = &mut *guard
-            && cached.unpersisted
-        {
-            match self
-                .save_store(cached.token.clone(), cached.refresh_margin_secs)
-                .await
-            {
-                Ok(()) => cached.unpersisted = false,
-                Err(e) => {
-                    tracing::warn!(
-                        principal = %self.cfg.principal,
-                        "OAuth2 token store still unwritable; keeping rotated token in memory: {e}"
-                    );
-                    memory_is_authoritative = true;
-                }
-            }
-        }
+async fn load_token_store(store: &Arc<dyn TokenStore>) -> Result<Option<CachedToken>> {
+    let store = Arc::clone(store);
+    let loaded = tokio::task::spawn_blocking(move || store.load_with_margin())
+        .await
+        .map_err(|e| Error::protocol(format!("OAuth2 token store load task failed: {e}")))??;
+    Ok(loaded.map(|(token, refresh_margin_secs)| CachedToken {
+        token,
+        refresh_margin_secs,
+        unpersisted: false,
+    }))
+}
 
-        // Re-read the backing store under the cross-process lock: if another
-        // process/instance already refreshed (and potentially rotated the
-        // refresh_token), adopt that valid token and skip the HTTP refresh.
-        if !memory_is_authoritative && let Some(fresh) = self.load_store().await? {
-            let now = self.clock.now_unix_secs();
-            let not_rejected =
-                rejected_token.is_none_or(|rejected| fresh.token.access_token != rejected);
-            if not_rejected && fresh.is_valid_at(now) {
-                let access = fresh.token.access_token.clone();
-                *guard = CachedState::Loaded(Some(fresh));
-                return Ok(access);
-            }
-            // Adopt the freshest persisted record even when expired/rejected so we
-            // use any rotated `refresh_token` written by a peer.
-            *guard = CachedState::Loaded(Some(fresh));
-        }
+async fn save_token_store(
+    store: &Arc<dyn TokenStore>,
+    token: OAuthToken,
+    refresh_margin_secs: Option<i64>,
+) -> Result<()> {
+    let store = Arc::clone(store);
+    tokio::task::spawn_blocking(move || store.save_with_margin(&token, refresh_margin_secs))
+        .await
+        .map_err(|e| Error::protocol(format!("OAuth2 token store save task failed: {e}")))?
+}
 
-        let current = match guard {
-            CachedState::Loaded(opt) => opt.as_ref(),
-            CachedState::Unloaded => None,
-        };
-        let refresh_token = current
-            .and_then(|c| c.token.refresh_token.clone())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::PermissionDenied,
-                    RetryClass::Permanent,
-                    format!(
-                        "no OAuth refresh_token available; {}",
-                        self.cfg.missing_refresh_hint
-                    ),
-                )
-            })?;
-        let prev_scope = current.and_then(|c| c.token.scope.clone());
-
-        let mut form: Vec<(&str, &str)> = vec![
-            ("grant_type", "refresh_token"),
-            ("client_id", self.cfg.client_id.as_str()),
-            ("refresh_token", refresh_token.as_str()),
-        ];
-        if let Some(sec) = self.cfg.client_secret.as_deref().filter(|s| !s.is_empty()) {
-            form.push(("client_secret", sec));
-        }
-        if let Some(scope) = self
-            .cfg
-            .refresh_scope
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            form.push(("scope", scope));
-        }
-
-        let limiter = self
-            .transport
-            .control_limiter_for(LimiterScope::new("oauth2", &self.cfg.principal));
-        let hint_suffix = self
-            .cfg
-            .refresh_error_hint
-            .as_deref()
-            .map(|h| format!(" ({h})"))
-            .unwrap_or_default();
-
-        let mut attempt: u32 = 0;
-        let mut had_timeout = false;
-        let body = loop {
-            limiter.acquire_send_permit().await;
-            let req = self
-                .transport
-                .control_client()
-                .post(&self.cfg.token_url)
-                .form(&form);
-
-            let step_err = match self
-                .transport
-                .send_control_request("refresh OAuth2 token", req)
-                .await
-            {
-                Ok(resp) => {
-                    let status = resp.status();
-                    let headers = resp.headers().clone();
-                    match self.transport.read_control_body(resp).await {
-                        Ok(body) if status.is_success() => {
-                            limiter.record_success(attempt > 0, had_timeout);
-                            break body;
-                        }
-                        Ok(body) => {
-                            let msg = String::from_utf8_lossy(&body);
-                            let err_msg = format!(
-                                "OAuth2 token refresh failed (HTTP {}): {}{hint_suffix}",
-                                status.as_u16(),
-                                msg.trim()
-                            );
-                            let retry_after = parse_retry_after(&headers);
-                            if status.as_u16() == 429 {
-                                Error::rate_limited(err_msg, retry_after)
-                            } else if status.as_u16() == 408 {
-                                let mut err = Error::timeout(err_msg);
-                                if let Some(ra) = retry_after {
-                                    err = err.with_retry_after(ra);
-                                }
-                                err
-                            } else if status.is_server_error() {
-                                let retry = if status.as_u16() == 503 {
-                                    RetryClass::Throttled
-                                } else {
-                                    RetryClass::Retryable
-                                };
-                                let mut err = Error::new(ErrorKind::Network, retry, err_msg);
-                                if let Some(ra) = retry_after {
-                                    err = err.with_retry_after(ra);
-                                }
-                                err
-                            } else {
-                                return Err(Error::new(
-                                    ErrorKind::PermissionDenied,
-                                    RetryClass::Permanent,
-                                    err_msg,
-                                ));
-                            }
-                        }
-                        Err(e) => e,
-                    }
-                }
-                Err(e) => e,
-            };
-
-            if !step_err.is_retryable() {
-                return Err(step_err);
-            }
-            let is_timeout = step_err.kind == ErrorKind::Timeout;
-            had_timeout |= is_timeout;
-            if step_err.is_throttled() {
-                limiter.record_throttle_with_retry_after(step_err.retry_after);
-            }
-            if attempt < self.max_retries && limiter.try_acquire_retry_quota(is_timeout) {
-                attempt += 1;
-                let delay = limiter.backoff_delay(
-                    attempt,
-                    self.base_delay,
-                    self.max_delay,
-                    step_err.retry_after,
-                );
-                if !delay.is_zero() {
-                    self.clock.sleep(delay).await;
-                }
-                continue;
-            }
-            return Err(step_err.with_retries_exhausted());
-        };
-
-        let parsed: TokenEndpointResponse = serde_json::from_slice(&body)
-            .map_err(|e| Error::protocol(format!("parse OAuth2 refresh response: {e}")))?;
-
-        let now = self.clock.now_unix_secs();
-        let ttl = parsed.expires_in.max(1);
-        let margin = OAuthToken::effective_refresh_margin_for_ttl(ttl);
-        let updated = OAuthToken {
-            access_token: parsed.access_token.clone(),
-            // Most IdPs omit refresh_token on refresh responses — preserve existing one!
-            refresh_token: parsed.refresh_token.or(Some(refresh_token)),
-            token_type: parsed.token_type.unwrap_or_else(default_bearer),
-            expires_at_unix_secs: now + ttl,
-            scope: parsed.scope.or(prev_scope),
-        };
-        // Update memory FIRST: the IdP may have rotated (and revoked) the old refresh token,
-        // so losing `updated` on a failed save would strand the credential.
-        *guard = CachedState::Loaded(Some(CachedToken {
-            token: updated.clone(),
-            refresh_margin_secs: Some(margin),
-            unpersisted: true,
-        }));
-        match self.save_store(updated, Some(margin)).await {
-            Ok(()) => {
-                if let CachedState::Loaded(Some(cached)) = &mut *guard {
-                    cached.unpersisted = false;
-                }
-            }
+#[allow(clippy::too_many_arguments)]
+async fn refresh_with_store_lock(
+    cfg: &OAuth2RefreshConfig,
+    transport: &HttpTransport,
+    store: &Arc<dyn TokenStore>,
+    clock: &Arc<dyn Clock>,
+    max_retries: u32,
+    base_delay: Duration,
+    max_delay: Duration,
+    guard: &mut CachedState,
+    rejected_token: Option<&str>,
+) -> Result<String> {
+    // A previous refresh could not persist its (possibly rotated) token: retry the save
+    // first. While it still fails, keep using the in-memory token and do NOT adopt the
+    // stale persisted record, whose refresh_token the IdP may already have revoked.
+    let mut memory_is_authoritative = false;
+    if let CachedState::Loaded(Some(cached)) = &mut *guard
+        && cached.unpersisted
+    {
+        match save_token_store(store, cached.token.clone(), cached.refresh_margin_secs).await {
+            Ok(()) => cached.unpersisted = false,
             Err(e) => {
-                // The access token is valid; keep serving it and retry persistence on the
-                // next refresh. Surface the failure so the user can fix the token store.
                 tracing::warn!(
-                    principal = %self.cfg.principal,
-                    "OAuth2 token refreshed but persisting it failed (will retry on next refresh): {e}"
+                    principal = %cfg.principal,
+                    "OAuth2 token store still unwritable; keeping rotated token in memory: {e}"
                 );
+                memory_is_authoritative = true;
             }
         }
-        Ok(parsed.access_token)
     }
+
+    // Re-read the backing store under the cross-process lock: if another
+    // process/instance already refreshed (and potentially rotated the
+    // refresh_token), adopt that valid token and skip the HTTP refresh.
+    if !memory_is_authoritative && let Some(fresh) = load_token_store(store).await? {
+        let now = clock.now_unix_secs();
+        let not_rejected =
+            rejected_token.is_none_or(|rejected| fresh.token.access_token != rejected);
+        if not_rejected && fresh.is_valid_at(now) {
+            let access = fresh.token.access_token.clone();
+            *guard = CachedState::Loaded(Some(fresh));
+            return Ok(access);
+        }
+        // Adopt the freshest persisted record even when expired/rejected so we
+        // use any rotated `refresh_token` written by a peer.
+        *guard = CachedState::Loaded(Some(fresh));
+    }
+
+    let current = match guard {
+        CachedState::Loaded(opt) => opt.as_ref(),
+        CachedState::Unloaded => None,
+    };
+    let refresh_token = current
+        .and_then(|c| c.token.refresh_token.clone())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::PermissionDenied,
+                RetryClass::Permanent,
+                format!(
+                    "no OAuth refresh_token available; {}",
+                    cfg.missing_refresh_hint
+                ),
+            )
+        })?;
+    let prev_scope = current.and_then(|c| c.token.scope.clone());
+
+    let mut form: Vec<(&str, &str)> = vec![
+        ("grant_type", "refresh_token"),
+        ("client_id", cfg.client_id.as_str()),
+        ("refresh_token", refresh_token.as_str()),
+    ];
+    if let Some(sec) = cfg.client_secret.as_deref().filter(|s| !s.is_empty()) {
+        form.push(("client_secret", sec));
+    }
+    if let Some(scope) = cfg
+        .refresh_scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        form.push(("scope", scope));
+    }
+
+    let limiter = transport.control_limiter_for(LimiterScope::new("oauth2", &cfg.principal));
+    let hint_suffix = cfg
+        .refresh_error_hint
+        .as_deref()
+        .map(|h| format!(" ({h})"))
+        .unwrap_or_default();
+
+    let mut attempt: u32 = 0;
+    let mut had_timeout = false;
+    let body = loop {
+        limiter.acquire_send_permit().await;
+        let req = transport.control_client().post(&cfg.token_url).form(&form);
+
+        let step_err = match transport
+            .send_control_request("refresh OAuth2 token", req)
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                let headers = resp.headers().clone();
+                match transport.read_control_body(resp).await {
+                    Ok(body) if status.is_success() => {
+                        limiter.record_success(attempt > 0, had_timeout);
+                        break body;
+                    }
+                    Ok(body) => {
+                        let msg = String::from_utf8_lossy(&body);
+                        let err_msg = format!(
+                            "OAuth2 token refresh failed (HTTP {}): {}{hint_suffix}",
+                            status.as_u16(),
+                            msg.trim()
+                        );
+                        let retry_after = parse_retry_after(&headers);
+                        if status.as_u16() == 429 {
+                            Error::rate_limited(err_msg, retry_after)
+                        } else if status.as_u16() == 408 {
+                            let mut err = Error::timeout(err_msg);
+                            if let Some(ra) = retry_after {
+                                err = err.with_retry_after(ra);
+                            }
+                            err
+                        } else if status.is_server_error() {
+                            let retry = if status.as_u16() == 503 {
+                                RetryClass::Throttled
+                            } else {
+                                RetryClass::Retryable
+                            };
+                            let mut err = Error::new(ErrorKind::Network, retry, err_msg);
+                            if let Some(ra) = retry_after {
+                                err = err.with_retry_after(ra);
+                            }
+                            err
+                        } else {
+                            return Err(Error::new(
+                                ErrorKind::PermissionDenied,
+                                RetryClass::Permanent,
+                                err_msg,
+                            ));
+                        }
+                    }
+                    Err(e) => e,
+                }
+            }
+            Err(e) => e,
+        };
+
+        if !step_err.is_retryable() {
+            return Err(step_err);
+        }
+        let is_timeout = step_err.kind == ErrorKind::Timeout;
+        let is_throttled = step_err.is_throttled();
+        had_timeout |= is_timeout;
+        if is_throttled {
+            limiter.record_throttle();
+        }
+        if attempt < max_retries && limiter.try_acquire_retry_quota(is_timeout) {
+            attempt += 1;
+            let delay = limiter.backoff_delay(attempt, base_delay, max_delay, step_err.retry_after);
+            if is_throttled {
+                let signal = step_err.retry_after.unwrap_or(delay);
+                let window = signal
+                    .max(crate::MIN_SHARED_THROTTLE_COOLDOWN)
+                    .min(max_delay);
+                limiter.record_shared_cooldown(window);
+            }
+            if !delay.is_zero() {
+                clock.sleep(delay).await;
+            }
+            continue;
+        }
+        if is_throttled {
+            let signal = step_err.retry_after.unwrap_or(Duration::ZERO);
+            let window = signal
+                .max(crate::MIN_SHARED_THROTTLE_COOLDOWN)
+                .min(max_delay);
+            limiter.record_shared_cooldown(window);
+        }
+        return Err(step_err.with_retries_exhausted());
+    };
+
+    let parsed: TokenEndpointResponse = serde_json::from_slice(&body)
+        .map_err(|e| Error::protocol(format!("parse OAuth2 refresh response: {e}")))?;
+
+    let now = clock.now_unix_secs();
+    let ttl = parsed.expires_in.max(1);
+    let margin = OAuthToken::effective_refresh_margin_for_ttl(ttl);
+    let updated = OAuthToken {
+        access_token: parsed.access_token.clone(),
+        // Most IdPs omit refresh_token on refresh responses — preserve existing one!
+        refresh_token: parsed.refresh_token.or(Some(refresh_token)),
+        token_type: parsed.token_type.unwrap_or_else(default_bearer),
+        expires_at_unix_secs: now + ttl,
+        scope: parsed.scope.or(prev_scope),
+    };
+    // Update memory FIRST: the IdP may have rotated (and revoked) the old refresh token,
+    // so losing `updated` on a failed save would strand the credential.
+    *guard = CachedState::Loaded(Some(CachedToken {
+        token: updated.clone(),
+        refresh_margin_secs: Some(margin),
+        unpersisted: true,
+    }));
+    match save_token_store(store, updated, Some(margin)).await {
+        Ok(()) => {
+            if let CachedState::Loaded(Some(cached)) = &mut *guard {
+                cached.unpersisted = false;
+            }
+        }
+        Err(e) => {
+            // The access token is valid; keep serving it and retry persistence on the
+            // next refresh. Surface the failure so the user can fix the token store.
+            tracing::warn!(
+                principal = %cfg.principal,
+                "OAuth2 token refreshed but persisting it failed (will retry on next refresh): {e}"
+            );
+        }
+    }
+    Ok(parsed.access_token)
 }
 
 fn oauth_poll_delay_with_jitter(attempt: u32, clock: &dyn Clock) -> Duration {
@@ -675,7 +792,7 @@ impl OAuthProvider for OAuth2TokenManager {
     }
 
     async fn access_token(&self) -> Result<String> {
-        let mut guard = self.cached.lock().await;
+        let mut guard = Arc::clone(&self.cached).lock_owned().await;
         if matches!(*guard, CachedState::Unloaded) {
             let initial = self.load_store().await?;
             *guard = CachedState::Loaded(initial);
@@ -686,11 +803,11 @@ impl OAuthProvider for OAuth2TokenManager {
         {
             return Ok(tok.token.access_token.clone());
         }
-        self.refresh_locked(&mut guard, None).await
+        self.refresh_locked(guard, None).await
     }
 
     async fn force_refresh(&self, rejected_token: &str) -> Result<String> {
-        let mut guard = self.cached.lock().await;
+        let mut guard = Arc::clone(&self.cached).lock_owned().await;
         if matches!(*guard, CachedState::Unloaded) {
             let initial = self.load_store().await?;
             *guard = CachedState::Loaded(initial);
@@ -702,6 +819,6 @@ impl OAuthProvider for OAuth2TokenManager {
         {
             return Ok(tok.token.access_token.clone());
         }
-        self.refresh_locked(&mut guard, Some(rejected_token)).await
+        self.refresh_locked(guard, Some(rejected_token)).await
     }
 }

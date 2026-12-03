@@ -23,7 +23,8 @@ Short help (`-h`) shows only everyday options; pass `--help` to view every advan
 | `--tpslimit <N>` | `RSHIP_TPSLIMIT` | Proactive global API requests-per-second ceiling across reads & writes |
 | `--drive-stop-on-upload-limit` | `RSHIP_DRIVE_STOP_ON_UPLOAD_LIMIT` | Fast-fail with `QuotaExceeded` on Google Drive 750 GiB/day `403 userRateLimitExceeded` |
 | `--low-level-retries <N>` | `RSHIP_LOW_LEVEL_RETRIES` | Override per-HTTP-request low-level retry count on cloud backends |
-| `--no-changes-feed` | — | Bypass Google Drive `changes.list` incremental inventory cache |
+| `--metadata-cache <MODE>` | `RSHIP_METADATA_CACHE` | Metadata cache policy for delta-capable backends (`auto`, `sparse`, `full`, `off`) |
+| `--no-changes-feed` | — | Force `sparse` mode on Google Drive for this invocation (overrides `--metadata-cache` and remote config) |
 | `-v` / `-vv` / `-vvv` | — | Increase tracing verbosity (`info` / `debug` / `trace`) |
 
 ## Transfer & Synchronization Commands

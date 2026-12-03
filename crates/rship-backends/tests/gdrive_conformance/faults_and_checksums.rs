@@ -44,7 +44,7 @@ async fn gdrive_lost_final_response_then_404_reconciles_without_duplicate() {
 
     let transport = HttpTransport::new(TransportConfig::default()).unwrap();
     let auth = Arc::new(StaticBearerAuth::new("alice", "tok"));
-    let gdrive = Arc::new(GdriveBackend::new(cfg, transport, auth, None, None));
+    let gdrive = Arc::new(GdriveBackend::new(cfg, transport, auth, None, None, None));
 
     let tmp = tempfile::TempDir::new().unwrap();
     let payload: Vec<u8> = (0..(256 * 1024 + 4096)).map(|i| (i % 239) as u8).collect();
@@ -127,6 +127,7 @@ async fn gdrive_401_refresh_mid_upload_preserves_session_uri() {
         cfg,
         transport,
         auth,
+        None,
         None,
         Some(clock.clone()),
     ));
@@ -749,7 +750,7 @@ async fn gdrive_scripted_429_retry_after_and_503_quota_refund_and_exhaustion() {
 
     let transport = HttpTransport::new(TransportConfig::default()).unwrap();
     let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
-    let backend = GdriveBackend::new(cfg, transport.clone(), auth, None, None);
+    let backend = GdriveBackend::new(cfg, transport.clone(), auth, None, None, None);
 
     // 1. Scripted 429 (`userRateLimitExceeded`) with `Retry-After: 3600` (capped to 50ms).
     let rate_limit_429 = json!({
@@ -877,7 +878,7 @@ async fn gdrive_slow_finalize_on_final_resumable_chunk_succeeds_without_stall_ti
     )
     .unwrap();
     let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
-    let gdrive = Arc::new(GdriveBackend::new(cfg, transport, auth, None, None));
+    let gdrive = Arc::new(GdriveBackend::new(cfg, transport, auth, None, None, None));
 
     let tmp = tempfile::TempDir::new().unwrap();
     let payload: Vec<u8> = (0..(256 * 1024 + 4096))
@@ -1131,7 +1132,7 @@ async fn gdrive_stop_on_upload_limit_fast_fails_copy_and_allows_burst_403_retry(
     let cfg = srv.config("gd-limit").with_stop_on_upload_limit(true);
     let transport = HttpTransport::new(TransportConfig::default()).unwrap();
     let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
-    let backend = GdriveBackend::new(cfg, transport, auth, None, None);
+    let backend = GdriveBackend::new(cfg, transport, auth, None, None, None);
 
     // 1. Exact `"User rate limit exceeded."` on `files.copy` MUST fail fast with QuotaExceeded!
     let daily_limit_body = json!({
@@ -1358,7 +1359,7 @@ async fn gdrive_single_shot_slow_finalize_succeeds_without_stall_timeout() {
     )
     .unwrap();
     let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
-    let backend = GdriveBackend::new(srv.config("gd-ss-slow"), transport, auth, None, None);
+    let backend = GdriveBackend::new(srv.config("gd-ss-slow"), transport, auth, None, None, None);
 
     let payload = b"single-shot-slow-finalize-bytes".to_vec();
     let p_c = payload.clone();
@@ -1449,6 +1450,6 @@ async fn gdrive_computes_sha256_sha1_md5_and_shared_drive_about_is_none() {
     let shared_cfg = srv.config("gd-sd").with_shared_drive_id("0ASharedDrive");
     let transport = HttpTransport::new(TransportConfig::default()).unwrap();
     let auth = Arc::new(StaticBearerAuth::new("test-user", "tok"));
-    let shared_backend = GdriveBackend::new(shared_cfg, transport, auth, None, None);
+    let shared_backend = GdriveBackend::new(shared_cfg, transport, auth, None, None, None);
     assert!(shared_backend.about().await.unwrap().is_none());
 }

@@ -2,6 +2,56 @@
 
 All notable changes to `rship` are documented in this file.
 
+## [Unreleased]
+
+> Planned release: `0.2.0`.
+
+### Added
+- **Layered Metadata Cache Modes & Google Drive Tuning (`rship-core`, `rship-backends`, `rship`, `rship-cli`)**:
+  - Added `MetadataCacheMode` (`auto`, `sparse`, `full`, `off`) configurable per remote (`metadata_cache`), via global CLI flag `--metadata-cache`, environment variable `RSHIP_METADATA_CACHE`, and SDK `RuntimeOptions`, with full propagation through wrapper remotes (`crypt -> gdrive`).
+  - Added Google Drive remote tuning keys: `max_inventory_nodes` (default `500_000`), `overflow_cooldown` (default `"7d"`), `sync_changes_mem_cap` (default `20_000`), and `l1_validation_ttl` (default `"60s"`).
+  - Replaced the fixed-clear directory map with a true `O(1)` 16,384-entry `IndexedDirLru` backed by `by_parent` and `by_folder` adjacency indexes for `O(affected_subtree)` cascading invalidation.
+- **Dedicated Inventory Actor, Schema v3 Leases & Decoupled `ScopeLocker` (`rship-core`, `rship-state`, `rship-backends`)**:
+  - Isolated per-scope `inventory/*.db` operations onto a dedicated `rship-inventory-actor` OS thread so bootstraps and chunked old-generation deletions (`5,000` rows/tx) never cause head-of-line blocking on `journal.db` or `baselines/*.db`.
+  - Upgraded inventory shards to schema v3 (`scope_meta` lease columns `lease_generation`, `lease_owner`, `lease_heartbeat_at`, plus `validated_at`, with chained `v1 -> v2 -> v3` migrations) implementing leased Shadow Generation MVCC + Token CAS without long-held file locks.
+  - Added automatic detection and cleanup of legacy v1 inventory shards (`gdrive_nodes` / `change_tokens` without `scope_meta`) in throttled maintenance (`MaintenanceReport::pruned_legacy_inventories`) and `rship gc --prune-inventory` (`InventoryPruneReport::removed_legacy`), while protecting shards holding live bootstrap leases from empty-shard pruning.
+  - Added `ScopeLocker` (`rship-core`) with `FileScopeLocker` (`rship-state`, byte-identical `<state_dir>/locks/<sha256(key)>.lock` layout, lazy directory creation) and `InProcessScopeLocker` (`rship-core`), routing all Google Drive `mkdir:<prefix>` and `"sync"` coalescing locks independently of `metadata_cache`.
+- **Cross-Process 429 Cooldowns, `quota_group` & Opt-in Process Slots (`rship-transport`, `rship-backends`, `rship`)**:
+  - Added `FileCooldownStore` (`<state_dir>/cooldowns/<hash>.json`, v2 hash `sha256("rship-cooldown-v2\0" + quota_group + "\0" + plane)[..24]`) wired across both Control Plane and Data Plane paths on all 7 HTTP backends (`gdrive`, `s3`, `gcs`, `azureblob`, `dropbox`, `onedrive`, `webdav`) with fire-and-forget `spawn_blocking` writes, per-scope write locking, clock-skew validation, a `1s` cooldown floor on both planes, and separated local-vs-peer jitter/CUBIC semantics.
+  - Added `quota_group` and opt-in `max_concurrent_processes` (`>= 1`; `<state_dir>/locks/slots/<sha256(quota_group)>.<i>.lock`; zero filesystem activity when unset) across all 7 HTTP remote configs and wrapper remotes (`crypt`).
+- **Advisory Wait Notice Hook & Structured JSONL Notices (`rship-core`, `rship-state`, `rship-transport`, `rship-cli`)**:
+  - Added process-global `rship_core::notice::{Notice, set_notice_hook, emit_notice}` emitting `Notice::LockWait` once after `1.5s` of waiting on scope locks, OAuth2 refresh locks, or process slots.
+  - Wired CLI notices to emit a single warning line on `stderr` (suppressed while live `--tui` is active) or a synchronized `"event": "notice"` JSONL line on `stderr` under `--json-progress`.
+
+### Changed
+- **`use_changes_feed = true` now maps to `metadata_cache = "auto"`**: legacy `use_changes_feed = true` no longer triggers an unconditional upfront full-drive mirror on cold listings (`false` maps to `sparse`; set `metadata_cache = "full"` to force upfront mirror builds). Explicit `metadata_cache` overrides `use_changes_feed`, and `--no-changes-feed` always forces `sparse`.
+- **`copy` and `move` no longer build the Google Drive full-drive mirror**: `ListOptions::prefer_full_sync` is now set only by `sync`, `bisync`, `check`, and `dedupe`, and cold `auto` bootstrap only runs at prefix depth `<= 1` (`AUTO_MIRROR_MAX_PREFIX_DEPTH`). Cold `ls`, `ls -R | head`, `tree`, `copy`, `move`, and deep-prefix `sync` stream live with zero change-feed RPCs.
+- **Bounded `300s` cross-process lock timeouts**: Google Drive `mkdir:<prefix>` scope locks and OAuth2 `<token_file>.lock` waits now poll asynchronously with `5..=50ms` bounded jitter (immediately cancellable on Future drop) and time out after `300s` with `ErrorKind::LockBusy` (exit code `9`) instead of blocking indefinitely in the OS kernel.
+- **Read-only commands now participate in cross-process cooldowns**: removed `read_only_state` from `TransportConfig` / `FileCooldownStore`; read-only commands (`ls`, `check`, `cat`) now read and write `<state_dir>/cooldowns/*.json` whenever `state_dir` already exists on disk (while performing zero writes when `state_dir` is absent).
+- **Unified `130` / `143` signal cancellation exit codes**: all CLI subcommands now catch `SIGINT` (exit `130`) and Unix `SIGTERM` (exit `143`) with clean journal WAL flush, `StateActor` shutdown, `10s` OAuth refresh drain, `500ms` runtime shutdown timeout, and immediate hard exit on a second signal.
+- **TTL-based point-op L1 validation**: Google Drive point operations (`stat`, `mkdir`, `delete`, single-file ops) trust L1 with zero locks/RPCs while `now - validated_at <= l1_validation_ttl` (default `60s`), never wait on locks, never trigger bootstraps, and back off on busy (`2s`) or failure/backlog > 10 pages (`30s`).
+- **Tuned default `sync_changes_mem_cap` to `20_000`**: lowered from `50_000` after isolated-subprocess release RSS measurement showed `106.21 MiB` at `50_000` vs. `57.75 MiB <= 64 MiB` at `20_000`.
+
+### Fixed
+- **Zero cross-process blocking on long Google Drive crawls**: replaced long-held `"sync"` file locks during `bootstrap_inventory` with SQLite leases (`120s` TTL, `30s` heartbeat, liveness verified on heartbeat, chunk write, and commit) so concurrent processes immediately stream live instead of waiting or timing out.
+- **OAuth2 rotating refresh token safety under cancellation**: executed HTTP token refresh + atomic `0600` persistence in a shielded background task holding `<token_file>.lock` until persisted, drained up to `10s` on CLI exit and `RshipClient::shutdown()`, preventing `invalid_grant` races under cancellation.
+- **Fail-closed cached Google Drive listings**: pinned `active_generation` across prefix walks, child listings, and shortcut lookups in `stream_cached_entries`, returning `Err(ErrorKind::StateStore)` instead of an empty/torn stream if the active generation swaps or clears mid-listing.
+- **Cross-process `mkdir` exclusion in `sparse`/`off` modes**: routed all Google Drive scope locks through `ScopeLocker` so persistent `sparse`/`off` remotes still exclude concurrent folder creation across processes without opening SQLite.
+- **Cooldown limiter correctness**: eliminated duplicate CUBIC cuts on own throttles, removed wake jitter on own-throttle pauses, claimed `last_shared_poll_ms` before reading disk to prevent reader stampedes, and separated cooldown sleep from TPS/CUBIC token acquisition to prevent post-window bursts.
+- **Cross-platform clippy cleanliness**: gated `MAX_TRANSIENT_OPEN_DENIED_RETRIES` with `#[cfg(windows)]` to fix `-D warnings` builds on Linux/macOS.
+
+### Breaking
+- **`DeltaInventoryStore` & `GdriveBackend` Rust API**:
+  - Updated `DeltaInventoryStore` for schema v3 leases and generation-pinned reads (`begin_bootstrap` takes `(scope, now_unix_secs, owner)` and returns `BootstrapBegin`; added `heartbeat_bootstrap`; `write_bootstrap_chunk` takes `now_unix_secs` and returns `BootstrapChunkResult`; `commit_bootstrap` takes `now_unix_secs`; added `get_validation_state`, `get_active_generation`, and `*_at_generation` lookups).
+  - `GdriveBackend::new` now takes `scope_locker: Option<Arc<dyn ScopeLocker>>` and `clock: Option<Arc<dyn Clock>>`.
+  - Removed `TransportConfig::read_only_state` and `FileCooldownStore::with_read_only_state`.
+  - Synchronous `RshipClient::resolve` / `resolve_file` return `Err(ErrorKind::LockBusy)` immediately when all `max_concurrent_processes` slots for a remote's `quota_group` are busy (use `resolve_async` to wait cancellably).
+- **Behavioural changes for existing configs & scripts**:
+  - `use_changes_feed = true` now maps to `metadata_cache = "auto"` rather than unconditionally bootstrapping on cold listings; `copy` and `move` no longer trigger upfront mirror builds in `auto` mode. Set `metadata_cache = "full"` to force upfront builds.
+  - Lock waits on Google Drive `mkdir` and OAuth2 token refresh now fail with exit code `9` (`LockBusy`) after `300s` instead of blocking indefinitely.
+  - Read-only commands now update `<state_dir>/cooldowns/*.json` on throttles when `state_dir` exists.
+  - Legacy v1 `inventory/*.db` shards (`gdrive_nodes` / `change_tokens`) are superseded by v3 `delta_nodes` shards and pruned automatically by maintenance / `rship gc --prune-inventory`.
+
 ## [0.1.1] - 2026-12-02
 
 ### Added

@@ -1119,3 +1119,114 @@ fn policy_decision_and_classify_common_http_status_helpers() {
         PolicyDecision::AuthRefresh
     ));
 }
+
+#[tokio::test]
+async fn phase4_r5d_control_plane_429_enforces_1s_shared_window_floor_and_retry_after() {
+    use rship_transport::{FileCooldownStore, SharedCooldownStore};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let store: Arc<dyn SharedCooldownStore> = Arc::new(FileCooldownStore::new(tmp.path()));
+
+    // 1. 429 with NO Retry-After and small base_delay (200ms) -> shared window MUST be >= 1s
+    //    so peers polling once per second reliably observe it.
+    let clock = Arc::new(VirtualClock::new_instant_sleep(1_700_000_000));
+    let t0_ms = clock.now_unix_nanos() / 1_000_000;
+    let scope = LimiterScope::control("gdrive-r5d", "u").with_quota_group("r5d-grp");
+    let limiter = Arc::new(ScopedLimiter::with_shared_cooldown(
+        scope.clone(),
+        RateLimiterConfig::new(),
+        clock.clone(),
+        Some(Arc::clone(&store)),
+    ));
+    let cfg = RetryPolicyConfig::new()
+        .with_max_retries(2)
+        .with_delays(Duration::from_millis(200), Duration::from_secs(30));
+    let mut steps = VecDeque::from([
+        Ok((
+            http_resp(StatusCode::TOO_MANY_REQUESTS, HeaderMap::new(), "slow"),
+            (),
+        )),
+        Ok((http_resp(StatusCode::OK, HeaderMap::new(), "ok"), ())),
+    ]);
+
+    execute_policy_loop(
+        &limiter,
+        "r5d-no-ra",
+        &cfg,
+        Idempotency::Idempotent,
+        || {
+            let next = steps.pop_front().expect("step");
+            async move { next }
+        },
+        |()| async { Ok(false) },
+        |resp| {
+            if resp.status.is_success() {
+                PolicyDecision::Ok(())
+            } else {
+                PolicyDecision::Retry(Error::rate_limited("429", None))
+            }
+        },
+        |err| async move { Ok(ReconcileAction::Fail(err)) },
+    )
+    .await
+    .expect("must recover");
+    limiter.flush_shared_cooldown_writes().await;
+
+    let persisted = store
+        .read_backoff_until_ms(&scope, t0_ms)
+        .expect("control-plane 429 without Retry-After must write a shared cooldown record");
+    assert_eq!(
+        persisted,
+        t0_ms + 1_000,
+        "shared window for sub-1s backoff delay must be clamped up to 1s floor"
+    );
+    // Own throttle local pause must match the exact 1s window with zero wake jitter.
+    let elapsed_ms = (clock.now_unix_nanos() / 1_000_000) - t0_ms;
+    assert_eq!(
+        elapsed_ms, 1_000,
+        "own control-plane 429 pause must equal the exact 1s window without jitter"
+    );
+
+    // 2. 429 with Retry-After: 6 -> writes exact 6s window from when the 429 is observed.
+    let clock2 = Arc::new(VirtualClock::new_instant_sleep(1_700_000_100));
+    let t1_ms = clock2.now_unix_nanos() / 1_000_000;
+    let limiter2 = Arc::new(ScopedLimiter::with_shared_cooldown(
+        scope.clone(),
+        RateLimiterConfig::new(),
+        clock2,
+        Some(Arc::clone(&store)),
+    ));
+    let mut hdrs_6 = HeaderMap::new();
+    hdrs_6.insert(http::header::RETRY_AFTER, HeaderValue::from_static("6"));
+    let mut steps2 = VecDeque::from([
+        Ok((http_resp(StatusCode::TOO_MANY_REQUESTS, hdrs_6, "slow"), ())),
+        Ok((http_resp(StatusCode::OK, HeaderMap::new(), "ok"), ())),
+    ]);
+    execute_policy_loop(
+        &limiter2,
+        "r5d-ra-6",
+        &cfg,
+        Idempotency::Idempotent,
+        || {
+            let next = steps2.pop_front().expect("step");
+            async move { next }
+        },
+        |()| async { Ok(false) },
+        |resp| {
+            if resp.status.is_success() {
+                PolicyDecision::Ok(())
+            } else {
+                let ra = parse_retry_after(&resp.headers);
+                PolicyDecision::Retry(Error::rate_limited("429", ra))
+            }
+        },
+        |err| async move { Ok(ReconcileAction::Fail(err)) },
+    )
+    .await
+    .expect("must recover after Retry-After: 6");
+    limiter2.flush_shared_cooldown_writes().await;
+    assert_eq!(
+        store.read_backoff_until_ms(&scope, t1_ms),
+        Some(t1_ms + 6_000)
+    );
+}

@@ -1,224 +1,217 @@
-# Provider-Agnostic 多进程协作与分层缓存架构方案（v2）
+# Provider-Agnostic 多进程协作与分层缓存架构方案（v3）
 
-> **状态**：v2（已吸收深度代码评审的全部 P0 / P1 / P2 修正）  
-> **目标版本**：`v0.2.0`（纯缓存库 `inventory/*.db` 升级 v2 时直接重建，零脏数据迁移成本）  
-> **核心定位**：**CLI 一等公民（单二进制、零强制守护进程、即时 `Ctrl-C`）** + **跨网盘通用基建（Provider-Agnostic Infrastructure）** + **尊重各网盘原生协议特性** + **海量目录有界内存（`<= 64 MiB` RSS）**
-
----
-
-## 1. 背景与收敛后的设计原则
-
-在 `v0.1.1` 中，我们通过失效目录自愈 + `ProcessLock::acquire_blocking` 修复了 Google Drive 持久化目录缓存被外部删除毒化与多 CLI 并发竞态问题。进一步面向 **全网盘扩展**、**海量目录（10 万~百万级）** 和 **纯 CLI 并发用户体验** 审视后，明确必须解决以下真实痛点：
-
-1. **阻塞式 `flock` 无法被 `Ctrl-C` 打断**：`spawn_blocking(file.lock())`（及 `FileTokenStore::lock_refresh` 的阻塞锁）占用 OS 阻塞线程且无法在 Future 取消时立即释放。
-2. **冷启动全盘扫描误伤窄查询与流式预览**：当前 `GdriveBackend::list_with_options_impl` 在 `use_changes_feed = true` 且无 `change_token` 时，即使执行 `rship ls gdrive:records/2026/12/02` 或 `rship ls -R gdrive: | head -n 20`，也会触发全盘 `bootstrap_inventory`；且全量抓取与大批量增量同步（`all_changes` / `moved_in_dirs`）在内存中仍存在无界集合膨胀风险。
-3. **持锁跨越长耗时同步 & `StateActor` 单线程阻塞**：`bootstrap_inventory` 清空现网表再分批写入，不仅需要外部文件锁防读到半成品，还会通过单线程 `StateActor` 阻塞同进程 `journal.db` 写提交。
-4. **多 CLI 并发下的全网盘共性限流雪崩**：`xargs -P 8` 或外部调度器（如 `rust-srec`）并发拉起多个 `rship` 进程打同一网盘时，各自独立的内存限流器容易把远端打入长期 429。
-
-### 关键架构原则（修正 v1 过度抽象后的共识）
-
-- **通用的是“协作与存储基建”，而非把所有网盘强塞进同一张树表**：Google Drive（纯 ID 图 + 允许重名 + Shortcut）、OneDrive（Graph 原生 `O(1)` 路径直达 + `remoteItem` + `eTag`/`QuickXorHash`）与 Dropbox（删除事件无 `file_id`、无 `parent_id` 的扁平路径游标）协议模型本质不同，绝不能为了形式统一而让 OneDrive 退化为逐层列举，或强行把 Dropbox 塞进 `file_id/parent_id` 树表。
-- **绝不引入“无游标校验的跨进程持久化目录提示”**：外部改名/移走目录（如 `mv current 2026-12-01 && mkdir current`）或 GDrive 移入回收站时，旧 `file_id` 依然返回 `200 OK`，被动 404 自愈无法拦截，会导致**静默写错目录 / 写入回收站**。跨进程持久化的目录缓存必须绑定增量游标校验；无游标时只信任单进程内 L0 真 LRU。
-- **零强制守护进程，依赖 Rust Future Drop 天然取消**：无需向 `StorageBackend` / `OAuthProvider` 公开 trait 强塞 `&CancelFlag`，保持 SDK 共享实例与零 SQLite 轻量构建的简洁性。
-- **正确性靠锁内重读与 SQLite 原子性，不做脆弱的无锁广播**：弃用 `FollowerReady` 无锁返回，等待者拿到锁后微秒级重读本地状态即可兼得“0 次多余请求”与“免疫 Leader 崩溃 / OAuth Refresh Token 轮转冲突”。
+> **状态**：v3 — 已完成 Phase 1–4 落地及 2026-12-03 深度评审修复（全部发现项 R0–R15 已收敛）
+> **目标版本**：`v0.2.0`（`inventory/*.db` 升级至 schema v3；遗留 v1 分片由自动维护与 `rship gc --prune-inventory` 自动清理）
+> **核心定位**：**CLI 一等公民（单二进制、零强制守护进程、即时 `SIGINT`/`SIGTERM` 取消）** + **跨网盘通用协作基建（Provider-Agnostic Coordination Infrastructure）** + **尊重各网盘原生协议特性** + **有界内存（`<= 64 MiB` RSS）**
 
 ---
 
-## 2. 网盘协议分类与最优策略矩阵
+## 1. 背景与设计原则
 
-所有决策由 `Capabilities` 与各网盘原生协议特性驱动：
+在 `v0.1.1` 中，我们通过失效目录自愈和 `ProcessLock::acquire_blocking` 修复了 Google Drive 持久化目录缓存被外部删除毒化与基础的多进程 `mkdir` 竞态问题。在扩展到全网盘、海量目录（10 万~百万级节点）以及高并发 CLI 调度（如 `xargs -P` 或 `rust-srec`）后，暴露出四类结构性痛点，并在 `v0.2.0` 中系统性解决：
+
+1. **不可取消的阻塞式 OS 文件锁**：`spawn_blocking` 中调用阻塞 `flock` / `LockFileEx`（包括 `ProcessLock::acquire_blocking` 与 `FileTokenStore::lock_refresh`）会长期占住阻塞线程，无法在 Future 丢弃或 `Ctrl-C` 时及时释放。
+2. **冷启动全盘扫描误伤窄查询与流式命令**：在 `use_changes_feed = true` 且尚无 `change_token` 时，哪怕执行 `rship ls gdrive:records/2026/12/02`、`rship ls -R gdrive: | head -n 20` 或 `copy`/`move`，也可能触发整盘抓取；且内存内无界变更批次会突破 `64 MiB` RSS 上限。
+3. **跨长耗时同步持锁与 `StateActor` 队头阻塞**：在全量 bootstrap 期间持有跨进程文件锁会导致同机其他进程阻塞或超时，而将 inventory 写入与 `journal.db` 放在同一 SQLite 线程上会阻塞传输日志提交。
+4. **多进程并发触发 429 雪崩**：同时访问同一云端账号的多个独立 CLI 进程各持独立的内存限流器，在限流窗口内持续冲击远端接口。
+
+### 核心架构原则
+
+- **通用的是“协作与存储基建”，而非把所有网盘塞进同一张树表**：Google Drive（纯 ID 图 + 允许同名兄弟节点 + Shortcut）、OneDrive（原生 Graph `O(1)` 路径直达 + `remoteItem` + `eTag`/`QuickXorHash`）与 Dropbox（扁平路径游标，且 `DeletedMetadata` 不携带 `file_id`/`parent_id`）的协议模型截然不同。OneDrive 与 Dropbox 保持原生 `O(1)` 路径操作；每个支持增量游标的协议族按自身线协议语义设计缓存模型。
+- **架构红线 — 绝不跨进程持久化无游标校验的目录提示**：如果外部客户端改名或移走目录（例如 `mv current 2026-12-01 && mkdir current`）或在 Google Drive 中将目录移入回收站，旧 `file_id` 仍会返回 `200 OK`，被动 404 自愈无法拦截，会导致静默写入错误目录或回收站。跨进程持久化的目录缓存仅在绑定已校验增量游标（`scope_meta.validated_at` 处于 `l1_validation_ttl` 内）时才被信任；无有效游标时仅使用单进程 L0 LRU。
+- **零强制守护进程，依赖 Rust Future Drop 天然取消**：所有等待原语通过注入的 `Clock::sleep` 轮询，不向公开的 `StorageBackend` / `OAuthProvider` trait 强塞 `&CancelFlag`。丢弃 Future 即可即时取消等待，绝不遗留卡死的阻塞锁线程。
+- **正确性依托 SQLite 原子性、租约机制与锁内重读**：长耗时 bootstrap 使用 SQLite 租约（`scope_meta.lease_*`）取代长时文件锁；短时互斥路径（OAuth2 刷新、Drive `mkdir:<prefix>`）在获锁后重读权威状态，不依赖脆弱的无锁唤醒广播。
+
+---
+
+## 2. 网盘协议分类与策略矩阵
+
+所有策略均由 `Capabilities` 与各网盘原生线协议模型驱动：
 
 | 网盘协议家族 | 代表后端 | 原生寻址方式 | `mkdir` 跨进程策略 | 本地增量缓存模型 |
 |---|---|---|---|---|
 | **扁平对象存储** | S3 / GCS / Azure Blob | `O(1)` Key 直达 | 零锁（无真实目录） | 无 |
-| **路径唯一协议/FS** | WebDAV / SFTP / Local | `O(1)` 路径直达 | 零锁（`405`/`EEXIST` 幂等收敛） | 无 |
-| **路径游标型网盘** | Dropbox | `O(1)` 路径直达 | 零锁（`path/conflict/folder` 幂等收敛） | 未来若接入 `list_folder/continue`：独立 **扁平 `fold_path` 表**（原生支持无 ID 的 `DeletedMetadata` 与 `rev` 作为 `etag`） |
-| **原生路径 + 增量型 ID 盘** | OneDrive / SharePoint | 保持 Graph 原生 `O(1)` 路径直达（`root:/path:`） | 零锁（`conflictBehavior=fail` + 409 收敛） | 绝不退化为逐段 `cached_tree`；未来若接 `/delta`，仅在无跨盘挂载 `remoteItem` 时作为全树扫描加速，保留 `eTag` / `quickXorHash` |
-| **ID 图 + 允许重名盘** | Google Drive（及同类 ID 盘） | ID 图解析 + L0 真 LRU | 仅 `allows_duplicate_names == true` 且缓存未命中创建慢路径走异步互斥 | 单 `DeltaScope` 独立紧凑 SQLite Shard + Shadow Generation + Token CAS + 完整支持 Shortcut 双 ID 与 `"root"` 别名 |
+| **路径唯一文件系统/协议** | WebDAV / SFTP / Local | `O(1)` 路径直达 | 零锁（`405`/`EEXIST` 幂等收敛） | 无 |
+| **路径游标型网盘** | Dropbox | `O(1)` 路径直达 | 零锁（`path/conflict/folder` 幂等收敛） | 预留未来扁平 `fold_path` 表（原生支持无 ID 的 `DeletedMetadata` 与 `rev`） |
+| **原生路径 + 增量型网盘** | OneDrive / SharePoint | 原生 Graph `O(1)` 路径直达（`root:/path:`） | 零锁（`conflictBehavior=fail` + `409` 收敛） | 保持原生 `O(1)` 路径直达；未来 `/delta` 仅用于无跨盘 `remoteItem` 的全树扫描加速 |
+| **ID 图 + 允许重名网盘** | Google Drive | ID 图解析 + L0 `IndexedDirLru` | `mkdir:<prefix>` 缓存未命中慢路径走异步 `ScopeLocker`（持久化模式下对所有 `metadata_cache` 模式生效） | 单 `DeltaScope` 紧凑 SQLite 分片（schema v3）+ Shadow Generation MVCC + bootstrap 租约 + Token CAS + Shortcut 双 ID 与 `"root"` 别名 |
 
 ---
 
-## 3. 总体架构总览
+## 3. 行为契约（Contracts）
+
+### 3.1 缓存列举一致性契约
+
+当 Google Drive 从持久化 L1 inventory（`GdriveBackend::stream_cached_entries`）输出目录流时：
+
+- **固定代际（Pinned Generation）**：列举开始时通过 `get_active_generation` 读取并固定当前 `active_generation`，随后所有的前缀解析、子项列举与 Shortcut 目标查找全部走带代际校验的查询（`find_children_by_name_at_generation`、`list_children_at_generation`、`get_node_at_generation`、`get_nodes_batch_at_generation`）。
+- **代际切换或清空时安全失败（Fail Closed）**：若并发的 Shadow Generation bootstrap 提交了新代际，或 `clear_inventory` 在列举中途清空了该 scope，任意 pinned 查询都会返回 `Ok(None)`，流立即以 `Err(ErrorKind::StateStore)` 中止，绝不静默返回空目录或撕裂视图；同时触发目录完整遍历保护（Observation Completeness Gate），阻止 `sync` 执行任何目标端删除。
+- **单目录级一致性（不提供全树快照隔离）**：增量 `changes.list` 提交（`apply_change_batch_cas`）会在当前 `active_generation` 上原地更新行。因此缓存列举提供**等同于实时远端列举的单目录一致性**，**不提供**全树时间点快照隔离（Snapshot Isolation）。
+
+### 3.2 等待、超时与降级契约表
+
+| 操作 / 资源 | 锁与协作机制 | 等待行为与超时 | 通知钩子（`Notice::LockWait`） | 取消能力 | 降级 / 失败行为 |
+|---|---|---|---|---|---|
+| **GDrive `mkdir:<prefix>`**（缓存未命中慢路径） | 进程内弱引用 `tokio::sync::Mutex` + `ScopeLocker::acquire`（持久化模式一律用 `FileScopeLocker`，无视 `metadata_cache`；内存/无 sqlite 模式用 `InProcessScopeLocker`） | 有界抖动轮询（`5..=50ms`），**`300s` 超时**（`DEFAULT_SCOPE_LOCK_TIMEOUT`） | 等待超过 **`1.5s`** 后触发一次（`timeout_ms: 300000`） | Future 丢弃即刻取消 | 超时返回 `Err(ErrorKind::LockBusy)` |
+| **OAuth2 令牌刷新**（`<token_file>.lock`） | 进程内单飞 `Mutex` + `TokenStore::try_lock_refresh_once`（自定义 store 回退至 `spawn_blocking(lock_refresh)`） | 有界抖动轮询（`5..=50ms`），**`300s` 超时**（`OAUTH_LOCK_TIMEOUT`） | 等待超过 **`1.5s`** 后触发一次（`timeout_ms: 300000`） | 等待期间丢弃 Future 即刻取消；一旦获锁，HTTP 刷新与原子落盘在**受保护后台任务（shielded task）**内完成并持续持有 `<token_file>.lock`，进程退出或 `shutdown()` 最多等待 **`10s`** 排空 | 获锁后重读磁盘（同伴已刷新则 0 冗余请求）；等待超时返回 `Err(ErrorKind::LockBusy)` |
+| **进程并发槽位**（`max_concurrent_processes = N`，全部 7 个 HTTP 后端可选启用） | `<state_dir>/locks/slots/<sha256(quota_group)>.<i>.lock`（`i` ∈ `0..N`）；**未配置时零文件系统活动** | **异步入口**（`resolve_async`、CLI、异步 SDK 操作）：无超时限制的有界抖动轮询（`5..=50ms`）。**同步入口**（`RshipClient::resolve`、`resolve_file`）：单次非阻塞探测 | 异步等待超过 **`1.5s`** 后触发一次（`timeout_ms: 0`） | 异步等待在 Future 丢弃时即刻取消 | 持有至 `RshipClient` 释放或 `shutdown()`（每个客户端每个 `quota_group` 最多占 1 槽）。同步 `resolve` 在全部 `N` 槽均被占用时立即返回 **`Err(ErrorKind::LockBusy)`** |
+| **GDrive `catch_up`（`changes.list` 增量追平）** | 进程内 `sync_lock` + `ScopeLocker::try_acquire("sync")` | 有界 **`2s`**（`CATCH_UP_COALESCE_WAIT`）尝试加锁轮询（`5..=50ms` 抖动） | 无 | Future 丢弃即刻取消 | 超过 `2s` 仍繁忙则无锁继续，靠 Token CAS（`MAX_CATCH_UP_CAS_ATTEMPTS = 3`）保证正确性；CAS 耗尽、超内存上限或 token 过期且禁止重建时返回 `NeedsLive` 并实时流式遍历 |
+| **GDrive 全量 bootstrap（`bootstrap_inventory`）** | **不持有跨进程文件锁**。使用 `scope_meta` 中的 SQLite 租约字段（`lease_generation`、`lease_owner`、`lease_heartbeat_at`；TTL `120s`，心跳 `30s`） | **永不等待** | 无 | Future 丢弃即刻取消（尽力调用 `abort_bootstrap`；崩溃租约在 `120s` 后自动过期） | 若 `begin_bootstrap` 返回 `Busy`，或心跳/分块写入/提交检测到租约丢失（`LeaseLost`），静默中止暂存代并立即改为实时流式遍历 |
+| **GDrive 点操作 L1 校验**（`stat`、`mkdir`、`delete`、单文件读写） | `scope_meta.validated_at` TTL（`l1_validation_ttl`，默认 `60s`）+ 单次非阻塞 `try_lock_owned()` + `ScopeLocker::try_acquire("sync")` | **永不等待、永不重建**；最多拉取 `10` 页 `changes.list`（`MAX_POINT_OP_CHANGE_PAGES`） | 无 | Future 丢弃即刻取消 | 锁忙（退避 `2s`）或出错/溢出/不完整/超 10 页（退避 `30s`，每窗口最多输出 1 条 `warn!`）时立即回退至实时远端查询 + L0 LRU |
+| **GDrive 目录列举**（`ls`、`tree`、`size`、`copy`、`move`、`sync`、`bisync`、`check`、`dedupe`） | 见 §4.2 决策矩阵 | **永不等待其他进程的 bootstrap** | 无 | Future 丢弃即刻取消 | 冷启动无重建权限、`BootstrapBusy`、`Overflowed` 或 `NeedsLive` 时一律回退至实时 `stream_remote_dir_from_id` |
+
+---
+
+## 4. 总体架构与核心模块设计
 
 ```mermaid
 flowchart TD
-    CLI["CLI (全命令顶层 Ctrl-C select!) / SDK (RshipClient)"] --> COORD["1. 通用可取消异步锁原语<br/>InProcess keyed Mutex + try_acquire_once + Clock::sleep(5..50ms 抖动)<br/>锁内重读本地状态 · Future Drop 0ms 取消"]
-    CLI --> LIST["2. 意图感知的遍历触发<br/>ListOptions::prefer_full_sync<br/>点操作 / ls / 窄前缀 → 零全盘扫描直连流式遍历"]
-    CLI --> COOL["3. 跨进程共享 429 冷却（零 SQLite 耦合）<br/>state_dir/cooldowns/<scope>.json (<=30s)<br/>随机 Jitter 唤醒 + 本地 CUBIC 降速"]
-    LIST --> CACHE["4. 按协议家族定制的元数据缓存层"]
-    CACHE --> GD["ID 图网盘 (GDrive)<br/>单 Scope 独立紧凑 Shard · last_allocated_gen<br/>Shadow Generation + Token CAS · 流式有界内存 · L0 真 LRU"]
-    CACHE --> OD["OneDrive / Dropbox<br/>保持原生 O(1) 路径直达<br/>未来按各自原生模型独立接入增量表"]
-    COORD -. "OAuth2 仍锁 <token_file>.lock<br/>GDrive mkdir 慢路径按 prefix 互斥" .-> CACHE
+    CLI["CLI（SIGINT=130 / SIGTERM=143 + Notice 钩子）<br/>SDK（RshipClient）"] --> SLOTS["可选进程并发槽位<br/>state_dir/locks/slots/<sha256(qg)>.<i>.lock<br/>（未配置时零磁盘活动）"]
+    CLI --> COORD["ScopeLocker 与 OAuth2 锁<br/>FileScopeLocker / InProcessScopeLocker（300s）<br/>OAuth2 <token_file>.lock + 受保护刷新（10s 排空）"]
+    CLI --> COOL["跨进程共享 429 冷却<br/>state_dir/cooldowns/<hash>.json（<=30s，1s 下限）<br/>spawn_blocking 写盘 · 本地与同伴语义分离"]
+    CLI --> LIST["意图感知的列举决策矩阵<br/>prefer_full_sync（仅 sync/bisync/check/dedupe）<br/>auto 模式下 depth <= 1 门控"]
+    LIST --> GD["GDrive 元数据层<br/>L0 IndexedDirLru（16,384）+ L1 SQLite Schema v3<br/>独立 rship-inventory-actor · 租约 Shadow Gen + CAS"]
 ```
 
----
+### 4.1 模块 A：可取消锁、受保护 OAuth2 刷新、CLI 信号与通知钩子
 
-## 4. 核心模块详细设计
+1. **零睡眠单次探测原语与解耦的 `ScopeLocker`**：
+   - `ProcessLock::try_acquire_once` / `try_acquire_file_once` 在短时 `spawn_blocking` 中仅做一次非阻塞 `open` + `try_lock` + 活文件身份校验（Unix 校验 `dev`+`ino`；Windows 校验创建时间 + 探针锁），外层使用 `Clock::sleep` 进行 `5..=50ms` 有界抖动轮询（明确**不承诺**跨进程 FIFO 公平）。Windows 下对并发 `sweep_stale_locks` 引起的瞬态 NTFS delete-pending `PermissionDenied` 最多重试 `16` 次（`MAX_TRANSIENT_OPEN_DENIED_RETRIES`），随后快速暴露真实 I/O 错误。
+   - `rship_core::state::ScopeLocker` 定义 `acquire(&self, key)`（有界抖动轮询、`300s` 超时、可取消）与 `try_acquire(&self, key)`（单次非阻塞尝试）。
+   - `FileScopeLocker`（`rship-state`）将锁文件落盘至 `<state_dir>/locks/<sha256(key)>.lock`（路径格式与 `ProcessLock::try_acquire` 逐字节一致，确保不同版本的 `rship` 仍可互斥），并在首次加锁时惰性创建 `<state_dir>/locks/`。内存模式与无 SQLite 构建使用 `InProcessScopeLocker`（`rship-core`）。
+   - `DeltaInventoryStore::acquire_scope_lock` 与 `try_acquire_scope_lock` 保持兼容并委托至同一套底层实现。`GdriveBackend` 将**所有**范围锁（`mkdir:<prefix>`、`catch_up` `"sync"` 合并、点操作 `"sync"` 试锁）统一路由至 `ScopeLocker`，不受 `metadata_cache` 影响，因此持久化模式下的 `sparse` 与 `off` 同样具备跨进程 `mkdir` 互斥且不打开 SQLite。
+2. **受保护 OAuth2 刷新（`rship-transport/src/oauth`）**：
+   - `FileTokenStore` 通过非阻塞 `try_lock_refresh_once` 竞争 `<token_file>.lock`（超时 `300s`，等待超过 `1.5s` 触发 `Notice::LockWait`）。
+   - 获锁并重读磁盘（若同伴已完成轮转则直接复用新令牌）后，向令牌端点发出的 HTTP 请求与 `0600` 原子落盘在**受保护后台 Tokio 任务**中执行，直至轮转后的令牌安全落盘才释放 `<token_file>.lock`。
+   - `drain_inflight_refreshes(Duration::from_secs(10))`（幂等，无在途刷新时零等待返回）在 CLI 退出和 `RshipClient::shutdown()` 时调用，避免 `SIGINT`/`SIGTERM` 中断正在轮转的 refresh token。
+3. **统一 CLI 取消与 `Notice` 钩子**：
+   - 全部 CLI 命令统一捕获 `SIGINT`（退出码 **`130`**）与 Unix `SIGTERM`（退出码 **`143`**）；第二次信号立即强退。取消路径仍会正常刷写日志 WAL、关闭 `StateActor` 并执行 `drain_inflight_refreshes(10s)`，最后以 `rt.shutdown_timeout(500ms)` 限定运行时关闭耗时。
+   - `rship_core::notice::{Notice, set_notice_hook, emit_notice}` 将等待提示与终端渲染解耦。当范围锁、OAuth2 刷新锁或进程槽位等待超过 `1.5s` 时，触发一次 `Notice::LockWait { resource, remote, waited, timeout }`：
+     - 普通 CLI 模式：向 `stderr` 输出单行告警（实时 `--tui` 活跃时静默）。
+     - `--json-progress` 模式：通过 `errors::format_notice_jsonl` 序列化并经由与进度/错误事件共享的 `errors::write_jsonl_stderr` 写出单行 JSONL（绝不发生行内交错）：
+       ```json
+       {"event":"notice","kind":"lock_wait","message":"waiting for another rship process holding `mkdir:2026` on `gdrive` (1.5s elapsed, timeout 300s)","remote":"gdrive","resource":"mkdir:2026","timeout_ms":300000,"ts_unix_ms":1700000000000,"waited_ms":1500}
+       ```
+       （`timeout_ms: 0` 表示无超时上限的等待，例如进程并发槽位）。
 
-### 模块 A：通用可取消异步文件锁（`AsyncProcessLock` / 统一 `OAuth` 与 `mkdir`）
+### 4.2 模块 B：元数据缓存策略、决策矩阵、L0 LRU 与租约化 L1 Inventory
 
-彻底替换 `ProcessLock::acquire_blocking` 与 `FileTokenStore::lock_refresh` 中的不可取消阻塞等待，**不破坏 `StorageBackend` / `OAuthProvider` 公开签名**：
+1. **意图标记 `ListOptions::prefer_full_sync` 与模式优先级**：
+   - 仅全树比对类命令设置 `prefer_full_sync = true`：**`sync`**、**`bisync`**、**`check`**、**`dedupe`**。**`copy`**、**`move`**、`ls`、`tree`、`size`、`hashsum` 以及 `bisync` 的单文件空边探测均保持 `prefer_full_sync = false`。`CryptoBackend` 会将该标记完整透传给内层后端。
+   - 生效优先级（由高到低）：
+     1. `--no-changes-feed`（`allow_changes_feed = false`）→ **始终强制为 `sparse`**（覆盖 `--metadata-cache`、`RSHIP_METADATA_CACHE` 与远程配置）。
+     2. `--metadata-cache <auto|sparse|full|off>` / `RSHIP_METADATA_CACHE`（`RuntimeOptions::metadata_cache`）。
+     3. `config.toml` 中远程段的 `metadata_cache`（透传至 `crypt -> gdrive` 等嵌套包装）。
+     4. 兼容旧配置 `use_changes_feed`：`true` 映射为 **`auto`**，`false` 映射为 **`sparse`**（均未配置时，`GdriveRemoteConfig` 默认 `auto`，底层 `GdriveConfig::new` 默认 `sparse` 直至显式设置）。
 
-1. **新增真正零睡眠单次探测原语 `ProcessLock::try_acquire_once`**（[crates/rship-state/src/lock.rs](file:///D:/Develop/Personal/rship/crates/rship-state/src/lock.rs) 及 `rship-transport` 轻量共用逻辑）：
-   - 现有 `try_acquire_file` 内部含 `MAX_BUSY_RETRIES = 4` 次 `std::thread::sleep`（约 29ms），不能直接用于异步轮询。
-   - `try_acquire_once(path)` 只执行一次 `open` + `file.try_lock()` + 活文件身份校验，返回 `TryAcquireOutcome::{Acquired(ProcessLock), Busy}`：
-     - Windows NTFS 下并发 `sweep_stale_locks` 引起的瞬态 delete-pending `PermissionDenied`（`ERROR_ACCESS_DENIED`）映射为 `Busy`，交由外层异步重试，绝不直接抛 I/O 错误。
-     - 每次 `try_acquire_once` 放进 `spawn_blocking` 执行（微秒级返回，不长期占坑，且兼容 SDK `current_thread` runtime）。
-2. **两级公平异步等待（无 `FollowerReady`、兼容 DST 虚拟时钟）**：
-   - **第一级（进程内）**：按规范锁路径 keyed `tokio::sync::Mutex`（bounded weak-ref map）先在进程内排队，避免同进程多协程争抢 OS 锁。
-   - **第二级（跨进程）**：循环调用 `try_acquire_once`，遇 `Busy` 则使用注入的 **`Clock::sleep`**（兼容 `VirtualClock` 确定性仿真测试）做 **`5ms ~ 50ms` 有界随机抖动轮询**（不指数放大到秒级，防止持续涌入的新 CLI 进程将早到者饿死至超时）。
-   - **Future Drop 即时取消**：轮询点全在异步 `Clock::sleep` 上，外层任务（`TransferEngine` 的 `CancelFlag` 或 CLI 顶层 `tokio::signal::ctrl_c()`）Drop 该 Future 时在 `< 10ms` 内干净退出。
-   - **去掉 `FollowerReady`，坚持“锁内微秒级重读”**：
-     - 对 `OAuth2TokenManager`（继续锁在规范化的 `<token_file>.lock`，不迁去 `state_dir`，保证不同 `--state-dir` 或多别名共用同一 token 文件时互斥不退化，且无 `sqlite` 特性的轻量 SDK 构建同样受保护）：等待者拿到锁后在锁内重读 `FileTokenStore`，若前任已刷新/轮转则直接返回新 token 并释放锁（~50µs）；若前任崩溃或取消，下一位安全接力刷新，**彻底杜绝 Refresh Token 并发重放吊销**。
-     - 对 `sync_changes`：同理，若需防惊群，锁内先看 SQLite `token` / `updated_at`，已被更新则直接复用，绝不无锁裸奔。
-3. **CLI 全命令顶层信号取消 + 合规等待提示**：
-   - 在 `rship-cli` 为 `ls`、`tree`、`size`、`stat`、`mkdir`、`check`、`delete` 等只读/管理子命令统一包裹顶层 `tokio::select!` 监听 `ctrl_c`（与现有 `transfer`/`bisync` 对齐）。
-   - 若等待跨进程锁超过 `1.5s`，通过 `tracing::info!` / `EventSink` 上报等待状态；**严格禁止在 `--json-progress` 或 `--tui` 模式下直接向 `stderr` 打印散装纯文本**。
+2. **Google Drive 列举决策矩阵（`tree/listing.rs`）**：
 
----
+   | 模式 | Token 状态 | `prefer_full_sync` | 前缀深度（`segments().count()`） | 溢出冷却期 | 执行策略 |
+   |---|---|---|---|---|---|
+   | `off` | 任意 | 任意 | 任意 | 任意 | 实时流式遍历（L0 关闭，L1 关闭） |
+   | `sparse` | 任意 | 任意 | 任意 | 任意 | 实时流式遍历（L0 开启，L1 关闭；`mkdir` 仍走 `FileScopeLocker`） |
+   | `auto` | 无 | `false` | 任意 | 任意 | 实时流式遍历，**0 次** change-feed RPC，不写 token |
+   | `auto` | 无 | `true` | `> 1` | 任意 | 实时流式遍历，**0 次** change-feed RPC（保护深层子目录同步） |
+   | `auto` | 无 | `true` | `<= 1` | 冷却中 | 实时流式遍历（跳过冷却期内的重复 bootstrap） |
+   | `auto` | 无 | `true` | `<= 1` | 未冷却 | 租约化 `bootstrap_inventory`（受 `max_inventory_nodes` 上限保护）；遇 `Busy` 或 `Overflowed` → 实时流式遍历 |
+   | `auto` | 有 | 任意 | 任意 | 冷却中 | 实时流式遍历 |
+   | `auto` | 有 | `false` 或深度 `> 1` | 任意 | 未冷却 | `catch_up(allow_rebuild = false)` → 新鲜则输出 pinned-gen 缓存流；遇 `NeedsLive` → 实时流式遍历 |
+   | `auto` | 有 | `true` | `<= 1` | 未冷却 | `catch_up(allow_rebuild = true)` → 输出 pinned-gen 缓存流；token 过期或超内存上限时走租约重建；遇 `Busy`/`Overflowed` → 实时流式遍历 |
+   | `full` | 无或过期 | 任意 | 任意 | 忽略 | 租约化 `bootstrap_inventory`（不触发 `max_inventory_nodes` 溢出熔断）；遇 `Busy` → 实时流式遍历 |
+   | `full` | 有 | 任意 | 任意 | 忽略 | `catch_up(allow_rebuild = true)` → 输出 pinned-gen 缓存流；遇 `Busy` → 实时流式遍历 |
 
-### 模块 B：冷启动控制与海量目录扩展（解决“一开始缓存整个 dir 吗”与百万目录）
+3. **L0 `IndexedDirLru`（`gdrive/backend/dir_cache.rs`）**：
+   - 固定容量 `16,384`（`L0_DIR_CACHE_CAPACITY`），采用嵌入式双向链表（`slots` + `free` 空闲槽复用表）配合 `by_parent` / `by_folder` 邻接索引：实现 `O(1)` 查询与淘汰（无阈值全清抖动），以及 `O(受影响子树)` 的级联失效（带环路防护的 BFS）。
 
-#### 1. 一行根治冷启动全盘扫描：`ListOptions::prefer_full_sync`
-- 现有 `mkdir`、`stat`、`copyto`、`moveto` 本身已不会触发 `bootstrap_inventory`；唯一触发点是 `list_with_options_impl`。
-- 在 `rship_core::backend::ListOptions` 增加 `prefer_full_sync: bool`（默认 `false`）：
-  - `rship ls`、`rship ls -R | head`、`rship tree`、窄子目录列举：`prefer_full_sync = false`。
-    - 若本地**尚无**有效 `token`：直接走现有的 `stream_remote_dir_from_id` 流式远程遍历（`rship ls -R | head -n 20` 150ms 内即吐首屏，**0 次全盘扫描**）。
-    - 若本地**已有**有效全量 `token`：只需执行 `O(Δ)` 增量同步后直出本地快照（百毫秒级）。
-  - `rship sync`、`bisync`、`check`、`dedupe` 等全树/大子树比对引擎：置 `prefer_full_sync = true`，按 `metadata_cache` 策略决定是否建立全量镜像。
-- 新增配置项 `metadata_cache = auto | sparse | full | off`（默认 `auto`，并在 [factory/mod.rs](file:///D:/Develop/Personal/rship/crates/rship/src/factory/mod.rs#L264-L295) 的 `target_needs_inventory` 中正确透传给 `crypt -> gdrive` 等嵌套叠加层）：
-  - `auto`：`prefer_full_sync = true` 且未触发节点数熔断时启用全量增量镜像；其余走流式遍历 + 进程内 L0 LRU。
-  - `sparse`：永不触发全盘 `bootstrap`，只做流式远程操作 + 进程内 L0 真 LRU（若后续可选开启跨进程稀疏加速，见下方严格约束）。
-  - `full`：强制维持全量增量镜像（高频重复 `sync`/`bisync` 场景）。
-  - `off`：纯无状态远程查询。
+4. **L1 Inventory Schema v3、独立执行线程与租约协作（`rship-state`）**：
+   - 独占独立 OS 线程（`rship-inventory-actor`），确保大规模 bootstrap、分块回收旧代际（`CHUNKED_DELETE_LIMIT = 5_000` 行/事务）以及 SQLite `busy_timeout` 等待绝不阻塞 `journal.db` 或 `baselines/*.db`。
+   - 每个 `DeltaScope` `(remote_name, principal, corpus_id, root_id, view_flags)` 映射为 `<state_dir>/inventory/<sha256("v2\0" + fields)>.db`（`WAL + NORMAL`、`PRAGMA cache_size = -4096`、`mmap_size = 0`、`INVENTORY_SCHEMA_VERSION = 3`，支持 `v1 -> v2 -> v3` 链式迁移）：
+     - `scope_meta`：`id`、`remote_name`、`scope_fingerprint`、`token`、`active_generation`、`last_allocated_gen`、`overflowed_at`、`updated_at`、`lease_generation`、`lease_owner`、`lease_heartbeat_at`、`validated_at`。
+     - `delta_nodes`：紧凑位打包元数据（复合主键 `PRIMARY KEY (generation, file_id)` + `idx_delta_nodes_parent(generation, parent_id, nfc_name)`）。
+   - **租约化 Shadow Generation 生命周期**：
+     - `begin_bootstrap(scope, now, owner)` 在单个 `BEGIN IMMEDIATE` 事务中检查是否存在活跃租约（`lease_heartbeat_at >= now - 120s`）；若空闲或已过期，则分配 `my_gen = last_allocated_gen + 1` 并夺取租约，否则返回 `BootstrapBegin::Busy`。
+     - `write_bootstrap_chunk(scope, generation, nodes, now)` 显式接收 `now`，在同一事务中校验租约归属与存活（`lease_generation == generation AND lease_heartbeat_at >= now - 120s`）、续期 `lease_heartbeat_at = now`，并执行 `INSERT OR IGNORE` 返回 `BootstrapChunkResult { inserted, new_dir_ids, lease_held }`（彻底消除无界内存 `visited_dirs` 集合）。
+     - `heartbeat_bootstrap(scope, generation, now)` 执行同样的存活校验（`lease_heartbeat_at >= now - 120s`），确保卡死的构建者无法在租约过期被接管/清理后复活旧租约。
+     - `commit_bootstrap(scope, session, token, now)` 原子校验 `active_generation`、`token`、`lease_generation` 及 `lease_heartbeat_at >= now - 120s`，切换 `active_generation`、写入 `validated_at = now`、清空租约字段，并以每批 5,000 行分块清理旧代际。
+   - **增量同步内存上限**：`sync_changes` / `catch_up` 以 `sync_changes_mem_cap`（默认 **`20_000`** — 根据 release 实测 RSS 从 `50_000` 下调，见 §5）限制内存内 `changes.list` 累积量与移入子树抓取量。超限时立即释放缓冲，并在允许重建时切换为有界流式租约 bootstrap，否则返回 `NeedsLive(MemCapExceeded)`。
+   - **点操作 L1 校验（`ensure_l1_ready_for_point_op`）**：当 `now - validated_at <= l1_validation_ttl`（默认 `60s`；`"0s"` 关闭）时零锁、零 RPC 直接信任 L1；过期后执行至多一次非阻塞试锁与有界 `catch_up(allow_rebuild = false, max_pages = Some(10))`，配合进程内负缓存退避（锁忙 `2s`；出错/溢出/不完整/超 10 页 `30s`，每窗口最多 1 条 `warn!`）。
+   - **遗留 v1 分片清理与活跃租约保护**：包含 v1 表（`gdrive_nodes` 或 `change_tokens`）且缺少 `scope_meta` 的分片被归类为 `RemoveLegacy`，由定时自动维护（`MaintenanceReport::pruned_legacy_inventories`）和 `rship gc --prune-inventory`（`InventoryPruneReport::removed_legacy`）自动删除。持有活跃 bootstrap 租约的分片绝不会被当成空分片误删。
 
-#### 2. L0 进程内真 LRU + 轻邻接索引（安全且高速的点操作/批量上传加速）
-- 将 [gdrive/backend/mod.rs:380](file:///D:/Develop/Personal/rship/crates/rship-backends/src/gdrive/backend/mod.rs#L380) 的 `if map.len() >= 16_384 { map.clear(); }` 替换为容量 16,384 的**真实 LRU**，避免热目录在阈值处周期性全清空抖动。
-- 同步维护轻量的 `parent_id -> SmallVec/HashSet<child_key>` 邻接索引，让 `invalidate_dir_cache_for_id` 的子孙级联剔除从 `O(16,384)` 全表扫描降至 `O(受影响子树大小)`。
-- **关于跨进程持久化稀疏提示（明确红线）**：
-  - **绝不引入无增量游标校验的持久化 `dir_hints` 表**（杜绝外部改名/移入回收站时的 `200 OK` 静默写错目录风险）。
-  - 只有在显式需要跨多条短命 CLI 复用目录 ID 时，才允许引入 **Cursor-Validated Sparse Hints**：冷启动先调一次 `O(1)` 的 `changes.getStartPageToken`（~50ms，0 全盘扫描）记录 `hint_token`；后续进程信任持久化提示前先做一次 `O(Δ)` 增量校验，只剔除/更新命中节点及其子孙（若变更超过 3 页或返回 `410` 则直接清空提示并重取 token）。
+### 4.3 模块 C：跨进程 429 冷却、`quota_group` 与可选进程并发槽位
 
-#### 3. 巨型网盘（10 万~100 万+ 文件夹）的 4 重有界保护
-1. **流式有界内存 Bootstrap**：移除 [inventory.rs:50-163](file:///D:/Develop/Personal/rship/crates/rship-backends/src/gdrive/backend/inventory.rs#L50-L163) 在内存中累积全盘 ID 的 `visited_dirs` / `seen_upserted_ids` `HashSet`，改用基于 SQLite 目标代际 `INSERT OR IGNORE` 去重 + 有界 BFS/DFS 队列分页落盘，原生兼容 GDrive 历史多父目录节点并保证峰值 RSS 严格有界。
-2. **大增量回退保护（防 `sync_changes` 爆内存）**：为 `sync_changes_locked` 中的 `all_changes` 和 `moved_in_dirs` 增量积压设置上限（例如累计变更或移入节点数超过 50,000），超限时放弃内存聚合，直接切换为流式 Shadow Generation 重建，守住 `<= 64 MiB` 内存红线。
-3. **节点预算熔断 + 持久化 `overflowed_at`（防每次运行反复撞墙）**：`auto` 模式下单次全量建库超过 `max_inventory_nodes`（默认 `500_000`）即中止建库、回滚未激活代际、在 `scope_meta` 持久化 `overflowed_at` 冷却标记（例如 7 天内不再反复尝试全量建库，直接走流式遍历），同时提示用户配置收窄的 `root_folder_id`。
-4. **建库后日常同步复杂度恒为 `O(Δ)`**：50 万目录里只有 5 个文件变动时，单次 `changes.list` 仅需 1 次 HTTP 请求即可保持强一致。
-
----
-
-### 模块 C：单 `DeltaScope` 独立紧凑 Shard + 竞态安全的 Shadow Generation & Token CAS
-
-#### 1. 完整 `DeltaScope` 隔离（根治多 `root_id` / 多视图互踩）
-- 扩展 `DeltaScope` 字段，显式纳入影响节点投影的全部维度：
-  - `remote_name`、`principal`、`corpus_id`、`root_id`、`view_flags`（如 `shared_with_me`、`trashed_only`）。
-- **每个完整 `DeltaScope` 独占一个 SQLite Shard 文件**（`inventory/<sha256(scope)>.db`）：
-  - 彻底消除共享盘下不同 `root_id` / 不同 `principal` 共享同一张表时互相删除对方活跃代际的风险（根治 `sync --delete` 误删隐患）。
-  - `DeltaInventoryStore` 全部读写方法统一接收 `&DeltaScope`。
-  - 表内**彻底省去重复存储冗长的 `remote_name` 和 `corpus_id`**，并复用 `schema.rs` 成熟的位打包编码（`flags` 编码 `EntryKind` + `HashKind` + `trashed` + `raw == nfc` 省略优化 + 二进制 `hash_blob` + 保留 `etag` 与 shortcut 目标字段），50 万节点磁盘占用降低 **60%+**。
-
-#### 2. 紧凑 Schema v2（单 Shard 内无需 `remote_name` / `corpus_id`）
-
-```sql
--- 仅 1 行，记录本 Shard 归属与代际/游标/熔断状态
-CREATE TABLE scope_meta (
-    id                 INTEGER PRIMARY KEY CHECK (id = 1),
-    remote_name        TEXT NOT NULL,          -- 供 maintenance/inventory.rs 孤儿识别
-    scope_fingerprint  TEXT NOT NULL,
-    token              TEXT,                   -- 当前已提交的增量游标
-    active_generation  INTEGER NOT NULL DEFAULT 0,
-    last_allocated_gen INTEGER NOT NULL DEFAULT 0, -- 单调递增发号器，永不碰撞
-    overflowed_at      INTEGER,                -- 超 max_inventory_nodes 熔断时间戳
-    updated_at         INTEGER NOT NULL
-);
-
--- 紧凑节点表（兼容 GDrive Shortcut target_id/target_mime、etag、多哈希算法）
-CREATE TABLE delta_nodes (
-    generation   INTEGER NOT NULL,
-    file_id      TEXT NOT NULL,
-    parent_id    TEXT,
-    nfc_name     TEXT NOT NULL,
-    raw_name     TEXT,                         -- NULL 表示 raw_name == nfc_name
-    flags        INTEGER NOT NULL,             -- EntryKind + HashKind + trashed + shortcut bits
-    size         INTEGER NOT NULL DEFAULT 0,
-    mtime_ns     INTEGER NOT NULL DEFAULT 0,
-    etag         TEXT,
-    hash_blob    BLOB,
-    extra_meta   TEXT,                         -- 可选：如 GDrive shortcut target_id/mime
-    updated_at   INTEGER NOT NULL,
-    PRIMARY KEY (generation, file_id)
-);
-CREATE INDEX idx_delta_nodes_parent
-    ON delta_nodes(generation, parent_id, nfc_name);
-```
-
-#### 3. 严格竞态安全的 MVCC + CAS 协议
-1. **原子发号（绝不用 `active_generation + 1`）**：
-   - Bootstrap 启动时在 `BEGIN IMMEDIATE` 中执行 `UPDATE scope_meta SET last_allocated_gen = last_allocated_gen + 1 RETURNING last_allocated_gen, active_generation, token`，得到全局唯一的 `my_gen` 与基线 `(expected_gen, expected_token)`。
-2. **流式写盘 + CAS 激活**：
-   - 抓取期间所有批次写入 `generation = my_gen`（并发读只查 `WHERE generation = active_generation`，零阻塞、崩溃无半成品）。
-   - 全部抓取完毕后在单个 `BEGIN IMMEDIATE` 事务中 CAS 激活：
-     ```sql
-     UPDATE scope_meta
-     SET active_generation = ?1, token = ?2, overflowed_at = NULL, updated_at = ?3
-     WHERE id = 1
-       AND active_generation = ?4
-       AND token IS ?5;
-     ```
-   - 若影响行数为 0，说明并发进程已先一步提交了更新的快照，本进程放弃激活并仅清理 `my_gen`；绝不覆盖更新的快照或回退 `token`。
-3. **安全的非活跃代际回收（绝不误杀在途 Bootstrap）**：
-   - 严禁普通读进程启动时无锁删除 `generation > active_generation`。
-   - 仅在持有本 scope 的同步/清理异步互斥锁（确认无在途 writer）时，按标准 SQLite 兼容的分块语法回收旧代与孤儿代：
-     ```sql
-     DELETE FROM delta_nodes
-     WHERE rowid IN (
-         SELECT rowid FROM delta_nodes WHERE generation != ?1 LIMIT 5000
-     );
-     ```
-4. **增量同步 Token CAS**：
-   - `apply_change_batch` 携带 `expected_generation` 与 `expected_token`，在 `BEGIN IMMEDIATE` 中先 CAS 更新 `scope_meta.token`；若返回 0 行则 `ROLLBACK` 并返回 `ApplyOutcome::StaleToken`，上层重读最新快照。
-5. **与 `StateActor` 和 `maintenance/inventory.rs` 对齐**：
-   - **消除 `StateActor` 队头阻塞**：大批量 `inventory` 写入与分块删除不应长时间独占 `journal.db` 所在的单线程 actor（拆分独立 inventory worker 或把 `inventory` 分片操作独立于 `journal` 事务线程），避免大盘建库/清理拖慢正常传输的 `operations` 落盘。
-   - **适配 `maintenance/inventory.rs` 空库判定**：检查 `delta_nodes` 实际行数（而非把仅含 1 行空 `scope_meta` 当作非空），确保空缓存分片仍能被 `RemoveEmpty` 正常回收。
-   - **v1 → v2 升级零负担**：检测到 `INVENTORY_SCHEMA_VERSION < 2` 时直接 `DROP` 旧缓存表并重建 v2（可重建缓存无需搬运旧脏数据）。
+1. **零 SQLite 耦合的冷却存储（`rship-transport/src/cooldown.rs`）**：
+   - 存放于 `<state_dir>/cooldowns/<hash>.json`，`<hash>` 为 `sha256("rship-cooldown-v2\0" + effective_quota_group + "\0" + plane)` 的前 24 位小写十六进制字符（`plane` ∈ `"control" | "data" | "any"`）。`effective_quota_group` 默认取 `remote_name`，配置 `quota_group` 后多个指向同一账号的远程别名可共享同一冷却窗口。
+   - **无状态目录零副作用**：若磁盘上不存在 `state_dir`，读取返回 `None` 且写入静默跳过；`cooldowns/` 通过非递归 `create_dir` 创建。移除了旧的 `read_only_state` 限制，只要 `state_dir` 存在，只读命令（`ls`、`check`、`cat`）也会参与共享冷却。
+   - **脱离异步 worker 的串行单调合并写**：`ScopedLimiter` 通过发后即忘（fire-and-forget）的 `tokio::task::spawn_blocking` 异步写盘。写入端先争抢同 scope 锁文件 `cooldowns/<hash>.lock`（非阻塞 `try_lock` 预算 `50ms`，争用则尽力跳过），重读并仅对合法窗口取最大值合并，写入独立临时文件并以 `(1, 2, 4ms)` 瞬态退避原子 `rename`，同时顺带清理超过 `1h` 的残留 `.*.tmp` 文件。
+   - **时钟偏移与损坏校验**：若 `updated_at_ms > now + 5s`、`backoff_until_ms - updated_at_ms` 超出 `[0, max_cooldown]` 或 `backoff_until_ms > now + max_cooldown + 5s`（`DEFAULT_SHARED_COOLDOWN_MAX = 30s`），该记录在读取时被忽略、在写入时被直接覆盖。
+2. **限流器语义（`rship-transport/src/limiter.rs`）**：
+   - **双平面 1s 下限**：`record_throttle_cooldown` 在控制面与数据面均执行 `clamp(max(signal, 1s), max_cooldown)`（`MIN_SHARED_THROTTLE_COOLDOWN = 1s`），确保每秒轮询一次的同伴进程能可靠观察到冷却窗口。
+   - **本地与同伴语义分离**：`record_throttle` 执行单次 CUBIC 乘性降速（`0.5s` 合并窗口）。进程自身触发的暂停（`local_backoff_until_ms`）按精确窗口休眠，**不附加唤醒抖动，也不重复触发 CUBIC 降速**（无论是否接入 `SharedCooldownStore` 行为一致）。从磁盘读到更长的同伴窗口（`peer_backoff_until_ms`）时，休眠剩余时间加 `0..=1500ms` 防惊群随机抖动，且每轮新同伴波次仅执行一次 CUBIC 降速。
+   - **零读盘惊群与窗口后限速对齐**：`acquire_send_permit` 在读文件*之前*即在互斥锁内抢占 `last_shared_poll_ms`（每 scope 每秒最多 1 次极小文件读），且先完成 Phase 1 冷却休眠，再进入 Phase 2 申请 TPS / CUBIC 令牌，杜绝冷却结束瞬间的突发请求击穿 `--tpslimit`。
+   - 全部 7 个 HTTP 后端（`gdrive`、`s3`、`gcs`、`azureblob`、`dropbox`、`onedrive`、`webdav`）的控制面与数据面均已接入。
+3. **可选跨进程并发槽位（`rship-transport/src/slots.rs`、`rship/src/client/mod.rs`）**：
+   - 全部 7 个 HTTP 远程配置均支持 `max_concurrent_processes = N`（`N >= 1`；`0` 报 `ErrorKind::Config`；未设置则不限制且零文件系统活动）。
+   - 使用 `N` 个 OS 建议排他锁文件 `<state_dir>/locks/slots/<sha256(quota_group)>.<i>.lock`（`i` ∈ `0..N`，64 位十六进制摘要）。
+   - 每个 `RshipClient` 对同一 `quota_group` 最多持有 1 个槽位直至 `shutdown()` 或释放；进程崩溃时由操作系统内核自动回收。包装远程（如 `crypt`）自动继承内层远程的槽位约束。
+   - 异步入口（`resolve_async`、CLI 命令、异步 SDK 构建器）采用可取消的有界抖动轮询（`5..=50ms`），超过 `1.5s` 触发 `Notice::LockWait`。同步入口 `RshipClient::resolve` / `resolve_file` 仅做单次非阻塞探测，全部 `N` 槽占满时立即返回 `ErrorKind::LockBusy`。
 
 ---
 
-### 模块 D：跨进程共享 429 冷却信号（完全与 `journal.db` 解耦）
+## 5. 量化验收标准与实测数据
 
-为避免 `journal.db`（`PRAGMA synchronous = FULL`）锁竞争、不破坏 `ls`/`check`/`--dry-run` 零落盘契约、且保持 `rship-transport` 不依赖 `rship-state` 的分层纯净：
-
-- **存储形式**：在 `<state_dir>/cooldowns/<scope_hash>.json` 写入极小原子临时文件 + rename（内容仅 `{ "backoff_until_ms": ..., "updated_at_ms": ... }`）。
-- **零副作用写入门控**：
-  - 仅在 `<state_dir>` 已存在且当前并非 `--dry-run` 时才写盘；
-  - 正常 2xx 请求**完全不写盘**，仅在真正触发 `429` / `userRateLimitExceeded` 时写入；
-  - 冷却上限严格受 `DEFAULT_MAX_RETRY_DELAY`（`30s`）封顶，防御服务端/代理返回异常超大 `Retry-After` 导致全局停摆。
-- **防“全员同毫秒齐射”二次惊群**：
-  - 并发 CLI 进程的 `ScopedLimiter` 在冷却窗口内被唤醒时，**强制叠加随机去同步抖动（Jitter，如 `0..1500ms`）并同步触发本进程 CUBIC 限流器的 `on_throttle()` 降速**，平滑恢复并发流量。
+| 验收项 | 已验证契约与实测结果 |
+|---|---|
+| **窄查询与流式命令零冷启动全盘扫描** | 冷启动 `auto` 模式下的 `rship ls`、`rship ls -R \| head`、`copy`、`move` 以及深层前缀 `sync`（深度 > 1）执行 **0 次** `changes.getStartPageToken` / `changes.list` 调用且不写入 token（已由 `phase5_cold_recursive_root_ls_head_drop_makes_zero_changes_feed_calls_and_stores_no_token`、`phase2_transfer_engine_sets_prefer_full_sync_only_for_sync_mode` 与深度门控测试验证）。 |
+| **同伴 bootstrap 与点操作零互锁等待** | 同一 `state_dir` 上开启两个独立 `StateActor`：进程 A 停在 bootstrap 中途时，进程 B 的 `list`、`stat`、`mkdir` 立即完成，零等待（`phase1_*` 一致性测试）。 |
+| **取消场景下的 OAuth2 令牌轮转安全** | 并发进程与 `SIGINT`/`SIGTERM` 取消下实现 **零 `invalid_grant`**（受保护刷新任务持 `<token_file>.lock` + 退出 `10s` 排空）。*明确排除范围*：若服务端完成轮转后、本地原子 rename 完成前遭遇不可捕获强杀（`SIGKILL` / 断电），属于无服务端幂等键的 OAuth2 协议固有边界，不在本机制覆盖范围内。 |
+| **`sync_changes` 峰值内存有界（`<= 64 MiB`）** | 在独立子进程 release 模式下实测（`acceptance_gdrive_sync_changes_mem_cap_rss_under_64mib`，`#[ignore]`，Linux `VmHWM`，`mimalloc` v3，最坏情形下全量更新既有节点）：原默认上限 `50,000` 测得峰值 RSS 为 **`106.21 MiB`**（超标）；将默认 `sync_changes_mem_cap` 下调至 **`20,000`** 后，实测峰值 RSS 为 **`57.75 MiB <= 64.0 MiB`**。 |
+| **即时 `SIGINT` / `SIGTERM` 取消** | `SIGINT` 返回 `130`，Unix `SIGTERM` 返回 `143`，第二次信号立即强退；取消路径完整刷写 WAL 与关闭 `StateActor`，并由 `rt.shutdown_timeout(500ms)` 约束退出耗时。 |
+| **L0 LRU 16,384 容量稳定性** | 120,000 次确定性随机操作对比参考模型，验证严格 LRU 淘汰顺序、插入零悬崖式清空，以及全部失效后内部索引（`by_key`、`by_parent`、`by_folder`）与 `free` 槽位表 100% 归零一致（`phase5_indexed_dir_lru_16384_capacity_100k_ops_model_check_and_cleanup`）。 |
+| **跨进程 429 风暴抑制** | 多客户端共享 `FileCooldownStore` 对战 `429 + Retry-After: 5` 模拟服务端，验证总限流请求数受控、窗口过期后无超出 `--tpslimit` 的突发、`state_dir` 不存在时零文件写入，并验证 S3 `SlowDown` 数据面链路。 |
+| **跨进程锁等待语义** | 采用**有界抖动轮询（`5..=50ms`）**，`mkdir`/OAuth2 超时 `300s`、进程槽位无超时，等待 `1.5s` 发出 `Notice::LockWait`；**不承诺**跨进程严格 FIFO 公平。 |
 
 ---
 
-## 5. 分阶段实施计划
+## 6. 参数一览：可配置项 vs 编译期常量
 
-| 阶段 | 核心交付 | 涉及 Crate | 关键验收指标 |
+### 6.1 可配置项
+
+| 配置键 / 参数 | 配置位置 | 默认值 | 说明与校验 |
 |---|---|---|---|
-| **Phase 1：可取消异步文件锁 + 全命令 `Ctrl-C`** | 新增零睡眠 `ProcessLock::try_acquire_once`；实现两级异步锁（in-process keyed `Mutex` + `Clock::sleep` 5~50ms 抖动轮询，无 `FollowerReady`）；替换 `acquire_blocking` 与 `FileTokenStore::lock_refresh`（锁路径保持 `<token_file>.lock`）；CLI 所有子命令补齐顶层 `Ctrl-C` `select!`；规范等待提示避免污染 `--json-progress`/`--tui` | `rship-state`, `rship-transport`, `rship-backends`, `rship-cli` | 1. 持锁等待期间 `Ctrl-C` `< 100ms` 退出<br/>2. 8 并发 CLI 触发 OAuth 轮转或同步，模拟 Leader 中途崩溃/取消，无 `invalid_grant` 并发重放<br/>3. Windows delete-pending 并发压力测试通过<br/>4. `VirtualClock` 测试不挂起 |
-| **Phase 2：冷启动治理 + L0 真 LRU** | `ListOptions` 新增 `prefer_full_sync`（仅 `sync`/`bisync`/`check`/`dedupe` 置 `true`）；新增 `metadata_cache = auto\|sparse\|full\|off`（透传 `crypt`）；L0 `dir_id_cache` 升级为 16,384 容量真 LRU + 轻邻接索引 | `rship-core`, `rship-backends`, `rship`, `rship-cli` | 1. 无 `token` 时 `rship ls gdrive:sub/dir` 与 `rship ls -R \| head` 0 次触发 `bootstrap`<br/>2. L0 LRU 压测无整表清空抖动且级联失效正确 |
-| **Phase 3：单 Scope 紧凑 Shard + MVCC / CAS + 有界内存** | Inventory Schema v2（完整 `DeltaScope` 独立 shard + 紧凑位打包 + `etag`/`hash_kind`/`extra_meta`）；`last_allocated_gen` + CAS 激活 + 持锁分块回收（`WHERE rowid IN (... LIMIT 5000)`）；`bootstrap` 与 `sync_changes` 全面有界内存 + `overflowed_at` 熔断；解耦 `StateActor` inventory 写线程防 HoL 阻塞；适配 `maintenance/inventory.rs` 空库判定 | `rship-core`, `rship-state`, `rship-backends` | 1. 同共享盘不同 `root_id` 并发重建互不干扰，绝不引发 `sync --delete` 误删<br/>2. 模拟 10 万~50 万目录建库中途崩溃，线上快照完整且峰值 RSS `<= 64 MiB`<br/>3. 超 `max_inventory_nodes` 触发 `overflowed_at` 熔断后二次运行无空转抖动<br/>4. 并发 `apply_change_batch` CAS 永不倒退 token |
-| **Phase 4：跨进程共享 429 冷却（解耦小文件）** | `rship-transport` 引入可选 `SharedCooldownStore` trait + `<state_dir>/cooldowns/<hash>.json` 原子文件实现（上限 30s、随机 Jitter 唤醒 + 联动 CUBIC `on_throttle`） | `rship-transport`, `rship`, `rship-cli` | 1. 多 CLI 并发模拟 429 场景，总 429 请求数显著下降且无到期齐射雪崩<br/>2. `--dry-run` / 只读无 `state_dir` 场景零文件创建副作用 |
-| **Phase 5（后续按需）：OneDrive / Dropbox 独立原生增量加速** | 严格按原生协议建模：OneDrive 保留 `root:/path:` 直达，仅无 `remoteItem` 时启用 `/delta` 全树加速；Dropbox 采用独立 `fold_path` 扁平表对接 `list_folder/continue` | `rship-backends`, `rship-state` | 各自的 conformance 套件全绿且不引入任何寻址性能退化 |
+| `metadata_cache`（`--metadata-cache`、`RSHIP_METADATA_CACHE`） | `[remotes.<name>]`（`gdrive`）、CLI 全局参数、环境变量、`RuntimeOptions`、`GdriveConfig` | `auto`（TOML 远程） | `auto \| sparse \| full \| off`（`none` 为 `off` 别名）。`--no-changes-feed` 始终强制 `sparse`。旧配置 `use_changes_feed = true` 映射为 `auto`，`false` 映射为 `sparse`。 |
+| `max_inventory_nodes` | `[remotes.<name>]`（`gdrive`）、`GdriveConfig` | `500_000` | 必须 `> 0`。`auto` 模式冷启动 bootstrap 节点数熔断上限（`full` 模式不启用）。 |
+| `overflow_cooldown`（`overflow_cooldown_secs`） | `[remotes.<name>]`（`gdrive`）、`GdriveConfig` | `"7d"`（`604_800s`） | 时长字符串（`>= 1s` 或 `"0s"`）。触发 `max_inventory_nodes` 后跳过重复 `auto` 冷启动的冷却期。 |
+| `sync_changes_mem_cap` | `[remotes.<name>]`（`gdrive`）、`GdriveConfig` | **`20_000`** | 必须 `> 0`。根据 release RSS 实测从 `50_000` 下调，确保最坏情形峰值 RSS `<= 64 MiB`（实测 `57.75 MiB`）。 |
+| `l1_validation_ttl` | `[remotes.<name>]`（`gdrive`）、`GdriveConfig` | `"60s"` | 时长字符串（`"0s"` 关闭点操作对 L1 的信任）。 |
+| `quota_group` | `[remotes.<name>]`（全部 7 个 HTTP 后端）、`*Config` | 远程名 | 非空字符串；将指向同一账号的多个远程别名聚合至同一冷却文件与进程槽位组。 |
+| `max_concurrent_processes` | `[remotes.<name>]`（全部 7 个 HTTP 后端） | 未设置（不限） | 设置时必须 `>= 1`。未设置时零文件系统活动。 |
+| `max_cooldown` | `FileCooldownStore::with_max_cooldown`（SDK） | `30s` | 持久化与执行共享冷却窗口的硬上限（`DEFAULT_SHARED_COOLDOWN_MAX`）。 |
 
----
+### 6.2 编译期常量
 
-## 6. 默认参数与配置清单
-
-| 配置项 | 默认值 | 说明 |
-|---|---|---|
-| `metadata_cache` | `auto` | `prefer_full_sync = false` 走流式 + L0 LRU；`prefer_full_sync = true` 且未超预算启用增量全量镜像 |
-| `max_inventory_nodes` | `500_000` | 单 scope 全量镜像上限；超出后记录 `overflowed_at` 并降级为流式遍历 |
-| `overflow_cooldown` | `7d` | 触达 `max_inventory_nodes` 熔断后的冷却期，期间不重复尝试全量建库 |
-| `sync_changes_mem_cap` | `50_000` | 单次增量同步累计变更/移入节点内存上限；超限直接切换流式 Shadow Generation 重建 |
-| `l0_dir_cache_cap` | `16_384` | 进程内真 LRU 容量（含 `parent -> children` 轻邻接索引） |
-| `async_lock_poll_interval` | `5ms..50ms` | 有界随机抖动轮询间隔（经 `Clock::sleep` 注入，防止饥饿与虚拟时钟死锁） |
-| `shared_cooldown_max` | `30s` | 跨进程共享 429 冷却封顶时长（唤醒叠加 `0..1500ms` 随机 Jitter 并触发 CUBIC 降速） |
-| `lock_wait_notice_after` | `1.5s` | 仅通过 `tracing`/`EventSink` 上报，严格禁止污染 `--json-progress` 与 `--tui` |
+| 常量名 | 所在模块 | 数值 | 作用 |
+|---|---|---|---|
+| `BOOTSTRAP_LEASE_TTL_SECS` | `rship-core::state` | `120s` | 崩溃 bootstrap 租约过期可被接管的时间阈值 |
+| `BOOTSTRAP_HEARTBEAT_INTERVAL_SECS` | `rship-core::state` | `30s` | bootstrap 抓取过程中的租约心跳续期间隔 |
+| `AUTO_MIRROR_MAX_PREFIX_DEPTH` | `rship-backends::gdrive` | `1` | `auto` 模式下允许 `prefer_full_sync = true` 冷启动 bootstrap 的最大前缀深度 |
+| `L0_DIR_CACHE_CAPACITY` | `rship-backends::gdrive` | `16_384` | 进程内 `IndexedDirLru` 容量上限 |
+| `MAX_POINT_OP_CHANGE_PAGES` | `rship-backends::gdrive` | `10` | 点操作 L1 校验单次最多拉取的 `changes.list` 页数 |
+| `POINT_OP_LOCK_BUSY_BACKOFF_MS` | `rship-backends::gdrive` | `2_000ms` | 点操作校验遇 `"sync"` 锁忙时的负缓存退避 |
+| `POINT_OP_FAILURE_BACKOFF_MS` | `rship-backends::gdrive` | `30_000ms` | 点操作校验失败/溢出/不完整时的负缓存退避 |
+| `CATCH_UP_COALESCE_WAIT` | `rship-backends::gdrive` | `2s` | `catch_up` 跨进程试锁合并的最大等待时长 |
+| `MAX_CATCH_UP_CAS_ATTEMPTS` | `rship-backends::gdrive` | `3` | `catch_up` 退回 `NeedsLive` 前的 Token CAS 重试次数 |
+| `INVENTORY_FLUSH_BATCH` | `rship-backends::gdrive` | `2_000` | 单次 `write_bootstrap_chunk` 写入行数 |
+| `CHUNKED_DELETE_LIMIT` | `rship-state::actor::delta` | `5_000` | 清理非活跃 Shadow Generation 时每事务删除行数 |
+| `DEFAULT_SCOPE_LOCK_TIMEOUT` | `rship-state::lock` | `300s` | `FileScopeLocker::acquire`（`mkdir:<prefix>`）异步等待超时 |
+| `OAUTH_LOCK_TIMEOUT` | `rship-transport::oauth` | `300s` | `<token_file>.lock` 异步等待超时 |
+| 锁/槽位等待通知阈值 | `lock.rs`、`oauth/mod.rs`、`slots.rs` | `1.5s` | 触发 `Notice::LockWait` 的等待时长阈值 |
+| 锁/槽位轮询抖动区间 | `lock.rs`、`oauth/mod.rs`、`slots.rs` | `5..=50ms` | 有界抖动 `Clock::sleep` 轮询间隔 |
+| OAuth 刷新排空预算 | `rship/client`、`rship-cli/main` | `10s` | 退出或 `shutdown()` 调用 `drain_inflight_refreshes` 的最大等待时长 |
+| CLI 运行时关闭超时 | `rship-cli/main.rs` | `500ms` | 结束或取消后 `rt.shutdown_timeout` 的退出兜底时限 |
+| `SHARED_COOLDOWN_POLL_INTERVAL_MS` | `rship-transport::limiter` | `1_000ms` | 单 scope 磁盘轮询 `cooldowns/<hash>.json` 的最小间隔 |
+| `SHARED_COOLDOWN_WAKE_JITTER_MAX_MS` | `rship-transport::limiter` | `1_500ms` | 仅对同伴冷却窗口附加的防惊群随机唤醒抖动上限 |
+| `MIN_SHARED_THROTTLE_COOLDOWN` | `rship-transport::limiter` | `1s` | 控制面与数据面限流冷却窗口的统一下限 |
+| `SHARED_COOLDOWN_WRITE_COALESCE_MS` | `rship-transport::limiter` | `250ms` | 触发重写冷却文件所需的最小截止时间推进量 |
+| `COOLDOWN_CLOCK_SKEW_TOLERANCE_MS` | `rship-transport::cooldown` | `5_000ms` | 校验落盘冷却时间戳时允许的前向时钟偏移 |
+| `COOLDOWN_LOCK_RETRY_BUDGET` | `rship-transport::cooldown` | `50ms` | `FileCooldownStore` 争抢 scope 写锁的预算（超时尽力跳过） |
+| `STALE_COOLDOWN_TMP_MAX_AGE` | `rship-transport::cooldown` | `3_600s`（`1h`） | 清理残留 `cooldowns/.*.tmp` 文件的最小存活时间 |

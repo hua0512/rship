@@ -100,6 +100,9 @@ impl BisyncEngine {
                             false,
                         ));
                     }
+                    Err(e) if e.is_cancelled() => {
+                        out.cancelled = true;
+                    }
                     Err(e) => {
                         if let Some(p) = &self.progress {
                             p.inc_errors();
@@ -176,6 +179,9 @@ impl BisyncEngine {
                             b.size,
                             false,
                         ));
+                    }
+                    Err(e) if e.is_cancelled() => {
+                        out.cancelled = true;
                     }
                     Err(e) => {
                         if let Some(p) = &self.progress {
@@ -259,6 +265,9 @@ impl BisyncEngine {
                                             p.inc_files_done();
                                         }
                                     }
+                                    Err(e) if e.is_cancelled() => {
+                                        out.cancelled = true;
+                                    }
                                     Err(e) => {
                                         if let Some(p) = &self.progress {
                                             p.inc_errors();
@@ -327,6 +336,9 @@ impl BisyncEngine {
                                         if let Some(p) = &self.progress {
                                             p.inc_files_done();
                                         }
+                                    }
+                                    Err(e) if e.is_cancelled() => {
+                                        out.cancelled = true;
                                     }
                                     Err(e) => {
                                         if let Some(p) = &self.progress {
@@ -464,6 +476,9 @@ impl BisyncEngine {
                                                     p.inc_files_done();
                                                 }
                                             }
+                                            Err(e) if e.is_cancelled() => {
+                                                out.cancelled = true;
+                                            }
                                             Err(e) => {
                                                 if let Some(p) = &self.progress {
                                                     p.inc_errors();
@@ -482,21 +497,26 @@ impl BisyncEngine {
                                         }
                                     }
                                     (Err(e1), Err(e2)) => {
-                                        if let Some(p) = &self.progress {
-                                            p.inc_errors();
-                                            p.inc_errors();
-                                            p.record_worker_skip(ae.size);
-                                        }
-                                        for e in [e1, e2] {
-                                            let info = TransferErrorInfo::from_error_with_message(
-                                                Some(conflict_rel.as_str().to_string()),
-                                                &e,
-                                                format!(
-                                                    "keep-both conflict copy `{conflict_rel}`: {e}"
-                                                ),
-                                            );
-                                            emitter.emit_error(info.clone());
-                                            out.errors.push(info);
+                                        if e1.is_cancelled() || e2.is_cancelled() {
+                                            out.cancelled = true;
+                                        } else {
+                                            if let Some(p) = &self.progress {
+                                                p.inc_errors();
+                                                p.inc_errors();
+                                                p.record_worker_skip(ae.size);
+                                            }
+                                            for e in [e1, e2] {
+                                                let info =
+                                                    TransferErrorInfo::from_error_with_message(
+                                                        Some(conflict_rel.as_str().to_string()),
+                                                        &e,
+                                                        format!(
+                                                            "keep-both conflict copy `{conflict_rel}`: {e}"
+                                                        ),
+                                                    );
+                                                emitter.emit_error(info.clone());
+                                                out.errors.push(info);
+                                            }
                                         }
                                     }
                                     (Ok((ca_e, ca_op)), Err(e)) => {
@@ -514,20 +534,24 @@ impl BisyncEngine {
                                         if let Some(id) = ca_op {
                                             let _ = self.journal.delete_operation(&id).await;
                                         }
-                                        if let Some(p) = &self.progress {
-                                            p.record_worker_skip(be.size);
-                                            p.inc_errors();
-                                            p.record_worker_skip(ae.size);
+                                        if e.is_cancelled() {
+                                            out.cancelled = true;
+                                        } else {
+                                            if let Some(p) = &self.progress {
+                                                p.record_worker_skip(be.size);
+                                                p.inc_errors();
+                                                p.record_worker_skip(ae.size);
+                                            }
+                                            let info = TransferErrorInfo::from_error_with_message(
+                                                Some(conflict_rel.as_str().to_string()),
+                                                &e,
+                                                format!(
+                                                    "keep-both conflict copy `{conflict_rel}`: {e}"
+                                                ),
+                                            );
+                                            emitter.emit_error(info.clone());
+                                            out.errors.push(info);
                                         }
-                                        let info = TransferErrorInfo::from_error_with_message(
-                                            Some(conflict_rel.as_str().to_string()),
-                                            &e,
-                                            format!(
-                                                "keep-both conflict copy `{conflict_rel}`: {e}"
-                                            ),
-                                        );
-                                        emitter.emit_error(info.clone());
-                                        out.errors.push(info);
                                     }
                                     (Err(e), Ok((cb_e, cb_op))) => {
                                         // Best-effort cleanup of the orphan conflict copy on Side B.
@@ -543,20 +567,24 @@ impl BisyncEngine {
                                         if let Some(id) = cb_op {
                                             let _ = self.journal.delete_operation(&id).await;
                                         }
-                                        if let Some(p) = &self.progress {
-                                            p.record_worker_skip(be.size);
-                                            p.inc_errors();
-                                            p.record_worker_skip(ae.size);
+                                        if e.is_cancelled() {
+                                            out.cancelled = true;
+                                        } else {
+                                            if let Some(p) = &self.progress {
+                                                p.record_worker_skip(be.size);
+                                                p.inc_errors();
+                                                p.record_worker_skip(ae.size);
+                                            }
+                                            let info = TransferErrorInfo::from_error_with_message(
+                                                Some(conflict_rel.as_str().to_string()),
+                                                &e,
+                                                format!(
+                                                    "keep-both conflict copy `{conflict_rel}`: {e}"
+                                                ),
+                                            );
+                                            emitter.emit_error(info.clone());
+                                            out.errors.push(info);
                                         }
-                                        let info = TransferErrorInfo::from_error_with_message(
-                                            Some(conflict_rel.as_str().to_string()),
-                                            &e,
-                                            format!(
-                                                "keep-both conflict copy `{conflict_rel}`: {e}"
-                                            ),
-                                        );
-                                        emitter.emit_error(info.clone());
-                                        out.errors.push(info);
                                     }
                                 }
                             } else {
@@ -612,6 +640,9 @@ impl BisyncEngine {
                                         if let Some(p) = &self.progress {
                                             p.inc_files_done();
                                         }
+                                    }
+                                    Err(e) if e.is_cancelled() => {
+                                        out.cancelled = true;
                                     }
                                     Err(e) => {
                                         if let Some(p) = &self.progress {
@@ -674,6 +705,9 @@ impl BisyncEngine {
                                         if let Some(p) = &self.progress {
                                             p.inc_files_done();
                                         }
+                                    }
+                                    Err(e) if e.is_cancelled() => {
+                                        out.cancelled = true;
                                     }
                                     Err(e) => {
                                         if let Some(p) = &self.progress {
@@ -802,6 +836,9 @@ impl BisyncEngine {
                                 Ok(Some(_)) => {
                                     VerifyDeleteOutcome::ModifiedConcurrently(item.nfc_path)
                                 }
+                                Err(err) if err.is_cancelled() || cancel.is_cancelled() => {
+                                    VerifyDeleteOutcome::Cancelled
+                                }
                                 Err(err) => VerifyDeleteOutcome::StatFailed(item.nfc_path, err),
                             }
                         }
@@ -910,6 +947,10 @@ impl BisyncEngine {
                                 .await;
                         }
                     }
+                    Err(err) if err.is_cancelled() || self.cancel.is_cancelled() => {
+                        report.cancelled = true;
+                        return Ok((deleted, deleted_files));
+                    }
                     Err(err) => {
                         if let Some(p) = &self.progress {
                             p.inc_errors();
@@ -965,6 +1006,7 @@ impl BisyncEngine {
                             }
                             match b.delete(&bp).await {
                                 Ok(()) => Some(Ok(nfc)),
+                                Err(err) if err.is_cancelled() || cancel.is_cancelled() => None,
                                 Err(err) => Some(Err((nfc, err))),
                             }
                         }

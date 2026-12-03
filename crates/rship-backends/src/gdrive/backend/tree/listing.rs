@@ -18,7 +18,16 @@ use crate::gdrive::query::{
 };
 
 use super::super::GdriveBackend;
+use super::super::inventory::{CatchUpOutcome, CatchUpPolicy};
 use super::{ProbeFileOutcome, RemoteChildrenPage, ResolvedDriveNode};
+
+/// Maximum prefix depth (`prefix.segments().count()`) eligible for cold full-drive
+/// inventory bootstrap in [`MetadataCacheMode::Auto`] when
+/// [`ListOptions::prefer_full_sync`] is `true`.
+///
+/// Cold deep-prefix syncs (depth > 1, e.g. `records/2026/12/02`) stream live without
+/// crawling the entire remote drive root.
+pub const AUTO_MIRROR_MAX_PREFIX_DEPTH: usize = 1;
 
 /// Maximum concurrent `files.list` page RPCs during directory traversal.
 const MAX_LIST_CONCURRENCY: usize = 8;
@@ -137,39 +146,69 @@ impl GdriveBackend {
         let base_depth = prefix.segments().count();
         let effective_max_depth = options.effective_max_depth();
 
-        let use_inventory = match self.inner.cfg.effective_metadata_cache() {
-            MetadataCacheMode::Full => true,
-            MetadataCacheMode::Auto => {
-                let scope = self.scope();
-                if self.is_in_overflow_cooldown(&scope).await {
-                    false
-                } else if self
+        let mode = self.inner.cfg.effective_metadata_cache();
+        let mut fell_back_from_inventory = false;
+        if matches!(mode, MetadataCacheMode::Auto | MetadataCacheMode::Full) {
+            let scope = self.scope();
+            let in_auto_cooldown =
+                mode == MetadataCacheMode::Auto && self.is_in_overflow_cooldown(&scope).await;
+            if !in_auto_cooldown {
+                let allow_rebuild = mode == MetadataCacheMode::Full
+                    || (mode == MetadataCacheMode::Auto
+                        && options.prefer_full_sync
+                        && base_depth <= AUTO_MIRROR_MAX_PREFIX_DEPTH);
+                let has_token = self
                     .inner
                     .inventory
                     .get_change_token(&scope)
                     .await?
-                    .is_some()
-                {
-                    true
+                    .is_some();
+
+                if !has_token {
+                    if allow_rebuild {
+                        let report = self.bootstrap_inventory().await?;
+                        if report.incomplete_search {
+                            return Err(Error::protocol(
+                                "Google Drive returned incompleteSearch=true during inventory bootstrap; blocking incomplete observation",
+                            ));
+                        }
+                        if !report.overflowed && !report.bootstrap_busy {
+                            return self.stream_cached_entries(prefix, options).await;
+                        }
+                        fell_back_from_inventory = true;
+                    }
+                    // No token and `!allow_rebuild` -> stream live with zero change-feed calls.
                 } else {
-                    options.prefer_full_sync
+                    match self
+                        .catch_up(CatchUpPolicy {
+                            allow_rebuild,
+                            max_pages: None,
+                        })
+                        .await?
+                    {
+                        CatchUpOutcome::Fresh(report) | CatchUpOutcome::Rebuilt(report) => {
+                            if report.incomplete_search {
+                                return Err(Error::protocol(
+                                    "Google Drive returned incompleteSearch=true during incremental changes.list sync; blocking incomplete observation",
+                                ));
+                            }
+                            if !report.overflowed && !report.bootstrap_busy {
+                                return self.stream_cached_entries(prefix, options).await;
+                            }
+                            fell_back_from_inventory = true;
+                        }
+                        CatchUpOutcome::NeedsLive(_reason) => {
+                            fell_back_from_inventory = true;
+                        }
+                    }
                 }
-            }
-            MetadataCacheMode::Sparse | MetadataCacheMode::Off | _ => false,
-        };
-        if use_inventory {
-            let report = self.sync_changes().await?;
-            if report.incomplete_search {
-                return Err(Error::protocol(
-                    "Google Drive returned incompleteSearch=true during incremental changes.list sync; blocking incomplete observation",
-                ));
-            }
-            if !report.overflowed {
-                return self.stream_cached_entries(prefix, options).await;
             }
         }
 
-        let Some(start_resolved) = self.resolve_rel_path_raw(prefix, true).await? else {
+        let Some(start_resolved) = self
+            .resolve_rel_path_raw_opts(prefix, true, !fell_back_from_inventory)
+            .await?
+        else {
             // Conformance invariant (`list_not_found_and_empty`): missing prefix -> empty stream.
             return Ok(Box::pin(futures::stream::empty()));
         };

@@ -248,7 +248,7 @@ impl TransferEngine {
                         self.observe_side(
                             &self.src,
                             &cfg.src_prefix,
-                            &cfg.filter,
+                            cfg,
                             scan_started_ns,
                             true,
                             &index
@@ -256,7 +256,7 @@ impl TransferEngine {
                         self.observe_side(
                             &self.dst,
                             &cfg.dst_prefix,
-                            &cfg.filter,
+                            cfg,
                             scan_started_ns,
                             false,
                             &index

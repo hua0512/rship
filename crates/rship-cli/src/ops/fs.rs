@@ -265,7 +265,7 @@ pub async fn execute_delete(args: DeleteArgs, rt: &mut CliRuntime<'_>) -> Result
 }
 
 pub async fn execute_purge(args: PurgeArgs, rt: &mut CliRuntime<'_>) -> Result<ExitCode> {
-    let (backend, prefix) = rt.resolve_backend(&args.target, None)?;
+    let (backend, prefix) = rt.resolve_backend(&args.target, None).await?;
 
     let mut files = Vec::new();
     let mut dirs = Vec::new();
@@ -395,7 +395,7 @@ pub async fn execute_mkdir(target: &str, rt: &mut CliRuntime<'_>) -> Result<Exit
             Ok(ExitCode::SUCCESS)
         }
         TargetPath::Remote { .. } => {
-            let (backend, prefix) = rt.resolve_backend(target, None)?;
+            let (backend, prefix) = rt.resolve_backend(target, None).await?;
             backend.mkdir(&prefix).await?;
             Ok(ExitCode::SUCCESS)
         }
@@ -412,7 +412,9 @@ pub async fn execute_cat(args: CatArgs, rt: &mut CliRuntime<'_>) -> Result<ExitC
     let budget = MemoryBudget::resolve(user_buf_cap);
     let pool = BufferPool::new(budget.buffer_pool_bytes, budget.stream_slice_bytes)?;
 
-    let (backend, rel) = rt.resolve_file_target(&args.target, false, Some(pool.clone()))?;
+    let (backend, rel) = rt
+        .resolve_file_target(&args.target, false, Some(pool.clone()))
+        .await?;
 
     let bp = BackendPath::from_rel(rel);
     let Some(entry) = backend.stat(&bp).await? else {
@@ -481,7 +483,9 @@ pub async fn execute_rcat(args: RcatArgs, rt: &mut CliRuntime<'_>) -> Result<Exi
     let budget = MemoryBudget::resolve(user_buf_cap);
     let pool = BufferPool::new(budget.buffer_pool_bytes, budget.stream_slice_bytes)?;
 
-    let (backend, rel) = rt.resolve_file_target(&args.target, true, Some(pool.clone()))?;
+    let (backend, rel) = rt
+        .resolve_file_target(&args.target, true, Some(pool.clone()))
+        .await?;
 
     let stdin_stream: ByteStream = Box::pin(futures::stream::try_unfold(
         tokio::io::stdin(),

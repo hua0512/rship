@@ -130,7 +130,8 @@ impl S3Backend {
         let scope = LimiterScope::new(
             &cfg.remote_name,
             format!("{}:{}", creds.scope_label(), cfg.bucket),
-        );
+        )
+        .with_opt_quota_group(cfg.quota_group.clone());
         let limiter_cfg = transport.config().default_rate_limit.clone();
         let control_limiter =
             transport.control_limiter_for_with_config(scope.clone(), limiter_cfg.clone());
@@ -368,7 +369,8 @@ impl S3Backend {
             .clone()
             .unwrap_or_else(|| S3CredentialSource::Static(cfg.credentials.clone()));
         let provider = S3CredentialProvider::new(cred_source, transport.clone(), clock.clone());
-        let scope = LimiterScope::new(&cfg.remote_name, format!("{}:*", provider.scope_label()));
+        let scope = LimiterScope::new(&cfg.remote_name, format!("{}:*", provider.scope_label()))
+            .with_opt_quota_group(cfg.quota_group.clone());
         let limiter = transport
             .control_limiter_for_with_config(scope, transport.config().default_rate_limit.clone());
         let policy_cfg = RetryPolicyConfig::new()

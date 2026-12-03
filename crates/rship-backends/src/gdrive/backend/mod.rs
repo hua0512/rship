@@ -6,6 +6,8 @@ mod streams;
 mod transfer;
 mod tree;
 
+pub use tree::listing::AUTO_MIRROR_MAX_PREFIX_DEPTH;
+
 use async_trait::async_trait;
 use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode};
@@ -16,7 +18,10 @@ use rship_core::backend::{
 use rship_core::clock::{Clock, SystemClock};
 use rship_core::path::RelPath;
 use rship_core::source::{ByteStream, DataSource};
-use rship_core::state::{DeltaInventoryStore, DeltaScope, InventoryLockGuard, OperationRecord};
+use rship_core::state::{
+    DeltaInventoryStore, DeltaScope, InProcessScopeLocker, InventoryLockGuard, OperationRecord,
+    ScopeLocker, delta_scope_lock_key,
+};
 use rship_core::types::{
     ByteRange, Capabilities, Checksum, ChunkAlignment, Entry, HashKind, NodeId, UploadTopology,
 };
@@ -199,6 +204,7 @@ struct GdriveInner {
     control_limiter: Arc<ScopedLimiter>,
     data_limiter: Arc<ScopedLimiter>,
     inventory: Arc<dyn DeltaInventoryStore>,
+    scope_locker: Arc<dyn ScopeLocker>,
     clock: Arc<dyn Clock>,
     /// Per-path-prefix async mutexes preventing duplicate sibling directory creation
     /// under concurrent `mkdir` / upload workers, stored as `Weak` references so idle
@@ -212,35 +218,42 @@ struct GdriveInner {
     shortcut_targets: StdMutex<HashMap<String, (String, String)>>,
     /// Pooled `files.generateIds` IDs keyed by space (`"drive"` or `"appDataFolder"`).
     generated_id_pool: Mutex<(String, Vec<String>)>,
-    /// Serializes in-process change-feed sync and stale-directory cache healing before
-    /// acquiring the cross-process inventory scope lock.
+    /// Serializes in-process incremental change-feed catch-ups (never held across a
+    /// full-drive bootstrap crawl).
     sync_lock: Arc<Mutex<()>>,
     /// Lazily discovered canonical folder ID for Google Drive's `"root"` alias
     /// (e.g. `"0AI...PVA"`), learned at zero cost from top-level listings/uploads or
     /// queried once via `files.get("root")` when needed by `changes.list`.
     actual_root_id: tokio::sync::OnceCell<String>,
-    /// Tracks whether this process has validated the persisted L1 SQLite inventory cursor
-    /// against live Drive `changes.list` at least once. Point operations (`stat`, `mkdir`,
-    /// `delete`, single-file upload/read) MUST validate the cursor lazily before trusting
-    /// cross-process L1 rows so externally renamed or trashed folders are never misaddressed.
-    l1_cursor_validated: std::sync::atomic::AtomicBool,
+    /// In-process negative cache (Unix epoch milliseconds) suppressing repeated failed or
+    /// contended point-op L1 cursor validations until the backoff window expires.
+    l1_retry_after_unix_ms: std::sync::atomic::AtomicI64,
+    /// In-process warning throttle (Unix epoch milliseconds) ensuring at most one `warn!`
+    /// is logged per point-op L1 validation backoff window.
+    l1_warn_after_unix_ms: std::sync::atomic::AtomicI64,
 }
 
 impl GdriveBackend {
+    /// Construct a Google Drive v3 backend with optional persistent [`DeltaInventoryStore`],
+    /// independent [`ScopeLocker`] (used for all `mkdir:<prefix>` and `"sync"` locks regardless
+    /// of `metadata_cache`), and injectable [`Clock`].
     pub fn new(
         cfg: GdriveConfig,
         transport: HttpTransport,
         auth: Arc<dyn AuthProvider>,
         inventory: Option<Arc<dyn DeltaInventoryStore>>,
+        scope_locker: Option<Arc<dyn ScopeLocker>>,
         clock: Option<Arc<dyn Clock>>,
     ) -> Self {
         let mut lim_cfg = RateLimiterConfig::default();
         lim_cfg.write_qps = cfg.write_qps;
-        let scope = LimiterScope::new(&cfg.remote_name, auth.principal());
+        let scope = LimiterScope::new(&cfg.remote_name, auth.principal())
+            .with_opt_quota_group(cfg.quota_group.clone());
         let control_limiter =
             transport.control_limiter_for_with_config(scope.clone(), lim_cfg.clone());
         let data_limiter = transport.data_limiter_for_with_config(scope, lim_cfg);
         let inventory = inventory.unwrap_or_else(|| Arc::new(InMemoryGdriveStore::new()));
+        let scope_locker = scope_locker.unwrap_or_else(|| Arc::new(InProcessScopeLocker::new()));
         let clock = clock.unwrap_or_else(SystemClock::shared);
 
         Self {
@@ -251,6 +264,7 @@ impl GdriveBackend {
                 control_limiter,
                 data_limiter,
                 inventory,
+                scope_locker,
                 clock,
                 mkdir_locks: StdMutex::new(HashMap::new()),
                 dir_id_cache: StdMutex::new(IndexedDirLru::new(L0_DIR_CACHE_CAPACITY)),
@@ -258,7 +272,8 @@ impl GdriveBackend {
                 generated_id_pool: Mutex::new((String::new(), Vec::new())),
                 sync_lock: Arc::new(Mutex::new(())),
                 actual_root_id: tokio::sync::OnceCell::new(),
-                l1_cursor_validated: std::sync::atomic::AtomicBool::new(false),
+                l1_retry_after_unix_ms: std::sync::atomic::AtomicI64::new(i64::MIN),
+                l1_warn_after_unix_ms: std::sync::atomic::AtomicI64::new(i64::MIN),
             }),
         }
     }
@@ -269,6 +284,11 @@ impl GdriveBackend {
 
     pub fn inventory(&self) -> &Arc<dyn DeltaInventoryStore> {
         &self.inner.inventory
+    }
+
+    /// Return the [`ScopeLocker`] used to serialize folder creation and sync coalescing.
+    pub fn scope_locker(&self) -> &Arc<dyn ScopeLocker> {
+        &self.inner.scope_locker
     }
 
     pub fn control_limiter(&self) -> &Arc<ScopedLimiter> {
@@ -353,34 +373,24 @@ impl GdriveBackend {
         scope: &DeltaScope,
         purpose: &str,
     ) -> Result<Option<InventoryLockGuard>> {
-        let fut = self.inner.inventory.acquire_scope_lock(scope, purpose);
+        let lock_key = delta_scope_lock_key(scope, purpose);
+        let fut = self.inner.scope_locker.acquire(&lock_key);
         if self.inner.clock.is_instant_sleep() {
-            return fut.await;
+            return fut.await.map(Some);
         }
         tokio::pin!(fut);
         let notice = self.inner.clock.sleep(Duration::from_millis(1500));
         tokio::select! {
-            res = &mut fut => res,
+            res = &mut fut => res.map(Some),
             () = notice => {
                 tracing::info!(
                     remote = %scope.remote_name,
                     operation = purpose,
                     "waiting for another rship process holding Google Drive scope lock"
                 );
-                fut.await
+                fut.await.map(Some)
             }
         }
-    }
-
-    /// Acquire the in-process and (when disk-backed) cross-process exclusive lock for
-    /// change-feed synchronization and stale-cache healing on `scope`.
-    pub(super) async fn lock_inventory_sync(&self, scope: &DeltaScope) -> Result<ScopedGdriveLock> {
-        let local = Arc::clone(&self.inner.sync_lock).lock_owned().await;
-        let cross_process = self.acquire_scope_lock_with_notice(scope, "sync").await?;
-        Ok(ScopedGdriveLock {
-            _cross_process: cross_process,
-            _local: local,
-        })
     }
 
     /// Acquire the in-process per-prefix mutex and (when disk-backed) cross-process exclusive
@@ -393,7 +403,23 @@ impl GdriveBackend {
     ) -> Result<ScopedGdriveLock> {
         let local = self.mkdir_lock_for(prefix).lock_owned().await;
         let purpose = format!("mkdir:{prefix}");
-        let cross_process = self.acquire_scope_lock_with_notice(scope, &purpose).await?;
+        let cross_process = self
+            .acquire_scope_lock_with_notice(scope, &purpose)
+            .await
+            .map_err(|e| {
+                if e.is_lock_busy() {
+                    let duration_part = e
+                        .message()
+                        .strip_prefix("timed out after ")
+                        .and_then(|rest| rest.split_whitespace().next())
+                        .unwrap_or("300s");
+                    Error::lock_busy(format!(
+                        "timed out after {duration_part} waiting for the Google Drive folder-creation lock for `{prefix}` held by another rship process"
+                    ))
+                } else {
+                    e
+                }
+            })?;
         Ok(ScopedGdriveLock {
             _cross_process: cross_process,
             _local: local,
@@ -420,18 +446,21 @@ impl GdriveBackend {
     }
 
     /// Heal potentially stale cached directory IDs across both the in-memory `dir_id_cache`
-    /// (L0) and persistent `inventory` (L1) without corrupting `changes.list` checkpoints.
+    /// (L0) and persistent `inventory` (L1) without corrupting `changes.list` checkpoints or
+    /// ever triggering a full-drive rebuild.
     ///
     /// - Always invalidates `suspect_dir_ids` (and their cached descendants) from L0.
-    /// - When `use_changes_feed` is disabled, evicts their subtrees directly from L1.
-    /// - When `use_changes_feed` is enabled, serializes behind `cache_heal_lock`:
-    ///   1. If a persisted `change_token` exists, runs incremental `sync_changes()` so external
-    ///      deletes, trashes, moves, and renames advance `change_tokens` atomically without
-    ///      ever triggering a full `bootstrap_inventory()` crawl.
+    /// - Returns early before taking any lock when persistent inventory is unused, or when
+    ///   none of the suspect IDs exist in L1 (or no token and no suspect L1 rows exist).
+    /// - Otherwise, without holding any cross-process lock across healing:
+    ///   1. If a persisted `change_token` exists, runs bounded incremental
+    ///      `catch_up(allow_rebuild = false, max_pages = Some(MAX_POINT_OP_CHANGE_PAGES))`
+    ///      so external deletes, trashes, moves, and renames advance `scope_meta.token`
+    ///      atomically without ever triggering a full `bootstrap_inventory()` crawl.
     ///   2. For any suspect IDs still unchanged in L1 (e.g., `changes.list` eventual-consistency
-    ///      lag, `incompleteSearch=true`, or an inventory without a token), probes Drive via
-    ///      `files.get` and evicts only confirmed missing/trashed/non-folder nodes or updates
-    ///      renamed/moved already-tracked directories.
+    ///      lag, expired token, backlog over the page cap, `incompleteSearch=true`, or an
+    ///      inventory without a token), probes Drive via `files.get` and evicts only confirmed
+    ///      missing/trashed/non-folder nodes or updates renamed/moved already-tracked directories.
     ///
     /// Returns `true` if at least one suspect ID was stale/evicted/updated, or `false` if every
     /// suspect ID was verified still live and unchanged on Google Drive.
@@ -459,28 +488,18 @@ impl GdriveBackend {
             return true;
         }
 
-        // Coalesce concurrent tasks AND concurrent CLI processes hitting the same stale dir.
-        let _local_sync = Arc::clone(&self.inner.sync_lock).lock_owned().await;
-        let _cross_sync = self
-            .acquire_scope_lock_with_notice(&scope, "sync")
-            .await
-            .ok()
-            .flatten();
-
+        // Cheap read before any lock or RPC: bail early if nothing in L1 needs healing
+        // (including when no token is persisted and none of the suspect IDs are in L1).
         let before_nodes = self
             .inner
             .inventory
             .get_nodes_batch(&scope, &unique_ids)
             .await
             .unwrap_or_default();
-        let had_non_l1_suspect = unique_ids.iter().any(|id| !before_nodes.contains_key(id));
         if before_nodes.is_empty() {
             // Already evicted from L1 (e.g. by a sibling worker or CLI process) or L0-only.
             return true;
         }
-
-        // Step 1: Prefer incremental `sync_changes_locked()` when a change token is persisted.
-        let mut remaining = before_nodes;
         let has_token = self
             .inner
             .inventory
@@ -489,8 +508,18 @@ impl GdriveBackend {
             .ok()
             .flatten()
             .is_some();
+        let had_non_l1_suspect = unique_ids.iter().any(|id| !before_nodes.contains_key(id));
+
+        // Step 1: Bounded incremental catch-up when a change token is persisted.
+        // MUST NEVER bootstrap or rebuild the full inventory.
+        let mut remaining = before_nodes;
         if has_token
-            && let Ok(report) = self.sync_changes_locked().await
+            && let Ok(inventory::CatchUpOutcome::Fresh(report)) = self
+                .catch_up(inventory::CatchUpPolicy {
+                    allow_rebuild: false,
+                    max_pages: Some(inventory::MAX_POINT_OP_CHANGE_PAGES),
+                })
+                .await
             && !report.incomplete_search
         {
             let after_nodes = self
@@ -915,6 +944,10 @@ impl GdriveBackend {
 
 #[async_trait]
 impl StorageBackend for GdriveBackend {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     /// Engine transfer retries share this account's control-plane retry bucket with the
     /// backend's own HTTP retries, so the two layers cannot each spend a full budget.
     fn retry_quota(&self) -> Option<Arc<dyn rship_core::RetryQuota>> {
@@ -1152,7 +1185,14 @@ mod tests {
     fn root_alias_normalizes_alphanumeric_drive_root_parent_id() {
         let transport = HttpTransport::new(Default::default()).unwrap();
         let auth = Arc::new(StaticBearerAuth::new("test-user", "tok"));
-        let backend = GdriveBackend::new(GdriveConfig::new("gdrive"), transport, auth, None, None);
+        let backend = GdriveBackend::new(
+            GdriveConfig::new("gdrive"),
+            transport,
+            auth,
+            None,
+            None,
+            None,
+        );
 
         // First top-level listing/mkdir under `"root"` teaches the real My Drive ID (`0AI_REAL_ROOT`).
         let p1 = backend.normalize_parent_id(Some("0AI_REAL_ROOT".to_string()), Some("root"));
@@ -1171,7 +1211,14 @@ mod tests {
     fn control_and_data_limiters_are_plane_isolated() {
         let transport = HttpTransport::new(Default::default()).unwrap();
         let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
-        let backend = GdriveBackend::new(GdriveConfig::new("gdrive"), transport, auth, None, None);
+        let backend = GdriveBackend::new(
+            GdriveConfig::new("gdrive"),
+            transport,
+            auth,
+            None,
+            None,
+            None,
+        );
 
         assert!(!Arc::ptr_eq(
             backend.control_limiter(),
@@ -1196,7 +1243,14 @@ mod tests {
     fn mkdir_locks_prune_idle_entries_and_invalidate_dir_cache_is_recursive() {
         let transport = HttpTransport::new(Default::default()).unwrap();
         let auth = Arc::new(StaticBearerAuth::new("test-user", "tok"));
-        let backend = GdriveBackend::new(GdriveConfig::new("gdrive"), transport, auth, None, None);
+        let backend = GdriveBackend::new(
+            GdriveConfig::new("gdrive"),
+            transport,
+            auth,
+            None,
+            None,
+            None,
+        );
 
         // Create and drop > 1024 transient locks; weak pruning keeps map bounded!
         for i in 0..1100 {
@@ -1234,7 +1288,7 @@ mod tests {
         let transport = HttpTransport::new(Default::default()).unwrap();
         let auth = Arc::new(StaticBearerAuth::new("test-user", "tok"));
         let cfg = GdriveConfig::new("gd-shared").with_shared_drive_id("0ASharedDrive");
-        let backend = GdriveBackend::new(cfg, transport, auth, None, None);
+        let backend = GdriveBackend::new(cfg, transport, auth, None, None, None);
         assert!(backend.about().await.unwrap().is_none());
     }
 }

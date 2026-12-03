@@ -22,6 +22,7 @@ pub mod error;
 pub mod failover;
 pub mod filter;
 pub mod memory;
+pub mod notice;
 pub mod path;
 pub mod planner;
 pub mod progress;

@@ -15,7 +15,10 @@ pub const GDRIVE_DEFAULT_CHUNK_SIZE: u64 = 256 * 1024 * 1024;
 pub const GDRIVE_DEFAULT_WRITE_QPS: f64 = 8.0;
 pub const GDRIVE_DEFAULT_MAX_INVENTORY_NODES: usize = 500_000;
 pub const GDRIVE_DEFAULT_OVERFLOW_COOLDOWN_SECS: i64 = 7 * 24 * 60 * 60;
-pub const GDRIVE_DEFAULT_SYNC_CHANGES_MEM_CAP: usize = 50_000;
+pub const GDRIVE_DEFAULT_SYNC_CHANGES_MEM_CAP: usize = 20_000;
+/// Default duration for which a validated persistent L1 inventory cursor (`validated_at`)
+/// is trusted by point operations without re-checking `changes.list` (`60s`).
+pub const GDRIVE_DEFAULT_L1_VALIDATION_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -59,8 +62,12 @@ pub struct GdriveConfig {
     /// listings skip repeated cold bootstraps (default: 7 days).
     pub overflow_cooldown_secs: i64,
     /// Maximum cumulative changes / moved-in nodes buffered in RAM during `sync_changes`
-    /// before switching to a bounded-memory streaming Shadow Generation rebuild (default: `50_000`).
+    /// before switching to a bounded-memory streaming Shadow Generation rebuild (default: `20_000`).
     pub sync_changes_mem_cap: usize,
+    /// Duration for which a recently validated L1 persistent inventory cursor
+    /// (`scope_meta.validated_at`) is trusted by point operations without re-checking
+    /// `changes.list` (default: `60s`). Setting `Duration::ZERO` disables L1 trust for point ops.
+    pub l1_validation_ttl: Duration,
     /// When enabled (`--drive-stop-on-upload-limit`), treat HTTP `403 userRateLimitExceeded`
     /// with `"User rate limit exceeded."` as a fatal `ErrorKind::QuotaExceeded` (750 GiB/day cap)
     /// so transfers fail fast instead of retrying.
@@ -72,6 +79,9 @@ pub struct GdriveConfig {
     pub max_retries: u32,
     pub base_retry_delay: Duration,
     pub max_retry_delay: Duration,
+    /// Optional cross-process quota group name (shared across remote aliases targeting the
+    /// same upstream account; defaults to `remote_name`).
+    pub quota_group: Option<String>,
 }
 
 impl GdriveConfig {
@@ -94,13 +104,20 @@ impl GdriveConfig {
             max_inventory_nodes: GDRIVE_DEFAULT_MAX_INVENTORY_NODES,
             overflow_cooldown_secs: GDRIVE_DEFAULT_OVERFLOW_COOLDOWN_SECS,
             sync_changes_mem_cap: GDRIVE_DEFAULT_SYNC_CHANGES_MEM_CAP,
+            l1_validation_ttl: GDRIVE_DEFAULT_L1_VALIDATION_TTL,
             stop_on_upload_limit: false,
             shared_with_me: false,
             trashed_only: false,
             max_retries: 6,
             base_retry_delay: Duration::from_millis(200),
             max_retry_delay: rship_core::engine::DEFAULT_MAX_RETRY_DELAY,
+            quota_group: None,
         }
+    }
+
+    pub fn with_quota_group(mut self, quota_group: impl Into<String>) -> Self {
+        self.quota_group = Some(quota_group.into());
+        self
     }
 
     /// Returns `true` when this backend targets Google Drive's hidden `appDataFolder`
@@ -180,6 +197,11 @@ impl GdriveConfig {
 
     pub fn with_use_changes_feed(mut self, enabled: bool) -> Self {
         self.use_changes_feed = enabled;
+        self.metadata_cache = Some(if enabled {
+            MetadataCacheMode::Auto
+        } else {
+            MetadataCacheMode::Sparse
+        });
         self
     }
 
@@ -194,16 +216,28 @@ impl GdriveConfig {
         self
     }
 
+    pub fn with_overflow_cooldown_secs(mut self, secs: i64) -> Self {
+        self.overflow_cooldown_secs = secs;
+        self
+    }
+
     pub fn with_sync_changes_mem_cap(mut self, cap: usize) -> Self {
         self.sync_changes_mem_cap = cap;
         self
     }
 
+    /// Override how long a validated L1 persistent inventory cursor is trusted by point
+    /// operations before re-checking `changes.list` (default: `60s`; `Duration::ZERO` disables).
+    pub fn with_l1_validation_ttl(mut self, ttl: Duration) -> Self {
+        self.l1_validation_ttl = ttl;
+        self
+    }
+
     /// Resolve the effective [`MetadataCacheMode`]. When [`Self::metadata_cache`] is `None`,
-    /// preserves legacy [`Self::use_changes_feed`] semantics (`true` -> `Full`, `false` -> `Sparse`).
+    /// maps legacy [`Self::use_changes_feed`] (`true` -> `Auto`, `false` -> `Sparse`).
     pub fn effective_metadata_cache(&self) -> MetadataCacheMode {
         self.metadata_cache.unwrap_or(if self.use_changes_feed {
-            MetadataCacheMode::Full
+            MetadataCacheMode::Auto
         } else {
             MetadataCacheMode::Sparse
         })
@@ -332,5 +366,53 @@ mod tests {
         let multi_cfg = GdriveConfig::new("multi").with_scope("drive,drive.appfolder");
         assert!(!multi_cfg.is_app_data_folder());
         assert_eq!(multi_cfg.effective_root_id(), "root");
+    }
+
+    #[test]
+    fn phase2_gdrive_config_legacy_use_changes_feed_mapping_and_builder_consistency() {
+        // Default: use_changes_feed = false -> Sparse.
+        let def = GdriveConfig::new("gd");
+        assert_eq!(def.effective_metadata_cache(), MetadataCacheMode::Sparse);
+        assert!(!def.effective_use_changes_feed());
+
+        // Legacy field mutation `use_changes_feed = true` -> Auto (NOT Full!).
+        let mut legacy = GdriveConfig::new("gd");
+        legacy.use_changes_feed = true;
+        assert_eq!(legacy.effective_metadata_cache(), MetadataCacheMode::Auto);
+        assert!(legacy.effective_use_changes_feed());
+
+        // `with_use_changes_feed(true)` -> Auto and keeps `metadata_cache` consistent.
+        let via_builder = GdriveConfig::new("gd").with_use_changes_feed(true);
+        assert_eq!(via_builder.metadata_cache, Some(MetadataCacheMode::Auto));
+        assert_eq!(
+            via_builder.effective_metadata_cache(),
+            MetadataCacheMode::Auto
+        );
+
+        // Calling `with_use_changes_feed(false)` AFTER `with_metadata_cache(Auto)` must override to Sparse!
+        let downgraded = GdriveConfig::new("gd")
+            .with_metadata_cache(MetadataCacheMode::Auto)
+            .with_use_changes_feed(false);
+        assert_eq!(downgraded.metadata_cache, Some(MetadataCacheMode::Sparse));
+        assert_eq!(
+            downgraded.effective_metadata_cache(),
+            MetadataCacheMode::Sparse
+        );
+        assert!(!downgraded.use_changes_feed);
+
+        // Calling `with_use_changes_feed(true)` AFTER `with_metadata_cache(Full)` updates `metadata_cache` to Auto.
+        let changed = GdriveConfig::new("gd")
+            .with_metadata_cache(MetadataCacheMode::Full)
+            .with_use_changes_feed(true);
+        assert_eq!(changed.metadata_cache, Some(MetadataCacheMode::Auto));
+        assert_eq!(changed.effective_metadata_cache(), MetadataCacheMode::Auto);
+
+        // Calling `with_metadata_cache(Full)` AFTER `with_use_changes_feed(false)` keeps both consistent.
+        let upgraded = GdriveConfig::new("gd")
+            .with_use_changes_feed(false)
+            .with_metadata_cache(MetadataCacheMode::Full);
+        assert_eq!(upgraded.metadata_cache, Some(MetadataCacheMode::Full));
+        assert!(upgraded.use_changes_feed);
+        assert_eq!(upgraded.effective_metadata_cache(), MetadataCacheMode::Full);
     }
 }

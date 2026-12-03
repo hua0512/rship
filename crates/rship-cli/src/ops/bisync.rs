@@ -68,18 +68,26 @@ pub async fn execute_bisync(args: BisyncArgs, rt: &mut CliRuntime<'_>) -> Result
     let budget = MemoryBudget::resolve(user_buf_cap);
     let pool = BufferPool::new(budget.buffer_pool_bytes, budget.stream_slice_bytes)?;
 
-    let (a_backend, a_prefix) = rt.resolve_backend_with_options(
-        &args.path_a,
-        Some(pool.clone()),
-        copy_links,
-        Some(fsync_mode),
-    )?;
-    let (b_backend, b_prefix) = rt.resolve_backend_with_options(
-        &args.path_b,
-        Some(pool.clone()),
-        copy_links,
-        Some(fsync_mode),
-    )?;
+    let ((a_backend, a_prefix), (b_backend, b_prefix)) = super::run_with_interrupt_signal(async {
+        let a = rt
+            .resolve_backend_with_options(
+                &args.path_a,
+                Some(pool.clone()),
+                copy_links,
+                Some(fsync_mode),
+            )
+            .await?;
+        let b = rt
+            .resolve_backend_with_options(
+                &args.path_b,
+                Some(pool.clone()),
+                copy_links,
+                Some(fsync_mode),
+            )
+            .await?;
+        Ok((a, b))
+    })
+    .await?;
     let state_actor = rt.state_actor()?;
     let paths = rt.paths;
 
@@ -106,7 +114,7 @@ pub async fn execute_bisync(args: BisyncArgs, rt: &mut CliRuntime<'_>) -> Result
     ));
 
     let cancel = CancelFlag::new();
-    spawn_signal_handler(cancel.clone());
+    let signal_tracker = spawn_signal_handler(cancel.clone());
 
     let mut cfg = BisyncConfig::new(job_id.clone(), &args.path_a, &args.path_b);
     cfg.a_prefix = a_prefix;
@@ -154,13 +162,27 @@ pub async fn execute_bisync(args: BisyncArgs, rt: &mut CliRuntime<'_>) -> Result
     if let Some(d) = dashboard {
         d.stop(run_res.is_ok()).await;
     }
-    let report = run_res?;
+    let report = match run_res {
+        Ok(report) => report,
+        Err(err) => {
+            if err.is_cancelled()
+                && let Some(code) = signal_tracker.recorded_exit_code()
+            {
+                return Err(crate::errors::signal_cancelled_err(err.to_string(), code));
+            }
+            return Err(err.into());
+        }
+    };
     state_actor.flush().await?;
 
     let error_category = report.primary_error_category();
-    let exit_code = error_category
-        .map(exit_code_for_category)
-        .unwrap_or(EXIT_OK);
+    let exit_code = match error_category {
+        Some(rship_core::ErrorCategory::Cancelled) => {
+            signal_tracker.exit_code_or(crate::errors::EXIT_CANCELLED)
+        }
+        Some(cat) => exit_code_for_category(cat),
+        None => EXIT_OK,
+    };
 
     if args.json {
         println!(

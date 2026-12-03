@@ -1,14 +1,19 @@
 //! Google Drive incremental `changes.list` inventory sync and ID-graph projection.
 
 use rship_core::backend::{EntryStream, ListOptions};
+use rship_core::clock::Clock;
 use rship_core::path::RelPath;
 use rship_core::state::{
-    DeltaChangeBatch, DeltaCommitOutcome, DeltaNodeRecord, DeltaScope, MetadataCacheMode,
+    BOOTSTRAP_HEARTBEAT_INTERVAL_SECS, BootstrapBegin, DeltaChangeBatch, DeltaCommitOutcome,
+    DeltaNodeRecord, DeltaScope, InventoryLockGuard, MetadataCacheMode, delta_scope_lock_key,
 };
 use rship_core::types::{Entry, EntryKind, NodeId};
 use rship_core::{Error, ErrorKind, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
-use tokio::sync::mpsc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use tokio::sync::{OwnedMutexGuard, mpsc};
 use tracing::{info, warn};
 use unicode_normalization::UnicodeNormalization;
 
@@ -31,19 +36,97 @@ const INVENTORY_FLUSH_BATCH: usize = 2_000;
 const MAX_ANCESTRY_CACHE_ENTRIES: usize = 16_384;
 const MAX_CRAWL_CONCURRENCY: usize = 8;
 /// Upper bound on `changes.list` pages fetched during a lazy point-operation L1 cursor
-/// check (`stat`, `mkdir`, single-file upload/delete). Larger backlogs fall back directly
-/// to live remote resolution + L0 cache instead of stalling a point command.
-const MAX_POINT_OP_CHANGE_PAGES: usize = 10;
+/// check (`stat`, `mkdir`, single-file upload/delete) or stale-cache healing step. Larger
+/// backlogs fall back directly to live remote resolution + L0 cache instead of stalling.
+pub(super) const MAX_POINT_OP_CHANGE_PAGES: usize = 10;
+/// Bounded wait for optional cross-process `"sync"` lock coalescing during `catch_up`.
+/// If another process still holds the lock after this budget, `catch_up` proceeds without
+/// it and relies on token CAS for correctness.
+const CATCH_UP_COALESCE_WAIT: Duration = Duration::from_secs(2);
+/// Maximum CAS retry attempts in `catch_up` before returning `CatchUpOutcome::NeedsLive`.
+const MAX_CATCH_UP_CAS_ATTEMPTS: usize = 3;
+/// Short negative-cache backoff when another task/process holds the `"sync"` lock during
+/// a point-op L1 validation check.
+const POINT_OP_LOCK_BUSY_BACKOFF_MS: i64 = 2_000;
+/// Negative-cache backoff after a failed, incomplete, or oversized point-op L1 validation.
+const POINT_OP_FAILURE_BACKOFF_MS: i64 = 30_000;
+
+/// Policy controlling an incremental [`GdriveBackend::catch_up`] pass.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CatchUpPolicy {
+    pub allow_rebuild: bool,
+    pub max_pages: Option<usize>,
+}
+
+/// Reason why [`GdriveBackend::catch_up`] asked callers to fall back to live remote APIs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NeedsLiveReason {
+    NoToken,
+    TokenExpired,
+    MemCapExceeded,
+    MaxPagesExceeded,
+    Overflowed,
+    BootstrapBusy,
+    CasRetriesExhausted,
+}
+
+/// Result of an incremental [`GdriveBackend::catch_up`] pass.
+#[derive(Debug)]
+pub(super) enum CatchUpOutcome {
+    /// Incremental `changes.list` catch-up succeeded (or returned `incomplete_search = true`
+    /// without committing so callers can decide how to proceed).
+    Fresh(ChangesSyncReport),
+    /// A rebuild via leased Shadow Generation bootstrap ran and completed (check
+    /// `report.incomplete_search` before serving from the snapshot).
+    Rebuilt(ChangesSyncReport),
+    /// Callers must stream/resolve live instead of reading from L1.
+    NeedsLive(NeedsLiveReason),
+}
 
 enum CrawlMovedInOutcome {
     Complete,
     ExceededCap,
 }
 
-enum SyncStepOutcome {
-    Done(ChangesSyncReport),
-    RetryCas,
-    FallbackLive,
+enum BootstrapCrawlStop {
+    Done,
+    Overflowed,
+    LeaseLost,
+}
+
+fn is_validation_fresh(validated_at: Option<i64>, now_secs: i64, ttl_secs: i64) -> bool {
+    validated_at.is_some_and(|va| now_secs >= va && now_secs.saturating_sub(va) <= ttl_secs)
+}
+
+fn make_bootstrap_lease_owner(clock: &dyn Clock) -> String {
+    static OWNER_SEQ: AtomicU64 = AtomicU64::new(1);
+    let host = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .unwrap_or_else(|_| "unknown".to_string());
+    let pid = std::process::id();
+    let seq = OWNER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let rand = seq
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(clock.now_unix_nanos() as u64);
+    format!("{host}:{pid}:{rand:016x}")
+}
+
+fn sync_coalesce_poll_delay(attempt: u32, clock: &dyn Clock) -> Duration {
+    static JITTER_SEQ: AtomicU64 = AtomicU64::new(1);
+    let base_ms: u64 = match attempt {
+        0 => 5,
+        1 => 10,
+        2 => 20,
+        3 => 35,
+        _ => 40,
+    };
+    let seq = JITTER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mix = seq
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(u64::from(std::process::id()))
+        .wrapping_add(clock.now_unix_nanos() as u64);
+    let jitter_ms = (mix >> 32) % 11;
+    Duration::from_millis((base_ms + jitter_ms).min(50))
 }
 
 impl GdriveBackend {
@@ -58,106 +141,153 @@ impl GdriveBackend {
         now >= overflowed_at && now.saturating_sub(overflowed_at) < cooldown
     }
 
-    /// Ensure the persisted L1 inventory cursor has been validated against Drive `changes.list`
-    /// at least once in this process before a point operation (`stat`, `mkdir`, `delete`,
-    /// single-file upload/read) trusts cross-process L1 directory/shortcut records.
+    fn record_l1_point_op_failure(&self, scope: &DeltaScope, detail: &str) {
+        let now_ms = self.inner.clock.now_unix_nanos().div_euclid(1_000_000);
+        let deadline = now_ms.saturating_add(POINT_OP_FAILURE_BACKOFF_MS);
+        self.inner
+            .l1_retry_after_unix_ms
+            .fetch_max(deadline, Ordering::AcqRel);
+        let prev_warn = self
+            .inner
+            .l1_warn_after_unix_ms
+            .fetch_max(deadline, Ordering::AcqRel);
+        if prev_warn <= now_ms {
+            warn!(
+                remote = %scope.remote_name,
+                detail,
+                backoff_secs = POINT_OP_FAILURE_BACKOFF_MS / 1_000,
+                "point-op L1 cursor validation fell back to live Drive lookup; suppressing retries for backoff window"
+            );
+        }
+    }
+
+    /// Determine whether the persisted L1 SQLite inventory is fresh enough for a point
+    /// operation (`stat`, `mkdir`, `delete`, single-file upload/read) to trust cached
+    /// directory/shortcut records.
     ///
-    /// - Cold `Auto` / `Sparse` / `Off` / overflow-cooldown scopes return `Ok(false)` immediately
-    ///   with ZERO remote RPCs.
-    /// - Warm scopes validate lazily once per process (coalesced via `sync_lock` + cross-process
-    ///   `sync` lock) and NEVER trigger a full bootstrap on expired tokens (`410`/`400`) or
-    ///   huge backlogs — instead falling back safely to live remote Drive + L0 LRU.
+    /// Never waits on any lock and never triggers a full bootstrap:
+    /// 1. Returns `false` if not in `Auto`/`Full`, `l1_validation_ttl == 0`, or in `Auto`
+    ///    overflow cooldown.
+    /// 2. Reads `get_validation_state`; returns `false` if no token or no active generation.
+    /// 3. If `now - validated_at <= l1_validation_ttl`, returns `true` with zero locks/RPCs.
+    /// 4. If `now < l1_retry_after_unix_ms`, returns `false` immediately.
+    /// 5. Performs ONE non-blocking try-lock attempt (`sync_lock` + `try_acquire_scope_lock`).
+    ///    If busy, backs off 2s and returns `false`.
+    /// 6. Re-reads validation state under the guard; returns `true` if now fresh.
+    /// 7. Runs bounded `catch_up(allow_rebuild = false, max_pages = Some(MAX_POINT_OP_CHANGE_PAGES))`.
+    ///    On `NeedsLive`, incomplete, or non-cancelled error, backs off 30s (at most one
+    ///    `warn!` per window) and returns `false`.
     pub(super) async fn ensure_l1_ready_for_point_op(&self, scope: &DeltaScope) -> Result<bool> {
-        use std::sync::atomic::Ordering;
+        // 1. Mode / TTL / overflow-cooldown gate.
+        let mode = self.inner.cfg.effective_metadata_cache();
+        if !matches!(mode, MetadataCacheMode::Auto | MetadataCacheMode::Full) {
+            return Ok(false);
+        }
+        let ttl = self.inner.cfg.l1_validation_ttl;
+        if ttl.is_zero() {
+            return Ok(false);
+        }
+        if mode == MetadataCacheMode::Auto && self.is_in_overflow_cooldown(scope).await {
+            return Ok(false);
+        }
 
-        if !self.inner.cfg.effective_use_changes_feed() {
-            return Ok(false);
-        }
-        if self.inner.cfg.effective_metadata_cache() == MetadataCacheMode::Auto
-            && self.is_in_overflow_cooldown(scope).await
-        {
-            self.inner
-                .l1_cursor_validated
-                .store(false, Ordering::Release);
-            return Ok(false);
-        }
-        if self.inner.l1_cursor_validated.load(Ordering::Acquire) {
-            if self
-                .inner
-                .inventory
-                .get_change_token(scope)
-                .await?
-                .is_some()
-            {
-                return Ok(true);
-            }
-            self.inner
-                .l1_cursor_validated
-                .store(false, Ordering::Release);
-            return Ok(false);
-        }
-        // Fast cold check before taking any lock: no persisted token -> 0 remote RPCs.
-        // Record the token seen prior to waiting so concurrent peer CLI processes that
-        // wake up after a leader has already advanced the cursor coalesce cleanly.
-        let Some(token_before_lock) = self.inner.inventory.get_change_token(scope).await? else {
+        // 2. Persisted validation state check.
+        let Some(vs) = self.inner.inventory.get_validation_state(scope).await? else {
             return Ok(false);
         };
+        if vs.token.is_none() || vs.active_generation.is_none() {
+            return Ok(false);
+        }
 
-        let _guard = self.lock_inventory_sync(scope).await?;
-        if self.inner.cfg.effective_metadata_cache() == MetadataCacheMode::Auto
-            && self.is_in_overflow_cooldown(scope).await
-        {
-            self.inner
-                .l1_cursor_validated
-                .store(false, Ordering::Release);
-            return Ok(false);
-        }
-        if self.inner.l1_cursor_validated.load(Ordering::Acquire) {
-            return Ok(self
-                .inner
-                .inventory
-                .get_change_token(scope)
-                .await?
-                .is_some());
-        }
-        let Some(token_under_lock) = self.inner.inventory.get_change_token(scope).await? else {
-            return Ok(false);
-        };
-        if token_under_lock != token_before_lock {
-            self.inner
-                .l1_cursor_validated
-                .store(true, Ordering::Release);
+        // 3. TTL fast path: zero locks, zero RPCs.
+        let now_ns = self.inner.clock.now_unix_nanos();
+        let now_secs = now_ns.div_euclid(1_000_000_000);
+        let now_ms = now_ns.div_euclid(1_000_000);
+        let ttl_secs = i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX);
+        if is_validation_fresh(vs.validated_at, now_secs, ttl_secs) {
             return Ok(true);
         }
 
-        for _attempt in 0..2 {
-            match self
-                .sync_changes_locked_once(false, Some(MAX_POINT_OP_CHANGE_PAGES))
-                .await
+        // 4. Negative-cache check.
+        if now_ms < self.inner.l1_retry_after_unix_ms.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+
+        // 5. Single non-blocking lock attempt (in-process + cross-process). Never waits.
+        let Ok(local_guard) = Arc::clone(&self.inner.sync_lock).try_lock_owned() else {
+            self.inner.l1_retry_after_unix_ms.fetch_max(
+                now_ms.saturating_add(POINT_OP_LOCK_BUSY_BACKOFF_MS),
+                Ordering::AcqRel,
+            );
+            return Ok(false);
+        };
+        let sync_lock_key = delta_scope_lock_key(scope, "sync");
+        let cross_guard = match self.inner.scope_locker.try_acquire(&sync_lock_key).await {
+            Ok(Some(g)) => Some(g),
+            Ok(None) => {
+                self.inner.l1_retry_after_unix_ms.fetch_max(
+                    now_ms.saturating_add(POINT_OP_LOCK_BUSY_BACKOFF_MS),
+                    Ordering::AcqRel,
+                );
+                return Ok(false);
+            }
+            Err(e) if e.kind == ErrorKind::Cancelled => return Err(e),
+            Err(e) => {
+                self.record_l1_point_op_failure(scope, &e.to_string());
+                return Ok(false);
+            }
+        };
+
+        // 6. Re-check validation state under the guard.
+        let Some(vs2) = self.inner.inventory.get_validation_state(scope).await? else {
+            return Ok(false);
+        };
+        if vs2.token.is_none() || vs2.active_generation.is_none() {
+            return Ok(false);
+        }
+        let now_secs2 = self.inner.clock.now_unix_secs();
+        if is_validation_fresh(vs2.validated_at, now_secs2, ttl_secs) {
+            return Ok(true);
+        }
+
+        // 7. Bounded incremental catch-up (never rebuilds).
+        match self
+            .catch_up_with_locks(
+                CatchUpPolicy {
+                    allow_rebuild: false,
+                    max_pages: Some(MAX_POINT_OP_CHANGE_PAGES),
+                },
+                local_guard,
+                cross_guard,
+            )
+            .await
+        {
+            Ok(CatchUpOutcome::Fresh(report))
+                if !report.incomplete_search && !report.overflowed && !report.bootstrap_busy =>
             {
-                Ok(SyncStepOutcome::Done(report)) => {
-                    if !report.incomplete_search && !report.overflowed {
-                        self.inner
-                            .l1_cursor_validated
-                            .store(true, Ordering::Release);
-                        return Ok(true);
-                    }
-                    return Ok(false);
-                }
-                Ok(SyncStepOutcome::RetryCas) => continue,
-                Ok(SyncStepOutcome::FallbackLive) => return Ok(false),
-                Err(e) if e.kind == ErrorKind::Cancelled => return Err(e),
-                Err(e) => {
-                    warn!(
-                        remote = %scope.remote_name,
-                        error = %e,
-                        "lazy L1 cursor validation failed on point operation; falling back to live Drive lookup"
-                    );
-                    return Ok(false);
-                }
+                Ok(true)
+            }
+            Ok(CatchUpOutcome::Fresh(_)) => {
+                self.record_l1_point_op_failure(
+                    scope,
+                    "Drive changes.list returned incompleteSearch=true",
+                );
+                Ok(false)
+            }
+            Ok(CatchUpOutcome::NeedsLive(reason)) => {
+                self.record_l1_point_op_failure(scope, &format!("needs live ({reason:?})"));
+                Ok(false)
+            }
+            Ok(CatchUpOutcome::Rebuilt(_)) => {
+                self.record_l1_point_op_failure(scope, "unexpected rebuild on point op");
+                Ok(false)
+            }
+            Err(e) if e.kind == ErrorKind::Cancelled => Err(e),
+            Err(e) => {
+                self.record_l1_point_op_failure(scope, &e.to_string());
+                Ok(false)
             }
         }
-        Ok(false)
     }
 
     /// Crawl moved-in directories page-by-page concurrently (8-way BFS) WITHOUT writing to
@@ -258,15 +388,9 @@ impl GdriveBackend {
         Ok(CrawlMovedInOutcome::Complete)
     }
 
-    pub async fn bootstrap_inventory(&self) -> Result<ChangesSyncReport> {
-        let scope = self.scope();
-        let _guard = self.lock_inventory_sync(&scope).await?;
-        self.bootstrap_inventory_locked().await
-    }
-
-    /// Flush one staging batch into `session.generation` and enqueue only directories
-    /// newly inserted by SQLite `INSERT OR IGNORE` (zero unbounded in-RAM `visited_dirs` set).
-    /// Returns `Ok(true)` if the `Auto`-mode `max_inventory_nodes` budget was exceeded.
+    /// Flush one staging batch into `session.generation`, refreshing the bootstrap lease
+    /// heartbeat in the same transaction, and enqueue only directories newly inserted by
+    /// SQLite `INSERT OR IGNORE` (zero unbounded in-RAM `visited_dirs` set).
     #[allow(clippy::too_many_arguments)]
     async fn flush_bootstrap_staging_batch(
         &self,
@@ -277,24 +401,30 @@ impl GdriveBackend {
         pending_batch: &mut Vec<DeltaNodeRecord>,
         pending_has_dirs: &mut bool,
         total_inserted: &mut usize,
+        last_heartbeat_secs: &mut i64,
         stack: &mut Vec<(String, Option<String>)>,
         report: &mut ChangesSyncReport,
-    ) -> Result<bool> {
+    ) -> Result<Option<BootstrapCrawlStop>> {
         if pending_batch.is_empty() {
             *pending_has_dirs = false;
-            return Ok(false);
+            return Ok(None);
         }
         let chunk = std::mem::take(pending_batch);
         *pending_has_dirs = false;
+        let now = self.inner.clock.now_unix_secs();
         let res = self
             .inner
             .inventory
-            .write_bootstrap_chunk(scope, generation, chunk)
+            .write_bootstrap_chunk(scope, generation, chunk, now)
             .await?;
+        if !res.lease_held {
+            return Ok(Some(BootstrapCrawlStop::LeaseLost));
+        }
+        *last_heartbeat_secs = now;
         *total_inserted = total_inserted.saturating_add(res.inserted);
         report.upserted_nodes = *total_inserted;
         if is_auto && *total_inserted > max_nodes {
-            return Ok(true);
+            return Ok(Some(BootstrapCrawlStop::Overflowed));
         }
         let actual_root = self.inner.actual_root_id.get().map(String::as_str);
         for dir_id in res.new_dir_ids {
@@ -302,18 +432,19 @@ impl GdriveBackend {
                 stack.push((dir_id, None));
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
-    pub(super) async fn bootstrap_inventory_locked(&self) -> Result<ChangesSyncReport> {
-        use std::sync::atomic::Ordering;
-
+    /// Perform a leased full-scope Shadow Generation bootstrap without holding any
+    /// cross-process `"sync"` lock or in-process `sync_lock`.
+    ///
+    /// If another process/task currently holds a live bootstrap lease for this scope (or
+    /// takes over the lease mid-crawl), returns `Ok(ChangesSyncReport { bootstrap_busy: true, .. })`
+    /// without waiting so callers can stream live immediately.
+    pub async fn bootstrap_inventory(&self) -> Result<ChangesSyncReport> {
         let scope = self.scope();
         let is_auto = self.inner.cfg.effective_metadata_cache() == MetadataCacheMode::Auto;
         if is_auto && self.is_in_overflow_cooldown(&scope).await {
-            self.inner
-                .l1_cursor_validated
-                .store(false, Ordering::Release);
             return Ok(ChangesSyncReport {
                 bootstrapped: true,
                 overflowed: true,
@@ -322,11 +453,34 @@ impl GdriveBackend {
         }
 
         let start_token = self.get_start_page_token().await?;
-        let session = self
+        let owner = make_bootstrap_lease_owner(self.inner.clock.as_ref());
+        let begin_now = self.inner.clock.now_unix_secs();
+        let session = match self
             .inner
             .inventory
-            .begin_bootstrap(&scope, self.inner.clock.now_unix_secs())
-            .await?;
+            .begin_bootstrap(&scope, begin_now, &owner)
+            .await?
+        {
+            BootstrapBegin::Started(session) => session,
+            BootstrapBegin::Busy {
+                lease_generation,
+                lease_owner,
+                heartbeat_at,
+            } => {
+                info!(
+                    remote = %scope.remote_name,
+                    lease_generation,
+                    ?lease_owner,
+                    heartbeat_at,
+                    "another rship process holds a live Google Drive bootstrap lease; streaming live"
+                );
+                return Ok(ChangesSyncReport {
+                    bootstrapped: false,
+                    bootstrap_busy: true,
+                    ..Default::default()
+                });
+            }
+        };
 
         let mut report = ChangesSyncReport {
             bootstrapped: true,
@@ -337,11 +491,12 @@ impl GdriveBackend {
         let mut pending_batch: Vec<DeltaNodeRecord> = Vec::with_capacity(INVENTORY_FLUSH_BATCH);
         let mut pending_has_dirs = false;
         let mut total_inserted = 0usize;
+        let mut last_heartbeat_secs = begin_now;
 
         type DfsPageItem = (String, Result<RemoteChildrenPage>);
         let mut in_flight: tokio::task::JoinSet<DfsPageItem> = tokio::task::JoinSet::new();
 
-        let crawl_res: Result<bool> = async {
+        let crawl_res: Result<BootstrapCrawlStop> = async {
             loop {
                 while in_flight.len() < MAX_CRAWL_CONCURRENCY {
                     let Some((dir_id, page_token)) = stack.pop() else {
@@ -358,7 +513,7 @@ impl GdriveBackend {
 
                 // Keep all crawl workers fed when newly discovered dirs are buffered in `pending_batch`.
                 if in_flight.len() < MAX_CRAWL_CONCURRENCY && stack.is_empty() && pending_has_dirs {
-                    if self
+                    if let Some(stop) = self
                         .flush_bootstrap_staging_batch(
                             &scope,
                             session.generation,
@@ -367,21 +522,22 @@ impl GdriveBackend {
                             &mut pending_batch,
                             &mut pending_has_dirs,
                             &mut total_inserted,
+                            &mut last_heartbeat_secs,
                             &mut stack,
                             &mut report,
                         )
                         .await?
                     {
-                        return Ok(true);
+                        return Ok(stop);
                     }
                     if !stack.is_empty() {
                         continue;
                     }
                 }
 
-                let Some(joined) = in_flight.join_next().await else {
+                if in_flight.is_empty() {
                     if !pending_batch.is_empty() {
-                        if self
+                        if let Some(stop) = self
                             .flush_bootstrap_staging_batch(
                                 &scope,
                                 session.generation,
@@ -390,18 +546,66 @@ impl GdriveBackend {
                                 &mut pending_batch,
                                 &mut pending_has_dirs,
                                 &mut total_inserted,
+                                &mut last_heartbeat_secs,
                                 &mut stack,
                                 &mut report,
                             )
                             .await?
                         {
-                            return Ok(true);
+                            return Ok(stop);
                         }
                         if !stack.is_empty() {
                             continue;
                         }
                     }
                     break;
+                }
+
+                // Refresh lease heartbeat proactively if `BOOTSTRAP_HEARTBEAT_INTERVAL_SECS` elapsed.
+                let hb_check_now = self.inner.clock.now_unix_secs();
+                if hb_check_now.saturating_sub(last_heartbeat_secs)
+                    >= BOOTSTRAP_HEARTBEAT_INTERVAL_SECS
+                {
+                    if !self
+                        .inner
+                        .inventory
+                        .heartbeat_bootstrap(&scope, session.generation, hb_check_now)
+                        .await?
+                    {
+                        return Ok(BootstrapCrawlStop::LeaseLost);
+                    }
+                    last_heartbeat_secs = hb_check_now;
+                }
+
+                let joined = if self.inner.clock.is_instant_sleep() {
+                    in_flight.join_next().await
+                } else {
+                    let since = self
+                        .inner
+                        .clock
+                        .now_unix_secs()
+                        .saturating_sub(last_heartbeat_secs)
+                        .max(0);
+                    let wait_secs = (BOOTSTRAP_HEARTBEAT_INTERVAL_SECS - since).max(1) as u64;
+                    tokio::select! {
+                        next = in_flight.join_next() => next,
+                        () = self.inner.clock.sleep(Duration::from_secs(wait_secs)) => {
+                            let hb_now = self.inner.clock.now_unix_secs();
+                            if !self
+                                .inner
+                                .inventory
+                                .heartbeat_bootstrap(&scope, session.generation, hb_now)
+                                .await?
+                            {
+                                return Ok(BootstrapCrawlStop::LeaseLost);
+                            }
+                            last_heartbeat_secs = hb_now;
+                            continue;
+                        }
+                    }
+                };
+                let Some(joined) = joined else {
+                    continue;
                 };
 
                 let (dir_id, res) = joined.map_err(|e| {
@@ -441,7 +645,7 @@ impl GdriveBackend {
                     pending_batch.push(rec);
 
                     if pending_batch.len() >= INVENTORY_FLUSH_BATCH
-                        && self
+                        && let Some(stop) = self
                             .flush_bootstrap_staging_batch(
                                 &scope,
                                 session.generation,
@@ -450,21 +654,22 @@ impl GdriveBackend {
                                 &mut pending_batch,
                                 &mut pending_has_dirs,
                                 &mut total_inserted,
+                                &mut last_heartbeat_secs,
                                 &mut stack,
                                 &mut report,
                             )
                             .await?
                     {
-                        return Ok(true);
+                        return Ok(stop);
                     }
                 }
             }
-            Ok(false)
+            Ok(BootstrapCrawlStop::Done)
         }
         .await;
 
-        let overflowed = match crawl_res {
-            Ok(ov) => ov,
+        let stop = match crawl_res {
+            Ok(s) => s,
             Err(e) => {
                 in_flight.abort_all();
                 let _ = self
@@ -476,35 +681,49 @@ impl GdriveBackend {
             }
         };
 
-        if overflowed {
-            in_flight.abort_all();
-            let _ = self
-                .inner
-                .inventory
-                .abort_bootstrap(&scope, session.generation)
-                .await;
-            let _ = self
-                .inner
-                .inventory
-                .mark_overflowed(&scope, self.inner.clock.now_unix_secs())
-                .await;
-            self.inner
-                .l1_cursor_validated
-                .store(false, Ordering::Release);
-            // Safe to reclaim invalidated prior generations while holding this scope's sync lock.
-            let _ = self
-                .inner
-                .inventory
-                .prune_inactive_generations(&scope)
-                .await;
-            warn!(
-                remote = %scope.remote_name,
-                max_inventory_nodes = max_nodes,
-                inserted = total_inserted,
-                "Google Drive inventory exceeded max_inventory_nodes in auto mode; invalidated snapshot, recorded overflow cooldown, and falling back to streaming traversal (narrow root_folder_id or set metadata_cache = \"full\" to override)"
-            );
-            report.overflowed = true;
-            return Ok(report);
+        match stop {
+            BootstrapCrawlStop::LeaseLost => {
+                in_flight.abort_all();
+                let _ = self
+                    .inner
+                    .inventory
+                    .abort_bootstrap(&scope, session.generation)
+                    .await;
+                info!(
+                    remote = %scope.remote_name,
+                    generation = session.generation,
+                    "Google Drive bootstrap lease was taken over mid-crawl; aborting quietly and streaming live"
+                );
+                return Ok(ChangesSyncReport {
+                    bootstrapped: false,
+                    bootstrap_busy: true,
+                    ..Default::default()
+                });
+            }
+            BootstrapCrawlStop::Overflowed => {
+                in_flight.abort_all();
+                let now = self.inner.clock.now_unix_secs();
+                let _ = self
+                    .inner
+                    .inventory
+                    .abort_bootstrap(&scope, session.generation)
+                    .await;
+                let _ = self.inner.inventory.mark_overflowed(&scope, now).await;
+                let _ = self
+                    .inner
+                    .inventory
+                    .prune_inactive_generations(&scope, now)
+                    .await;
+                warn!(
+                    remote = %scope.remote_name,
+                    max_inventory_nodes = max_nodes,
+                    inserted = total_inserted,
+                    "Google Drive inventory exceeded max_inventory_nodes in auto mode; invalidated snapshot, recorded overflow cooldown, and falling back to streaming traversal (narrow root_folder_id or set metadata_cache = \"full\" to override)"
+                );
+                report.overflowed = true;
+                return Ok(report);
+            }
+            BootstrapCrawlStop::Done => {}
         }
 
         // Observation Completeness Gate: abort staging generation if Drive reported
@@ -518,23 +737,19 @@ impl GdriveBackend {
             return Ok(report);
         }
 
-        let now = self.inner.clock.now_unix_secs();
+        let commit_now = self.inner.clock.now_unix_secs();
         match self
             .inner
             .inventory
-            .commit_bootstrap(&scope, &session, Some(start_token.clone()), now)
+            .commit_bootstrap(&scope, &session, Some(start_token.clone()), commit_now)
             .await?
         {
             DeltaCommitOutcome::Applied => {
                 report.new_start_page_token = Some(start_token);
-                self.inner
-                    .l1_cursor_validated
-                    .store(true, Ordering::Release);
-                // Safe to reclaim prior generations now because we hold this scope's sync lock.
                 let _ = self
                     .inner
                     .inventory
-                    .prune_inactive_generations(&scope)
+                    .prune_inactive_generations(&scope, commit_now)
                     .await;
             }
             DeltaCommitOutcome::StaleToken { current_token } => {
@@ -544,6 +759,10 @@ impl GdriveBackend {
                     generation = session.generation,
                     "concurrent inventory commit superseded shadow-generation bootstrap; discarded staging generation"
                 );
+                if current_token.is_none() {
+                    report.bootstrapped = false;
+                    report.bootstrap_busy = true;
+                }
                 report.new_start_page_token = current_token;
             }
         }
@@ -551,427 +770,506 @@ impl GdriveBackend {
         Ok(report)
     }
 
-    /// Incrementally replay Google Drive `changes.list` into the scope's `delta_nodes` shard:
-    /// - Automatically rebuilds in a shadow generation on expired `pageToken` (`410`/`400`).
-    /// - Falls back to bounded streaming shadow-generation rebuild when changes or moved-in
-    ///   subtrees exceed `sync_changes_mem_cap`.
-    /// - Handles `removed: true` with empty `file`.
-    /// - Handles `trashed: true` (evicting entire descendant subtrees for real folders).
-    /// - Tracks file & folder shortcuts as `EntryKind::Symlink` nodes.
-    /// - Detects folders moved **into** `root_id` and recursively crawls their children
-    ///   without flushing mid-crawl (`incompleteSearch=true` aborts DB mutation atomically).
-    /// - Detects folders moved **out of** `root_id` and recursively evicts their subtrees.
-    /// - Commits with token CAS (`expected_token`) so a stale writer can never rewind the cursor.
-    pub async fn sync_changes(&self) -> Result<ChangesSyncReport> {
-        let scope = self.scope();
-        let _guard = self.lock_inventory_sync(&scope).await?;
-        self.sync_changes_locked().await
-    }
-
-    pub(super) async fn sync_changes_locked(&self) -> Result<ChangesSyncReport> {
-        use std::sync::atomic::Ordering;
-
-        for _attempt in 0..2 {
-            match self.sync_changes_locked_once(true, None).await? {
-                SyncStepOutcome::Done(report) => {
-                    if report.overflowed {
-                        self.inner
-                            .l1_cursor_validated
-                            .store(false, Ordering::Release);
-                    } else if !report.incomplete_search {
-                        self.inner
-                            .l1_cursor_validated
-                            .store(true, Ordering::Release);
-                    }
-                    return Ok(report);
-                }
-                SyncStepOutcome::RetryCas => continue,
-                SyncStepOutcome::FallbackLive => {
-                    return self.bootstrap_inventory_locked().await;
-                }
-            }
-        }
-        Err(Error::protocol(
-            "Google Drive inventory token advanced concurrently twice during sync_changes; retry sync",
-        ))
-    }
-
-    async fn sync_changes_locked_once(
+    async fn try_acquire_sync_lock_bounded(
         &self,
-        allow_bootstrap: bool,
-        max_pages: Option<usize>,
-    ) -> Result<SyncStepOutcome> {
-        let scope = self.scope();
-        let Some(mut page_token) = self.inner.inventory.get_change_token(&scope).await? else {
-            return if allow_bootstrap {
-                Ok(SyncStepOutcome::Done(
-                    self.bootstrap_inventory_locked().await?,
-                ))
+        scope: &DeltaScope,
+        max_wait: Duration,
+    ) -> Result<Option<InventoryLockGuard>> {
+        let sync_lock_key = delta_scope_lock_key(scope, "sync");
+        let start = Instant::now();
+        let mut waited = Duration::ZERO;
+        let mut attempt = 0u32;
+        loop {
+            if let Some(guard) = self.inner.scope_locker.try_acquire(&sync_lock_key).await? {
+                return Ok(Some(guard));
+            }
+            let elapsed = if self.inner.clock.is_instant_sleep() {
+                waited
             } else {
-                Ok(SyncStepOutcome::FallbackLive)
+                start.elapsed().max(waited)
             };
-        };
-        let initial_token = page_token.clone();
+            if elapsed >= max_wait {
+                return Ok(None);
+            }
+            let remaining = max_wait.saturating_sub(elapsed);
+            let delay = sync_coalesce_poll_delay(attempt, self.inner.clock.as_ref()).min(remaining);
+            attempt = attempt.saturating_add(1);
+            self.inner.clock.sleep(delay).await;
+            waited = waited.saturating_add(delay);
+        }
+    }
 
-        let mut report = ChangesSyncReport::default();
-        let mut all_changes: Vec<DriveChange> = Vec::new();
-        let mem_cap = self.inner.cfg.sync_changes_mem_cap;
-        let final_new_token: Option<String> = loop {
-            match self.fetch_changes_page(&page_token).await? {
-                ChangesPageOutcome::TokenExpired => {
-                    if allow_bootstrap {
-                        warn!(
+    async fn run_rebuild_for_catch_up(&self) -> Result<CatchUpOutcome> {
+        let report = self.bootstrap_inventory().await?;
+        if report.overflowed {
+            return Ok(CatchUpOutcome::NeedsLive(NeedsLiveReason::Overflowed));
+        }
+        if report.bootstrap_busy {
+            return Ok(CatchUpOutcome::NeedsLive(NeedsLiveReason::BootstrapBusy));
+        }
+        Ok(CatchUpOutcome::Rebuilt(report))
+    }
+
+    /// Incrementally replay Google Drive `changes.list` into the scope's `delta_nodes` shard
+    /// (allowing leased shadow-generation rebuilds when the token is absent/expired or the
+    /// change backlog exceeds `sync_changes_mem_cap`).
+    pub async fn sync_changes(&self) -> Result<ChangesSyncReport> {
+        match self
+            .catch_up(CatchUpPolicy {
+                allow_rebuild: true,
+                max_pages: None,
+            })
+            .await?
+        {
+            CatchUpOutcome::Fresh(report) | CatchUpOutcome::Rebuilt(report) => Ok(report),
+            CatchUpOutcome::NeedsLive(NeedsLiveReason::Overflowed) => Ok(ChangesSyncReport {
+                bootstrapped: true,
+                overflowed: true,
+                ..Default::default()
+            }),
+            CatchUpOutcome::NeedsLive(
+                NeedsLiveReason::BootstrapBusy | NeedsLiveReason::CasRetriesExhausted,
+            ) => Ok(ChangesSyncReport {
+                bootstrap_busy: true,
+                ..Default::default()
+            }),
+            CatchUpOutcome::NeedsLive(_) => Ok(ChangesSyncReport::default()),
+        }
+    }
+
+    /// Unified incremental catch-up entry point for listings, point-op L1 validation,
+    /// cache healing, and explicit `sync_changes`.
+    ///
+    /// Coalesces in-process via `sync_lock` and cross-process via a bounded 2s try-lock
+    /// on `"sync"` (proceeding without the lock if still contended, relying on token CAS).
+    /// Drops all locks before launching a leased bootstrap when `policy.allow_rebuild` is true.
+    pub(super) async fn catch_up(&self, policy: CatchUpPolicy) -> Result<CatchUpOutcome> {
+        let scope = self.scope();
+        let local_guard = Arc::clone(&self.inner.sync_lock).lock_owned().await;
+        let cross_guard = match self
+            .try_acquire_sync_lock_bounded(&scope, CATCH_UP_COALESCE_WAIT)
+            .await
+        {
+            Ok(g) => g,
+            Err(e) if e.kind == ErrorKind::Cancelled => return Err(e),
+            Err(e) => {
+                warn!(
+                    remote = %scope.remote_name,
+                    error = %e,
+                    "cross-process sync coalescing lock unavailable; proceeding with token CAS"
+                );
+                None
+            }
+        };
+        self.catch_up_with_locks(policy, local_guard, cross_guard)
+            .await
+    }
+
+    async fn catch_up_with_locks(
+        &self,
+        policy: CatchUpPolicy,
+        local_guard: OwnedMutexGuard<()>,
+        cross_guard: Option<InventoryLockGuard>,
+    ) -> Result<CatchUpOutcome> {
+        let scope = self.scope();
+        let mut locks = Some((local_guard, cross_guard));
+
+        for attempt in 0..MAX_CATCH_UP_CAS_ATTEMPTS {
+            let Some(mut page_token) = self.inner.inventory.get_change_token(&scope).await? else {
+                drop(locks.take());
+                return if policy.allow_rebuild {
+                    self.run_rebuild_for_catch_up().await
+                } else {
+                    Ok(CatchUpOutcome::NeedsLive(NeedsLiveReason::NoToken))
+                };
+            };
+            let initial_token = page_token.clone();
+
+            let mut report = ChangesSyncReport::default();
+            let mut all_changes: Vec<DriveChange> = Vec::new();
+            let mem_cap = self.inner.cfg.sync_changes_mem_cap;
+            let mut fallback_reason: Option<NeedsLiveReason> = None;
+
+            let final_new_token: Option<String> = loop {
+                match self.fetch_changes_page(&page_token).await? {
+                    ChangesPageOutcome::TokenExpired => {
+                        fallback_reason = Some(NeedsLiveReason::TokenExpired);
+                        break None;
+                    }
+                    ChangesPageOutcome::Page(page) => {
+                        report.pages_processed += 1;
+                        all_changes.extend(page.changes);
+
+                        if all_changes.len() > mem_cap {
+                            fallback_reason = Some(NeedsLiveReason::MemCapExceeded);
+                            break None;
+                        }
+                        if policy
+                            .max_pages
+                            .is_some_and(|lim| report.pages_processed > lim)
+                        {
+                            fallback_reason = Some(NeedsLiveReason::MaxPagesExceeded);
+                            break None;
+                        }
+
+                        if let Some(next) = page.next_page_token
+                            && !next.is_empty()
+                        {
+                            if policy
+                                .max_pages
+                                .is_some_and(|lim| report.pages_processed >= lim)
+                            {
+                                fallback_reason = Some(NeedsLiveReason::MaxPagesExceeded);
+                                break None;
+                            }
+                            page_token = next;
+                            continue;
+                        }
+                        break page.new_start_page_token;
+                    }
+                }
+            };
+
+            if let Some(reason) = fallback_reason {
+                drop(all_changes);
+                if policy.allow_rebuild {
+                    match reason {
+                        NeedsLiveReason::TokenExpired => warn!(
                             remote = %scope.remote_name,
                             "Google Drive changes pageToken expired (410/400); rebuilding inventory in a shadow generation"
-                        );
-                        return Ok(SyncStepOutcome::Done(
-                            self.bootstrap_inventory_locked().await?,
-                        ));
+                        ),
+                        NeedsLiveReason::MemCapExceeded => info!(
+                            remote = %scope.remote_name,
+                            sync_changes_mem_cap = mem_cap,
+                            "Google Drive incremental changes backlog exceeded sync_changes_mem_cap; switching to bounded streaming shadow-generation rebuild"
+                        ),
+                        _ => {}
                     }
+                    // Release every lock before crawling so no peer waits on this rebuild.
+                    drop(locks.take());
+                    return self.run_rebuild_for_catch_up().await;
+                }
+                if reason == NeedsLiveReason::TokenExpired {
                     warn!(
                         remote = %scope.remote_name,
-                        "Google Drive changes pageToken expired during point-op L1 check; falling back to live lookup"
+                        "Google Drive changes pageToken expired (410/400) while rebuild is disallowed; falling back to live lookup"
                     );
-                    return Ok(SyncStepOutcome::FallbackLive);
                 }
-                ChangesPageOutcome::Page(page) => {
-                    report.pages_processed += 1;
-                    all_changes.extend(page.changes);
-
-                    if all_changes.len() > mem_cap
-                        || max_pages.is_some_and(|lim| report.pages_processed > lim)
-                    {
-                        drop(all_changes);
-                        if allow_bootstrap {
-                            info!(
-                                remote = %scope.remote_name,
-                                sync_changes_mem_cap = mem_cap,
-                                "Google Drive incremental changes backlog exceeded sync_changes_mem_cap; switching to bounded streaming shadow-generation rebuild"
-                            );
-                            return Ok(SyncStepOutcome::Done(
-                                self.bootstrap_inventory_locked().await?,
-                            ));
-                        }
-                        return Ok(SyncStepOutcome::FallbackLive);
-                    }
-
-                    if let Some(next) = page.next_page_token
-                        && !next.is_empty()
-                    {
-                        page_token = next;
-                        continue;
-                    }
-                    break page.new_start_page_token;
-                }
-            }
-        };
-
-        // Query ONLY the changed `file_id`s from persistent inventory (O(delta) instead of
-        // loading the entire million-node Drive graph into RAM).
-        let mut unique_changed_ids: Vec<String> = Vec::with_capacity(all_changes.len());
-        {
-            let mut seen_ids = HashSet::with_capacity(all_changes.len());
-            for ch in &all_changes {
-                if seen_ids.insert(ch.file_id.clone()) {
-                    unique_changed_ids.push(ch.file_id.clone());
-                }
-            }
-        }
-        let mut existing_nodes: HashMap<String, DeltaNodeRecord> =
-            HashMap::with_capacity(unique_changed_ids.len());
-        for chunk in unique_changed_ids.chunks(INVENTORY_FLUSH_BATCH) {
-            let part = self.inner.inventory.get_nodes_batch(&scope, chunk).await?;
-            existing_nodes.extend(part);
-        }
-
-        let (shared_top_files, shared_top_ids, shared_top_incomplete) =
-            if self.inner.cfg.shared_with_me {
-                let (files, inc) = self.list_children_remote(&scope.root_id).await?;
-                let mut ids = HashSet::with_capacity(files.len());
-                for f in &files {
-                    if (self.inner.cfg.trashed_only || !f.trashed)
-                        && !is_exportable_workspace_doc(&f.mime_type)
-                    {
-                        ids.insert(f.id.clone());
-                    }
-                }
-                (files, ids, inc)
-            } else {
-                (Vec::new(), HashSet::new(), false)
-            };
-        if shared_top_incomplete {
-            report.incomplete_search = true;
-        }
-
-        // Pre-populate updated parent pointers from all non-removed changes so a child
-        // appearing before its newly-moved parent in the same batch resolves cleanly.
-        let mut batch_parents: HashMap<String, Option<String>> = HashMap::new();
-        for ch in &all_changes {
-            if ch.removed {
-                batch_parents.insert(ch.file_id.clone(), None);
-            } else if let Some(f) = &ch.file {
-                if !self.inner.cfg.trashed_only && f.trashed {
-                    batch_parents.insert(f.id.clone(), None);
-                } else if self.inner.cfg.shared_with_me
-                    && !f.trashed
-                    && (f.shared_with_me_time.is_some() || shared_top_ids.contains(&f.id))
-                {
-                    batch_parents.insert(f.id.clone(), Some(scope.root_id.clone()));
-                } else {
-                    batch_parents.insert(f.id.clone(), f.parents.first().cloned());
-                }
-            }
-        }
-        let mut ancestry_cache: HashMap<String, Option<String>> = HashMap::new();
-
-        let mut upserts: HashMap<String, DeltaNodeRecord> = HashMap::new();
-        let mut seen_upserted_ids: HashSet<String> = HashSet::new();
-        let mut remove_file_ids: Vec<String> = Vec::new();
-        let mut evict_subtree_root_ids: Vec<String> = Vec::new();
-        let mut moved_in_dirs: Vec<String> = Vec::new();
-        let mut suppressed_ids: HashSet<String> = HashSet::new();
-
-        for ch in all_changes {
-            let was_known = existing_nodes.get(&ch.file_id);
-
-            // Case 1: `removed: true` (often accompanied by `file: null`!)
-            if ch.removed || ch.file.is_none() {
-                self.invalidate_dir_cache_for_id(&ch.file_id);
-                if was_known.is_some_and(|n| n.kind == EntryKind::Directory) {
-                    evict_subtree_root_ids.push(ch.file_id.clone());
-                    report.evicted_subtrees += 1;
-                } else {
-                    remove_file_ids.push(ch.file_id.clone());
-                    report.removed_nodes += 1;
-                }
-                upserts.remove(&ch.file_id);
-                seen_upserted_ids.remove(&ch.file_id);
-                suppressed_ids.insert(ch.file_id);
-                continue;
+                return Ok(CatchUpOutcome::NeedsLive(reason));
             }
 
-            let file = ch.file.unwrap();
-
-            // Case 2: Trashed item -> evict subtree for directories, remove file/shortcut otherwise.
-            if !self.inner.cfg.trashed_only && file.trashed {
-                self.invalidate_dir_cache_for_id(&file.id);
-                if file.mime_type == FOLDER_MIME
-                    || was_known.is_some_and(|n| n.kind == EntryKind::Directory)
-                {
-                    evict_subtree_root_ids.push(file.id.clone());
-                    report.evicted_subtrees += 1;
-                } else {
-                    remove_file_ids.push(file.id.clone());
-                    report.removed_nodes += 1;
-                }
-                upserts.remove(&file.id);
-                seen_upserted_ids.remove(&file.id);
-                suppressed_ids.insert(file.id);
-                continue;
-            }
-
-            // Case 3: Export-only Workspace docs (and shortcuts to them) are excluded.
-            let is_workspace_doc_shortcut = file.mime_type == SHORTCUT_MIME
-                && file.shortcut_details.as_ref().is_none_or(|sd| {
-                    sd.target_mime_type != FOLDER_MIME
-                        && is_exportable_workspace_doc(&sd.target_mime_type)
-                });
-            if is_exportable_workspace_doc(&file.mime_type) || is_workspace_doc_shortcut {
-                self.invalidate_dir_cache_for_id(&file.id);
-                if was_known.is_some() {
-                    remove_file_ids.push(file.id.clone());
-                    report.removed_nodes += 1;
-                }
-                suppressed_ids.insert(file.id);
-                continue;
-            }
-
-            // Case 4: Live file/folder/shortcut -> check whether its current ancestry leads to `scope.root_id`!
-            let mut in_scope = self
-                .is_under_root(
-                    &scope,
-                    &file.id,
-                    file.parents.first().map(String::as_str),
-                    &scope.root_id,
-                    &batch_parents,
-                    &mut ancestry_cache,
-                )
-                .await?;
-            let mut fallback_parent: Option<&str> = None;
-            if !in_scope
-                && self.inner.cfg.shared_with_me
-                && (file.shared_with_me_time.is_some() || shared_top_ids.contains(&file.id))
+            // Query ONLY the changed `file_id`s from persistent inventory (O(delta) instead of
+            // loading the entire million-node Drive graph into RAM).
+            let mut unique_changed_ids: Vec<String> = Vec::with_capacity(all_changes.len());
             {
-                in_scope = true;
-                fallback_parent = Some(scope.root_id.as_str());
+                let mut seen_ids = HashSet::with_capacity(all_changes.len());
+                for ch in &all_changes {
+                    if seen_ids.insert(ch.file_id.clone()) {
+                        unique_changed_ids.push(ch.file_id.clone());
+                    }
+                }
+            }
+            let mut existing_nodes: HashMap<String, DeltaNodeRecord> =
+                HashMap::with_capacity(unique_changed_ids.len());
+            for chunk in unique_changed_ids.chunks(INVENTORY_FLUSH_BATCH) {
+                let part = self.inner.inventory.get_nodes_batch(&scope, chunk).await?;
+                existing_nodes.extend(part);
             }
 
-            if !in_scope {
-                // Moved OUT of tracked root -> evict entire subtree if it was tracked!
-                self.invalidate_dir_cache_for_id(&file.id);
-                if let Some(prev) = was_known {
-                    if prev.kind == EntryKind::Directory || file.mime_type == FOLDER_MIME {
+            let (shared_top_files, shared_top_ids, shared_top_incomplete) =
+                if self.inner.cfg.shared_with_me {
+                    let (files, inc) = self.list_children_remote(&scope.root_id).await?;
+                    let mut ids = HashSet::with_capacity(files.len());
+                    for f in &files {
+                        if (self.inner.cfg.trashed_only || !f.trashed)
+                            && !is_exportable_workspace_doc(&f.mime_type)
+                        {
+                            ids.insert(f.id.clone());
+                        }
+                    }
+                    (files, ids, inc)
+                } else {
+                    (Vec::new(), HashSet::new(), false)
+                };
+            if shared_top_incomplete {
+                report.incomplete_search = true;
+            }
+
+            // Pre-populate updated parent pointers from all non-removed changes so a child
+            // appearing before its newly-moved parent in the same batch resolves cleanly.
+            let mut batch_parents: HashMap<String, Option<String>> = HashMap::new();
+            for ch in &all_changes {
+                if ch.removed {
+                    batch_parents.insert(ch.file_id.clone(), None);
+                } else if let Some(f) = &ch.file {
+                    if !self.inner.cfg.trashed_only && f.trashed {
+                        batch_parents.insert(f.id.clone(), None);
+                    } else if self.inner.cfg.shared_with_me
+                        && !f.trashed
+                        && (f.shared_with_me_time.is_some() || shared_top_ids.contains(&f.id))
+                    {
+                        batch_parents.insert(f.id.clone(), Some(scope.root_id.clone()));
+                    } else {
+                        batch_parents.insert(f.id.clone(), f.parents.first().cloned());
+                    }
+                }
+            }
+            let mut ancestry_cache: HashMap<String, Option<String>> = HashMap::new();
+
+            let mut upserts: HashMap<String, DeltaNodeRecord> = HashMap::new();
+            let mut seen_upserted_ids: HashSet<String> = HashSet::new();
+            let mut remove_file_ids: Vec<String> = Vec::new();
+            let mut evict_subtree_root_ids: Vec<String> = Vec::new();
+            let mut moved_in_dirs: Vec<String> = Vec::new();
+            let mut suppressed_ids: HashSet<String> = HashSet::new();
+
+            for ch in all_changes {
+                let was_known = existing_nodes.get(&ch.file_id);
+
+                // Case 1: `removed: true` (often accompanied by `file: null`!)
+                if ch.removed || ch.file.is_none() {
+                    self.invalidate_dir_cache_for_id(&ch.file_id);
+                    if was_known.is_some_and(|n| n.kind == EntryKind::Directory) {
+                        evict_subtree_root_ids.push(ch.file_id.clone());
+                        report.evicted_subtrees += 1;
+                    } else {
+                        remove_file_ids.push(ch.file_id.clone());
+                        report.removed_nodes += 1;
+                    }
+                    upserts.remove(&ch.file_id);
+                    seen_upserted_ids.remove(&ch.file_id);
+                    suppressed_ids.insert(ch.file_id);
+                    continue;
+                }
+
+                let file = ch.file.expect("checked ch.file.is_none() above");
+
+                // Case 2: Trashed item -> evict subtree for directories, remove file/shortcut otherwise.
+                if !self.inner.cfg.trashed_only && file.trashed {
+                    self.invalidate_dir_cache_for_id(&file.id);
+                    if file.mime_type == FOLDER_MIME
+                        || was_known.is_some_and(|n| n.kind == EntryKind::Directory)
+                    {
                         evict_subtree_root_ids.push(file.id.clone());
                         report.evicted_subtrees += 1;
                     } else {
                         remove_file_ids.push(file.id.clone());
                         report.removed_nodes += 1;
                     }
-                }
-                upserts.remove(&file.id);
-                seen_upserted_ids.remove(&file.id);
-                continue;
-            }
-
-            // Inside tracked root!
-            if file.mime_type == SHORTCUT_MIME
-                && let Some(sd) = &file.shortcut_details
-            {
-                self.record_shortcut_target(&file.id, &sd.target_id, &sd.target_mime_type);
-            }
-            if file.mime_type == FOLDER_MIME {
-                self.invalidate_dir_cache_for_id(&file.id);
-            }
-            let rec = self.drive_file_to_node(&file, fallback_parent);
-            let is_dir = rec.kind == EntryKind::Directory;
-            seen_upserted_ids.insert(rec.file_id.clone());
-            upserts.insert(rec.file_id.clone(), rec);
-
-            // If this is a real directory that was NOT previously tracked (newly created or
-            // moved IN from outside `root_id`), crawl its subtree because Drive's
-            // `changes.list` does NOT emit change events for pre-existing descendants!
-            if is_dir && was_known.is_none() {
-                moved_in_dirs.push(file.id.clone());
-            }
-        }
-
-        if self.inner.cfg.shared_with_me && !shared_top_files.is_empty() {
-            let mut dir_ids_to_check: Vec<String> = Vec::new();
-            for f in &shared_top_files {
-                if f.mime_type == FOLDER_MIME
-                    && (self.inner.cfg.trashed_only || !f.trashed)
-                    && !suppressed_ids.contains(&f.id)
-                    && !upserts.contains_key(&f.id)
-                    && !existing_nodes.contains_key(&f.id)
-                {
-                    dir_ids_to_check.push(f.id.clone());
-                }
-            }
-            let known_shared_dirs = if dir_ids_to_check.is_empty() {
-                HashMap::new()
-            } else {
-                self.inner
-                    .inventory
-                    .get_nodes_batch(&scope, &dir_ids_to_check)
-                    .await?
-            };
-            for f in shared_top_files {
-                if (!self.inner.cfg.trashed_only && f.trashed)
-                    || is_exportable_workspace_doc(&f.mime_type)
-                    || suppressed_ids.contains(&f.id)
-                    || upserts.contains_key(&f.id)
-                {
+                    upserts.remove(&file.id);
+                    seen_upserted_ids.remove(&file.id);
+                    suppressed_ids.insert(file.id);
                     continue;
                 }
-                if f.mime_type == SHORTCUT_MIME {
-                    let Some(sd) = &f.shortcut_details else {
-                        continue;
-                    };
-                    if sd.target_mime_type != FOLDER_MIME
-                        && is_exportable_workspace_doc(&sd.target_mime_type)
+
+                // Case 3: Export-only Workspace docs (and shortcuts to them) are excluded.
+                let is_workspace_doc_shortcut = file.mime_type == SHORTCUT_MIME
+                    && file.shortcut_details.as_ref().is_none_or(|sd| {
+                        sd.target_mime_type != FOLDER_MIME
+                            && is_exportable_workspace_doc(&sd.target_mime_type)
+                    });
+                if is_exportable_workspace_doc(&file.mime_type) || is_workspace_doc_shortcut {
+                    self.invalidate_dir_cache_for_id(&file.id);
+                    if was_known.is_some() {
+                        remove_file_ids.push(file.id.clone());
+                        report.removed_nodes += 1;
+                    }
+                    suppressed_ids.insert(file.id);
+                    continue;
+                }
+
+                // Case 4: Live file/folder/shortcut -> check whether its current ancestry leads to `scope.root_id`!
+                let mut in_scope = self
+                    .is_under_root(
+                        &scope,
+                        &file.id,
+                        file.parents.first().map(String::as_str),
+                        &scope.root_id,
+                        &batch_parents,
+                        &mut ancestry_cache,
+                    )
+                    .await?;
+                let mut fallback_parent: Option<&str> = None;
+                if !in_scope
+                    && self.inner.cfg.shared_with_me
+                    && (file.shared_with_me_time.is_some() || shared_top_ids.contains(&file.id))
+                {
+                    in_scope = true;
+                    fallback_parent = Some(scope.root_id.as_str());
+                }
+
+                if !in_scope {
+                    // Moved OUT of tracked root -> evict entire subtree if it was tracked!
+                    self.invalidate_dir_cache_for_id(&file.id);
+                    if let Some(prev) = was_known {
+                        if prev.kind == EntryKind::Directory || file.mime_type == FOLDER_MIME {
+                            evict_subtree_root_ids.push(file.id.clone());
+                            report.evicted_subtrees += 1;
+                        } else {
+                            remove_file_ids.push(file.id.clone());
+                            report.removed_nodes += 1;
+                        }
+                    }
+                    upserts.remove(&file.id);
+                    seen_upserted_ids.remove(&file.id);
+                    continue;
+                }
+
+                // Inside tracked root!
+                if file.mime_type == SHORTCUT_MIME
+                    && let Some(sd) = &file.shortcut_details
+                {
+                    self.record_shortcut_target(&file.id, &sd.target_id, &sd.target_mime_type);
+                }
+                if file.mime_type == FOLDER_MIME {
+                    self.invalidate_dir_cache_for_id(&file.id);
+                }
+                let rec = self.drive_file_to_node(&file, fallback_parent);
+                let is_dir = rec.kind == EntryKind::Directory;
+                seen_upserted_ids.insert(rec.file_id.clone());
+                upserts.insert(rec.file_id.clone(), rec);
+
+                // If this is a real directory that was NOT previously tracked (newly created or
+                // moved IN from outside `root_id`), crawl its subtree because Drive's
+                // `changes.list` does NOT emit change events for pre-existing descendants!
+                if is_dir && was_known.is_none() {
+                    moved_in_dirs.push(file.id.clone());
+                }
+            }
+
+            if self.inner.cfg.shared_with_me && !shared_top_files.is_empty() {
+                let mut dir_ids_to_check: Vec<String> = Vec::new();
+                for f in &shared_top_files {
+                    if f.mime_type == FOLDER_MIME
+                        && (self.inner.cfg.trashed_only || !f.trashed)
+                        && !suppressed_ids.contains(&f.id)
+                        && !upserts.contains_key(&f.id)
+                        && !existing_nodes.contains_key(&f.id)
+                    {
+                        dir_ids_to_check.push(f.id.clone());
+                    }
+                }
+                let known_shared_dirs = if dir_ids_to_check.is_empty() {
+                    HashMap::new()
+                } else {
+                    self.inner
+                        .inventory
+                        .get_nodes_batch(&scope, &dir_ids_to_check)
+                        .await?
+                };
+                for f in shared_top_files {
+                    if (!self.inner.cfg.trashed_only && f.trashed)
+                        || is_exportable_workspace_doc(&f.mime_type)
+                        || suppressed_ids.contains(&f.id)
+                        || upserts.contains_key(&f.id)
                     {
                         continue;
                     }
-                    self.record_shortcut_target(&f.id, &sd.target_id, &sd.target_mime_type);
+                    if f.mime_type == SHORTCUT_MIME {
+                        let Some(sd) = &f.shortcut_details else {
+                            continue;
+                        };
+                        if sd.target_mime_type != FOLDER_MIME
+                            && is_exportable_workspace_doc(&sd.target_mime_type)
+                        {
+                            continue;
+                        }
+                        self.record_shortcut_target(&f.id, &sd.target_id, &sd.target_mime_type);
+                    }
+                    let rec = self.drive_file_to_node(&f, Some(scope.root_id.as_str()));
+                    let is_dir = rec.kind == EntryKind::Directory;
+                    let dir_was_known =
+                        existing_nodes.contains_key(&f.id) || known_shared_dirs.contains_key(&f.id);
+                    seen_upserted_ids.insert(rec.file_id.clone());
+                    upserts.insert(rec.file_id.clone(), rec);
+                    if is_dir && !dir_was_known {
+                        moved_in_dirs.push(f.id);
+                    }
                 }
-                let rec = self.drive_file_to_node(&f, Some(scope.root_id.as_str()));
-                let is_dir = rec.kind == EntryKind::Directory;
-                let dir_was_known =
-                    existing_nodes.contains_key(&f.id) || known_shared_dirs.contains_key(&f.id);
-                seen_upserted_ids.insert(rec.file_id.clone());
-                upserts.insert(rec.file_id.clone(), rec);
-                if is_dir && !dir_was_known {
-                    moved_in_dirs.push(f.id);
+            }
+
+            // Prune any directory that was moved-in earlier in the batch and later
+            // removed, trashed, or moved out before crawling its subtree.
+            moved_in_dirs.retain(|id| upserts.contains_key(id));
+
+            // Crawl moved-in directories WITHOUT flushing mid-crawl, bounded by `sync_changes_mem_cap`.
+            match self
+                .crawl_moved_in_subtrees(
+                    moved_in_dirs,
+                    mem_cap,
+                    &mut upserts,
+                    &mut seen_upserted_ids,
+                    &mut report,
+                )
+                .await?
+            {
+                CrawlMovedInOutcome::Complete => {}
+                CrawlMovedInOutcome::ExceededCap => {
+                    info!(
+                        remote = %scope.remote_name,
+                        upserts = upserts.len(),
+                        sync_changes_mem_cap = mem_cap,
+                        "Google Drive moved-in subtree crawl exceeded sync_changes_mem_cap"
+                    );
+                    drop(upserts);
+                    drop(seen_upserted_ids);
+                    drop(existing_nodes);
+                    drop(batch_parents);
+                    drop(ancestry_cache);
+                    if policy.allow_rebuild {
+                        // Drop every lock guard before running the leased bootstrap.
+                        drop(locks.take());
+                        return self.run_rebuild_for_catch_up().await;
+                    }
+                    return Ok(CatchUpOutcome::NeedsLive(NeedsLiveReason::MemCapExceeded));
+                }
+            }
+
+            let upsert_vec: Vec<DeltaNodeRecord> = upserts.into_values().collect();
+            report.upserted_nodes = seen_upserted_ids.len();
+
+            // Atomic Observation Completeness Gate: when `incompleteSearch=true` occurred,
+            // skip `apply_change_batch_cas` completely so `delta_nodes` and `scope_meta.token`
+            // remain at the prior atomic checkpoint and callers decide how to react.
+            if report.incomplete_search {
+                return Ok(CatchUpOutcome::Fresh(report));
+            }
+
+            let now = self.inner.clock.now_unix_secs();
+            report.new_start_page_token = final_new_token.clone();
+            match self
+                .inner
+                .inventory
+                .apply_change_batch_cas(
+                    &scope,
+                    DeltaChangeBatch {
+                        expected_token: Some(initial_token),
+                        upserts: upsert_vec,
+                        remove_file_ids,
+                        evict_subtree_root_ids,
+                        new_start_page_token: final_new_token,
+                        validated_at: Some(now),
+                        updated_at: now,
+                    },
+                )
+                .await?
+            {
+                DeltaCommitOutcome::Applied => return Ok(CatchUpOutcome::Fresh(report)),
+                DeltaCommitOutcome::StaleToken { current_token } => {
+                    warn!(
+                        remote = %scope.remote_name,
+                        ?current_token,
+                        attempt = attempt + 1,
+                        "Google Drive inventory token advanced concurrently during catch_up; retrying from current cursor"
+                    );
+                    continue;
                 }
             }
         }
 
-        // Prune any directory that was moved-in earlier in the batch and later
-        // removed, trashed, or moved out before crawling its subtree.
-        moved_in_dirs.retain(|id| upserts.contains_key(id));
-
-        // Crawl moved-in directories WITHOUT flushing mid-crawl, bounded by `sync_changes_mem_cap`.
-        match self
-            .crawl_moved_in_subtrees(
-                moved_in_dirs,
-                mem_cap,
-                &mut upserts,
-                &mut seen_upserted_ids,
-                &mut report,
-            )
-            .await?
-        {
-            CrawlMovedInOutcome::Complete => {}
-            CrawlMovedInOutcome::ExceededCap => {
-                info!(
-                    remote = %scope.remote_name,
-                    upserts = upserts.len(),
-                    sync_changes_mem_cap = mem_cap,
-                    "Google Drive moved-in subtree crawl exceeded sync_changes_mem_cap; switching to bounded streaming shadow-generation rebuild"
-                );
-                drop(upserts);
-                drop(seen_upserted_ids);
-                drop(existing_nodes);
-                drop(batch_parents);
-                drop(ancestry_cache);
-                return if allow_bootstrap {
-                    Ok(SyncStepOutcome::Done(
-                        self.bootstrap_inventory_locked().await?,
-                    ))
-                } else {
-                    Ok(SyncStepOutcome::FallbackLive)
-                };
-            }
-        }
-
-        let upsert_vec: Vec<DeltaNodeRecord> = upserts.into_values().collect();
-        report.upserted_nodes = seen_upserted_ids.len();
-
-        // Atomic Observation Completeness Gate: when `incompleteSearch=true` occurred,
-        // skip `apply_change_batch_cas` completely so `delta_nodes` and `scope_meta.token`
-        // remain at the prior atomic checkpoint and moved-in directories will be
-        // re-crawled on the next `sync_changes` retry.
-        if report.incomplete_search {
-            return Ok(SyncStepOutcome::Done(report));
-        }
-
-        report.new_start_page_token = final_new_token.clone();
-        match self
-            .inner
-            .inventory
-            .apply_change_batch_cas(
-                &scope,
-                DeltaChangeBatch {
-                    expected_token: Some(initial_token),
-                    upserts: upsert_vec,
-                    remove_file_ids,
-                    evict_subtree_root_ids,
-                    new_start_page_token: final_new_token,
-                    updated_at: self.inner.clock.now_unix_secs(),
-                },
-            )
-            .await?
-        {
-            DeltaCommitOutcome::Applied => Ok(SyncStepOutcome::Done(report)),
-            DeltaCommitOutcome::StaleToken { current_token } => {
-                warn!(
-                    remote = %scope.remote_name,
-                    ?current_token,
-                    "Google Drive inventory token advanced concurrently during sync_changes; re-syncing from current cursor"
-                );
-                Ok(SyncStepOutcome::RetryCas)
-            }
-        }
+        Ok(CatchUpOutcome::NeedsLive(
+            NeedsLiveReason::CasRetriesExhausted,
+        ))
     }
 
     /// Project the cached `delta_nodes` ID graph into [`Entry`] items.
@@ -1017,11 +1315,16 @@ impl GdriveBackend {
             let segs: Vec<&str> = prefix.segments().collect();
             for (idx, seg) in segs.iter().enumerate() {
                 let is_last = idx + 1 == segs.len();
-                let mut kids = self
+                let Some(mut kids) = self
                     .inner
                     .inventory
-                    .find_children_by_name(&scope, &current_id, seg)
-                    .await?;
+                    .find_children_by_name_at_generation(&scope, pinned_gen, &current_id, seg)
+                    .await?
+                else {
+                    return Err(Error::state_store(
+                        "Google Drive inventory generation changed or was cleared during prefix resolution; aborting to prevent torn observation",
+                    ));
+                };
                 kids.sort_by(|a, b| a.nfc_name.cmp(&b.nfc_name).then(a.file_id.cmp(&b.file_id)));
                 let next = kids.into_iter().find(|k| {
                     let is_dir_or_dir_sc = k.kind == EntryKind::Directory
@@ -1065,12 +1368,17 @@ impl GdriveBackend {
                                 resolved_root = true;
                                 break;
                             }
-                            if let Some(t) = self
+                            let Some(target_node_opt) = self
                                 .inner
                                 .inventory
-                                .get_node(&scope, &target_id_owned)
+                                .get_node_at_generation(&scope, pinned_gen, &target_id_owned)
                                 .await?
-                            {
+                            else {
+                                return Err(Error::state_store(
+                                    "Google Drive inventory generation changed or was cleared during shortcut prefix resolution; aborting to prevent torn observation",
+                                ));
+                            };
+                            if let Some(t) = target_node_opt {
                                 if !self.inner.cfg.trashed_only && t.trashed {
                                     return Ok(Box::pin(futures::stream::empty()));
                                 }
@@ -1121,13 +1429,25 @@ impl GdriveBackend {
                                 }
                                 target_kind = ShortcutTargetKind::Folder;
                                 target_id_owned = target.id;
-                                let in_corpus = target_id_owned == scope.root_id
-                                    || self
+                                let in_corpus = if target_id_owned == scope.root_id {
+                                    true
+                                } else {
+                                    let Some(node_opt) = self
                                         .inner
                                         .inventory
-                                        .get_node(&scope, &target_id_owned)
+                                        .get_node_at_generation(
+                                            &scope,
+                                            pinned_gen,
+                                            &target_id_owned,
+                                        )
                                         .await?
-                                        .is_some();
+                                    else {
+                                        return Err(Error::state_store(
+                                            "Google Drive inventory generation changed or was cleared during shortcut prefix resolution; aborting to prevent torn observation",
+                                        ));
+                                    };
+                                    node_opt.is_some()
+                                };
                                 if in_corpus {
                                     if start_ancestors.contains(&target_id_owned) {
                                         return Ok(Box::pin(futures::stream::empty()));
@@ -1318,10 +1638,27 @@ impl GdriveBackend {
                                 lookup_ids.push(tid.to_string());
                             }
                         }
-                        if !lookup_ids.is_empty()
-                            && let Ok(found) = inventory.get_nodes_batch(&scope, &lookup_ids).await
-                        {
-                            in_corpus_targets = found;
+                        if !lookup_ids.is_empty() {
+                            match inventory
+                                .get_nodes_batch_at_generation(&scope, pinned_gen, &lookup_ids)
+                                .await
+                            {
+                                Ok(Some(found)) => {
+                                    in_corpus_targets = found;
+                                }
+                                Ok(None) => {
+                                    let _ = tx
+                                        .send(Err(Error::state_store(
+                                            "Google Drive inventory generation changed or was cleared during shortcut target resolution; aborting to prevent torn observation",
+                                        )))
+                                        .await;
+                                    return;
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(Err(e)).await;
+                                    return;
+                                }
+                            }
                         }
 
                         for child in children {
@@ -1427,11 +1764,26 @@ impl GdriveBackend {
                                             let next_rec = if hop == 0 {
                                                 in_corpus_targets.get(&cur_tid).cloned()
                                             } else {
-                                                inventory
-                                                    .get_node(&scope, &cur_tid)
+                                                match inventory
+                                                    .get_node_at_generation(
+                                                        &scope, pinned_gen, &cur_tid,
+                                                    )
                                                     .await
-                                                    .ok()
-                                                    .flatten()
+                                                {
+                                                    Ok(Some(opt)) => opt,
+                                                    Ok(None) => {
+                                                        let _ = tx
+                                                            .send(Err(Error::state_store(
+                                                                "Google Drive inventory generation changed or was cleared during chained shortcut resolution; aborting to prevent torn observation",
+                                                            )))
+                                                            .await;
+                                                        return;
+                                                    }
+                                                    Err(e) => {
+                                                        let _ = tx.send(Err(e)).await;
+                                                        return;
+                                                    }
+                                                }
                                             };
                                             let Some(rec) = next_rec else {
                                                 external_tid = Some(cur_tid);
@@ -1635,11 +1987,28 @@ impl GdriveBackend {
 
                         for (_sc, _is_folder, child_raw, child_nfc, tid_owned) in local_shortcut_ids
                         {
-                            let in_corpus = tid_owned == scope.root_id
-                                || matches!(
-                                    inventory.get_node(&scope, &tid_owned).await,
-                                    Ok(Some(_))
-                                );
+                            let in_corpus = if tid_owned == scope.root_id {
+                                true
+                            } else {
+                                match inventory
+                                    .get_node_at_generation(&scope, pinned_gen, &tid_owned)
+                                    .await
+                                {
+                                    Ok(Some(opt)) => opt.is_some(),
+                                    Ok(None) => {
+                                        let _ = tx
+                                            .send(Err(Error::state_store(
+                                                "Google Drive inventory generation changed or was cleared during folder shortcut resolution; aborting to prevent torn observation",
+                                            )))
+                                            .await;
+                                        return;
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(Err(e)).await;
+                                        return;
+                                    }
+                                }
+                            };
                             let next_anc = AncestorNode::push(&item.ancestors, tid_owned.as_str());
                             let source = if in_corpus {
                                 QueueSource::Local { dir_id: tid_owned }
@@ -2112,6 +2481,7 @@ impl GdriveBackend {
                     remove_file_ids: vec![],
                     evict_subtree_root_ids: vec![],
                     new_start_page_token: None,
+                    validated_at: None,
                     updated_at: self.inner.clock.now_unix_secs(),
                 },
             )

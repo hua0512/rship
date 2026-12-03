@@ -165,7 +165,6 @@ pub struct Cli {
         long,
         global = true,
         env = "RSHIP_METADATA_CACHE",
-        hide_short_help = true,
         help_heading = HEADING_BACKEND
     )]
     pub metadata_cache: Option<String>,
@@ -1250,42 +1249,6 @@ impl Command {
                 | Self::Resume { .. }
         )
     }
-
-    /// Returns `true` when this invocation is a `--dry-run` or pure read-only inspection
-    /// command that must avoid writing state-directory side effects (such as 429 cooldown
-    /// marker files) even when `state_dir` already exists on disk.
-    pub fn is_read_only_state(&self) -> bool {
-        match self {
-            Self::Ls { .. }
-            | Self::Tree(_)
-            | Self::Size(_)
-            | Self::About { .. }
-            | Self::Check(_)
-            | Self::Hashsum(_)
-            | Self::Cat(_)
-            | Self::Completions { .. }
-            | Self::Status { .. } => true,
-            Self::Copy(a) | Self::Copyto(a) | Self::Sync(a) | Self::Moveto(a) => a.dry_run,
-            Self::Move(a) => a.transfer.dry_run,
-            Self::Bisync(a) => a.dry_run,
-            Self::Dedupe(a) => a.dry_run,
-            Self::Delete(a) => a.dry_run,
-            Self::Purge(a) => a.dry_run,
-            Self::Gc { dry_run, .. } => *dry_run,
-            Self::Config { action } => matches!(
-                action,
-                Some(
-                    ConfigAction::List { .. }
-                        | ConfigAction::Profiles { .. }
-                        | ConfigAction::Path
-                        | ConfigAction::Show { .. }
-                        | ConfigAction::Test { .. }
-                        | ConfigAction::ImportRclone { dry_run: true, .. }
-                )
-            ),
-            Self::Mkdir { .. } | Self::Rcat(_) | Self::Resume { .. } | Self::Auth { .. } => false,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1306,7 +1269,14 @@ mod tests {
         let short_help = copy.render_help().to_string();
         let long_help = copy.render_long_help().to_string();
 
-        // Short help stays focused on everyday options and omits deep tuning/backend overrides.
+        // Short help stays focused on everyday options and omits deep tuning/backend overrides,
+        // while keeping `--metadata-cache` visible in `-h`.
+        let root_short_help = Cli::command().render_help().to_string();
+        assert!(
+            root_short_help.contains("--metadata-cache"),
+            "--metadata-cache must be visible in top-level `-h`"
+        );
+        assert!(short_help.contains("--metadata-cache"));
         assert!(short_help.contains("--transfers"));
         assert!(short_help.contains("--adaptive"));
         assert!(short_help.contains("--dry-run"));

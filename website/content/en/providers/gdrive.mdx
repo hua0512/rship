@@ -107,10 +107,56 @@ Google Drive Service Accounts have **0 bytes of personal My Drive quota** on mod
 | `--impersonate` | None | Domain-Wide Delegation subject email (`sub`) |
 | `--guide` | `false` | Print complete Cloud Console setup instructions and exit |
 
-## Protocol Internals, Quota Failover & Dedupe
+## Metadata Cache Modes & Tuning
 
-- **Chunk geometry & 308 resume**: Files `<= 5 MiB` use single-shot `uploadType=multipart`; larger files stream in `256 KiB`-aligned resumable sessions (`256 MiB` default chunk size) with `Content-Range` resume persisted in SQLite WAL.
-- **Incremental `changes.list` inventory**: Directory trees and `changes.list` page tokens are synchronized into SQLite (`gdrive_nodes`), avoiding slow recursive Drive traversals on repeat `sync` runs. Pass `--no-changes-feed` globally when you need a fresh uncached listing.
-- **Write-QPS pacing & 750 GiB/day limit**: Writes are smoothed by a `8.0 creates/s` default token bucket with CUBIC backoff on `403`/`429`. Pass global `--drive-stop-on-upload-limit` (`RSHIP_DRIVE_STOP_ON_UPLOAD_LIMIT=1`) to turn Google's daily `403 userRateLimitExceeded` (750 GiB/day) quota cap into an immediate `ErrorKind::QuotaExceeded`, enabling automatic account rotation in the Rust SDK `FailoverPool`.
+Because Google Drive is an ID-graph filesystem that permits duplicate sibling names, `rship` combines an in-process **L0 `IndexedDirLru`** (16,384 entries, cascading subtree invalidation) with an optional persistent **L1 SQLite inventory** (`<state_dir>/inventory/*.db`, schema v3 `delta_nodes` + `scope_meta`) kept current via `changes.list` and leased Shadow Generation MVCC.
+
+### `metadata_cache` Modes
+
+Configure `metadata_cache` in `[remotes.<name>]`, via `--metadata-cache <auto|sparse|full|off>`, or via `RSHIP_METADATA_CACHE`:
+
+| Mode | When the L1 `delta_nodes` mirror is built | Best For |
+| :--- | :--- | :--- |
+| **`auto`** *(default)* | Built **only** on full-tree reconciliation commands (`sync`, `bisync`, `check`, `dedupe`) targeting a shallow prefix (depth `<= 1`) when not in overflow cooldown. Cold `ls`, `ls -R \| head`, `tree`, `copy`, `move`, and deep-prefix `sync` (depth `> 1`) stream live with zero `changes.list` bootstrap calls. Once a mirror exists, warm listings reuse it via `O(Delta)` catch-up. | General use, mixed `ls` / `copy` / `sync` workflows |
+| **`sparse`** | **Never** builds or queries persistent L1 `delta_nodes`; uses in-process L0 LRU + live streaming only. Cross-process `mkdir` exclusion (`FileScopeLocker`) still runs in persistent mode without opening SQLite. Global `--no-changes-feed` always forces `sparse`. | Huge Shared Drives (> 500k nodes) or one-off transfers |
+| **`full`** | Always bootstraps/maintains L1 `delta_nodes` on listings (ignores prefix depth and the `max_inventory_nodes` overflow circuit breaker). | Frequent repeat full-tree `sync` / `bisync` jobs |
+| **`off`** | Disables both L0 in-memory cache and L1 persistent inventory (pure stateless remote lookups; cross-process `mkdir` locking still active in persistent mode). | Debugging or strict uncached reads |
+
+- **Legacy `use_changes_feed` mapping**: `use_changes_feed = true` now maps to `metadata_cache = "auto"`, and `use_changes_feed = false` maps to `metadata_cache = "sparse"`. Setting `metadata_cache` explicitly overrides `use_changes_feed`; passing global `--no-changes-feed` always forces `sparse`.
+- **Non-blocking bootstrap leases**: Full bootstraps acquire a SQLite lease (`120s` TTL, `30s` heartbeat) rather than a long-held file lock. If another `rship` process is already bootstrapping the same scope, peers never wait — they stream live immediately.
+- **L1 TTL for point operations (`l1_validation_ttl`)**: Point operations (`stat`, `mkdir`, `delete`, single-file reads/uploads) trust an existing L1 mirror with zero locks and zero RPCs while `now - validated_at <= l1_validation_ttl` (default `"60s"`; set `"0s"` to disable L1 trust for point ops). When stale, point ops perform at most one non-blocking try-lock and up to `10` incremental `changes.list` pages (never rebuilding), falling back immediately to live lookup + L0 LRU on contention or large backlogs.
+
+### Remote Tuning & Multi-Process Coordination Keys
+
+```toml
+[remotes.gdrive]
+type = "gdrive"
+client_id = "<CLIENT_ID>.apps.googleusercontent.com"
+client_secret = "keyring://rship/gdrive.gdrive.client_secret"
+metadata_cache = "auto"           # auto | sparse | full | off
+max_inventory_nodes = 500000      # auto-mode bootstrap circuit breaker (> 0)
+overflow_cooldown = "7d"          # skip repeat auto bootstraps after overflow
+sync_changes_mem_cap = 20000      # max in-RAM incremental changes before streaming rebuild (> 0)
+l1_validation_ttl = "60s"         # point-op L1 cursor freshness TTL ("0s" disables)
+quota_group = "corp-drive-acct"   # share 429 cooldowns & process slots across aliases
+max_concurrent_processes = 2      # opt-in cross-process concurrency cap (>= 1; unset = unlimited)
+stop_on_upload_limit = true
+```
+
+| Key | Default | Description |
+| :--- | :--- | :--- |
+| `metadata_cache` | `"auto"` | Cache mode (`auto`, `sparse`, `full`, `off`). Propagates through `crypt` wrappers. |
+| `max_inventory_nodes` | `500000` | Node cap for cold `auto` bootstrap; exceeding it aborts staging, records `overflowed_at`, and falls back to streaming. |
+| `overflow_cooldown` | `"7d"` | Duration (`>= 1s` or `"0s"`) to skip repeat `auto` bootstraps after hitting `max_inventory_nodes`. |
+| `sync_changes_mem_cap` | `20000` | Max in-RAM changes / moved-in nodes during incremental catch-up before switching to a bounded streaming rebuild (keeps release Peak RSS `<= 64 MiB`). |
+| `l1_validation_ttl` | `"60s"` | How long `scope_meta.validated_at` is trusted by point operations without re-checking `changes.list`. |
+| `quota_group` | remote name | Logical account group shared across remote aliases for `<state_dir>/cooldowns/*.json` and process slots (supported on all 7 HTTP backends). |
+| `max_concurrent_processes` | unset | Opt-in limit on concurrent `rship` processes per `quota_group` using `<state_dir>/locks/slots/`. Zero filesystem activity when unset. |
+
+## Protocol Internals, Lock-Wait Notices, Quota Failover & Dedupe
+
+- **Chunk geometry & 308 resume**: Files `<= 5 MiB` use single-shot `uploadType=multipart`; larger files stream in `256 KiB`-aligned resumable sessions (`256 MiB` default chunk size) with `Content-Range` resume persisted in SQLite WAL (`journal.db`).
+- **Lock-wait notices & timeouts**: Concurrent `mkdir` slow-path locks (`FileScopeLocker`) and OAuth2 `<token_file>.lock` refreshes poll with bounded jitter (`5..=50ms`), cancel immediately on `SIGINT`/`SIGTERM`, and time out after `300s` (`LockBusy`, exit code `9`). Process slots (`max_concurrent_processes`) wait cancellably without a timeout. Any wait exceeding **`1.5s`** emits a single advisory notice on `stderr` (suppressed during live `--tui`, or emitted as `{"event":"notice","kind":"lock_wait",...}` JSONL under `--json-progress`).
+- **Write-QPS pacing, shared 429 cooldowns & 750 GiB/day limit**: Writes are smoothed by an `8.0 creates/s` default token bucket with CUBIC backoff on `403`/`429` and cross-process cooldown sharing via `<state_dir>/cooldowns/` (capped at `30s`, `1s` floor). Pass global `--drive-stop-on-upload-limit` (`RSHIP_DRIVE_STOP_ON_UPLOAD_LIMIT=1`) to turn Google's daily `403 userRateLimitExceeded` (750 GiB/day) quota cap into an immediate `ErrorKind::QuotaExceeded`, enabling automatic account rotation in the Rust SDK `FailoverPool`.
 - **Duplicate filenames (`rship dedupe`)**: Because Drive permits sibling files with the same name, use `rship dedupe gdrive:photos --mode newest` (`newest`, `oldest`, `largest`, `rename`, or `skip`) to clean up duplicates safely by node ID.
 - **Zero-reupload dedupe & server-side copy**: Same-remote copies use `files.copy`, and `rship cat` supports HTTP `Range` downloads.

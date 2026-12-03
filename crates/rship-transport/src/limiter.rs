@@ -2,13 +2,17 @@
 //! bucket, and write-QPS pacer (modeled after AWS SDK Adaptive Retry Mode +
 //! Google Drive write-ceiling pacing).
 
-use crate::cooldown::SharedCooldownStore;
+use crate::cooldown::{
+    COOLDOWN_CLOCK_SKEW_TOLERANCE_MS, DEFAULT_SHARED_COOLDOWN_MAX, SharedCooldownStore,
+};
 use rand::RngExt;
 use rship_core::RetryQuota;
 use rship_core::clock::{Clock, SystemClock};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::Notify;
 
 /// Minimum interval between disk polls of the optional [`SharedCooldownStore`] per scope
 /// on the `acquire_send_permit` hot path (`1s`, eliminating per-request disk I/O).
@@ -18,10 +22,14 @@ const SHARED_COOLDOWN_POLL_INTERVAL_MS: i64 = 1_000;
 /// process observes an active shared 429 cooldown window.
 const SHARED_COOLDOWN_WAKE_JITTER_MAX_MS: u64 = 1_500;
 
+/// Minimum shared cooldown duration (`1s`) broadcast for throttle signals on both Control
+/// and Data planes so peers polling once per second reliably observe active windows.
+pub const MIN_SHARED_THROTTLE_COOLDOWN: Duration = Duration::from_secs(1);
+
 /// Default fallback shared cooldown (`1s`) broadcast by Data-Plane uploads/downloads when
 /// a throttling response (`429`, `503 SlowDown`, GDrive `403 userRateLimitExceeded`) carries
 /// no explicit `Retry-After` header.
-pub const DEFAULT_DATA_THROTTLE_COOLDOWN: Duration = Duration::from_secs(1);
+pub const DEFAULT_DATA_THROTTLE_COOLDOWN: Duration = MIN_SHARED_THROTTLE_COOLDOWN;
 
 /// Minimum deadline advance (`250ms`) required before rewriting the shared cooldown file,
 /// coalescing concurrent 429 responses from parallel workers in the same process.
@@ -36,12 +44,14 @@ pub enum LimiterPlane {
 }
 
 /// Isolation key ensuring independent remotes, principals, or transport planes
-/// never share rate limits.
+/// never share in-process rate limits, while optional `quota_group` lets multiple
+/// remote aliases targeting the same upstream account share cross-process cooldowns.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LimiterScope {
     pub remote: String,
     pub principal: String,
     pub plane: Option<LimiterPlane>,
+    pub quota_group: Option<String>,
 }
 
 impl LimiterScope {
@@ -50,6 +60,7 @@ impl LimiterScope {
             remote: remote.into(),
             principal: principal.into(),
             plane: None,
+            quota_group: None,
         }
     }
 
@@ -62,6 +73,7 @@ impl LimiterScope {
             remote: remote.into(),
             principal: principal.into(),
             plane: Some(plane),
+            quota_group: None,
         }
     }
 
@@ -77,6 +89,34 @@ impl LimiterScope {
     pub fn for_plane(mut self, plane: LimiterPlane) -> Self {
         self.plane = Some(plane);
         self
+    }
+
+    /// Attach an explicit cross-process `quota_group` name (shared across remote aliases
+    /// targeting the same upstream account).
+    pub fn with_quota_group(mut self, quota_group: impl Into<String>) -> Self {
+        let qg = quota_group.into();
+        let trimmed = qg.trim();
+        self.quota_group = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        self
+    }
+
+    /// Attach an optional cross-process `quota_group` name.
+    pub fn with_opt_quota_group(mut self, quota_group: Option<String>) -> Self {
+        self.quota_group = quota_group
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        self
+    }
+
+    /// Effective quota group key used for cross-process cooldown files (defaults to `remote`).
+    pub fn effective_quota_group(&self) -> &str {
+        self.quota_group
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.remote)
     }
 }
 
@@ -383,10 +423,18 @@ struct LimiterInner {
     retry_quota: RetryQuotaState,
     tps_bucket: Option<WriteBucketState>,
     write_bucket: Option<WriteBucketState>,
-    shared_backoff_until_ms: i64,
+    /// Own throttle pause deadline (Unix ms): honored without wake jitter or extra CUBIC cut.
+    local_backoff_until_ms: i64,
+    /// Peer-observed cooldown deadline (Unix ms): honored with 0..=1500ms jitter and one CUBIC
+    /// cut per new wave.
+    peer_backoff_until_ms: i64,
+    /// Unclamped raw peer deadline corresponding to `peer_backoff_until_ms` (used to avoid
+    /// sleeping a second time for the exact same wave when small clock skew triggers the cap).
+    peer_backoff_raw_until_ms: i64,
+    /// Highest peer deadline for which a CUBIC multiplicative decrease has already been applied.
+    applied_peer_backoff_until_ms: i64,
     last_shared_poll_ms: i64,
     last_shared_write_until_ms: i64,
-    applied_shared_backoff_until_ms: i64,
 }
 
 /// Snapshot of limiter telemetry useful for diagnostics & testing.
@@ -410,6 +458,8 @@ pub struct ScopedLimiter {
     clock: Arc<dyn Clock>,
     shared_cooldown: Option<Arc<dyn SharedCooldownStore>>,
     inner: Mutex<LimiterInner>,
+    pending_cooldown_writes: Arc<AtomicUsize>,
+    cooldown_writes_drained: Arc<Notify>,
 }
 
 impl ScopedLimiter {
@@ -438,10 +488,12 @@ impl ScopedLimiter {
             },
             tps_bucket,
             write_bucket,
-            shared_backoff_until_ms: 0,
+            local_backoff_until_ms: 0,
+            peer_backoff_until_ms: 0,
+            peer_backoff_raw_until_ms: 0,
+            applied_peer_backoff_until_ms: 0,
             last_shared_poll_ms: i64::MIN,
             last_shared_write_until_ms: 0,
-            applied_shared_backoff_until_ms: 0,
         };
         Self {
             scope,
@@ -449,6 +501,8 @@ impl ScopedLimiter {
             clock,
             shared_cooldown,
             inner: Mutex::new(inner),
+            pending_cooldown_writes: Arc::new(AtomicUsize::new(0)),
+            cooldown_writes_drained: Arc::new(Notify::new()),
         }
     }
 
@@ -461,6 +515,32 @@ impl ScopedLimiter {
         &self.clock
     }
 
+    /// Effective hard ceiling applied to both local and cross-process cooldown pauses.
+    pub fn max_cooldown(&self) -> Duration {
+        self.shared_cooldown
+            .as_ref()
+            .map(|s| s.max_cooldown())
+            .unwrap_or(DEFAULT_SHARED_COOLDOWN_MAX)
+    }
+
+    fn max_cooldown_ms(&self) -> i64 {
+        self.max_cooldown().as_millis().min(i64::MAX as u128) as i64
+    }
+
+    /// Wait until any in-flight background `spawn_blocking` shared-cooldown writes
+    /// dispatched by this limiter have completed (primarily for deterministic tests).
+    pub async fn flush_shared_cooldown_writes(&self) {
+        loop {
+            let notified = self.cooldown_writes_drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.pending_cooldown_writes.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     /// Sleep for `duration` through the injected [`Clock`] so deterministic simulation
     /// tests can virtualise retry backoff and pacing waits. With the production
     /// [`SystemClock`] this is exactly `tokio::time::sleep(duration)`.
@@ -470,67 +550,141 @@ impl ScopedLimiter {
         }
     }
 
-    /// Acquire a global TPS + CUBIC (+ optional cross-process shared 429 cooldown)
+    /// Acquire a global TPS + CUBIC (+ local / cross-process shared 429 cooldown)
     /// send permit before issuing an HTTP request.
+    ///
+    /// Phase 1 sleeps any active local or peer cooldown window first (re-polling if the
+    /// window was extended while sleeping). Phase 2 reserves TPS and CUBIC tokens only
+    /// AFTER the cooldown has expired, preventing post-window request bursts above `--tpslimit`.
     pub async fn acquire_send_permit(&self) {
-        let now_ms = now_millis(&self.clock);
-        let polled_until = if let Some(store) = &self.shared_cooldown {
-            let should_poll = {
-                let guard = self.inner.lock().expect("limiter mutex poisoned");
-                guard.last_shared_poll_ms == i64::MIN
-                    || now_ms < guard.last_shared_poll_ms
-                    || now_ms.saturating_sub(guard.last_shared_poll_ms)
-                        >= SHARED_COOLDOWN_POLL_INTERVAL_MS
-            };
-            if should_poll {
-                Some(store.read_backoff_until_ms(&self.scope))
+        let max_ms = self.max_cooldown_ms();
+        // If a wait already hit the `max_cooldown` cap for a raw peer deadline (e.g. a
+        // small forward clock skew within the 5s tolerance), avoid sleeping a second time
+        // for that exact same un-extended deadline.
+        let mut capped_raw_peer_deadline: Option<i64> = None;
+
+        loop {
+            let poll_now_ms = now_millis(&self.clock);
+            let polled_until = if let Some(store) = &self.shared_cooldown {
+                // Claim `last_shared_poll_ms` under the mutex BEFORE reading the file so
+                // concurrent tasks do not stampede the filesystem on the same 1s tick.
+                let should_poll = {
+                    let mut guard = self.inner.lock().expect("limiter mutex poisoned");
+                    let due = guard.last_shared_poll_ms == i64::MIN
+                        || poll_now_ms < guard.last_shared_poll_ms
+                        || poll_now_ms.saturating_sub(guard.last_shared_poll_ms)
+                            >= SHARED_COOLDOWN_POLL_INTERVAL_MS;
+                    if due {
+                        guard.last_shared_poll_ms = poll_now_ms;
+                    }
+                    due
+                };
+                if should_poll {
+                    Some(store.read_backoff_until_ms(&self.scope, poll_now_ms))
+                } else {
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
-        };
-
-        let wait = {
-            let now = now_secs(&self.clock);
-            let now_ms = now_millis(&self.clock);
-            let mut guard = self.inner.lock().expect("limiter mutex poisoned");
-            if let Some(observed) = polled_until {
-                guard.last_shared_poll_ms = now_ms;
-                if let (Some(store), Some(until_ms)) = (&self.shared_cooldown, observed) {
-                    let max_until = now_ms.saturating_add(
-                        store.max_cooldown().as_millis().min(i64::MAX as u128) as i64,
-                    );
-                    let clamped = until_ms.min(max_until);
-                    if clamped > guard.shared_backoff_until_ms {
-                        guard.shared_backoff_until_ms = clamped;
-                    }
-                }
-            }
-
-            let shared_wait = if guard.shared_backoff_until_ms > now_ms {
-                // Engage local CUBIC slowdown once per observed shared cooldown wave so
-                // peer processes ramp back smoothly instead of re-bursting simultaneously.
-                if guard.shared_backoff_until_ms > guard.applied_shared_backoff_until_ms {
-                    guard.applied_shared_backoff_until_ms = guard.shared_backoff_until_ms;
-                    guard.cubic.on_throttle(&self.cfg.cubic, now);
-                }
-                let remaining_ms = (guard.shared_backoff_until_ms - now_ms) as u64;
-                let jitter_ms = rand::rng().random_range(0..=SHARED_COOLDOWN_WAKE_JITTER_MAX_MS);
-                Duration::from_millis(remaining_ms.saturating_add(jitter_ms))
-            } else {
-                Duration::ZERO
             };
 
+            let (cooldown_wait, before_sleep_ms) = {
+                let now = now_secs(&self.clock);
+                let now_ms = now_millis(&self.clock);
+                let mut guard = self.inner.lock().expect("limiter mutex poisoned");
+                let max_until = now_ms.saturating_add(max_ms);
+                let skew_limit = max_until.saturating_add(COOLDOWN_CLOCK_SKEW_TOLERANCE_MS);
+
+                // Clamp any in-memory deadline that jumped past `now + max_cooldown`
+                // (e.g. after a backwards wall-clock step) so we wait at most one capped window.
+                if guard.local_backoff_until_ms > max_until {
+                    guard.local_backoff_until_ms = max_until;
+                }
+                if guard.peer_backoff_until_ms > max_until {
+                    guard.peer_backoff_until_ms = max_until;
+                    guard.peer_backoff_raw_until_ms = guard.peer_backoff_until_ms;
+                }
+                if guard.applied_peer_backoff_until_ms > skew_limit {
+                    guard.applied_peer_backoff_until_ms = 0;
+                }
+
+                if let Some(Some(raw_until_ms)) = polled_until {
+                    // Only treat an observed file deadline as a peer window if it extends
+                    // beyond our own local throttle window (preventing a process from
+                    // adding peer jitter or a duplicate CUBIC cut on its own file).
+                    let already_capped =
+                        capped_raw_peer_deadline.is_some_and(|capped| raw_until_ms <= capped);
+                    if !already_capped
+                        && raw_until_ms > now_ms
+                        && raw_until_ms > guard.local_backoff_until_ms
+                    {
+                        let clamped = raw_until_ms.min(max_until);
+                        if clamped > guard.peer_backoff_until_ms {
+                            guard.peer_backoff_until_ms = clamped;
+                            guard.peer_backoff_raw_until_ms = raw_until_ms;
+                        }
+                    }
+                }
+
+                let peer_active = guard.peer_backoff_until_ms > now_ms
+                    && guard.peer_backoff_until_ms > guard.local_backoff_until_ms
+                    && !capped_raw_peer_deadline
+                        .is_some_and(|capped| guard.peer_backoff_raw_until_ms <= capped);
+
+                let wait = if peer_active {
+                    // Engage local CUBIC slowdown exactly once per new peer wave.
+                    if guard.peer_backoff_until_ms > guard.applied_peer_backoff_until_ms {
+                        guard.applied_peer_backoff_until_ms = guard.peer_backoff_until_ms;
+                        guard.cubic.on_throttle(&self.cfg.cubic, now);
+                    }
+                    let raw_rem = guard.peer_backoff_until_ms - now_ms;
+                    if guard.peer_backoff_raw_until_ms > max_until || raw_rem >= max_ms {
+                        capped_raw_peer_deadline = Some(
+                            capped_raw_peer_deadline
+                                .map_or(guard.peer_backoff_raw_until_ms, |prev| {
+                                    prev.max(guard.peer_backoff_raw_until_ms)
+                                }),
+                        );
+                    }
+                    let remaining_ms = raw_rem.min(max_ms).max(0) as u64;
+                    let jitter_ms =
+                        rand::rng().random_range(0..=SHARED_COOLDOWN_WAKE_JITTER_MAX_MS);
+                    Duration::from_millis(remaining_ms.saturating_add(jitter_ms))
+                } else if guard.local_backoff_until_ms > now_ms {
+                    // Own throttle pause: exact remaining window, NO wake jitter and NO
+                    // extra CUBIC cut (`record_throttle` already cut once).
+                    let remaining_ms =
+                        (guard.local_backoff_until_ms - now_ms).min(max_ms).max(0) as u64;
+                    Duration::from_millis(remaining_ms)
+                } else {
+                    Duration::ZERO
+                };
+                (wait, now_ms)
+            };
+
+            if cooldown_wait.is_zero() {
+                break;
+            }
+            self.clock.sleep(cooldown_wait).await;
+            // Guard against non-advancing mock clocks spinning indefinitely.
+            if now_millis(&self.clock) == before_sleep_ms {
+                break;
+            }
+        }
+
+        // Phase 2: reserve TPS and CUBIC permits only AFTER any cooldown window has ended.
+        let pacing_wait = {
+            let now = now_secs(&self.clock);
+            let mut guard = self.inner.lock().expect("limiter mutex poisoned");
             let tps_wait = match guard.tps_bucket.as_mut() {
                 Some(tb) => tb.reserve(now),
                 None => Duration::ZERO,
             };
             let cubic_wait = guard.cubic.reserve_token(now);
-            tps_wait.max(cubic_wait).max(shared_wait)
+            tps_wait.max(cubic_wait)
         };
-        if !wait.is_zero() {
-            self.clock.sleep(wait).await;
+        if !pacing_wait.is_zero() {
+            self.clock.sleep(pacing_wait).await;
         }
     }
 
@@ -611,34 +765,50 @@ impl ScopedLimiter {
         guard.cubic.on_throttle(&self.cfg.cubic, now);
     }
 
-    /// Broadcast a bounded cross-process cooldown window (e.g. a server `Retry-After` or
-    /// chosen throttle backoff delay) to the optional [`SharedCooldownStore`] without
+    /// Record a bounded local throttle pause AND (when a [`SharedCooldownStore`] is
+    /// configured) asynchronously broadcast the deadline to peer processes without
     /// applying a duplicate CUBIC multiplicative decrease.
+    ///
+    /// Local pause behaviour is identical whether or not a store is attached (exact window,
+    /// capped at `max_cooldown`, with no wake jitter). Disk writes run inside
+    /// `tokio::task::spawn_blocking` fire-and-forget when called on a Tokio runtime.
     pub fn record_shared_cooldown(&self, cooldown: Duration) {
-        let Some(store) = &self.shared_cooldown else {
-            return;
-        };
         if cooldown.is_zero() {
             return;
         }
-        let capped = cooldown.min(store.max_cooldown());
+        let max_cd = self.max_cooldown();
+        if max_cd.is_zero() {
+            return;
+        }
+        let capped = cooldown.min(max_cd);
         if capped.is_zero() {
             return;
         }
         let now_ms = now_millis(&self.clock);
+        let max_ms = self.max_cooldown_ms();
         let until_ms = now_ms.saturating_add(capped.as_millis().min(i64::MAX as u128) as i64);
         let should_write = {
             let mut guard = self.inner.lock().expect("limiter mutex poisoned");
-            if until_ms > guard.shared_backoff_until_ms {
-                guard.shared_backoff_until_ms = until_ms;
+            let skew_limit = now_ms
+                .saturating_add(max_ms)
+                .saturating_add(COOLDOWN_CLOCK_SKEW_TOLERANCE_MS);
+            if guard.local_backoff_until_ms > skew_limit {
+                guard.local_backoff_until_ms = 0;
             }
-            if until_ms > guard.applied_shared_backoff_until_ms {
-                guard.applied_shared_backoff_until_ms = until_ms;
+            if guard.last_shared_write_until_ms > skew_limit {
+                guard.last_shared_write_until_ms = 0;
             }
-            if until_ms
-                > guard
-                    .last_shared_write_until_ms
-                    .saturating_add(SHARED_COOLDOWN_WRITE_COALESCE_MS)
+            if until_ms > guard.local_backoff_until_ms {
+                guard.local_backoff_until_ms = until_ms;
+            }
+            if until_ms > guard.applied_peer_backoff_until_ms {
+                guard.applied_peer_backoff_until_ms = until_ms;
+            }
+            if self.shared_cooldown.is_some()
+                && until_ms
+                    > guard
+                        .last_shared_write_until_ms
+                        .saturating_add(SHARED_COOLDOWN_WRITE_COALESCE_MS)
             {
                 guard.last_shared_write_until_ms = until_ms;
                 true
@@ -646,29 +816,46 @@ impl ScopedLimiter {
                 false
             }
         };
-        if should_write {
-            store.record_backoff_until_ms(&self.scope, until_ms, now_ms);
+        if should_write && let Some(store) = self.shared_cooldown.clone() {
+            let scope = self.scope.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let pending = Arc::clone(&self.pending_cooldown_writes);
+                let drained = Arc::clone(&self.cooldown_writes_drained);
+                pending.fetch_add(1, Ordering::AcqRel);
+                handle.spawn_blocking(move || {
+                    struct PendingWriteGuard(Arc<AtomicUsize>, Arc<Notify>);
+                    impl Drop for PendingWriteGuard {
+                        fn drop(&mut self) {
+                            if self.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                self.1.notify_waiters();
+                            }
+                        }
+                    }
+                    let _guard = PendingWriteGuard(pending, drained);
+                    store.record_backoff_until_ms(&scope, until_ms, now_ms);
+                });
+            } else {
+                store.record_backoff_until_ms(&scope, until_ms, now_ms);
+            }
         }
     }
 
     /// Record a throttling signal with an optional server `Retry-After` hint, updating
-    /// local CUBIC state and (when configured and non-zero) broadcasting a bounded shared
-    /// cooldown deadline to peer CLI processes.
+    /// local CUBIC state once and applying/broadcasting a bounded cooldown window of at
+    /// least [`MIN_SHARED_THROTTLE_COOLDOWN`] (`1s`).
     pub fn record_throttle_with_retry_after(&self, retry_after: Option<Duration>) {
-        self.record_throttle_with_cooldown(retry_after, Duration::ZERO);
+        self.record_throttle_with_cooldown(retry_after, MIN_SHARED_THROTTLE_COOLDOWN);
     }
 
-    /// Record a throttling signal and broadcast a bounded cross-process shared cooldown using
-    /// `retry_after` when present (and non-zero) or `fallback_cooldown` otherwise.
+    /// Record a throttling signal once and apply/broadcast a bounded cooldown window equal
+    /// to `max(retry_after, fallback_cooldown)` (clamped to `max_cooldown`).
     pub fn record_throttle_with_cooldown(
         &self,
         retry_after: Option<Duration>,
         fallback_cooldown: Duration,
     ) {
         self.record_throttle();
-        let effective = retry_after
-            .filter(|d| !d.is_zero())
-            .unwrap_or(fallback_cooldown);
+        let effective = retry_after.unwrap_or(Duration::ZERO).max(fallback_cooldown);
         if !effective.is_zero() {
             self.record_shared_cooldown(effective);
         }
@@ -791,6 +978,17 @@ impl LimiterRegistry {
                 ))
             })
             .clone()
+    }
+
+    /// Wait for any in-flight background shared-cooldown writes across all registered limiters.
+    pub async fn flush_shared_cooldown_writes(&self) {
+        let limiters: Vec<Arc<ScopedLimiter>> = {
+            let guard = self.entries.lock().expect("registry mutex poisoned");
+            guard.values().cloned().collect()
+        };
+        for lim in limiters {
+            lim.flush_shared_cooldown_writes().await;
+        }
     }
 }
 

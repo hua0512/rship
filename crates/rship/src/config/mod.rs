@@ -45,9 +45,6 @@ pub struct RuntimeOptions {
     /// Optional metadata cache policy override for delta-capable cloud backends
     /// (`--metadata-cache=auto|sparse|full|off`).
     pub metadata_cache: Option<MetadataCacheMode>,
-    /// When `true` (e.g. `--dry-run` or read-only inspection commands), state-directory side
-    /// effects such as writing cross-process 429 cooldown markers are strictly suppressed.
-    pub read_only_state: bool,
 }
 
 impl RuntimeOptions {
@@ -95,13 +92,6 @@ impl RuntimeOptions {
     /// Override the metadata cache policy for delta-capable cloud backends.
     pub fn with_metadata_cache(mut self, mode: Option<MetadataCacheMode>) -> Self {
         self.metadata_cache = mode;
-        self
-    }
-
-    /// Suppress non-essential state-directory writes (such as shared 429 cooldown markers)
-    /// for `--dry-run` or pure read-only commands.
-    pub fn with_read_only_state(mut self, read_only: bool) -> Self {
-        self.read_only_state = read_only;
         self
     }
 }

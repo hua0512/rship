@@ -423,9 +423,10 @@ pub async fn post_save_interactive(
             biased;
             sig = super::wait_for_interrupt_signal() => {
                 crate::tui::restore_cursor_if_hidden();
-                Err(crate::errors::cancelled_err(format!(
-                    "connection test interrupted by {sig}"
-                )))
+                Err(crate::errors::signal_cancelled_err(
+                    format!("connection test interrupted by {}", sig.as_str()),
+                    sig.exit_code(),
+                ))
             }
             res = execute_config_test(remote_name, false, &mut rt) => res,
         };
@@ -690,9 +691,10 @@ pub async fn execute_config_interactive(
                         biased;
                         sig = super::wait_for_interrupt_signal() => {
                             crate::tui::restore_cursor_if_hidden();
-                            Err(crate::errors::cancelled_err(format!(
-                                "connection test interrupted by {sig}"
-                            )))
+                            Err(crate::errors::signal_cancelled_err(
+                                format!("connection test interrupted by {}", sig.as_str()),
+                                sig.exit_code(),
+                            ))
                         }
                         r = execute_config_test(target, false, &mut rt) => r,
                     };
@@ -801,7 +803,7 @@ pub async fn execute_config_test(
     let (endpoint, quota) = if let Some(ep) = service_ep {
         (ep, None)
     } else {
-        let (backend, prefix) = rt.resolve_backend(&spec, None)?;
+        let (backend, prefix) = rt.resolve_backend(&spec, None).await?;
         let mut ls = backend.list_stream(&prefix, false).await?;
         if let Some(Err(e)) = ls.next().await {
             return Err(e.into());

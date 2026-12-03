@@ -91,6 +91,7 @@ fn main() -> ExitCode {
     ) {
         return emit_fatal_cli_error(command_name, wants_json, wants_json_progress, &e);
     }
+    install_cli_notice_hook(wants_json_progress);
 
     // Direct SQLite external-sort temp files onto disk-backed `<state_dir>/runs/sqlite-tmp`
     // BEFORE spawning the multi-threaded Tokio runtime (so `set_var` is single-threaded
@@ -126,10 +127,32 @@ fn main() -> ExitCode {
         }
     };
 
-    match rt.block_on(Box::pin(run_cli(cli, dump_mode))) {
+    let exit_code = match rt.block_on(async {
+        let res = Box::pin(run_cli(cli, dump_mode)).await;
+        rship_transport::oauth::drain_inflight_refreshes(std::time::Duration::from_secs(10)).await;
+        res
+    }) {
         Ok(code) => code,
         Err(e) => emit_fatal_cli_error(command_name, wants_json, wants_json_progress, &e),
-    }
+    };
+    // Explicitly shut down the runtime with a bounded timeout so pending `spawn_blocking`
+    // work (such as blocked `tokio::io::stdin()` reads in `rcat` or local hashing) can never
+    // hang CLI exit after cancellation or completion.
+    rt.shutdown_timeout(std::time::Duration::from_millis(500));
+    exit_code
+}
+
+fn install_cli_notice_hook(wants_json_progress: bool) {
+    rship_core::notice::set_notice_hook(std::sync::Arc::new(move |notice| {
+        if wants_json_progress {
+            let line = errors::format_notice_jsonl(notice);
+            errors::write_jsonl_stderr(&line);
+        } else if !tui::is_live_display_active() {
+            let st = ui::Style::stderr();
+            let msg = errors::format_notice_message(notice);
+            eprintln!("{} {msg}", st.sym_warn());
+        }
+    }));
 }
 
 fn emit_fatal_cli_error(
@@ -264,8 +287,7 @@ async fn run_cli(cli: Cli, dump_mode: rship_transport::HttpDumpMode) -> Result<E
     let runtime_options = rship::RuntimeOptions::new()
         .with_gdrive_stop_on_upload_limit(cli.drive_stop_on_upload_limit)
         .with_gdrive_low_level_retries(cli.low_level_retries.or(active_profile.low_level_retries))
-        .with_metadata_cache(metadata_cache)
-        .with_read_only_state(cli.command.is_read_only_state());
+        .with_metadata_cache(metadata_cache);
     let t_opts = TransportOverrides::from_cli_and_profile(&cli, &active_profile, dump_mode)?;
     ops::validate_transport_overrides(&t_opts)?;
     let allow_changes_feed = !cli.no_changes_feed;
@@ -329,6 +351,10 @@ async fn run_cli(cli: Cli, dump_mode: rship_transport::HttpDumpMode) -> Result<E
                 )?;
                 let res = run_cancellable(execute_config_test(&remote, json, &mut rt)).await;
                 let shutdown_res = rt.shutdown().await;
+                rship_transport::oauth::drain_inflight_refreshes(std::time::Duration::from_secs(
+                    10,
+                ))
+                .await;
                 let code = res?;
                 shutdown_res?;
                 Ok(code)
@@ -373,6 +399,8 @@ async fn run_cli(cli: Cli, dump_mode: rship_transport::HttpDumpMode) -> Result<E
                 run_cancellable(run_runtime_command(cmd, &mut rt)).await
             };
             let shutdown_res = rt.shutdown().await;
+            rship_transport::oauth::drain_inflight_refreshes(std::time::Duration::from_secs(10))
+                .await;
             let code = res?;
             shutdown_res?;
             Ok(code)
@@ -384,13 +412,7 @@ async fn run_cancellable<F>(fut: F) -> Result<ExitCode>
 where
     F: std::future::Future<Output = Result<ExitCode>>,
 {
-    tokio::select! {
-        res = fut => res,
-        sig = ops::wait_for_interrupt_signal() => {
-            tui::restore_cursor_if_hidden();
-            Err(errors::cancelled_err(format!("operation interrupted by {sig}")))
-        }
-    }
+    ops::run_with_interrupt_signal(fut).await
 }
 
 async fn run_runtime_command(cmd: Command, rt: &mut CliRuntime<'_>) -> Result<ExitCode> {

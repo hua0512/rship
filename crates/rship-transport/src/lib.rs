@@ -18,6 +18,7 @@ pub mod client;
 pub mod cooldown;
 pub mod limiter;
 pub mod oauth;
+pub mod slots;
 pub mod watchdog;
 
 pub use client::{
@@ -26,9 +27,15 @@ pub use client::{
     redact_url_credentials, redact_url_for_dump, redact_urls_in_text, validate_ca_cert_path,
     validate_proxy_url,
 };
-pub use cooldown::{DEFAULT_SHARED_COOLDOWN_MAX, FileCooldownStore, SharedCooldownStore};
+pub use cooldown::{
+    COOLDOWN_CLOCK_SKEW_TOLERANCE_MS, DEFAULT_SHARED_COOLDOWN_MAX, FileCooldownStore,
+    SharedCooldownStore, cooldown_scope_hash,
+};
 pub use limiter::{
     CubicConfig, DEFAULT_DATA_THROTTLE_COOLDOWN, LimiterPlane, LimiterRegistry, LimiterScope,
-    RateLimiterConfig, RetryQuotaConfig, ScopedLimiter,
+    MIN_SHARED_THROTTLE_COOLDOWN, RateLimiterConfig, RetryQuotaConfig, ScopedLimiter,
+};
+pub use slots::{
+    ProcessSlotGuard, acquire_process_slot, process_slot_lock_path, try_acquire_process_slot_once,
 };
 pub use watchdog::{ProgressHandle, ProgressWatchdog, StallWatchdogStream, WatchedByteStream};

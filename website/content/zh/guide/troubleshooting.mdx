@@ -35,7 +35,7 @@ secret_access_key = "keyring://rship/s3.r2.secret_access_key"
 type = "gdrive"
 client_id = "<CLIENT_ID>.apps.googleusercontent.com"
 client_secret = "keyring://rship/gdrive.gdrive.client_secret"
-use_changes_feed = true
+metadata_cache = "auto"
 stop_on_upload_limit = true
 
 [remotes.vps]
@@ -55,16 +55,21 @@ filename_encryption = "standard"
 
 `[remotes.<alias>]` 支持的 `type` 包括 `"local"`、`"gdrive"`、`"s3"`、`"onedrive"`、`"webdav"`、`"sftp"`、`"dropbox"`、`"gcs"`、`"azureblob"` 和 `"crypt"`。
 
+> **旧配置 `use_changes_feed` 映射说明（Google Drive）**：旧版配置中的 `use_changes_feed = true` 现已映射为 `metadata_cache = "auto"`（仅在浅层 `sync`/`bisync`/`check`/`dedupe` 时构建 L1 `delta_nodes` 镜像），`use_changes_feed = false` 映射为 `metadata_cache = "sparse"`。显式设置 `metadata_cache` 会覆盖 `use_changes_feed`；全局参数 `--no-changes-feed` 始终强制使用 `sparse`。关于 `max_inventory_nodes`、`overflow_cooldown`、`sync_changes_mem_cap`、`l1_validation_ttl`、`quota_group` 与 `max_concurrent_processes`，见 [Google Drive 元数据缓存模式与调优参数](/providers/gdrive)。
+
 ## 状态目录结构
 
 默认情况下，`rship` 按各操作系统的应用目录规范定位数据目录（`ProjectDirs::from("dev", "rship", "rship")`），也可通过 `--config` / `RSHIP_CONFIG` 和 `--state-dir` / `RSHIP_STATE_DIR` 覆盖：
 
 | `state_dir` 内文件/目录 | 作用 |
 | :--- | :--- |
-| `state.db`（`-wal`、`-shm`） | WAL 模式 SQLite 数据库，记录作业历史、传输意图（`Intent`）、续传 URI/ETag、`bisync` 基线（`sync_baseline`）以及 Google Drive `changes.list` 目录缓存。 |
-| `locks/<sha256_prefix>.lock` | 按目标端隔离的非阻塞互斥建议锁（`ProcessLock`），避免多个 `rship` 进程同时写入损坏目标文件或分片状态。 |
-| `runs/` | 单次任务生成的临时索引库 `sync-<job_id>.db`（`SqliteSyncIndex`）以及 `--strict-source` 私有文件快照，任务结束后自动清理。 |
-| `tokens/` | OAuth 2.0 访问与刷新令牌 JSON（`<remote>.json`、`<remote>.dropbox.json`、`<remote>.gcs.json`、`<remote>.onedrive.json`），以及导入凭据包时解出的服务账号密钥文件（权限 `0600`）。 |
+| `journal.db`（`-wal`、`-shm`） | `WAL + FULL` 模式 SQLite 日志库，记录作业历史、传输意图（`Intent`）、未完成续传 URI/ETag 与 `bisync_state`。 |
+| `baselines/<pair_key>.db` | 按同步对惰性分片的 `WAL + NORMAL` `WITHOUT ROWID` SQLite 库，存储双端 `sync_baseline` 基线记录。 |
+| `inventory/<scope>.db` | 按作用域惰性分片的 `WAL + NORMAL` schema v3 SQLite 增量索引（`scope_meta` + `delta_nodes`），由独立的 `rship-inventory-actor` 线程管理（可用 `rship gc --prune-inventory` 清理孤立、闲置或遗留 v1 分片）。 |
+| `cooldowns/<hash>.json` | 按 `(quota_group, plane)` 聚合的跨进程 429/限流冷却标记（上限 `30s`、下限 `1s`；仅在 `state_dir` 已存在时写入）。 |
+| `locks/` 与 `locks/slots/` | 目标端 `ProcessLock` 与 Google Drive `mkdir` 慢路径 `FileScopeLocker` 互斥锁文件（`<sha256>.lock`），以及 `locks/slots/` 下的可选 `max_concurrent_processes` 进程槽位锁。 |
+| `runs/` | 单次任务生成的临时目录 `run-<job_id>/`（`SqliteSyncIndex`）、`sqlite-tmp/`、`s3-spool/` 及 `--strict-source` 私有文件快照，任务结束后自动清理。 |
+| `tokens/` | OAuth 2.0 访问与刷新令牌 JSON（`<remote>.json`、`<remote>.dropbox.json`、`<remote>.gcs.json`、`<remote>.onedrive.json`）、同目录 `<token_file>.lock` 刷新锁，以及解出的服务账号密钥文件（权限 `0600`）。 |
 
 ## 环境变量
 
@@ -74,23 +79,25 @@ filename_encryption = "standard"
 | :--- | :--- | :--- |
 | `RSHIP_PROFILE` | `-p, --profile <NAME>` | 默认启用的 `[profiles.<NAME>]` 预设名 |
 | `RSHIP_CONFIG` | `--config <PATH>` | 覆盖 `config.toml` 路径 |
-| `RSHIP_STATE_DIR` | `--state-dir <PATH>` | 覆盖状态目录（`state.db`、`locks/`、`runs/`、`tokens/`） |
+| `RSHIP_STATE_DIR` | `--state-dir <PATH>` | 覆盖状态目录（`journal.db`、`baselines/`、`inventory/`、`cooldowns/`、`locks/`、`runs/`、`tokens/`） |
 | `RSHIP_CA_CERT` | `--ca-cert <PATH>` | 自定义 PEM 根证书（用于企业内网或代理自签 CA） |
 | `RSHIP_PROXY` | `--proxy <URL>` | 为控制面和数据面指定代理（`http://`、`https://`、`socks5://`、`socks5h://`） |
 | `RSHIP_TPSLIMIT` | `--tpslimit <N>` | 全局每秒 API 请求数上限 |
+| `RSHIP_METADATA_CACHE` | `--metadata-cache <MODE>` | 覆盖支持增量游标后端的元数据缓存模式（`auto`、`sparse`、`full`、`off`） |
 | `RSHIP_DRIVE_STOP_ON_UPLOAD_LIMIT` | `--drive-stop-on-upload-limit` | 触发 Google Drive 每日 750 GiB 上限时立即返回 `QuotaExceeded` |
 | `RSHIP_LOW_LEVEL_RETRIES` | `--low-level-retries <N>` | 单次云端 HTTP 请求的底层重试上限 |
 | `NO_COLOR` / `CLICOLOR_FORCE` | — | 控制终端彩色输出（`TERM=dumb` 同样会关闭色彩） |
 
 ## 常见问题排查
 
-### 1. `ProcessLock` 文件锁冲突
+### 1. `ProcessLock`、范围锁与进程槽位冲突
 
-**报错**：`another rship process already holds exclusive lock ...`
+**报错**：`another rship process already holds exclusive lock ...` 或 `timed out after 300s waiting for ...`（退出码 `9`）
 
-- 写入目标端前，`rship` 会按目标路径获取互斥建议锁（Windows 使用 `LockFileEx`，Unix 使用 `File::try_lock`）。
-- 先用 `rship status` 确认是否已有任务正在运行。如果是 cron 定时任务触发重叠，建议用 `flock -n` 包裹命令，或等待前一次运行完成。
-- **仅当**外部调度器能严格保证对同一目标串行操作时，才可使用 `--no-lock` 跳过文件锁。
+- 写入目标端前，`rship` 会按目标标识获取非阻塞互斥建议锁（Windows 使用 `LockFileEx`，Unix 使用 `File::try_lock`）。
+- Google Drive 的 `mkdir` 慢路径（`FileScopeLocker`）与 OAuth2 `<token_file>.lock` 刷新锁采用异步有界抖动轮询（`5..=50ms`），响应 `SIGINT`/`SIGTERM` 即时取消（退出码 `130`/`143`），等待满 `1.5s` 会在 `stderr` 提示（`--json-progress` 输出 `{"event":"notice","kind":"lock_wait",...}`），超时 `300s` 后返回退出码 `9`。
+- 可选的 `max_concurrent_processes` 进程槽位在 CLI 与异步 SDK 中可取消地持续等待（超过 `1.5s` 同样输出提示）。
+- 先用 `rship status` 确认是否有任务正在运行。**仅当**外部调度器能严格保证对同一目标串行操作时，才可使用 `--no-lock` 跳过目标互斥锁。
 
 ### 2. 企业代理与自签名 TLS 证书
 
@@ -117,8 +124,9 @@ rship --proxy http://proxy.corp.internal:8080 \
 # 先查看当前活动或已暂停的作业
 rship status
 
-# 清理 state.db 中已放弃的会话（加 --all 会清理全部活动会话）
+# 清理 journal.db 中已放弃的会话（--prune-inventory 清理孤立/闲置/遗留 v1 目录分片；--all 清理全部活动会话）
 rship gc
+rship gc --prune-inventory
 rship gc --all
 ```
 

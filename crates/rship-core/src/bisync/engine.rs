@@ -588,6 +588,9 @@ impl BisyncEngine {
                                 }
                                 guard_cleared = true;
                             } else {
+                                if self.cancel.is_cancelled() {
+                                    report.cancelled = true;
+                                }
                                 break;
                             }
                         }
@@ -649,6 +652,9 @@ impl BisyncEngine {
                     }
                     emitter.emit_error(info.clone());
                     report.push_error(info);
+                }
+                if self.cancel.is_cancelled() {
+                    report.cancelled = true;
                 }
                 let a_ok = diff.src_complete() && !report.cancelled;
                 let b_ok = diff.dst_complete() && !report.cancelled;
@@ -808,7 +814,10 @@ impl BisyncEngine {
                         )
                         .await?;
                     }
-                    if report.cancelled {
+                    if self.cancel.is_cancelled() {
+                report.cancelled = true;
+            }
+            if report.cancelled {
                         break;
                     }
                 }
@@ -862,6 +871,9 @@ impl BisyncEngine {
                 allow_deletes
             };
 
+            if self.cancel.is_cancelled() {
+                report.cancelled = true;
+            }
             if report.cancelled {
                 if !cfg.dry_run
                     && (prev_pair_state.is_none() || cfg.resync)
@@ -998,6 +1010,10 @@ impl BisyncEngine {
                         .await?
                         > 0
                     {
+                        if self.cancel.is_cancelled() {
+                            report.cancelled = true;
+                            break;
+                        }
                         keys.clear();
                         for item in raw_chunk.drain(..) {
                             keys.push(item.nfc_path);
@@ -1009,6 +1025,9 @@ impl BisyncEngine {
                 warn!("skipping bisync deletions due to observation/transfer errors");
             }
 
+            if self.cancel.is_cancelled() {
+                report.cancelled = true;
+            }
             let status = if report.cancelled {
                 JobStatus::Paused
             } else if report.has_errors() {
@@ -1213,19 +1232,24 @@ impl BisyncEngine {
                 report,
             )
             .await?;
-            self.execute_mkdirs_by_depth(
-                &self.side_b,
-                &cfg.b_prefix,
-                "B",
-                mkdirs_b,
-                mkdir_conc,
-                cfg.dry_run,
-                emitter,
-                report,
-            )
-            .await?;
+            if !report.cancelled {
+                self.execute_mkdirs_by_depth(
+                    &self.side_b,
+                    &cfg.b_prefix,
+                    "B",
+                    mkdirs_b,
+                    mkdir_conc,
+                    cfg.dry_run,
+                    emitter,
+                    report,
+                )
+                .await?;
+            }
         }
 
+        if self.cancel.is_cancelled() {
+            report.cancelled = true;
+        }
         if report.cancelled || chunk_actions.is_empty() {
             return Ok(());
         }
@@ -1390,6 +1414,9 @@ impl BisyncEngine {
                     deletes_b.push_entry(db).await?;
                 }
             }
+        }
+        if self.cancel.is_cancelled() {
+            report.cancelled = true;
         }
         Ok(())
     }
@@ -1717,9 +1744,6 @@ impl BisyncEngine {
                 report.cancelled = true;
                 break;
             }
-            if self.cancel.is_cancelled() {
-                return Ok(());
-            }
             if dry_run {
                 report.dirs_created += dirs.len() as u64;
                 continue;
@@ -1749,17 +1773,22 @@ impl BisyncEngine {
             loop {
                 let next_item = tokio::select! {
                     biased;
-                    () = self.cancel.cancelled() => return Ok(()),
+                    () = self.cancel.cancelled() => {
+                        report.cancelled = true;
+                        return Ok(());
+                    }
                     item = stream.next() => item,
                 };
                 let Some((target, opt_res)) = next_item else {
                     break;
                 };
                 let Some(res) = opt_res else {
+                    report.cancelled = true;
                     return Ok(());
                 };
                 if let Err(e) = res {
                     if e.kind == crate::ErrorKind::Cancelled || self.cancel.is_cancelled() {
+                        report.cancelled = true;
                         return Ok(());
                     }
                     if let Some(p) = &self.progress {

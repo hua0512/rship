@@ -6,8 +6,8 @@
 //! waits NEVER cause head-of-line blocking on `journal.db` or `baselines/*.db`.
 
 use rship_core::state::{
-    BootstrapChunkResult, BootstrapSession, DeltaChangeBatch, DeltaCommitOutcome, DeltaNodeRecord,
-    DeltaScope,
+    BOOTSTRAP_LEASE_TTL_SECS, BootstrapBegin, BootstrapChunkResult, BootstrapSession,
+    DeltaChangeBatch, DeltaCommitOutcome, DeltaNodeRecord, DeltaScope, ValidationState,
 };
 use rship_core::types::{EntryKind, HashKind};
 use rship_core::{Error, Result};
@@ -72,24 +72,56 @@ pub(super) enum InvCmd {
         String,
         oneshot::Sender<Result<Vec<DeltaNodeRecord>>>,
     ),
-    ListAllNodes(DeltaScope, oneshot::Sender<Result<Vec<DeltaNodeRecord>>>),
-    ClearInventory(DeltaScope, oneshot::Sender<Result<()>>),
-    BeginBootstrap(DeltaScope, i64, oneshot::Sender<Result<BootstrapSession>>),
-    WriteBootstrapChunk(
+    FindChildrenByNameAtGeneration(
         DeltaScope,
         i64,
-        Vec<DeltaNodeRecord>,
-        oneshot::Sender<Result<BootstrapChunkResult>>,
+        String,
+        String,
+        oneshot::Sender<Result<Option<Vec<DeltaNodeRecord>>>>,
     ),
+    GetNodeAtGeneration(
+        DeltaScope,
+        i64,
+        String,
+        oneshot::Sender<Result<Option<Option<DeltaNodeRecord>>>>,
+    ),
+    GetNodesBatchAtGeneration(
+        DeltaScope,
+        i64,
+        Vec<String>,
+        oneshot::Sender<Result<Option<HashMap<String, DeltaNodeRecord>>>>,
+    ),
+    ListAllNodes(DeltaScope, oneshot::Sender<Result<Vec<DeltaNodeRecord>>>),
+    ClearInventory(DeltaScope, oneshot::Sender<Result<()>>),
+    BeginBootstrap {
+        scope: DeltaScope,
+        now_unix_secs: i64,
+        owner: String,
+        reply: oneshot::Sender<Result<BootstrapBegin>>,
+    },
+    HeartbeatBootstrap {
+        scope: DeltaScope,
+        generation: i64,
+        now_unix_secs: i64,
+        reply: oneshot::Sender<Result<bool>>,
+    },
+    WriteBootstrapChunk {
+        scope: DeltaScope,
+        generation: i64,
+        nodes: Vec<DeltaNodeRecord>,
+        now_unix_secs: i64,
+        reply: oneshot::Sender<Result<BootstrapChunkResult>>,
+    },
     CommitBootstrap {
         scope: DeltaScope,
         session: BootstrapSession,
         start_page_token: Option<String>,
-        updated_at: i64,
+        now_unix_secs: i64,
         reply: oneshot::Sender<Result<DeltaCommitOutcome>>,
     },
     AbortBootstrap(DeltaScope, i64, oneshot::Sender<Result<()>>),
-    PruneInactiveGenerations(DeltaScope, oneshot::Sender<Result<usize>>),
+    PruneInactiveGenerations(DeltaScope, i64, oneshot::Sender<Result<usize>>),
+    GetValidationState(DeltaScope, oneshot::Sender<Result<Option<ValidationState>>>),
     GetOverflowedAt(DeltaScope, oneshot::Sender<Result<Option<i64>>>),
     MarkOverflowed(DeltaScope, i64, oneshot::Sender<Result<()>>),
     DeleteRemoteInventories {
@@ -350,6 +382,34 @@ pub(super) fn inventory_actor_loop(mut state: InventoryActorState, rx: std_mpsc:
                 };
                 let _ = reply.send(res);
             }
+            InvCmd::FindChildrenByNameAtGeneration(scope, generation, parent_id, name, reply) => {
+                let res = match state.get_inventory_conn_existing(&scope) {
+                    Ok(Some(conn)) => query_delta_children_by_name_at_generation(
+                        conn, generation, &parent_id, &name,
+                    ),
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(e),
+                };
+                let _ = reply.send(res);
+            }
+            InvCmd::GetNodeAtGeneration(scope, generation, file_id, reply) => {
+                let res = match state.get_inventory_conn_existing(&scope) {
+                    Ok(Some(conn)) => query_delta_node_at_generation(conn, generation, &file_id),
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(e),
+                };
+                let _ = reply.send(res);
+            }
+            InvCmd::GetNodesBatchAtGeneration(scope, generation, file_ids, reply) => {
+                let res = match state.get_inventory_conn_existing(&scope) {
+                    Ok(Some(conn)) => {
+                        query_delta_nodes_batch_at_generation(conn, generation, &file_ids)
+                    }
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(e),
+                };
+                let _ = reply.send(res);
+            }
             InvCmd::ListAllNodes(scope, reply) => {
                 let res = match state.get_inventory_conn_existing(&scope) {
                     Ok(Some(conn)) => query_all_delta_nodes(conn),
@@ -362,19 +422,45 @@ pub(super) fn inventory_actor_loop(mut state: InventoryActorState, rx: std_mpsc:
                 let res = clear_inventory_impl(&mut state, &scope);
                 let _ = reply.send(res);
             }
-            InvCmd::BeginBootstrap(scope, updated_at, reply) => {
-                let res = begin_bootstrap_impl(&mut state, &scope, updated_at);
+            InvCmd::BeginBootstrap {
+                scope,
+                now_unix_secs,
+                owner,
+                reply,
+            } => {
+                let res = begin_bootstrap_impl(&mut state, &scope, now_unix_secs, &owner);
                 let _ = reply.send(res);
             }
-            InvCmd::WriteBootstrapChunk(scope, generation, nodes, reply) => {
-                let res = write_bootstrap_chunk_impl(&mut state, &scope, generation, &nodes);
+            InvCmd::HeartbeatBootstrap {
+                scope,
+                generation,
+                now_unix_secs,
+                reply,
+            } => {
+                let res = heartbeat_bootstrap_impl(&mut state, &scope, generation, now_unix_secs);
+                let _ = reply.send(res);
+            }
+            InvCmd::WriteBootstrapChunk {
+                scope,
+                generation,
+                nodes,
+                now_unix_secs,
+                reply,
+            } => {
+                let res = write_bootstrap_chunk_impl(
+                    &mut state,
+                    &scope,
+                    generation,
+                    &nodes,
+                    now_unix_secs,
+                );
                 let _ = reply.send(res);
             }
             InvCmd::CommitBootstrap {
                 scope,
                 session,
                 start_page_token,
-                updated_at,
+                now_unix_secs,
                 reply,
             } => {
                 let res = commit_bootstrap_impl(
@@ -382,7 +468,7 @@ pub(super) fn inventory_actor_loop(mut state: InventoryActorState, rx: std_mpsc:
                     &scope,
                     &session,
                     start_page_token,
-                    updated_at,
+                    now_unix_secs,
                 );
                 let _ = reply.send(res);
             }
@@ -390,8 +476,16 @@ pub(super) fn inventory_actor_loop(mut state: InventoryActorState, rx: std_mpsc:
                 let res = abort_bootstrap_impl(&mut state, &scope, generation);
                 let _ = reply.send(res);
             }
-            InvCmd::PruneInactiveGenerations(scope, reply) => {
-                let res = prune_inactive_generations_impl(&mut state, &scope);
+            InvCmd::PruneInactiveGenerations(scope, now_unix_secs, reply) => {
+                let res = prune_inactive_generations_impl(&mut state, &scope, now_unix_secs);
+                let _ = reply.send(res);
+            }
+            InvCmd::GetValidationState(scope, reply) => {
+                let res = match state.get_inventory_conn_existing(&scope) {
+                    Ok(Some(conn)) => query_validation_state(conn),
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(e),
+                };
                 let _ = reply.send(res);
             }
             InvCmd::GetOverflowedAt(scope, reply) => {
@@ -657,11 +751,29 @@ fn apply_change_batch_cas_impl(
     }
 
     if let Some(tok) = &batch.new_start_page_token {
+        if let Some(validated_at) = batch.validated_at {
+            tx.execute(
+                "UPDATE scope_meta
+                 SET token = ?1, overflowed_at = NULL, validated_at = ?2, updated_at = ?3
+                 WHERE id = 1",
+                params![tok, validated_at, batch.updated_at],
+            )
+            .map_err(|e| {
+                Error::state_store(format!("update scope_meta token+validated_at: {e}"))
+            })?;
+        } else {
+            tx.execute(
+                "UPDATE scope_meta SET token = ?1, overflowed_at = NULL, updated_at = ?2 WHERE id = 1",
+                params![tok, batch.updated_at],
+            )
+            .map_err(|e| Error::state_store(format!("update scope_meta token: {e}")))?;
+        }
+    } else if let Some(validated_at) = batch.validated_at {
         tx.execute(
-            "UPDATE scope_meta SET token = ?1, overflowed_at = NULL, updated_at = ?2 WHERE id = 1",
-            params![tok, batch.updated_at],
+            "UPDATE scope_meta SET validated_at = ?1, updated_at = ?2 WHERE id = 1",
+            params![validated_at, batch.updated_at],
         )
-        .map_err(|e| Error::state_store(format!("update scope_meta token: {e}")))?;
+        .map_err(|e| Error::state_store(format!("update scope_meta validated_at: {e}")))?;
     } else if !batch.upserts.is_empty()
         || !batch.remove_file_ids.is_empty()
         || !batch.evict_subtree_root_ids.is_empty()
@@ -681,26 +793,85 @@ fn apply_change_batch_cas_impl(
 fn begin_bootstrap_impl(
     state: &mut InventoryActorState,
     scope: &DeltaScope,
-    updated_at: i64,
-) -> Result<BootstrapSession> {
+    now_unix_secs: i64,
+    owner: &str,
+) -> Result<BootstrapBegin> {
     let conn = state.open_inventory_conn(scope)?;
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| Error::state_store(format!("begin bootstrap tx: {e}")))?;
-    let (active_gen, last_alloc, cur_token) = ensure_scope_meta_row(&tx, scope, updated_at)?;
+    let (active_gen, last_alloc, cur_token) = ensure_scope_meta_row(&tx, scope, now_unix_secs)?;
+
+    let (lease_gen, lease_owner, lease_hb): (Option<i64>, Option<String>, Option<i64>) = tx
+        .query_row(
+            "SELECT lease_generation, lease_owner, lease_heartbeat_at FROM scope_meta WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|e| Error::state_store(format!("read scope_meta lease: {e}")))?;
+
+    let lease_cutoff = now_unix_secs.saturating_sub(BOOTSTRAP_LEASE_TTL_SECS);
+    if let (Some(lg), Some(hb)) = (lease_gen, lease_hb)
+        && hb >= lease_cutoff
+    {
+        tx.commit()
+            .map_err(|e| Error::state_store(format!("commit busy bootstrap check tx: {e}")))?;
+        return Ok(BootstrapBegin::Busy {
+            lease_generation: lg,
+            lease_owner,
+            heartbeat_at: hb,
+        });
+    }
+
     let my_gen = last_alloc.saturating_add(1);
     tx.execute(
-        "UPDATE scope_meta SET last_allocated_gen = ?1, updated_at = ?2 WHERE id = 1",
-        params![my_gen, updated_at],
+        "UPDATE scope_meta
+         SET last_allocated_gen = ?1,
+             lease_generation = ?1,
+             lease_owner = ?2,
+             lease_heartbeat_at = ?3,
+             updated_at = ?3
+         WHERE id = 1",
+        params![my_gen, owner, now_unix_secs],
     )
-    .map_err(|e| Error::state_store(format!("allocate bootstrap generation: {e}")))?;
+    .map_err(|e| Error::state_store(format!("acquire bootstrap lease: {e}")))?;
     tx.commit()
         .map_err(|e| Error::state_store(format!("commit begin bootstrap tx: {e}")))?;
-    Ok(BootstrapSession {
+    Ok(BootstrapBegin::Started(BootstrapSession {
         generation: my_gen,
         expected_active_generation: active_gen,
         expected_token: cur_token,
-    })
+    }))
+}
+
+fn heartbeat_bootstrap_impl(
+    state: &mut InventoryActorState,
+    scope: &DeltaScope,
+    generation: i64,
+    now_unix_secs: i64,
+) -> Result<bool> {
+    let Some(conn) = state.get_inventory_conn_existing(scope)? else {
+        return Ok(false);
+    };
+    let lease_cutoff = now_unix_secs.saturating_sub(BOOTSTRAP_LEASE_TTL_SECS);
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| Error::state_store(format!("begin heartbeat bootstrap tx: {e}")))?;
+    // Require the lease to still be live (`lease_heartbeat_at >= now - TTL`) so a stalled
+    // builder can never revive an expired lease whose staging rows may already have been pruned.
+    let changed = tx
+        .execute(
+            "UPDATE scope_meta
+             SET lease_heartbeat_at = ?1, updated_at = ?1
+             WHERE id = 1
+               AND lease_generation = ?2
+               AND lease_heartbeat_at >= ?3",
+            params![now_unix_secs, generation, lease_cutoff],
+        )
+        .map_err(|e| Error::state_store(format!("heartbeat bootstrap lease: {e}")))?;
+    tx.commit()
+        .map_err(|e| Error::state_store(format!("commit heartbeat bootstrap tx: {e}")))?;
+    Ok(changed > 0)
 }
 
 fn write_bootstrap_chunk_impl(
@@ -708,17 +879,42 @@ fn write_bootstrap_chunk_impl(
     scope: &DeltaScope,
     generation: i64,
     nodes: &[DeltaNodeRecord],
+    now_unix_secs: i64,
 ) -> Result<BootstrapChunkResult> {
-    if nodes.is_empty() {
-        return Ok(BootstrapChunkResult::default());
-    }
-    let conn = state.open_inventory_conn(scope)?;
+    let Some(conn) = state.get_inventory_conn_existing(scope)? else {
+        return Ok(BootstrapChunkResult {
+            inserted: 0,
+            new_dir_ids: Vec::new(),
+            lease_held: false,
+        });
+    };
+    let lease_cutoff = now_unix_secs.saturating_sub(BOOTSTRAP_LEASE_TTL_SECS);
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| Error::state_store(format!("begin bootstrap chunk tx: {e}")))?;
+    let lease_refreshed = tx
+        .execute(
+            "UPDATE scope_meta
+             SET lease_heartbeat_at = ?1, updated_at = ?1
+             WHERE id = 1
+               AND lease_generation = ?2
+               AND lease_heartbeat_at >= ?3",
+            params![now_unix_secs, generation, lease_cutoff],
+        )
+        .map_err(|e| Error::state_store(format!("refresh lease in bootstrap chunk: {e}")))?;
+    if lease_refreshed == 0 {
+        tx.commit()
+            .map_err(|e| Error::state_store(format!("commit lost-lease chunk tx: {e}")))?;
+        return Ok(BootstrapChunkResult {
+            inserted: 0,
+            new_dir_ids: Vec::new(),
+            lease_held: false,
+        });
+    }
+
     let mut inserted = 0usize;
     let mut new_dir_ids = Vec::new();
-    {
+    if !nodes.is_empty() {
         let mut stmt = tx
             .prepare_cached(
                 "INSERT OR IGNORE INTO delta_nodes (
@@ -758,6 +954,7 @@ fn write_bootstrap_chunk_impl(
     Ok(BootstrapChunkResult {
         inserted,
         new_dir_ids,
+        lease_held: true,
     })
 }
 
@@ -791,9 +988,10 @@ fn commit_bootstrap_impl(
     scope: &DeltaScope,
     session: &BootstrapSession,
     start_page_token: Option<String>,
-    updated_at: i64,
+    now_unix_secs: i64,
 ) -> Result<DeltaCommitOutcome> {
     let conn = state.open_inventory_conn(scope)?;
+    let lease_cutoff = now_unix_secs.saturating_sub(BOOTSTRAP_LEASE_TTL_SECS);
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| Error::state_store(format!("begin commit bootstrap tx: {e}")))?;
@@ -803,21 +1001,37 @@ fn commit_bootstrap_impl(
              SET active_generation = ?1,
                  token = ?2,
                  overflowed_at = NULL,
+                 validated_at = ?3,
+                 lease_generation = NULL,
+                 lease_owner = NULL,
+                 lease_heartbeat_at = NULL,
                  updated_at = ?3
              WHERE id = 1
                AND active_generation = ?4
-               AND token IS ?5",
+               AND token IS ?5
+               AND lease_generation = ?1
+               AND lease_heartbeat_at >= ?6",
             params![
                 session.generation,
                 start_page_token.as_deref(),
-                updated_at,
+                now_unix_secs,
                 session.expected_active_generation,
                 session.expected_token.as_deref(),
+                lease_cutoff,
             ],
         )
         .map_err(|e| Error::state_store(format!("cas activate bootstrap generation: {e}")))?;
 
     if changed == 0 {
+        tx.execute(
+            "UPDATE scope_meta
+             SET lease_generation = NULL,
+                 lease_owner = NULL,
+                 lease_heartbeat_at = NULL
+             WHERE id = 1 AND lease_generation = ?1",
+            params![session.generation],
+        )
+        .map_err(|e| Error::state_store(format!("release lease after cas miss: {e}")))?;
         let current_token = tx
             .query_row("SELECT token FROM scope_meta WHERE id = 1", [], |r| {
                 r.get::<_, Option<String>>(0)
@@ -825,9 +1039,12 @@ fn commit_bootstrap_impl(
             .optional()
             .map_err(|e| Error::state_store(format!("read current token after cas miss: {e}")))?
             .flatten();
+        let active_gen = query_active_generation(&tx)?;
         tx.commit()
             .map_err(|e| Error::state_store(format!("commit cas miss tx: {e}")))?;
-        let _ = delete_generation_chunked(conn, session.generation);
+        if active_gen != Some(session.generation) {
+            let _ = delete_generation_chunked(conn, session.generation);
+        }
         return Ok(DeltaCommitOutcome::StaleToken { current_token });
     }
 
@@ -842,7 +1059,24 @@ fn abort_bootstrap_impl(
     generation: i64,
 ) -> Result<()> {
     if let Some(conn) = state.get_inventory_conn_existing(scope)? {
-        let active_gen = query_active_generation(conn)?;
+        let active_gen = {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| Error::state_store(format!("begin abort bootstrap tx: {e}")))?;
+            tx.execute(
+                "UPDATE scope_meta
+                 SET lease_generation = NULL,
+                     lease_owner = NULL,
+                     lease_heartbeat_at = NULL
+                 WHERE id = 1 AND lease_generation = ?1",
+                params![generation],
+            )
+            .map_err(|e| Error::state_store(format!("release lease on abort: {e}")))?;
+            let ag = query_active_generation(&tx)?;
+            tx.commit()
+                .map_err(|e| Error::state_store(format!("commit abort bootstrap tx: {e}")))?;
+            ag
+        };
         if active_gen != Some(generation) {
             let _ = delete_generation_chunked(conn, generation)?;
         }
@@ -853,25 +1087,52 @@ fn abort_bootstrap_impl(
 fn prune_inactive_generations_impl(
     state: &mut InventoryActorState,
     scope: &DeltaScope,
+    now_unix_secs: i64,
 ) -> Result<usize> {
     let Some(conn) = state.get_inventory_conn_existing(scope)? else {
         return Ok(0);
     };
-    let active_gen = query_active_generation(conn)?.unwrap_or(0);
+    let lease_cutoff = now_unix_secs.saturating_sub(BOOTSTRAP_LEASE_TTL_SECS);
     let mut total = 0usize;
     loop {
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| Error::state_store(format!("begin prune inactive gen tx: {e}")))?;
-        let deleted = tx
-            .execute(
+        let meta: Option<(i64, Option<i64>, Option<i64>)> = tx
+            .query_row(
+                "SELECT active_generation, lease_generation, lease_heartbeat_at
+                 FROM scope_meta WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| Error::state_store(format!("read scope_meta for prune: {e}")))?;
+        let (active_gen, live_lease_gen) = match meta {
+            Some((ag, Some(lg), Some(hb))) if hb >= lease_cutoff => (ag, Some(lg)),
+            Some((ag, _, _)) => (ag, None),
+            None => (0, None),
+        };
+        let deleted = if let Some(protected_lease) = live_lease_gen {
+            tx.execute(
+                "DELETE FROM delta_nodes
+                 WHERE rowid IN (
+                     SELECT rowid FROM delta_nodes
+                     WHERE generation != ?1 AND generation != ?2
+                     LIMIT ?3
+                 )",
+                params![active_gen, protected_lease, CHUNKED_DELETE_LIMIT],
+            )
+            .map_err(|e| Error::state_store(format!("prune inactive generations: {e}")))?
+        } else {
+            tx.execute(
                 "DELETE FROM delta_nodes
                  WHERE rowid IN (
                      SELECT rowid FROM delta_nodes WHERE generation != ?1 LIMIT ?2
                  )",
                 params![active_gen, CHUNKED_DELETE_LIMIT],
             )
-            .map_err(|e| Error::state_store(format!("prune inactive generations: {e}")))?;
+            .map_err(|e| Error::state_store(format!("prune inactive generations: {e}")))?
+        };
         tx.commit()
             .map_err(|e| Error::state_store(format!("commit prune inactive gen tx: {e}")))?;
         total += deleted;
@@ -889,7 +1150,8 @@ fn clear_inventory_impl(state: &mut InventoryActorState, scope: &DeltaScope) -> 
     if let Some(conn) = state.get_inventory_conn_existing(scope)? {
         // Step 1: Atomically deactivate the snapshot BEFORE deleting any rows so concurrent
         // readers or a mid-clear crash can never observe a partially-deleted active generation,
-        // while preserving `remote_name` (for orphan ownership) and monotonic `last_allocated_gen`.
+        // while preserving `remote_name` (for orphan ownership), monotonic `last_allocated_gen`,
+        // and any in-flight bootstrap lease.
         {
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -898,7 +1160,8 @@ fn clear_inventory_impl(state: &mut InventoryActorState, scope: &DeltaScope) -> 
                 "UPDATE scope_meta
                  SET active_generation = 0,
                      token = NULL,
-                     overflowed_at = NULL
+                     overflowed_at = NULL,
+                     validated_at = NULL
                  WHERE id = 1",
                 [],
             )
@@ -910,13 +1173,32 @@ fn clear_inventory_impl(state: &mut InventoryActorState, scope: &DeltaScope) -> 
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|e| Error::state_store(format!("begin clear inventory tx: {e}")))?;
-            let deleted = tx
-                .execute(
+            let leased_gen: Option<i64> = tx
+                .query_row(
+                    "SELECT lease_generation FROM scope_meta WHERE id = 1",
+                    [],
+                    |r| r.get::<_, Option<i64>>(0),
+                )
+                .optional()
+                .map_err(|e| Error::state_store(format!("read lease_generation for clear: {e}")))?
+                .flatten();
+            let deleted = if let Some(protected_gen) = leased_gen {
+                tx.execute(
+                    "DELETE FROM delta_nodes
+                     WHERE rowid IN (
+                         SELECT rowid FROM delta_nodes WHERE generation != ?1 LIMIT ?2
+                     )",
+                    params![protected_gen, CHUNKED_DELETE_LIMIT],
+                )
+                .map_err(|e| Error::state_store(format!("clear delta nodes: {e}")))?
+            } else {
+                tx.execute(
                     "DELETE FROM delta_nodes
                      WHERE rowid IN (SELECT rowid FROM delta_nodes LIMIT ?1)",
                     params![CHUNKED_DELETE_LIMIT],
                 )
-                .map_err(|e| Error::state_store(format!("clear delta nodes: {e}")))?;
+                .map_err(|e| Error::state_store(format!("clear delta nodes: {e}")))?
+            };
             tx.commit()
                 .map_err(|e| Error::state_store(format!("commit clear delta nodes tx: {e}")))?;
             if deleted < CHUNKED_DELETE_LIMIT as usize {
@@ -944,6 +1226,7 @@ fn mark_overflowed_impl(
          SET overflowed_at = ?1,
              active_generation = 0,
              token = NULL,
+             validated_at = NULL,
              updated_at = ?1
          WHERE id = 1",
         params![now_unix_secs],
@@ -952,6 +1235,26 @@ fn mark_overflowed_impl(
     tx.commit()
         .map_err(|e| Error::state_store(format!("commit mark overflowed tx: {e}")))?;
     Ok(())
+}
+
+fn query_validation_state(conn: &Connection) -> Result<Option<ValidationState>> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT token, validated_at, active_generation FROM scope_meta WHERE id = 1",
+        )
+        .map_err(|e| Error::state_store(format!("prepare get validation state: {e}")))?;
+    stmt.query_row([], |r| {
+        let token: Option<String> = r.get(0)?;
+        let validated_at: Option<i64> = r.get(1)?;
+        let active_gen: i64 = r.get(2)?;
+        Ok(ValidationState {
+            token,
+            validated_at,
+            active_generation: (active_gen > 0).then_some(active_gen),
+        })
+    })
+    .optional()
+    .map_err(|e| Error::state_store(format!("get validation state: {e}")))
 }
 
 fn query_active_generation(conn: &Connection) -> Result<Option<i64>> {
@@ -1128,6 +1431,119 @@ fn query_delta_children_by_name(
     Ok(out)
 }
 
+fn query_delta_children_by_name_at_generation(
+    conn: &mut Connection,
+    generation: i64,
+    parent_id: &str,
+    name: &str,
+) -> Result<Option<Vec<DeltaNodeRecord>>> {
+    if generation <= 0 {
+        return Ok(None);
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
+        .map_err(|e| Error::state_store(format!("begin pinned find delta child tx: {e}")))?;
+    if query_active_generation(&tx)? != Some(generation) {
+        return Ok(None);
+    }
+    let nfc_lookup = rship_core::path::nfc_normalize_cow(name);
+    let mut out = Vec::new();
+    {
+        let mut stmt = tx
+            .prepare_cached(&format!(
+                "SELECT {SELECT_DELTA_NODE_COLS} FROM delta_nodes
+                 WHERE generation = ?1 AND parent_id = ?2 AND nfc_name IN (?3, ?4) AND (flags & ?5) = 0"
+            ))
+            .map_err(|e| Error::state_store(format!("prepare pinned find delta child: {e}")))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    generation,
+                    parent_id,
+                    name,
+                    nfc_lookup.as_ref(),
+                    FLAG_DELTA_TRASHED
+                ],
+                map_delta_node,
+            )
+            .map_err(|e| Error::state_store(format!("query pinned find delta child: {e}")))?;
+        for r in rows {
+            let rec = r.map_err(|e| Error::state_store(format!("read pinned delta child: {e}")))?;
+            if rec.nfc_name == name || rec.raw_name == name {
+                out.push(rec);
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+fn query_delta_node_at_generation(
+    conn: &mut Connection,
+    generation: i64,
+    file_id: &str,
+) -> Result<Option<Option<DeltaNodeRecord>>> {
+    if generation <= 0 {
+        return Ok(None);
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
+        .map_err(|e| Error::state_store(format!("begin pinned get delta node tx: {e}")))?;
+    if query_active_generation(&tx)? != Some(generation) {
+        return Ok(None);
+    }
+    let rec = {
+        let mut stmt = tx
+            .prepare_cached(&format!(
+                "SELECT {SELECT_DELTA_NODE_COLS} FROM delta_nodes WHERE generation = ?1 AND file_id = ?2"
+            ))
+            .map_err(|e| Error::state_store(format!("prepare pinned get delta node: {e}")))?;
+        stmt.query_row(params![generation, file_id], map_delta_node)
+            .optional()
+            .map_err(|e| Error::state_store(format!("get pinned delta node: {e}")))?
+    };
+    Ok(Some(rec))
+}
+
+fn query_delta_nodes_batch_at_generation(
+    conn: &mut Connection,
+    generation: i64,
+    file_ids: &[String],
+) -> Result<Option<HashMap<String, DeltaNodeRecord>>> {
+    if generation <= 0 {
+        return Ok(None);
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
+        .map_err(|e| Error::state_store(format!("begin pinned get delta nodes batch tx: {e}")))?;
+    if query_active_generation(&tx)? != Some(generation) {
+        return Ok(None);
+    }
+    if file_ids.is_empty() {
+        return Ok(Some(HashMap::new()));
+    }
+    let mut out = HashMap::with_capacity(file_ids.len());
+    {
+        let mut stmt = tx
+            .prepare_cached(&format!(
+                "SELECT {SELECT_DELTA_NODE_COLS} FROM delta_nodes
+                 WHERE generation = ?1 AND file_id = ?2 AND (flags & ?3) = 0"
+            ))
+            .map_err(|e| {
+                Error::state_store(format!("prepare pinned get delta nodes batch: {e}"))
+            })?;
+        for fid in file_ids {
+            if let Some(rec) = stmt
+                .query_row(params![generation, fid, FLAG_DELTA_TRASHED], map_delta_node)
+                .optional()
+                .map_err(|e| Error::state_store(format!("get pinned delta node batch row: {e}")))?
+            {
+                out.insert(fid.clone(), rec);
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
 fn query_all_delta_nodes(conn: &Connection) -> Result<Vec<DeltaNodeRecord>> {
     let Some(gen_id) = query_active_generation(conn)? else {
         return Ok(Vec::new());
@@ -1158,7 +1574,7 @@ fn delete_remote_inventories_in_memory(
         let deleted = delete_remote_rows_in_conn(&shard.conn, remote_name)?;
         if deleted > 0 {
             removed += 1;
-            let still_has_rows = inspect_inventory_conn_with_need(&shard.conn, false, false)?
+            let still_has_rows = inspect_inventory_conn_with_need(&shard.conn, false, false, 0)?
                 .is_some_and(|i| i.has_any_rows);
             if !still_has_rows {
                 empty_keys.push(key.clone());
@@ -1185,8 +1601,12 @@ fn prune_inventories_in_memory(
 
     for (key, shard) in &mut state.inventories {
         report.scanned += 1;
-        let Some(inspection) =
-            inspect_inventory_conn_with_need(&shard.conn, need_remotes, need_max_updated_at)?
+        let Some(inspection) = inspect_inventory_conn_with_need(
+            &shard.conn,
+            need_remotes,
+            need_max_updated_at,
+            now_unix_secs,
+        )?
         else {
             continue;
         };
@@ -1202,6 +1622,12 @@ fn prune_inventories_in_memory(
         };
 
         match action {
+            InventoryPruneAction::RemoveLegacy => {
+                if !dry_run {
+                    drop_keys.push(key.clone());
+                }
+                report.removed_legacy += 1;
+            }
             InventoryPruneAction::RemoveEmpty => {
                 if !dry_run {
                     drop_keys.push(key.clone());

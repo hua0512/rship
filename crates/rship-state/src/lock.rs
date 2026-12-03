@@ -1,13 +1,25 @@
 //! Cross-platform exclusive advisory process lock preventing two `rship`
 //! processes from mutating the same destination target concurrently.
 
-use rship_core::clock::Clock;
+use async_trait::async_trait;
+use rship_core::clock::{Clock, SystemClock};
+use rship_core::notice::{Notice, emit_notice};
+use rship_core::state::{InventoryLockGuard, ScopeLocker};
 use rship_core::{Error, Result};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
+
+/// Default timeout for waiting on cross-process scope locks (`300s`).
+pub const DEFAULT_SCOPE_LOCK_TIMEOUT: Duration = Duration::from_secs(300);
+
+const SCOPE_LOCK_WAIT_NOTICE_AFTER: Duration = Duration::from_millis(1500);
+
+const MAX_SCOPE_LOCKS_SOFT_CAP: usize = 1024;
 
 const MAX_LOCK_ACQUIRE_RETRIES: usize = 8;
 /// Extra attempts after finding the lock held. `sweep_stale_locks` briefly locks a stale
@@ -18,6 +30,7 @@ const MAX_BUSY_RETRIES: usize = 4;
 /// Maximum consecutive `open()` `PermissionDenied` retries in `acquire_file_async`
 /// (guarding transient Windows NTFS delete-pending races with `sweep_stale_locks` while
 /// failing fast with the real `Error::io` on permanent read-only directory / ACL errors).
+#[cfg(windows)]
 const MAX_TRANSIENT_OPEN_DENIED_RETRIES: u32 = 16;
 
 enum TryAcquireInternal {
@@ -57,15 +70,20 @@ impl ProcessLock {
     }
 
     /// Perform a single non-blocking, zero-sleep attempt to acquire an exclusive lock
-    /// directly on `path`. Transient contention (including Windows NTFS delete-pending
-    /// `PermissionDenied` races with `sweep_stale_locks` and Unix unlinked-inode races)
-    /// returns [`TryAcquireOutcome::Busy`] so callers can retry asynchronously.
+    /// directly on `path`. Returns [`TryAcquireOutcome::Busy`] when the lock is held by
+    /// another process or transiently unlinked mid-probe, and `Err(Error::io(..))` on
+    /// filesystem open errors (including `PermissionDenied`). Callers that want bounded
+    /// retry on transient Windows delete-pending `PermissionDenied` races should use
+    /// [`Self::acquire_file_async`].
     pub fn try_acquire_file_once(path: &Path) -> Result<TryAcquireOutcome> {
         match Self::try_acquire_file_once_internal(path)? {
             TryAcquireInternal::Acquired(lock) => Ok(TryAcquireOutcome::Acquired(lock)),
             TryAcquireInternal::Busy => Ok(TryAcquireOutcome::Busy),
             #[cfg(windows)]
-            TryAcquireInternal::OpenPermissionDenied(_) => Ok(TryAcquireOutcome::Busy),
+            TryAcquireInternal::OpenPermissionDenied(err) => Err(Error::io(
+                format!("open lock file `{}`", path.display()),
+                err,
+            )),
         }
     }
 
@@ -122,7 +140,8 @@ impl ProcessLock {
         let path = tokio::task::spawn_blocking(move || scope_lock_path(&dir, &key))
             .await
             .map_err(|e| Error::state_store(format!("compute lock path join: {e}")))??;
-        Self::acquire_file_async(&path, clock, timeout).await
+        let (resource, remote) = parse_scope_lock_notice_target(scope_key);
+        Self::acquire_file_async_inner(&path, clock, timeout, Some((resource, remote))).await
     }
 
     /// Asynchronously acquire an exclusive lock directly on `path` with bounded jittered
@@ -133,9 +152,20 @@ impl ProcessLock {
         clock: &dyn Clock,
         timeout: Duration,
     ) -> Result<Self> {
+        let resource = path.display().to_string();
+        Self::acquire_file_async_inner(path, clock, timeout, Some((&resource, None))).await
+    }
+
+    async fn acquire_file_async_inner(
+        path: &Path,
+        clock: &dyn Clock,
+        timeout: Duration,
+        notice_target: Option<(&str, Option<&str>)>,
+    ) -> Result<Self> {
         let start = Instant::now();
         let mut waited = Duration::ZERO;
         let mut attempt = 0u32;
+        let mut noticed = false;
         #[cfg(windows)]
         let mut consecutive_open_denied = 0u32;
 
@@ -184,10 +214,26 @@ impl ProcessLock {
                     } else {
                         start.elapsed().max(waited)
                     };
+                    if !noticed
+                        && elapsed >= SCOPE_LOCK_WAIT_NOTICE_AFTER
+                        && let Some((resource, remote)) = notice_target
+                    {
+                        noticed = true;
+                        emit_notice(&Notice::LockWait {
+                            resource: resource.to_string(),
+                            remote: remote.map(str::to_string),
+                            waited: elapsed,
+                            timeout,
+                        });
+                    }
                     if elapsed >= timeout {
+                        let waited_str = if timeout.as_secs() > 0 && timeout.subsec_millis() == 0 {
+                            format!("{}s", timeout.as_secs())
+                        } else {
+                            format!("{}ms", timeout.as_millis())
+                        };
                         return Err(Error::lock_busy(format!(
-                            "timed out after {}ms waiting for exclusive lock `{}`",
-                            timeout.as_millis(),
+                            "timed out after {waited_str} waiting for exclusive lock `{}` held by another rship process",
                             path.display()
                         )));
                     }
@@ -289,13 +335,182 @@ impl ProcessLock {
     }
 }
 
-fn scope_lock_path(lock_dir: &Path, scope_key: &str) -> Result<PathBuf> {
-    std::fs::create_dir_all(lock_dir)
-        .map_err(|e| Error::io(format!("create lock dir `{}`", lock_dir.display()), e))?;
+/// Compute the deterministic lock file path `<lock_dir>/<sha256(scope_key)[..24]>.lock`
+/// without touching the filesystem.
+pub fn scope_lock_file_path(lock_dir: &Path, scope_key: &str) -> PathBuf {
     let mut h = Sha256::new();
     h.update(scope_key.as_bytes());
     let name = format!("{}.lock", &hex::encode(h.finalize())[..24]);
-    Ok(lock_dir.join(name))
+    lock_dir.join(name)
+}
+
+fn scope_lock_path(lock_dir: &Path, scope_key: &str) -> Result<PathBuf> {
+    std::fs::create_dir_all(lock_dir)
+        .map_err(|e| Error::io(format!("create lock dir `{}`", lock_dir.display()), e))?;
+    Ok(scope_lock_file_path(lock_dir, scope_key))
+}
+
+type LocalScopeLockMap = Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>;
+
+/// Holds the cross-process OS file lock (released first) and the in-process async mutex
+/// guard (released second so woken intra-process tasks immediately see the OS lock free).
+struct FileScopeGuard {
+    _process_lock: ProcessLock,
+    _local_guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+/// Lock-only, SQLite-free cross-process [`ScopeLocker`] using `<state_dir>/locks/`.
+///
+/// The locks directory is created lazily on the first lock acquisition (never in
+/// [`Self::new`]). Uses the same [`ProcessLock`] file hashing and in-process `Weak`
+/// mutex map as [`crate::StateActor`], so processes using different metadata cache modes
+/// (`auto` vs `sparse`/`off`) or different `rship` versions serialize on the exact same
+/// lock files.
+#[derive(Clone)]
+pub struct FileScopeLocker {
+    locks_dir: PathBuf,
+    local_locks: Arc<LocalScopeLockMap>,
+    clock: Arc<dyn Clock>,
+    timeout: Duration,
+}
+
+impl FileScopeLocker {
+    /// Create a [`FileScopeLocker`] rooted at `<state_dir>/locks/` without creating any
+    /// directories or opening SQLite.
+    pub fn new(state_dir: impl AsRef<Path>) -> Self {
+        Self {
+            locks_dir: state_dir.as_ref().join("locks"),
+            local_locks: Arc::new(Mutex::new(HashMap::new())),
+            clock: SystemClock::shared(),
+            timeout: DEFAULT_SCOPE_LOCK_TIMEOUT,
+        }
+    }
+
+    /// Inject a custom [`Clock`] (e.g. `VirtualClock` in tests) for bounded async polling.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Override the maximum wait duration before [`ScopeLocker::acquire`] returns
+    /// `ErrorKind::LockBusy` (default: [`DEFAULT_SCOPE_LOCK_TIMEOUT`] = `300s`).
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Return the `<state_dir>/locks` directory used by this locker.
+    pub fn locks_dir(&self) -> &Path {
+        &self.locks_dir
+    }
+
+    /// Compute the exact on-disk `.lock` file path for logical `key` without creating files.
+    pub fn lock_file_path(&self, key: &str) -> PathBuf {
+        scope_lock_file_path(&self.locks_dir, key)
+    }
+
+    fn local_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.local_locks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        if map.len() >= MAX_SCOPE_LOCKS_SOFT_CAP {
+            map.retain(|_, weak| weak.strong_count() > 0);
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        map.insert(key.to_string(), Arc::downgrade(&lock));
+        lock
+    }
+}
+
+#[async_trait]
+impl ScopeLocker for FileScopeLocker {
+    async fn acquire(&self, key: &str) -> Result<InventoryLockGuard> {
+        // Serialize intra-process callers asynchronously first so waiting tasks never pin
+        // Tokio blocking threads before acquiring the OS file lock.
+        let local_guard = self.local_lock(key).lock_owned().await;
+        let process_lock =
+            ProcessLock::acquire_async(&self.locks_dir, key, self.clock.as_ref(), self.timeout)
+                .await
+                .map_err(|e| {
+                    if e.is_lock_busy() {
+                        format_scope_lock_timeout_error(self.timeout, key)
+                    } else {
+                        e
+                    }
+                })?;
+        Ok(Box::new(FileScopeGuard {
+            _process_lock: process_lock,
+            _local_guard: local_guard,
+        }))
+    }
+
+    async fn try_acquire(&self, key: &str) -> Result<Option<InventoryLockGuard>> {
+        let Ok(local_guard) = self.local_lock(key).try_lock_owned() else {
+            return Ok(None);
+        };
+        let dir = self.locks_dir.clone();
+        let lock_key = key.to_string();
+        let outcome =
+            tokio::task::spawn_blocking(move || ProcessLock::try_acquire_once(&dir, &lock_key))
+                .await
+                .map_err(|e| Error::state_store(format!("try scope lock probe join: {e}")))??;
+        match outcome {
+            TryAcquireOutcome::Acquired(process_lock) => Ok(Some(Box::new(FileScopeGuard {
+                _process_lock: process_lock,
+                _local_guard: local_guard,
+            }))),
+            TryAcquireOutcome::Busy => Ok(None),
+        }
+    }
+}
+
+fn parse_scope_lock_notice_target(key: &str) -> (&str, Option<&str>) {
+    let mut parts = key.splitn(7, "::");
+    match (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) {
+        (Some("inventory"), Some(remote), Some(_), Some(_), Some(_), Some(_), Some(purpose)) => {
+            (purpose, Some(remote))
+        }
+        _ => (key, None),
+    }
+}
+
+fn format_scope_lock_timeout_error(timeout: Duration, key: &str) -> Error {
+    let waited = if timeout.as_secs() > 0 && timeout.subsec_millis() == 0 {
+        format!("{}s", timeout.as_secs())
+    } else {
+        format!("{}ms", timeout.as_millis())
+    };
+    let mut parts = key.splitn(7, "::");
+    let resource = match (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) {
+        (Some("inventory"), Some(remote), Some(_), Some(_), Some(_), Some(_), Some(purpose)) => {
+            if let Some(prefix) = purpose.strip_prefix("mkdir:") {
+                format!("folder-creation lock for `{prefix}` on remote `{remote}`")
+            } else {
+                format!("`{purpose}` lock for remote `{remote}`")
+            }
+        }
+        _ => format!("scope lock `{key}`"),
+    };
+    Error::lock_busy(format!(
+        "timed out after {waited} waiting for the {resource} held by another rship process"
+    ))
 }
 
 fn ensure_lock_parent_dir(path: &Path) -> Result<()> {
@@ -420,8 +635,9 @@ fn backoff_acquire_retry(attempt: usize) {
 }
 
 /// Bounded jittered poll interval (`5ms..=50ms`) for async lock acquisition.
-/// Keeps polling short and fair so early waiters cannot be starved by continuous
-/// short-lived CLI arrivals while staying gentle on CPU and filesystem metadata.
+///
+/// Uses bounded-jitter polling to stay gentle on CPU and filesystem metadata while
+/// spreading out competing probes; there is no FIFO fairness guarantee across processes.
 fn async_poll_delay_with_jitter(attempt: u32, clock: &dyn Clock) -> Duration {
     static JITTER_SEQ: AtomicU64 = AtomicU64::new(1);
     let base_ms: u64 = match attempt {
@@ -818,7 +1034,7 @@ mod tests {
             std::thread::spawn(move || {
                 while !s.load(Ordering::Relaxed) {
                     let _ = sweep_stale_locks(&d, Duration::ZERO);
-                    std::thread::yield_now();
+                    std::thread::sleep(Duration::from_millis(1));
                 }
             })
         };
@@ -929,5 +1145,234 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         sweeper.join().unwrap();
         assert_eq!(max_c.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn phase2_file_scope_locker_lazy_dir_byte_identical_path_and_state_actor_cross_exclusion()
+    {
+        use rship_core::ErrorKind;
+        use rship_core::clock::VirtualClock;
+        use rship_core::state::{
+            DeltaInventoryStore, DeltaScope, InProcessScopeLocker, ScopeLocker,
+            delta_scope_lock_key,
+        };
+
+        let parent = TempDir::new().unwrap();
+        let state_dir = parent.path().join("lazy-state");
+        let locker_a = FileScopeLocker::new(&state_dir);
+
+        // 1. Constructing FileScopeLocker must create ZERO directories and ZERO SQLite files.
+        assert!(!state_dir.exists());
+        assert!(!locker_a.locks_dir().exists());
+
+        // 2. Lock file path must be byte-identical to the legacy SHA-256 format used by StateActor.
+        let scope = DeltaScope::new("gd-prod", "alice@example.com", "root", "root")
+            .with_view_flags("shared_with_me");
+        for purpose in ["sync", "mkdir:records/2026/12/03"] {
+            let key = delta_scope_lock_key(&scope, purpose);
+            let legacy_key = format!(
+                "inventory::{}::{}::{}::{}::{}::{}",
+                scope.remote_name,
+                scope.principal,
+                scope.corpus_id,
+                scope.root_id,
+                scope.view_flags,
+                purpose
+            );
+            assert_eq!(key, legacy_key);
+            let mut h = Sha256::new();
+            h.update(legacy_key.as_bytes());
+            let expected_path = state_dir
+                .join("locks")
+                .join(format!("{}.lock", &hex::encode(h.finalize())[..24]));
+            assert_eq!(locker_a.lock_file_path(&key), expected_path);
+        }
+
+        // 3. First lock lazily creates `<state_dir>/locks/` ONLY (never journal.db / inventory/).
+        let mkdir_key = delta_scope_lock_key(&scope, "mkdir:records/2026");
+        let guard_a = locker_a
+            .try_acquire(&mkdir_key)
+            .await
+            .unwrap()
+            .expect("uncontended FileScopeLocker::try_acquire must succeed");
+        assert!(locker_a.locks_dir().is_dir());
+        assert!(!state_dir.join("journal.db").exists());
+        assert!(!state_dir.join("inventory").exists());
+        assert!(locker_a.lock_file_path(&mkdir_key).is_file());
+
+        // 4. Independent FileScopeLocker on the same state_dir is excluded immediately, and
+        //    its `acquire` respects 300s default timeout (via VirtualClock) and names resource.
+        let vclock = Arc::new(VirtualClock::new_instant_sleep(1_700_000_000));
+        let locker_b = FileScopeLocker::new(&state_dir).with_clock(vclock.clone());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), locker_b.try_acquire(&mkdir_key))
+                .await
+                .expect("try_acquire must not block")
+                .unwrap()
+                .is_none(),
+            "independent FileScopeLocker must see held lock as busy"
+        );
+        let start_ns = vclock.now_unix_nanos();
+        let timeout_err = locker_b
+            .acquire(&mkdir_key)
+            .await
+            .err()
+            .expect("contended acquire must time out");
+        assert_eq!(timeout_err.kind, ErrorKind::LockBusy);
+        assert_eq!((vclock.now_unix_nanos() - start_ns) / 1_000_000, 300_000);
+        assert!(
+            timeout_err.message().contains("300s")
+                && timeout_err.message().contains("records/2026")
+                && timeout_err.message().contains("gd-prod"),
+            "timeout message must name resource: {}",
+            timeout_err.message()
+        );
+
+        // 5. StateActor and FileScopeLocker serialize on the exact same OS lock file!
+        let actor = crate::StateActor::open(&state_dir).unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                actor.try_acquire_scope_lock(&scope, "mkdir:records/2026"),
+            )
+            .await
+            .expect("StateActor::try_acquire_scope_lock must not block")
+            .unwrap()
+            .is_none(),
+            "FileScopeLocker guard must exclude StateActor on the same logical key"
+        );
+        drop(guard_a);
+
+        // Reverse direction: StateActor::acquire_scope_lock excludes FileScopeLocker::try_acquire!
+        let actor_guard = actor
+            .acquire_scope_lock(&scope, "sync")
+            .await
+            .unwrap()
+            .expect("StateActor must acquire sync lock");
+        let sync_key = delta_scope_lock_key(&scope, "sync");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), locker_b.try_acquire(&sync_key))
+                .await
+                .expect("FileScopeLocker::try_acquire must not block")
+                .unwrap()
+                .is_none(),
+            "StateActor lock must exclude FileScopeLocker on the same logical key"
+        );
+
+        // Cancellation: dropping a waiting `FileScopeLocker::acquire` future cancels cleanly.
+        let waiter_real = FileScopeLocker::new(&state_dir);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), waiter_real.acquire(&sync_key))
+                .await
+                .is_err(),
+            "waiting FileScopeLocker::acquire must cancel cleanly when dropped"
+        );
+        drop(actor_guard);
+        let reacquired =
+            tokio::time::timeout(Duration::from_secs(10), waiter_real.acquire(&sync_key))
+                .await
+                .expect("lock must be acquirable after release")
+                .unwrap();
+        drop(reacquired);
+        actor.shutdown().await.unwrap();
+
+        // 6. InProcessScopeLocker serializes within a process cleanly.
+        let mem_locker = InProcessScopeLocker::new();
+        let mg = mem_locker.try_acquire("k1").await.unwrap().unwrap();
+        assert!(mem_locker.try_acquire("k1").await.unwrap().is_none());
+        drop(mg);
+        assert!(mem_locker.try_acquire("k1").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn phase3_r12_scope_lock_wait_emits_lock_wait_notice() {
+        use rship_core::clock::VirtualClock;
+        use rship_core::notice::{Notice, clear_notice_hook, set_notice_hook};
+        use rship_core::state::{DeltaScope, delta_scope_lock_key};
+
+        let dir = TempDir::new().unwrap();
+        let scope = DeltaScope::new("gdrive", "alice@example.com", "root", "root");
+        let key = delta_scope_lock_key(&scope, "mkdir:2026-12-03");
+
+        let holder = FileScopeLocker::new(dir.path());
+        let _guard = holder
+            .try_acquire(&key)
+            .await
+            .unwrap()
+            .expect("holder must acquire lock");
+
+        let captured: Arc<Mutex<Vec<Notice>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_c = Arc::clone(&captured);
+        set_notice_hook(Arc::new(move |n| {
+            cap_c.lock().unwrap().push(n.clone());
+        }));
+
+        let vclock = Arc::new(VirtualClock::new_instant_sleep(1_700_000_000));
+        let waiter = FileScopeLocker::new(dir.path())
+            .with_clock(vclock)
+            .with_timeout(Duration::from_secs(5));
+        let err = waiter
+            .acquire(&key)
+            .await
+            .err()
+            .expect("contended scope lock must time out");
+        clear_notice_hook();
+
+        assert_eq!(err.kind, rship_core::ErrorKind::LockBusy);
+        let notices = captured.lock().unwrap();
+        assert_eq!(
+            notices.len(),
+            1,
+            "scope lock wait >1.5s must emit exactly one LockWait notice"
+        );
+        match &notices[0] {
+            Notice::LockWait {
+                resource,
+                remote,
+                waited,
+                timeout,
+            } => {
+                assert_eq!(resource, "mkdir:2026-12-03");
+                assert_eq!(remote.as_deref(), Some("gdrive"));
+                assert!(*waited >= Duration::from_millis(1500));
+                assert_eq!(*timeout, Duration::from_secs(5));
+            }
+            other => panic!("unexpected notice: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn phase3_r16_try_acquire_file_once_returns_io_error_on_permission_denied() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("readonly.lock");
+        std::fs::write(&path, b"").unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).unwrap();
+
+        // Only assert when the OS enforces the read-only bit (e.g. non-root Unix & Windows).
+        let os_enforces = matches!(
+            OpenOptions::new().read(true).write(true).open(&path),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied
+        );
+        if os_enforces {
+            let res = ProcessLock::try_acquire_file_once(&path);
+            let err = match res {
+                Ok(TryAcquireOutcome::Busy) => {
+                    panic!("open PermissionDenied must return Err(Error::io), never Busy")
+                }
+                Ok(TryAcquireOutcome::Acquired(_)) => {
+                    panic!("read-only lock file should not be acquirable")
+                }
+                Err(e) => e,
+            };
+            assert_eq!(err.kind, rship_core::ErrorKind::PermissionDenied);
+        }
+
+        // Restore writable permissions so TempDir cleans up cleanly on all OSes.
+        let mut restore = std::fs::metadata(&path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        restore.set_readonly(false);
+        let _ = std::fs::set_permissions(&path, restore);
     }
 }

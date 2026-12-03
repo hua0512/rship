@@ -22,7 +22,7 @@ use crate::ops::CliRuntime;
 use crate::ui::Style;
 
 pub async fn execute_about(target: &str, json: bool, rt: &mut CliRuntime<'_>) -> Result<ExitCode> {
-    let (backend, _) = rt.resolve_backend(target, None)?;
+    let (backend, _) = rt.resolve_backend(target, None).await?;
 
     let quota = backend.about().await?;
     if json {
@@ -245,7 +245,7 @@ pub async fn execute_dedupe(args: DedupeArgs, rt: &mut CliRuntime<'_>) -> Result
         .into());
     }
 
-    let (backend, prefix) = rt.resolve_backend(&args.target, None)?;
+    let (backend, prefix) = rt.resolve_backend(&args.target, None).await?;
 
     // Spill observed entries into a temporary SQLite index so unique files never
     // accumulate in RAM on million-file Google Drive / cloud listings; only paths with

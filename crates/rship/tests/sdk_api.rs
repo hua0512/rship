@@ -899,3 +899,283 @@ async fn sdk_client_maintenance_honors_injected_virtual_clock() {
 
     client.shutdown().await.unwrap();
 }
+
+#[test]
+fn phase4_r5f_and_process_slots_toml_roundtrip_for_all_http_remotes() {
+    let raw = r#"
+[remotes.gd]
+type = "gdrive"
+access_token = "t"
+quota_group = "google-acct"
+max_concurrent_processes = 2
+
+[remotes.s3]
+type = "s3"
+provider = "aws"
+bucket = "b"
+quota_group = "aws-acct"
+max_concurrent_processes = 4
+
+[remotes.od]
+type = "onedrive"
+access_token = "t"
+quota_group = "ms-acct"
+max_concurrent_processes = 3
+
+[remotes.dav]
+type = "webdav"
+url = "https://dav.example.com"
+quota_group = "dav-acct"
+max_concurrent_processes = 1
+
+[remotes.dbx]
+type = "dropbox"
+access_token = "t"
+quota_group = "dbx-acct"
+max_concurrent_processes = 2
+
+[remotes.gcs]
+type = "gcs"
+bucket = "b"
+anonymous = true
+quota_group = "gcp-acct"
+max_concurrent_processes = 5
+
+[remotes.az]
+type = "azureblob"
+account = "acct"
+container = "c"
+anonymous = true
+quota_group = "az-acct"
+max_concurrent_processes = 2
+"#;
+    let parsed: AppConfig = toml::from_str(raw).expect("all 7 HTTP remote configs must parse");
+    let expected = [
+        ("gd", "google-acct", 2usize),
+        ("s3", "aws-acct", 4),
+        ("od", "ms-acct", 3),
+        ("dav", "dav-acct", 1),
+        ("dbx", "dbx-acct", 2),
+        ("gcs", "gcp-acct", 5),
+        ("az", "az-acct", 2),
+    ];
+    for (name, qg, max_p) in expected {
+        let rcfg = parsed.remotes.get(name).unwrap();
+        assert_eq!(rcfg.effective_quota_group(name), qg);
+        assert_eq!(rcfg.max_concurrent_processes(), Some(max_p));
+        rcfg.validate_coordination(name).unwrap();
+    }
+
+    // Roundtrip through TOML preserves both keys.
+    let reencoded = toml::to_string(&parsed).unwrap();
+    let reparsed: AppConfig = toml::from_str(&reencoded).unwrap();
+    for (name, qg, max_p) in expected {
+        let rcfg = reparsed.remotes.get(name).unwrap();
+        assert_eq!(rcfg.effective_quota_group(name), qg);
+        assert_eq!(rcfg.max_concurrent_processes(), Some(max_p));
+    }
+
+    // Invalid values (`max_concurrent_processes = 0`, empty `quota_group`) fail validation.
+    let bad_zero: RemoteConfig = GdriveRemoteConfig::new()
+        .with_max_concurrent_processes(0)
+        .into();
+    assert_eq!(
+        bad_zero.validate_coordination("gd").unwrap_err().kind,
+        ErrorKind::Config
+    );
+    let bad_empty_qg: RemoteConfig = S3RemoteConfig::new("aws").with_quota_group("   ").into();
+    assert_eq!(
+        bad_empty_qg.validate_coordination("s3").unwrap_err().kind,
+        ErrorKind::Config
+    );
+}
+
+#[cfg(feature = "gdrive")]
+#[tokio::test]
+async fn phase4_rship_client_process_slots_n2_three_clients_and_unset_zero_fs_activity() {
+    use rship::core::clock::VirtualClock;
+    use rship::core::notice::Notice;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    struct ClearNoticeHookOnDrop;
+    impl Drop for ClearNoticeHookOnDrop {
+        fn drop(&mut self) {
+            rship::core::notice::clear_notice_hook();
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+
+    // 1. When `max_concurrent_processes` is UNSET, resolving an HTTP remote performs ZERO
+    //    slot-lock filesystem activity (and zero `state_dir` activity when inventory isn't used).
+    let absent_state = tmp.path().join("unset_state_never_created");
+    let cfg_unset = AppConfig::new().with_remote(
+        "gd_plain",
+        GdriveRemoteConfig::new()
+            .with_access_token("tok-plain")
+            .with_metadata_cache(rship::MetadataCacheMode::Sparse),
+    );
+    let client_unset = RshipClient::builder()
+        .paths(AppPaths::new(&cfg_path, &absent_state))
+        .config(cfg_unset)
+        .build()
+        .unwrap();
+    let _ = client_unset.resolve_async("gd_plain:").await.unwrap();
+    assert!(
+        !absent_state.exists(),
+        "unset max_concurrent_processes must perform ZERO filesystem activity"
+    );
+
+    // 2. `max_concurrent_processes = 0` fails fast with ErrorKind::Config and zero FS activity.
+    let cfg_zero = AppConfig::new().with_remote(
+        "gd_zero",
+        GdriveRemoteConfig::new()
+            .with_access_token("tok-z")
+            .with_max_concurrent_processes(0),
+    );
+    let client_zero = RshipClient::builder()
+        .paths(AppPaths::new(&cfg_path, &absent_state))
+        .config(cfg_zero)
+        .build()
+        .unwrap();
+    let err_zero = client_zero
+        .resolve_async("gd_zero:")
+        .await
+        .err()
+        .expect("max_concurrent_processes=0 must fail");
+    assert_eq!(err_zero.kind, ErrorKind::Config);
+    assert!(!absent_state.exists());
+
+    // 3. N = 2 with three independent RshipClients sharing `state_dir` and `quota_group`:
+    //    Client 1 (aliases gd1 & gd2 -> holds ONE slot for the shared quota_group),
+    //    Client 2 (alias gd2 -> takes the 2nd slot),
+    //    Client 3 (alias gd3 -> waits, emits Notice::LockWait after 1.5s virtual time,
+    //    and acquires immediately once Client 1 is dropped).
+    let shared_state = tmp.path().join("shared_state");
+    std::fs::create_dir_all(&shared_state).unwrap();
+
+    let make_cfg = || {
+        AppConfig::new()
+            .with_remote(
+                "gd1",
+                GdriveRemoteConfig::new()
+                    .with_access_token("tok-1")
+                    .with_quota_group("shared-gd")
+                    .with_max_concurrent_processes(2),
+            )
+            .with_remote(
+                "gd2",
+                GdriveRemoteConfig::new()
+                    .with_access_token("tok-2")
+                    .with_quota_group("shared-gd")
+                    .with_max_concurrent_processes(2),
+            )
+            .with_remote(
+                "gd3",
+                GdriveRemoteConfig::new()
+                    .with_access_token("tok-3")
+                    .with_quota_group("shared-gd")
+                    .with_max_concurrent_processes(2),
+            )
+    };
+
+    let c1 = RshipClient::builder()
+        .paths(AppPaths::new(&cfg_path, &shared_state))
+        .config(make_cfg())
+        .build()
+        .unwrap();
+    let c2 = RshipClient::builder()
+        .paths(AppPaths::new(&cfg_path, &shared_state))
+        .config(make_cfg())
+        .build()
+        .unwrap();
+    let c3_clock = Arc::new(VirtualClock::new_instant_sleep(1_700_000_000));
+    let c3 = RshipClient::builder()
+        .paths(AppPaths::new(&cfg_path, &shared_state))
+        .config(make_cfg())
+        .clock(c3_clock)
+        .build()
+        .unwrap();
+
+    // Client 1 resolves BOTH gd1 and gd2 in the same quota_group -> holds only ONE slot!
+    let _ = c1.resolve_async("gd1:").await.unwrap();
+    let _ = c1.resolve_async("gd2:").await.unwrap();
+
+    // Client 2 acquires the 2nd slot cleanly.
+    let _ = c2.resolve_async("gd2:").await.unwrap();
+
+    // Sync `resolve` on Client 3 while all 2 slots are busy returns LockBusy (never blocks worker).
+    let sync_err = c3
+        .resolve("gd3:")
+        .err()
+        .expect("sync resolve must return LockBusy when all slots are held");
+    assert_eq!(sync_err.kind, ErrorKind::LockBusy);
+
+    // Async `resolve_async` on Client 3 waits, emits Notice::LockWait after 1.5s, and
+    // acquires as soon as Client 1 is dropped!
+    let captured: Arc<Mutex<Vec<Notice>>> = Arc::new(Mutex::new(Vec::new()));
+    let noticed = Arc::new(Notify::new());
+    let cap_c = Arc::clone(&captured);
+    let not_c = Arc::clone(&noticed);
+    rship::core::notice::set_notice_hook(Arc::new(move |n| {
+        cap_c.lock().unwrap().push(n.clone());
+        not_c.notify_waiters();
+    }));
+    let _clear = ClearNoticeHookOnDrop;
+
+    let c3_waiter = c3.clone();
+    let mut waiter_handle = tokio::spawn(async move { c3_waiter.resolve_async("gd3:").await });
+
+    tokio::time::timeout(Duration::from_secs(5), noticed.notified())
+        .await
+        .expect("3rd client must emit Notice::LockWait after 1.5s virtual wait");
+    assert!(
+        !waiter_handle.is_finished(),
+        "3rd client must stay blocked until one of the first two clients is dropped"
+    );
+    {
+        let notices = captured.lock().unwrap();
+        assert_eq!(notices.len(), 1);
+        assert!(matches!(
+            &notices[0],
+            Notice::LockWait {
+                remote: Some(r),
+                timeout,
+                ..
+            } if r == "gd3" && timeout.is_zero()
+        ));
+    }
+
+    // Drop Client 1 -> slot is freed -> Client 3 finishes immediately.
+    drop(c1);
+    let (b3, _) = tokio::time::timeout(Duration::from_secs(5), &mut waiter_handle)
+        .await
+        .expect("3rd client must unblock after Client 1 is dropped")
+        .unwrap()
+        .unwrap();
+    assert_eq!(b3.name(), "gd3");
+
+    // 4. R5g verification: existing state_dir shares cooldowns across clients (no read-only
+    //    exemption) and respects configured `quota_group`.
+    let t2 = c2.transport().unwrap();
+    let t3 = c3.transport().unwrap();
+    let scope_gd2 =
+        rship::transport::LimiterScope::control("gd2", "gd2").with_quota_group("shared-gd");
+    let scope_gd3 =
+        rship::transport::LimiterScope::control("gd3", "gd3").with_quota_group("shared-gd");
+    let lim2 = t2.limiter_for(scope_gd2);
+    lim2.record_throttle_with_retry_after(Some(Duration::from_secs(3)));
+    t2.flush_shared_cooldown_writes().await;
+
+    let cd_store = rship::transport::FileCooldownStore::new(&shared_state);
+    assert!(
+        cd_store.cooldown_file_path(&scope_gd3).is_file(),
+        "shared cooldown file must be written when state_dir exists"
+    );
+    let _ = t3;
+    drop(c2);
+    drop(c3);
+}

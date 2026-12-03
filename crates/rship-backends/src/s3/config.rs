@@ -276,6 +276,8 @@ pub struct S3Config {
     pub max_retries: u32,
     pub base_retry_delay: Duration,
     pub max_retry_delay: Duration,
+    /// Optional cross-process quota group name (defaults to `remote_name`).
+    pub quota_group: Option<String>,
 }
 
 impl S3Config {
@@ -310,7 +312,13 @@ impl S3Config {
             max_retries: 6,
             base_retry_delay: Duration::from_millis(150),
             max_retry_delay: rship_core::engine::DEFAULT_MAX_RETRY_DELAY,
+            quota_group: None,
         }
+    }
+
+    pub fn with_quota_group(mut self, quota_group: impl Into<String>) -> Self {
+        self.quota_group = Some(quota_group.into());
+        self
     }
 
     /// Region identifier used in AWS SigV4 credential scopes.

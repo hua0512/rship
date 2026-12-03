@@ -130,6 +130,8 @@ pub struct WebdavConfig {
     pub max_retries: u32,
     pub base_retry_delay: Duration,
     pub max_retry_delay: Duration,
+    /// Optional cross-process quota group name (defaults to `remote_name`).
+    pub quota_group: Option<String>,
 }
 
 impl std::fmt::Debug for WebdavConfig {
@@ -151,6 +153,7 @@ impl std::fmt::Debug for WebdavConfig {
             .field("max_retries", &self.max_retries)
             .field("base_retry_delay", &self.base_retry_delay)
             .field("max_retry_delay", &self.max_retry_delay)
+            .field("quota_group", &self.quota_group)
             .finish()
     }
 }
@@ -169,7 +172,13 @@ impl WebdavConfig {
             max_retries: 5,
             base_retry_delay: Duration::from_millis(200),
             max_retry_delay: rship_core::engine::DEFAULT_MAX_RETRY_DELAY,
+            quota_group: None,
         }
+    }
+
+    pub fn with_quota_group(mut self, quota_group: impl Into<String>) -> Self {
+        self.quota_group = Some(quota_group.into());
+        self
     }
 
     pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Self {

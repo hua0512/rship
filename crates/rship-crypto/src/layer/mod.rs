@@ -338,6 +338,10 @@ impl CryptoBackend {
 
 #[async_trait]
 impl StorageBackend for CryptoBackend {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     fn name(&self) -> &str {
         &self.cfg.remote_name
     }

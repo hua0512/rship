@@ -665,3 +665,100 @@ fn cli_dogfood_regressions_single_file_ops_crypt_subprefix_and_bisync_resync() {
     assert_eq!(resync_json["copied_b_to_a"], 1);
     assert_eq!(std::fs::read(ba.join("keep.txt")).unwrap(), b"v1");
 }
+
+#[cfg(unix)]
+mod unix_signal_tests {
+    use crate::rship_bin;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    use tempfile::TempDir;
+
+    fn wait_for_rcat_spool_dir(runs_dir: &Path, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Ok(entries) = std::fs::read_dir(runs_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if name.to_string_lossy().starts_with("run-rcat-")
+                        && entry.path().join("spool").is_dir()
+                    {
+                        return true;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    fn run_rcat_and_signal(sig: libc::c_int, expected_exit_code: i32, label: &str) {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let dst_file = tmp.path().join("out.bin");
+
+        let mut child = Command::new(rship_bin())
+            .args([
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+                "rcat",
+                dst_file.to_str().unwrap(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        // Keep stdin open and never write to it so `tokio::io::stdin()` stays blocked
+        // in its `spawn_blocking` read thread.
+        let _open_stdin = child.stdin.take().expect("piped stdin");
+
+        // Wait until `rcat` has created `<state_dir>/runs/rcat-*/spool`, proving Tokio
+        // and `run_cancellable`'s signal handlers are registered and `stdin.read` is live.
+        if !wait_for_rcat_spool_dir(&state_dir.join("runs"), Duration::from_secs(5)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{label}: rcat never reached stdin spool stage");
+        }
+        // Tiny yield so `SpoolSeekableSource::from_stream` enters its first `stdin.read().await`.
+        std::thread::sleep(Duration::from_millis(30));
+
+        let pid = child.id() as libc::pid_t;
+        let sent_at = Instant::now();
+        // SAFETY: sending a standard POSIX signal to our own live child process PID.
+        let rc = unsafe { libc::kill(pid, sig) };
+        assert_eq!(rc, 0, "{label}: libc::kill failed");
+
+        let deadline = sent_at + Duration::from_secs(2);
+        let status = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "{label}: `rship rcat` hung for >2s after signal (runtime drop blocked on stdin)"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let elapsed = sent_at.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "{label}: exit took too long: {elapsed:?}"
+        );
+        assert_eq!(
+            status.code(),
+            Some(expected_exit_code),
+            "{label}: expected exit code {expected_exit_code}, got status {status:?}"
+        );
+    }
+
+    #[test]
+    fn phase3_r7_rcat_exits_130_on_sigint_and_143_on_sigterm_within_2s() {
+        run_rcat_and_signal(libc::SIGINT, 130, "SIGINT");
+        run_rcat_and_signal(libc::SIGTERM, 143, "SIGTERM");
+    }
+}

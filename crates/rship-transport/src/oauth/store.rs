@@ -19,6 +19,13 @@ pub enum TokenLockAttempt {
     /// violation). Callers retry briefly and fail fast with the underlying I/O error if
     /// contention persists (preventing permanent ACL/read-only errors from hanging).
     TransientContention(Error),
+    /// Store does not implement non-blocking polling via [`TokenStore::try_lock_refresh_once`].
+    /// [`super::OAuth2TokenManager`] falls back to calling blocking
+    /// [`TokenStore::lock_refresh`] inside `tokio::task::spawn_blocking`.
+    ///
+    /// Note that cancelling/dropping the waiting future cannot interrupt a custom store's
+    /// blocking `lock_refresh` call once started.
+    Unsupported,
 }
 
 /// Durable token storage abstraction (file-backed in production, in-memory in tests).
@@ -49,11 +56,15 @@ pub trait TokenStore: Send + Sync {
     /// Perform a single non-blocking, zero-sleep attempt to acquire the cross-process
     /// refresh lock for this store. Used by [`super::OAuth2TokenManager`] to poll
     /// asynchronously via `Clock::sleep` so waiting futures cancel immediately on drop.
+    ///
+    /// The default implementation returns [`TokenLockAttempt::Unsupported`] without blocking,
+    /// instructing [`super::OAuth2TokenManager`] to acquire [`Self::lock_refresh`] inside
+    /// `tokio::task::spawn_blocking`. Note that cancellation cannot interrupt a custom
+    /// store's blocking `lock_refresh` call until it returns; custom stores that need
+    /// immediate cancellation should override `try_lock_refresh_once` with a non-blocking
+    /// probe.
     fn try_lock_refresh_once(&self) -> Result<TokenLockAttempt> {
-        match self.lock_refresh()? {
-            Some(guard) => Ok(TokenLockAttempt::Acquired(guard)),
-            None => Ok(TokenLockAttempt::NotNeeded),
-        }
+        Ok(TokenLockAttempt::Unsupported)
     }
 }
 

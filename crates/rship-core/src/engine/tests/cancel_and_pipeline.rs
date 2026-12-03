@@ -574,3 +574,328 @@ fn p12_spool_dropped_during_runtime_shutdown_is_still_unlinked() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn phase2_mode_prefers_full_sync_only_for_sync() {
+    assert!(!mode_prefers_full_sync(JobMode::Copy));
+    assert!(!mode_prefers_full_sync(JobMode::Move));
+    assert!(mode_prefers_full_sync(JobMode::Sync));
+}
+
+#[tokio::test]
+async fn phase2_transfer_engine_sets_prefer_full_sync_only_for_sync_mode() {
+    use crate::backend::{
+        ChunkAck, ChunkUpload, CompletedPart, EntryStream, ListOptions, ReconcileOutcome,
+        UploadInit, UploadProgress, UploadSessionInit,
+    };
+    use crate::chaos::ChaosBackend;
+    use crate::source::{ByteStream, DataSource};
+    use crate::state::{MemoryJournalStore, MemorySyncIndex, OperationRecord};
+    use crate::types::{ByteRange, Checksum, HashKind};
+    use async_trait::async_trait;
+    use std::sync::Mutex as StdMutex;
+
+    struct RecordingListBackend {
+        inner: Arc<ChaosBackend>,
+        case_sensitive: bool,
+        recorded_flags: Arc<StdMutex<Vec<bool>>>,
+    }
+
+    #[async_trait]
+    impl StorageBackend for RecordingListBackend {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn kind(&self) -> &'static str {
+            "recording-mock"
+        }
+        fn endpoint_identity(&self) -> String {
+            format!("recording-mock://{}", self.inner.name())
+        }
+        fn capabilities(&self) -> Capabilities {
+            let mut caps = self.inner.capabilities();
+            caps.case_sensitive = self.case_sensitive;
+            caps.supports_ordered_utf8_list = false;
+            caps.supports_server_side_copy = false;
+            caps
+        }
+        async fn stat(&self, path: &BackendPath) -> Result<Option<Entry>> {
+            self.inner.stat(path).await
+        }
+        async fn list_stream(&self, prefix: &RelPath, recursive: bool) -> Result<EntryStream> {
+            self.inner.list_stream(prefix, recursive).await
+        }
+        async fn list_with_options(
+            &self,
+            prefix: &RelPath,
+            options: &ListOptions,
+        ) -> Result<EntryStream> {
+            self.recorded_flags
+                .lock()
+                .unwrap()
+                .push(options.prefer_full_sync);
+            self.inner.list_with_options(prefix, options).await
+        }
+        async fn mkdir(&self, path: &RelPath) -> Result<()> {
+            self.inner.mkdir(path).await
+        }
+        async fn delete(&self, path: &BackendPath) -> Result<()> {
+            self.inner.delete(path).await
+        }
+        async fn compute_hash(
+            &self,
+            path: &BackendPath,
+            kind: HashKind,
+        ) -> Result<Option<Checksum>> {
+            self.inner.compute_hash(path, kind).await
+        }
+        async fn open_read(
+            &self,
+            path: &BackendPath,
+            range: Option<ByteRange>,
+        ) -> Result<DataSource> {
+            self.inner.open_read(path, range).await
+        }
+        async fn put_single_shot(&self, init: &UploadInit, body: ByteStream) -> Result<Entry> {
+            self.inner.put_single_shot(init, body).await
+        }
+        async fn begin_upload(&self, init: &UploadInit) -> Result<UploadSessionInit> {
+            self.inner.begin_upload(init).await
+        }
+        async fn query_upload(&self, op: &OperationRecord) -> Result<UploadProgress> {
+            self.inner.query_upload(op).await
+        }
+        async fn upload_chunk(&self, op: &OperationRecord, chunk: ChunkUpload) -> Result<ChunkAck> {
+            self.inner.upload_chunk(op, chunk).await
+        }
+        async fn finish_upload(
+            &self,
+            op: &OperationRecord,
+            parts: &[CompletedPart],
+        ) -> Result<Entry> {
+            self.inner.finish_upload(op, parts).await
+        }
+        async fn abort_upload(&self, op: &OperationRecord) -> Result<()> {
+            self.inner.abort_upload(op).await
+        }
+        async fn reconcile_operation(&self, op: &OperationRecord) -> Result<ReconcileOutcome> {
+            self.inner.reconcile_operation(op).await
+        }
+    }
+
+    // Exercise BOTH pipelined unordered path (`case_sensitive = true`) and indexed `observe_side`
+    // path (`case_sensitive = false`) across Copy, Move, and Sync.
+    for case_sensitive in [true, false] {
+        for (mode, expected) in [
+            (JobMode::Copy, false),
+            (JobMode::Move, false),
+            (JobMode::Sync, true),
+        ] {
+            let raw_src = Arc::new(ChaosBackend::parallel_s3_like("src", 64 * 1024));
+            let raw_dst = Arc::new(ChaosBackend::parallel_s3_like("dst", 64 * 1024));
+            raw_src.insert_file("a.txt", b"hello".to_vec(), 1_000_000_000);
+            let src_flags = Arc::new(StdMutex::new(Vec::new()));
+            let dst_flags = Arc::new(StdMutex::new(Vec::new()));
+
+            let src: Arc<dyn StorageBackend> = Arc::new(RecordingListBackend {
+                inner: raw_src,
+                case_sensitive,
+                recorded_flags: src_flags.clone(),
+            });
+            let dst: Arc<dyn StorageBackend> = Arc::new(RecordingListBackend {
+                inner: raw_dst,
+                case_sensitive,
+                recorded_flags: dst_flags.clone(),
+            });
+
+            let journal = Arc::new(MemoryJournalStore::new());
+            let pool = BufferPool::new(1024 * 1024, 64 * 1024).unwrap();
+            let engine = TransferEngine::new(
+                src,
+                dst,
+                journal,
+                pool,
+                Arc::new(VirtualClock::new(1_700_000_000)),
+                CancelFlag::new(),
+            );
+            let mut cfg = EngineConfig::new("job-p2-mode", mode, "src", "dst");
+            cfg.transfers = 1;
+            let rep = engine
+                .run(&cfg, Arc::new(MemorySyncIndex::new()))
+                .await
+                .unwrap();
+            assert!(
+                rep.is_success(),
+                "mode={mode:?} case_sensitive={case_sensitive}: {rep:?}"
+            );
+
+            let seen_src = src_flags.lock().unwrap().clone();
+            let seen_dst = dst_flags.lock().unwrap().clone();
+            assert!(
+                !seen_src.is_empty() && seen_src.iter().all(|&f| f == expected),
+                "mode={mode:?} case_sensitive={case_sensitive}: src prefer_full_sync expected {expected}, got {seen_src:?}"
+            );
+            assert!(
+                !seen_dst.is_empty() && seen_dst.iter().all(|&f| f == expected),
+                "mode={mode:?} case_sensitive={case_sensitive}: dst prefer_full_sync expected {expected}, got {seen_dst:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase3_r16_cancel_aborts_hanging_prepare_operation_id() {
+    use crate::backend::{
+        ChunkAck, ChunkUpload, CompletedPart, EntryStream, ReconcileOutcome, UploadInit,
+        UploadProgress, UploadSessionInit,
+    };
+    use crate::chaos::ChaosBackend;
+    use crate::source::{ByteStream, DataSource};
+    use crate::state::{DstPrecondition, MemoryJournalStore, OperationRecord};
+    use crate::types::{ByteRange, Checksum, HashKind, NodeId};
+    use async_trait::async_trait;
+    use std::time::Instant;
+    use tokio::sync::Notify;
+
+    struct HangingPrepareIdDst {
+        inner: Arc<ChaosBackend>,
+        entered: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl StorageBackend for HangingPrepareIdDst {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn kind(&self) -> &'static str {
+            "hanging-prepare-dst"
+        }
+        fn endpoint_identity(&self) -> String {
+            format!("hanging-prepare-dst://{}", self.inner.name())
+        }
+        fn capabilities(&self) -> Capabilities {
+            let mut caps = self.inner.capabilities();
+            caps.allows_duplicate_names = true;
+            caps.supports_server_side_copy = false;
+            caps
+        }
+        async fn stat(&self, path: &BackendPath) -> Result<Option<Entry>> {
+            self.inner.stat(path).await
+        }
+        async fn list_stream(&self, prefix: &RelPath, recursive: bool) -> Result<EntryStream> {
+            self.inner.list_stream(prefix, recursive).await
+        }
+        async fn mkdir(&self, path: &RelPath) -> Result<()> {
+            self.inner.mkdir(path).await
+        }
+        async fn delete(&self, path: &BackendPath) -> Result<()> {
+            self.inner.delete(path).await
+        }
+        async fn compute_hash(
+            &self,
+            path: &BackendPath,
+            kind: HashKind,
+        ) -> Result<Option<Checksum>> {
+            self.inner.compute_hash(path, kind).await
+        }
+        async fn open_read(
+            &self,
+            path: &BackendPath,
+            range: Option<ByteRange>,
+        ) -> Result<DataSource> {
+            self.inner.open_read(path, range).await
+        }
+        async fn prepare_operation_id(&self, _init: &UploadInit) -> Result<Option<NodeId>> {
+            self.entered.notify_one();
+            futures::future::pending::<()>().await;
+            unreachable!()
+        }
+        async fn put_single_shot(&self, init: &UploadInit, body: ByteStream) -> Result<Entry> {
+            self.inner.put_single_shot(init, body).await
+        }
+        async fn begin_upload(&self, init: &UploadInit) -> Result<UploadSessionInit> {
+            self.inner.begin_upload(init).await
+        }
+        async fn query_upload(&self, op: &OperationRecord) -> Result<UploadProgress> {
+            self.inner.query_upload(op).await
+        }
+        async fn upload_chunk(&self, op: &OperationRecord, chunk: ChunkUpload) -> Result<ChunkAck> {
+            self.inner.upload_chunk(op, chunk).await
+        }
+        async fn finish_upload(
+            &self,
+            op: &OperationRecord,
+            parts: &[CompletedPart],
+        ) -> Result<Entry> {
+            self.inner.finish_upload(op, parts).await
+        }
+        async fn abort_upload(&self, op: &OperationRecord) -> Result<()> {
+            self.inner.abort_upload(op).await
+        }
+        async fn reconcile_operation(&self, op: &OperationRecord) -> Result<ReconcileOutcome> {
+            self.inner.reconcile_operation(op).await
+        }
+    }
+
+    let mtime = 1_700_000_000_000_000_000i64;
+    let src = Arc::new(ChaosBackend::sequential_gdrive_like("r16-src", 256 * 1024));
+    src.insert_file("hang.bin", vec![0xABu8; 1024], mtime);
+    let src_entry = src
+        .stat(&BackendPath::from_rel(RelPath::parse("hang.bin").unwrap()))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let entered = Arc::new(Notify::new());
+    let dst: Arc<dyn StorageBackend> = Arc::new(HangingPrepareIdDst {
+        inner: Arc::new(ChaosBackend::sequential_gdrive_like("r16-dst", 256 * 1024)),
+        entered: entered.clone(),
+    });
+    let src_dyn: Arc<dyn StorageBackend> = src;
+    let journal: Arc<dyn JournalStore> = Arc::new(MemoryJournalStore::new());
+    let pool = BufferPool::new(512 * 1024, 32 * 1024).unwrap();
+    let clock: Arc<dyn Clock> = Arc::new(VirtualClock::new(1_700_000_000));
+    let cancel = CancelFlag::new();
+    let cfg = EngineConfig::new("job-r16-prepare", JobMode::Copy, "src", "dst")
+        .with_allow_server_side_copy(false);
+    let src_caps = src_dyn.capabilities();
+    let dst_caps = dst.capabilities();
+    let t = task::TransferTask {
+        src: src_entry,
+        dst_rel: RelPath::parse("hang.bin").unwrap(),
+        existing_dst_node_id: None,
+        precondition: DstPrecondition::Absent,
+        needs_checksum_verify: false,
+        dst_existing: None,
+        wire_key: None,
+        replace_dst_dir: None,
+        defer_op_commit: false,
+    };
+
+    let cancel_c = cancel.clone();
+    let handle = tokio::spawn(async move {
+        task::execute_transfer_task(
+            &src_dyn, &dst, &journal, &pool, &clock, &cancel_c, None, None, None, None, &cfg,
+            "pair-r16", &src_caps, &dst_caps, t,
+        )
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("never entered prepare_operation_id");
+
+    let t0 = Instant::now();
+    cancel.cancel();
+    let outcome = tokio::time::timeout(Duration::from_millis(500), handle)
+        .await
+        .expect("cancel must abort hanging prepare_operation_id immediately")
+        .unwrap();
+    assert!(t0.elapsed() < Duration::from_millis(200));
+    let err = match outcome {
+        Ok(_) => panic!("expected Cancelled error"),
+        Err(e) => e,
+    };
+    assert_eq!(err.kind, ErrorKind::Cancelled);
+    assert_eq!(err.retry, RetryClass::Cancelled);
+}
