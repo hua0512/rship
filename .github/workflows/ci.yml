@@ -22,9 +22,13 @@ env:
   RUSTUP_TOOLCHAIN: stable
 
 jobs:
+  # Every job sets `timeout-minutes` to about 5-10x its slowest cached run, leaving room for
+  # cold caches. Without one, a hung job holds its runner for GitHub's 6-hour default, and
+  # `cargo test` (MSRV, feature isolation) has no per-test timeout to stop a hung test.
   check-and-test:
     name: Build, Clippy & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -64,6 +68,7 @@ jobs:
   feature-isolation:
     name: Feature Isolation & Minimal Builds
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
@@ -92,6 +97,7 @@ jobs:
   msrv-check:
     name: MSRV 1.100 Check & Test
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       RUSTUP_TOOLCHAIN: "1.100.0"
     steps:
@@ -111,6 +117,7 @@ jobs:
   doc-check:
     name: Format & Rustdoc Check
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
 
@@ -137,6 +144,7 @@ jobs:
   security-audit:
     name: Security & License Audit
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
 
@@ -149,6 +157,7 @@ jobs:
   feature-powerset:
     name: Feature Powerset (${{ matrix.partition }}/3)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -185,6 +194,7 @@ jobs:
   live-minio-e2e:
     name: Live S3 (Silo) E2E Smoke Suite
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - uses: actions/checkout@v7
