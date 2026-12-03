@@ -18,9 +18,12 @@ env:
   RUSTUP_TOOLCHAIN: stable
 
 jobs:
+  # Each job's `timeout-minutes` is several times its slowest successful run, leaving room
+  # for cold caches, so a hang fails fast instead of holding a runner for the 6-hour default.
   coverage:
     name: Workspace Coverage (llvm-cov)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
 
@@ -55,6 +58,7 @@ jobs:
   scale-and-bench:
     name: 1M-Row Scale & Benchmark Tracking
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
 
@@ -122,6 +126,7 @@ jobs:
   dst-stress:
     name: Seeded DST Stress Sweep (64 seeds)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
@@ -153,6 +158,7 @@ jobs:
   miri:
     name: Miri (Scalar CRC & BufferPool)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       RUSTUP_TOOLCHAIN: nightly
     steps:
@@ -182,6 +188,7 @@ jobs:
   fuzz-smoke:
     name: Fuzz Smoke (${{ matrix.target }})
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       RUSTUP_TOOLCHAIN: nightly
     strategy:

@@ -27,8 +27,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Each job's `timeout-minutes` is several times its slowest successful run, leaving room
+  # for cold caches, so a hang fails fast instead of holding a runner for the 6-hour default.
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
 
@@ -75,6 +78,7 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     name: Deploy to GitHub Pages
     steps:
       - name: Deploy to GitHub Pages
