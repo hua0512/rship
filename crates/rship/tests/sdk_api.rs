@@ -1121,8 +1121,11 @@ async fn phase4_rship_client_process_slots_n2_three_clients_and_unset_zero_fs_ac
     let cap_c = Arc::clone(&captured);
     let not_c = Arc::clone(&noticed);
     rship::core::notice::set_notice_hook(Arc::new(move |n| {
-        cap_c.lock().unwrap().push(n.clone());
-        not_c.notify_waiters();
+        // Only this client's wait: `cargo test` runs the other slot tests in parallel.
+        if matches!(n, Notice::LockWait { remote: Some(r), .. } if r == "gd3") {
+            cap_c.lock().unwrap().push(n.clone());
+            not_c.notify_waiters();
+        }
     }));
     let _clear = ClearNoticeHookOnDrop;
 
@@ -1178,4 +1181,218 @@ async fn phase4_rship_client_process_slots_n2_three_clients_and_unset_zero_fs_ac
     let _ = t3;
     drop(c2);
     drop(c3);
+}
+
+#[cfg(feature = "gdrive")]
+fn phase6_slot_cfg() -> AppConfig {
+    AppConfig::new()
+        .with_remote(
+            "gda",
+            GdriveRemoteConfig::new()
+                .with_access_token("tok-a")
+                .with_metadata_cache(rship::MetadataCacheMode::Sparse)
+                .with_quota_group("grp-a")
+                .with_max_concurrent_processes(1),
+        )
+        .with_remote(
+            "gdb",
+            GdriveRemoteConfig::new()
+                .with_access_token("tok-b")
+                .with_metadata_cache(rship::MetadataCacheMode::Sparse)
+                .with_quota_group("grp-b")
+                .with_max_concurrent_processes(1),
+        )
+}
+
+#[cfg(feature = "gdrive")]
+fn phase6_slot_client(tmp: &TempDir) -> RshipClient {
+    let state = tmp.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    RshipClient::builder()
+        .paths(AppPaths::new(tmp.path().join("config.toml"), &state))
+        .config(phase6_slot_cfg())
+        .build()
+        .unwrap()
+}
+
+/// A multi-remote job reserves its slots in sorted `quota_group` order before resolving
+/// anything: while it waits for `grp-a` it holds no `grp-b` slot (so opposite-direction jobs
+/// cannot deadlock), its `CancelFlag` ends the wait, and `shutdown()` aborts the wait instead
+/// of hanging on the job guard.
+#[cfg(feature = "gdrive")]
+#[tokio::test]
+async fn phase6_slot_reservation_is_ordered_cancellable_and_aborted_by_shutdown() {
+    use std::time::Duration;
+    let tmp = TempDir::new().unwrap();
+    let holder = phase6_slot_client(&tmp);
+    let _ = holder.resolve_async("gda:").await.unwrap(); // holds grp-a
+
+    // `copy gdb: gda:` resolves gdb first, but must reserve grp-a (sorted first) before grp-b.
+    let job_client = phase6_slot_client(&tmp);
+    let flag = CancelFlag::new();
+    let job = {
+        let (c, flag) = (job_client.clone(), flag.clone());
+        tokio::spawn(async move { c.copy("gdb:", "gda:").cancel_on(flag).run().await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!job.is_finished(), "the job must wait for grp-a");
+    let other = phase6_slot_client(&tmp);
+    other
+        .resolve("gdb:")
+        .expect("a job waiting for grp-a must not hold grp-b meanwhile");
+    drop(other);
+
+    flag.cancel();
+    let err = tokio::time::timeout(Duration::from_secs(5), job)
+        .await
+        .expect("the CancelFlag must end the slot wait")
+        .unwrap()
+        .expect_err("a cancelled job must not run");
+    assert_eq!(err.kind, ErrorKind::Cancelled);
+
+    // shutdown() must abort a waiting job instead of waiting forever on its job guard.
+    let job = {
+        let c = job_client.clone();
+        tokio::spawn(async move { c.copy("gdb:", "gda:").run().await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::timeout(Duration::from_secs(5), job_client.shutdown())
+        .await
+        .expect("shutdown must not hang while a job waits for a slot")
+        .unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(5), job)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect_err("the waiting job must be cancelled by shutdown");
+    assert_eq!(err.kind, ErrorKind::Cancelled);
+
+    // The shut-down client holds nothing: grp-b is free, grp-a is free once the holder drops.
+    let probe = phase6_slot_client(&tmp);
+    probe.resolve("gdb:").expect("grp-b must be free");
+    assert_eq!(
+        probe.resolve("gda:").err().map(|e| e.kind),
+        Some(ErrorKind::LockBusy)
+    );
+    drop(holder);
+    probe
+        .resolve("gda:")
+        .expect("grp-a must be free after the holder drops");
+}
+
+/// A client that already holds a later-ordered group (`grp-b`) must not wait forever for an
+/// earlier one (`grp-a`): that wait is bounded and fails with `LockBusy`.
+#[cfg(feature = "gdrive")]
+#[tokio::test]
+async fn phase6_slot_wait_while_holding_a_later_group_is_bounded() {
+    use rship::core::clock::VirtualClock;
+    use std::time::Duration;
+    let tmp = TempDir::new().unwrap();
+    let holder = phase6_slot_client(&tmp);
+    let _ = holder.resolve_async("gda:").await.unwrap();
+
+    let state = tmp.path().join("state");
+    let client = RshipClient::builder()
+        .paths(AppPaths::new(tmp.path().join("config.toml"), &state))
+        .config(phase6_slot_cfg())
+        .clock(Arc::new(VirtualClock::new_instant_sleep(1_700_000_000)))
+        .build()
+        .unwrap();
+    let _ = client.resolve_async("gdb:").await.unwrap(); // holds the later group
+    let err = tokio::time::timeout(
+        Duration::from_secs(60),
+        client.reserve_process_slots(&["gda"], None),
+    )
+    .await
+    .expect("an out-of-order wait must be bounded")
+    .expect_err("grp-a stays busy");
+    assert_eq!(err.kind, ErrorKind::LockBusy);
+}
+
+/// A sync resolve racing an in-flight async slot wait on the same client must never take the
+/// slot out from under the waiter (which would then poll forever against its own client).
+#[cfg(feature = "gdrive")]
+#[tokio::test]
+async fn phase6_sync_resolve_cannot_strand_an_async_slot_waiter_on_the_same_client() {
+    use std::time::Duration;
+    let tmp = TempDir::new().unwrap();
+    let holder = phase6_slot_client(&tmp);
+    let _ = holder.resolve_async("gda:").await.unwrap();
+
+    let client = phase6_slot_client(&tmp);
+    let waiter = {
+        let c = client.clone();
+        tokio::spawn(async move { c.resolve_async("gda:").await.map(|_| ()) })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(holder);
+    // Either outcome is fine (LockBusy while the waiter is mid-acquisition, or Ok once it
+    // holds the slot), but the waiter must finish.
+    let _ = client.resolve("gda:");
+    tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("the async waiter must not be stranded by a sync resolve")
+        .unwrap()
+        .unwrap();
+}
+
+/// Remotes sharing a `quota_group` must agree on `max_concurrent_processes`.
+#[cfg(feature = "gdrive")]
+#[tokio::test]
+async fn phase6_quota_group_aliases_must_agree_on_max_concurrent_processes() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    for other in [
+        GdriveRemoteConfig::new()
+            .with_access_token("tok-y")
+            .with_quota_group("grp-x")
+            .with_max_concurrent_processes(3),
+        GdriveRemoteConfig::new()
+            .with_access_token("tok-y")
+            .with_quota_group("grp-x"),
+    ] {
+        let cfg = AppConfig::new()
+            .with_remote(
+                "gdx",
+                GdriveRemoteConfig::new()
+                    .with_access_token("tok-x")
+                    .with_quota_group("grp-x")
+                    .with_max_concurrent_processes(2),
+            )
+            .with_remote("gdy", other);
+        let client = RshipClient::builder()
+            .paths(AppPaths::new(tmp.path().join("config.toml"), &state))
+            .config(cfg)
+            .build()
+            .unwrap();
+        let err = client
+            .resolve_async("gdx:")
+            .await
+            .err()
+            .expect("conflicting max_concurrent_processes in one quota group must fail");
+        assert_eq!(err.kind, ErrorKind::Config);
+        assert!(err.to_string().contains("gdy"), "{err}");
+    }
+}
+
+/// `shutdown()` flushes cooldown windows queued by the last throttles, so peers see them
+/// even when the process exits right after.
+#[cfg(feature = "gdrive")]
+#[tokio::test]
+async fn phase6_shutdown_flushes_pending_shared_cooldown_writes() {
+    use std::time::Duration;
+    let tmp = TempDir::new().unwrap();
+    let client = phase6_slot_client(&tmp);
+    let transport = client.transport().unwrap();
+    let scope = rship::transport::LimiterScope::control("gda", "gda").with_quota_group("grp-a");
+    transport
+        .limiter_for(scope.clone())
+        .record_throttle_with_retry_after(Some(Duration::from_secs(5)));
+    client.shutdown().await.unwrap();
+    let store = rship::transport::FileCooldownStore::new(tmp.path().join("state"));
+    assert!(
+        store.cooldown_file_path(&scope).is_file(),
+        "the throttle window must be on disk once shutdown() returns"
+    );
 }

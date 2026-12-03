@@ -96,7 +96,9 @@ Every common runtime flag can also be supplied via environment variables in syst
 
 - Destination transfers acquire a non-blocking exclusive advisory lock (`LockFileEx` on Windows, `File::try_lock` on Unix) keyed by destination identity before mutating a target.
 - Google Drive `mkdir` slow paths (`FileScopeLocker`) and OAuth2 `<token_file>.lock` refreshes poll asynchronously (`5..=50ms` bounded jitter), cancel immediately on `SIGINT`/`SIGTERM` (exit `130`/`143`), emit a `stderr` notice after `1.5s` (`{"event":"notice","kind":"lock_wait",...}` under `--json-progress`), and time out after `300s` with exit code `9`.
-- Opt-in `max_concurrent_processes` slots wait cancellably without timeout in the CLI and async SDK calls (emitting the same notice after `1.5s`).
+- Opt-in `max_concurrent_processes` slots wait cancellably without timeout in the CLI and async SDK calls (emitting the same notice after `1.5s`). A command that uses several remotes takes all of their slots up front in a fixed order, so two opposite-direction copies cannot deadlock. Remotes sharing a `quota_group` must set the same `max_concurrent_processes`.
+- Lock-wait notices are printed above the live progress display (the default in a terminal), not hidden behind it.
+- The first `Ctrl+C` / `SIGTERM` cancels cooperatively (exit `130` / `143`); a command that cannot stop within `2s` (for example, blocked writing to a pipe nobody reads) is exited anyway, and a second signal exits immediately. Piping into `head` (`rship ls -R | head`) ends quietly with exit `0`.
 - Inspect active or paused jobs with `rship status`. Pass `--no-lock` **only** when an external coordinator guarantees strictly serialized access to the same destination.
 
 ### 2. Corporate Proxies & Self-Signed TLS Certificates

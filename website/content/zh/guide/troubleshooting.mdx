@@ -96,7 +96,9 @@ filename_encryption = "standard"
 
 - 写入目标端前，`rship` 会按目标标识获取非阻塞互斥建议锁（Windows 使用 `LockFileEx`，Unix 使用 `File::try_lock`）。
 - Google Drive 的 `mkdir` 慢路径（`FileScopeLocker`）与 OAuth2 `<token_file>.lock` 刷新锁采用异步有界抖动轮询（`5..=50ms`），响应 `SIGINT`/`SIGTERM` 即时取消（退出码 `130`/`143`），等待满 `1.5s` 会在 `stderr` 提示（`--json-progress` 输出 `{"event":"notice","kind":"lock_wait",...}`），超时 `300s` 后返回退出码 `9`。
-- 可选的 `max_concurrent_processes` 进程槽位在 CLI 与异步 SDK 中可取消地持续等待（超过 `1.5s` 同样输出提示）。
+- 可选的 `max_concurrent_processes` 进程槽位在 CLI 与异步 SDK 中可取消地持续等待（超过 `1.5s` 同样输出提示）。涉及多个远程的命令会按固定顺序一次性预留所有槽位，两个方向相反的复制任务不会互相死锁。共享同一 `quota_group` 的远程必须设置相同的 `max_concurrent_processes`。
+- 锁等待提示会打印在实时进度面板（终端下的默认显示）上方，不会被面板遮挡。
+- 首次 `Ctrl+C` / `SIGTERM` 触发协作式取消（退出码 `130` / `143`）；若命令在 `2s` 内无法停止（例如阻塞在无人读取的管道写入上），进程仍会退出；第二次信号立即退出。管道接 `head`（`rship ls -R | head`）时会静默以退出码 `0` 结束。
 - 先用 `rship status` 确认是否有任务正在运行。**仅当**外部调度器能严格保证对同一目标串行操作时，才可使用 `--no-lock` 跳过目标互斥锁。
 
 ### 2. 企业代理与自签名 TLS 证书

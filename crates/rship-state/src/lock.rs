@@ -1304,7 +1304,10 @@ mod tests {
         let captured: Arc<Mutex<Vec<Notice>>> = Arc::new(Mutex::new(Vec::new()));
         let cap_c = Arc::clone(&captured);
         set_notice_hook(Arc::new(move |n| {
-            cap_c.lock().unwrap().push(n.clone());
+            // Only this test's wait: `cargo test` runs other lock tests in parallel.
+            if matches!(n, Notice::LockWait { resource, .. } if resource == "mkdir:2026-12-03") {
+                cap_c.lock().unwrap().push(n.clone());
+            }
         }));
 
         let vclock = Arc::new(VirtualClock::new_instant_sleep(1_700_000_000));

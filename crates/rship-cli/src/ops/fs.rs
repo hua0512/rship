@@ -17,10 +17,9 @@ use rship_core::source::{
 };
 use rship_core::state::{DstPrecondition, OperationRecord, OperationState, SourceVersion};
 use rship_core::types::{ByteRange, EntryKind};
-use std::io::{self, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::cli::{CatArgs, DeleteArgs, PurgeArgs, RcatArgs, parse_byte_size};
 use crate::errors::{EXIT_OK, exit_code_for_category};
@@ -49,7 +48,7 @@ pub async fn execute_ls(
         while let Some(res) = stream.next().await {
             entries.push(res?);
         }
-        println!("{}", serde_json::to_string_pretty(&entries)?);
+        outln!("{}", serde_json::to_string_pretty(&entries)?)?;
         return Ok(ExitCode::SUCCESS);
     }
     while let Some(res) = stream.next().await {
@@ -73,36 +72,36 @@ pub async fn execute_ls(
         if st.is_tty() {
             if entry.kind == EntryKind::Directory {
                 dir_count += 1;
-                println!(
+                outln!(
                     "{}  {}",
                     st.dim(&format!("{:>10}", "—")),
                     st.accent_bold(&format!("{display_path}/"))
-                );
+                )?;
             } else {
                 file_count += 1;
                 total_bytes = total_bytes.saturating_add(entry.size);
                 let sz = rship_core::progress::format_human_bytes(entry.size);
-                println!("{}  {display_path}", st.dim(&format!("{sz:>10}")));
+                outln!("{}  {display_path}", st.dim(&format!("{sz:>10}")))?;
             }
         } else {
-            println!(
+            outln!(
                 "{:>12}  {:<4}  {display_path}",
                 entry.size,
                 entry.kind.as_str(),
-            );
+            )?;
         }
     }
     if st.is_tty() {
         if file_count == 0 && dir_count == 0 {
-            println!("{}", st.dim("(empty)"));
+            outln!("{}", st.dim("(empty)"))?;
         } else {
-            println!(
+            outln!(
                 "\n{}",
                 st.dim(&format!(
                     "{file_count} file(s), {dir_count} dir(s) · {}",
                     rship_core::progress::format_human_bytes(total_bytes)
                 ))
-            );
+            )?;
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -216,7 +215,7 @@ pub async fn execute_delete(args: DeleteArgs, rt: &mut CliRuntime<'_>) -> Result
         .unwrap_or(EXIT_OK);
 
     if args.json {
-        println!(
+        outln!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "ok": errors.is_empty(),
@@ -227,7 +226,7 @@ pub async fn execute_delete(args: DeleteArgs, rt: &mut CliRuntime<'_>) -> Result
                 "errors": errors,
                 "error_details": error_details,
             }))?
-        );
+        )?;
     } else {
         let st = Style::stdout();
         let err_st = Style::stderr();
@@ -238,7 +237,7 @@ pub async fn execute_delete(args: DeleteArgs, rt: &mut CliRuntime<'_>) -> Result
         } else {
             st.sym_ok()
         };
-        println!(
+        outln!(
             "{sym} {} {} file(s){}",
             st.bold(if args.dry_run {
                 "would delete"
@@ -255,7 +254,7 @@ pub async fn execute_delete(args: DeleteArgs, rt: &mut CliRuntime<'_>) -> Result
                     st.err_bold(&format!("{} error(s)", errors.len()))
                 )
             }
-        );
+        )?;
         for e in &errors {
             eprintln!("{} {}", err_st.sym_err(), e);
         }
@@ -339,7 +338,7 @@ pub async fn execute_purge(args: PurgeArgs, rt: &mut CliRuntime<'_>) -> Result<E
         .unwrap_or(EXIT_OK);
 
     if args.json {
-        println!(
+        outln!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "ok": errors.is_empty(),
@@ -350,7 +349,7 @@ pub async fn execute_purge(args: PurgeArgs, rt: &mut CliRuntime<'_>) -> Result<E
                 "errors": errors,
                 "error_details": error_details,
             }))?
-        );
+        )?;
     } else {
         let st = Style::stdout();
         let err_st = Style::stderr();
@@ -361,7 +360,7 @@ pub async fn execute_purge(args: PurgeArgs, rt: &mut CliRuntime<'_>) -> Result<E
         } else {
             st.sym_ok()
         };
-        println!(
+        outln!(
             "{sym} {} {} item(s){}",
             st.bold(if args.dry_run {
                 "would purge"
@@ -378,7 +377,7 @@ pub async fn execute_purge(args: PurgeArgs, rt: &mut CliRuntime<'_>) -> Result<E
                     st.err_bold(&format!("{} error(s)", errors.len()))
                 )
             }
-        );
+        )?;
         for e in &errors {
             eprintln!("{} {}", err_st.sym_err(), e);
         }
@@ -452,12 +451,20 @@ pub async fn execute_cat(args: CatArgs, rt: &mut CliRuntime<'_>) -> Result<ExitC
         DataSource::SequentialStream { stream, .. } => stream,
     };
 
-    let mut stdout = io::stdout().lock();
+    // Async stdout keeps this future cancellable while a slow reader blocks the pipe; a
+    // reader that closes the pipe ends the command quietly (`StdoutClosed`).
+    let mut stdout = tokio::io::stdout();
     while let Some(chunk) = stream.next().await {
         let data = chunk?;
-        stdout.write_all(&data)?;
+        stdout
+            .write_all(&data)
+            .await
+            .map_err(crate::errors::stdout_write_err)?;
     }
-    stdout.flush()?;
+    stdout
+        .flush()
+        .await
+        .map_err(crate::errors::stdout_write_err)?;
     Ok(ExitCode::SUCCESS)
 }
 

@@ -78,6 +78,40 @@ impl TransferTarget {
         Self::Backend { backend, path }
     }
 
+    /// Configured remote name this target refers to (`None` for local paths, pre-resolved
+    /// backends and unparsable specs, which resolution reports separately).
+    pub(super) fn remote_name(&self) -> Option<String> {
+        let parsed;
+        let target = match self {
+            Self::Spec(spec) => {
+                parsed = TargetPath::parse(spec).ok()?;
+                &parsed
+            }
+            Self::Parsed(tp) => tp,
+            Self::Backend { .. } => return None,
+        };
+        match target {
+            TargetPath::Remote { remote, .. } => Some(remote.clone()),
+            TargetPath::Local(_) => None,
+        }
+    }
+
+    /// Reserve the process slots of every remote among `targets` in one ordered batch (see
+    /// [`RshipClient::reserve_process_slots`]), before any of them is resolved.
+    pub(super) async fn reserve_slots_for(
+        client: &RshipClient,
+        targets: &[Option<&TransferTarget>],
+        cancel: &rship_core::engine::CancelFlag,
+    ) -> Result<()> {
+        let remotes: Vec<String> = targets
+            .iter()
+            .flatten()
+            .filter_map(|t| t.remote_name())
+            .collect();
+        let refs: Vec<&str> = remotes.iter().map(String::as_str).collect();
+        client.reserve_process_slots(&refs, Some(cancel)).await
+    }
+
     pub(super) fn display_label(&self) -> String {
         match self {
             Self::Spec(s) => s.clone(),
@@ -185,15 +219,12 @@ struct LazyResource<T> {
     slot: Mutex<Option<T>>,
 }
 
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "http", feature = "sqlite"))]
 impl<T: Clone> LazyResource<T> {
     fn get_if_init(&self) -> Option<T> {
         self.slot.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
-}
 
-#[cfg(any(feature = "http", feature = "sqlite"))]
-impl<T: Clone> LazyResource<T> {
     fn new(initial: Option<T>) -> Self {
         Self {
             slot: Mutex::new(initial),
@@ -277,6 +308,9 @@ struct ClientInner {
     process_slots: Mutex<HashMap<String, rship_transport::ProcessSlotGuard>>,
     #[cfg(feature = "http")]
     process_slot_acquirers: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Wakes in-flight process-slot waits when [`RshipClient::shutdown`] starts.
+    #[cfg(feature = "http")]
+    shutdown_started: Notify,
     custom_backends: BTreeMap<String, Arc<dyn StorageBackend>>,
     backend_cache: RwLock<HashMap<BackendCacheKey, Arc<dyn StorageBackend>>>,
     shutting_down: AtomicBool,
@@ -351,6 +385,8 @@ impl RshipClient {
                 process_slots: Mutex::new(HashMap::new()),
                 #[cfg(feature = "http")]
                 process_slot_acquirers: Mutex::new(HashMap::new()),
+                #[cfg(feature = "http")]
+                shutdown_started: Notify::new(),
                 custom_backends: parts.custom_backends,
                 backend_cache: RwLock::new(HashMap::new()),
                 shutting_down: AtomicBool::new(false),
@@ -566,6 +602,9 @@ impl RshipClient {
     /// panicked. Safe to call multiple times after a clean shutdown.
     pub async fn shutdown(&self) -> Result<()> {
         self.inner.shutting_down.store(true, Ordering::Release);
+        // Abort process-slot waits (they hold job guards that would block the loop below).
+        #[cfg(feature = "http")]
+        self.inner.shutdown_started.notify_waiters();
         loop {
             let notified = self.inner.shutdown_notify.notified();
             tokio::pin!(notified);
@@ -577,6 +616,16 @@ impl RshipClient {
         }
         #[cfg(feature = "http")]
         rship_transport::oauth::drain_inflight_refreshes(std::time::Duration::from_secs(10)).await;
+        // Persist throttle windows queued by the last requests so peers still see them
+        // (bounded: a contended cooldown file skips within its own 50ms budget).
+        #[cfg(feature = "http")]
+        if let Some(transport) = self.inner.transport.get_if_init() {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                transport.flush_shared_cooldown_writes(),
+            )
+            .await;
+        }
         self.clear_backend_cache();
         #[cfg(feature = "http")]
         {
@@ -658,64 +707,157 @@ impl RshipClient {
     }
 
     async fn ensure_process_slots_async(&self, remote: &str) -> Result<()> {
+        self.reserve_process_slots(&[remote], None).await
+    }
+
+    /// Reserve the cross-process `max_concurrent_processes` slots needed by every remote in
+    /// `remotes`, before resolving any of them.
+    ///
+    /// Commands that use several remotes must call this once with all of them. Slots are
+    /// acquired in sorted `quota_group` order, so concurrent processes needing several
+    /// groups (e.g. `copy a: b:` racing `copy b: a:`) cannot deadlock. A wait is unbounded
+    /// unless this client already holds a slot in a later-ordered group; that wait is
+    /// bounded by [`rship_transport::OUT_OF_ORDER_SLOT_WAIT_TIMEOUT`] and fails with
+    /// `ErrorKind::LockBusy`.
+    ///
+    /// Waits end with `ErrorKind::Cancelled` when `cancel` fires or [`Self::shutdown`]
+    /// starts, and can also be cancelled by dropping the future. Slots stay held (at most one
+    /// per `quota_group`) until the client is dropped or shut down. Remotes without
+    /// `max_concurrent_processes`, custom backends and ephemeral clients need no slots.
+    pub async fn reserve_process_slots(
+        &self,
+        remotes: &[&str],
+        cancel: Option<&rship_core::engine::CancelFlag>,
+    ) -> Result<()> {
         #[cfg(feature = "http")]
         {
-            let reqs =
-                crate::factory::collect_process_slot_requirements(&self.inner.app_cfg, remote)?;
-            if reqs.is_empty() || self.inner.ephemeral {
+            let mut reqs: Vec<(String, String, usize)> = Vec::new();
+            for remote in remotes {
+                if self.inner.custom_backends.contains_key(*remote) {
+                    continue;
+                }
+                for req in
+                    crate::factory::collect_process_slot_requirements(&self.inner.app_cfg, remote)?
+                {
+                    if !reqs.iter().any(|(_, qg, _)| *qg == req.1) {
+                        reqs.push(req);
+                    }
+                }
+            }
+            if self.inner.ephemeral {
                 return Ok(());
             }
+            reqs.sort_by(|a, b| a.1.cmp(&b.1));
             for (rname, quota_group, max_slots) in reqs {
-                if self
-                    .inner
-                    .process_slots
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .contains_key(&quota_group)
-                {
-                    continue;
-                }
-                let acq = {
-                    let mut acqs = self
-                        .inner
-                        .process_slot_acquirers
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    acqs.entry(quota_group.clone())
-                        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                        .clone()
-                };
-                let _acq_guard = acq.lock().await;
-                if self
-                    .inner
-                    .process_slots
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .contains_key(&quota_group)
-                {
-                    continue;
-                }
-                if self.inner.shutting_down.load(Ordering::Acquire) {
-                    return Err(Error::cancelled("rship client is shutting down"));
-                }
-                let guard = rship_transport::acquire_process_slot(
-                    &self.inner.paths.state_dir,
-                    &quota_group,
-                    &rname,
-                    max_slots,
-                    self.inner.clock.as_ref(),
-                )
-                .await?;
-                self.inner
-                    .process_slots
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(quota_group, guard);
+                self.acquire_one_process_slot(&rname, &quota_group, max_slots, cancel)
+                    .await?;
             }
         }
         #[cfg(not(feature = "http"))]
-        let _ = remote;
+        let _ = (remotes, cancel);
         Ok(())
+    }
+
+    #[cfg(feature = "http")]
+    fn holds_process_slot(&self, quota_group: &str) -> bool {
+        self.inner
+            .process_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(quota_group)
+    }
+
+    #[cfg(feature = "http")]
+    fn process_slot_acquirer(&self, quota_group: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.inner
+            .process_slot_acquirers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(quota_group.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    #[cfg(feature = "http")]
+    async fn acquire_one_process_slot(
+        &self,
+        rname: &str,
+        quota_group: &str,
+        max_slots: usize,
+        cancel: Option<&rship_core::engine::CancelFlag>,
+    ) -> Result<()> {
+        if self.holds_process_slot(quota_group) {
+            return Ok(());
+        }
+        let acquirer = self.process_slot_acquirer(quota_group);
+        let _acquiring = self
+            .wait_unless_cancelled(async { Ok(acquirer.lock_owned().await) }, cancel)
+            .await?;
+        if self.holds_process_slot(quota_group) {
+            return Ok(());
+        }
+        // Lock ordering: waiting indefinitely while holding a later-ordered group could
+        // deadlock against a process acquiring the same groups in the opposite order.
+        let holds_later_group = self
+            .inner
+            .process_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .any(|held| held.as_str() > quota_group);
+        let timeout = holds_later_group.then_some(rship_transport::OUT_OF_ORDER_SLOT_WAIT_TIMEOUT);
+        let guard = self
+            .wait_unless_cancelled(
+                rship_transport::acquire_process_slot(
+                    &self.inner.paths.state_dir,
+                    quota_group,
+                    rname,
+                    max_slots,
+                    self.inner.clock.as_ref(),
+                    timeout,
+                ),
+                cancel,
+            )
+            .await?;
+        if self.inner.shutting_down.load(Ordering::Acquire) {
+            // Shutdown started while the slot was being taken: never hold it past shutdown.
+            drop(guard);
+            return Err(Error::cancelled("rship client is shutting down"));
+        }
+        self.inner
+            .process_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(quota_group.to_string())
+            .or_insert(guard);
+        Ok(())
+    }
+
+    /// Run a process-slot wait, ending it with `ErrorKind::Cancelled` when `cancel` fires or
+    /// [`Self::shutdown`] starts.
+    #[cfg(feature = "http")]
+    async fn wait_unless_cancelled<T>(
+        &self,
+        wait: impl std::future::Future<Output = Result<T>>,
+        cancel: Option<&rship_core::engine::CancelFlag>,
+    ) -> Result<T> {
+        let shutdown = self.inner.shutdown_started.notified();
+        tokio::pin!(shutdown);
+        shutdown.as_mut().enable();
+        if self.inner.shutting_down.load(Ordering::Acquire) {
+            return Err(Error::cancelled("rship client is shutting down"));
+        }
+        let cancelled = async move {
+            match cancel {
+                Some(flag) => flag.cancelled().await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            res = wait => res,
+            () = &mut shutdown => Err(Error::cancelled("rship client is shutting down")),
+            () = cancelled => Err(Error::cancelled("cancelled while waiting for a process slot")),
+        }
     }
 
     fn try_ensure_process_slots_sync(&self, remote: &str) -> Result<()> {
@@ -727,16 +869,22 @@ impl RshipClient {
                 return Ok(());
             }
             for (rname, quota_group, max_slots) in reqs {
-                let mut held = self
-                    .inner
-                    .process_slots
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if held.contains_key(&quota_group) {
+                if self.holds_process_slot(&quota_group) {
                     continue;
                 }
                 if self.inner.shutting_down.load(Ordering::Acquire) {
                     return Err(Error::cancelled("rship client is shutting down"));
+                }
+                // An async acquisition for this group is in progress on this client: taking
+                // the slot here could leave that waiter polling forever against it.
+                let acquirer = self.process_slot_acquirer(&quota_group);
+                let Ok(_acquiring) = acquirer.try_lock() else {
+                    return Err(Error::lock_busy(format!(
+                        "a process slot for remote `{rname}` (quota group `{quota_group}`) is already being acquired by this client; use async resolution (`resolve_async`) to wait"
+                    )));
+                };
+                if self.holds_process_slot(&quota_group) {
+                    continue;
                 }
                 let Some(guard) = rship_transport::try_acquire_process_slot_once(
                     &self.inner.paths.state_dir,
@@ -748,7 +896,12 @@ impl RshipClient {
                         "all {max_slots} process slots for remote `{rname}` (quota group `{quota_group}`) are currently busy; use async resolution (`resolve_async`) to wait"
                     )));
                 };
-                held.insert(quota_group, guard);
+                self.inner
+                    .process_slots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(quota_group)
+                    .or_insert(guard);
             }
         }
         #[cfg(not(feature = "http"))]

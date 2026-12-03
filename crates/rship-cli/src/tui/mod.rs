@@ -41,13 +41,51 @@ pub const MAX_ACTIVE_SLOTS: usize = 8;
 static HIDDEN_CURSOR_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Global reference count of active interactive ANSI live displays (`MultiTaskTui` or
-/// `SingleLine`) so plain-text stderr notices are suppressed while the TUI owns stderr.
+/// `SingleLine`), so plain-text stderr notices are queued and printed above the frame
+/// (see [`print_notice_line`]) while the TUI owns stderr.
 static ACTIVE_LIVE_DISPLAY_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Returns `true` while an interactive ANSI live display (`MultiTaskTui` or `SingleLine`)
 /// is actively rendering onto `stderr`.
 pub fn is_live_display_active() -> bool {
     ACTIVE_LIVE_DISPLAY_COUNT.load(Ordering::Acquire) > 0
+}
+
+/// Notice lines waiting to be printed above the live display on its next frame.
+static PENDING_NOTICES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Bound on queued notice lines (oldest dropped first); notices are once-per-wait.
+const MAX_PENDING_NOTICES: usize = 32;
+
+/// Print `line` (e.g. a lock-wait notice) on `stderr` without corrupting a live display:
+/// while one is active the line is queued and printed above the frame on its next redraw;
+/// otherwise it is printed immediately.
+pub fn print_notice_line(line: String) {
+    if is_live_display_active() {
+        {
+            let mut queue = PENDING_NOTICES.lock().unwrap_or_else(|e| e.into_inner());
+            if queue.len() >= MAX_PENDING_NOTICES {
+                queue.remove(0);
+            }
+            queue.push(line);
+        }
+        // The display may have stopped (and flushed the queue) since the check above.
+        if is_live_display_active() {
+            return;
+        }
+        flush_pending_notices();
+    } else {
+        eprintln!("{line}");
+    }
+}
+
+fn take_pending_notices() -> Vec<String> {
+    std::mem::take(&mut *PENDING_NOTICES.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn flush_pending_notices() {
+    for line in take_pending_notices() {
+        eprintln!("{line}");
+    }
 }
 
 /// Best-effort immediate cursor restore for forced-exit signal handlers.
@@ -148,6 +186,9 @@ impl LiveDashboardHandle {
                                 } else {
                                     line.clone()
                                 };
+                                for notice in take_pending_notices() {
+                                    let _ = writeln!(io::stderr(), "\r\x1b[2K{notice}");
+                                }
                                 let _ = write!(io::stderr(), "\r\x1b[2K{styled}");
                                 let _ = io::stderr().flush();
                                 guard.prev_line_widths = vec![str_display_width(&line)];
@@ -194,7 +235,8 @@ impl LiveDashboardHandle {
                                 }
                                 let prev_rows =
                                     reflowed_row_count(&guard.prev_line_widths, width);
-                                draw_frame(&rendered, prev_rows, is_tty && use_color);
+                                let notices = take_pending_notices();
+                                draw_frame(&notices, &rendered, prev_rows, is_tty && use_color);
                                 guard.prev_line_widths = line_widths;
                                 tick_idx = tick_idx.wrapping_add(1);
                             }
@@ -261,6 +303,8 @@ impl LiveDashboardHandle {
                 }
             }
         }
+        // Notices queued after the last frame are printed once the display is gone.
+        flush_pending_notices();
     }
 
     pub async fn stop(mut self, emit_final_jsonl: bool) {
@@ -444,27 +488,48 @@ impl EventSink for JsonErrorEventSink {
     }
 }
 
-fn draw_frame(lines: &[String], prev_rows: usize, sync_mode: bool) {
-    let mut buf = String::with_capacity(lines.len() * 128 + 32);
+fn draw_frame(notices: &[String], lines: &[String], prev_rows: usize, sync_mode: bool) {
+    let buf = compose_frame(notices, lines, prev_rows, sync_mode);
+    let _ = io::stderr().write_all(buf.as_bytes());
+    let _ = io::stderr().flush();
+}
+
+/// Build one redraw of the live display. Queued `notices` replace the previous frame and
+/// stay in the scrollback above it; the frame is then drawn below them.
+fn compose_frame(
+    notices: &[String],
+    lines: &[String],
+    prev_rows: usize,
+    sync_mode: bool,
+) -> String {
+    let notice_len: usize = notices.iter().map(|n| n.len() + 8).sum();
+    let mut buf = String::with_capacity(lines.len() * 128 + notice_len + 32);
     if sync_mode {
         buf.push_str("\x1b[?2026h");
     }
     if prev_rows > 0 {
         buf.push_str(&format!("\x1b[{prev_rows}A\r"));
     }
+    if !notices.is_empty() {
+        buf.push_str("\x1b[J");
+        for notice in notices {
+            buf.push_str("\x1b[2K");
+            buf.push_str(notice);
+            buf.push('\n');
+        }
+    }
     for line in lines {
         buf.push_str("\x1b[2K");
         buf.push_str(line);
         buf.push('\n');
     }
-    if prev_rows > lines.len() {
+    if notices.is_empty() && prev_rows > lines.len() {
         buf.push_str("\x1b[J");
     }
     if sync_mode {
         buf.push_str("\x1b[?2026l");
     }
-    let _ = io::stderr().write_all(buf.as_bytes());
-    let _ = io::stderr().flush();
+    buf
 }
 
 fn clear_frame(prev_rows: usize, restore_cursor: bool) {
@@ -652,6 +717,24 @@ mod tests {
             parsed["current_file"],
             "very/deeply/nested/中文目录/archive_2026_backup.tar.zst"
         );
+    }
+
+    #[test]
+    fn queued_notice_is_printed_once_above_a_redrawn_frame() {
+        let frame = vec!["row one".to_string(), "row two".to_string()];
+        let notice = "! waiting for another rship process holding `mkdir:x`".to_string();
+        let out = compose_frame(std::slice::from_ref(&notice), &frame, 2, false);
+        assert_eq!(out.matches(notice.as_str()).count(), 1, "{out:?}");
+        // The previous frame is cleared first, the notice takes its place, and the frame
+        // is redrawn in full below it.
+        let notice_at = out.find(notice.as_str()).unwrap();
+        assert!(out.starts_with("\x1b[2A\r\x1b[J"), "{out:?}");
+        assert!(out.find("row one").unwrap() > notice_at, "{out:?}");
+        assert!(out.find("row two").unwrap() > notice_at, "{out:?}");
+        // Without notices the frame is redrawn in place as before.
+        let plain = compose_frame(&[], &frame, 2, false);
+        assert!(!plain.contains(notice.as_str()));
+        assert!(plain.starts_with("\x1b[2A\r\x1b[2Krow one"), "{plain:?}");
     }
 
     #[test]

@@ -1062,10 +1062,12 @@ async fn phase3_r4_cancel_during_rotating_token_post_persists_rotated_token_and_
         let _ = axum::serve(listener, app).await;
     });
 
-    // `drain_inflight_refreshes` is idempotent and returns immediately when nothing is in flight.
+    // A drain is idempotent and returns immediately when nothing is in flight. Checked on a
+    // private registry: under `cargo test`, other tests' refreshes use the process-wide one.
+    let idle = InflightRefreshRegistry::new();
     let idle_t0 = std::time::Instant::now();
-    drain_inflight_refreshes(Duration::from_secs(5)).await;
-    drain_inflight_refreshes(Duration::from_secs(5)).await;
+    idle.drain(Duration::from_secs(5)).await;
+    idle.drain(Duration::from_secs(5)).await;
     assert!(idle_t0.elapsed() < Duration::from_millis(100));
 
     let tmp = TempDirGuard::new("r4-cancel-rotate");
@@ -1296,15 +1298,22 @@ async fn phase3_r12_oauth_lock_wait_emits_lock_wait_notice() {
         }
     }
 
+    // A principal no other test uses, so the hook counts only this test's waits.
+    const PRINCIPAL: &str = "r12-lock-wait@example.com";
+    let _hook_lock = crate::NOTICE_HOOK_TEST_LOCK.lock().await;
     let captured: Arc<StdMutex<Vec<Notice>>> = Arc::new(StdMutex::new(Vec::new()));
     let cap_c = Arc::clone(&captured);
     rship_core::notice::set_notice_hook(Arc::new(move |n| {
-        cap_c.lock().unwrap().push(n.clone());
+        if matches!(n, Notice::LockWait { remote: Some(r), .. } if r == PRINCIPAL) {
+            cap_c.lock().unwrap().push(n.clone());
+        }
     }));
 
     let vclock = Arc::new(VirtualClock::new_instant_sleep(1_700_000_000));
+    let mut cfg = make_refresh_cfg("http://127.0.0.1:9/token".into());
+    cfg.principal = PRINCIPAL.into();
     let mgr = OAuth2TokenManager::new(
-        make_refresh_cfg("http://127.0.0.1:9/token".into()),
+        cfg,
         HttpTransport::new(TransportConfig::default()).unwrap(),
         Arc::new(AlwaysBusyStore),
         vclock,
@@ -1328,7 +1337,7 @@ async fn phase3_r12_oauth_lock_wait_emits_lock_wait_notice() {
             timeout,
         } => {
             assert_eq!(resource, "oauth2_refresh");
-            assert_eq!(remote.as_deref(), Some("alice@example.com"));
+            assert_eq!(remote.as_deref(), Some(PRINCIPAL));
             assert!(*waited >= Duration::from_millis(1500));
             assert_eq!(*timeout, Duration::from_secs(300));
         }
@@ -1417,4 +1426,80 @@ async fn phase3_r16_default_try_lock_refresh_once_returns_unsupported_and_manage
         1,
         "OAuth2TokenManager must fall back to lock_refresh inside spawn_blocking for Unsupported stores"
     );
+}
+
+#[test]
+fn oauth_refresh_shared_cooldown_key_is_per_token_endpoint_and_principal() {
+    let key = |url: &str, principal: &str| {
+        let mut cfg = make_refresh_cfg(url.to_string());
+        cfg.principal = principal.to_string();
+        let scope = oauth_refresh_limiter_scope(&cfg).for_plane(crate::LimiterPlane::Control);
+        crate::cooldown::cooldown_scope_hash(&scope)
+    };
+    let google_alice = key("https://oauth2.googleapis.com/token", "alice");
+    // Same endpoint + principal -> same cross-process cooldown file.
+    assert_eq!(
+        google_alice,
+        key("https://oauth2.googleapis.com/token", "alice")
+    );
+    // A 429 from one provider's token endpoint must not pause another provider's refreshes.
+    assert_ne!(
+        google_alice,
+        key(
+            "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+            "alice"
+        )
+    );
+    // ...nor another account's refreshes on the same endpoint.
+    assert_ne!(
+        google_alice,
+        key("https://oauth2.googleapis.com/token", "bob")
+    );
+}
+
+/// Repeated drains on one exit path share a single budget (a stuck refresh costs one
+/// timeout, not one per drain call), announce the wait once, and a later busy period gets a
+/// fresh budget.
+#[tokio::test(start_paused = true)]
+async fn phase6_repeated_refresh_drains_share_one_budget_and_announce_the_wait() {
+    use rship_core::notice::{Notice, clear_notice_hook, set_notice_hook};
+    let _hook_lock = crate::NOTICE_HOOK_TEST_LOCK.lock().await;
+    let seen: Arc<StdMutex<Vec<Notice>>> = Arc::new(StdMutex::new(Vec::new()));
+    let seen_c = Arc::clone(&seen);
+    set_notice_hook(Arc::new(move |n| {
+        if matches!(n, Notice::RefreshDrain { .. }) {
+            seen_c.lock().unwrap().push(n.clone());
+        }
+    }));
+
+    // A private registry: under `cargo test`, other tests' refreshes are in flight on the
+    // process-wide one at the same time.
+    let reg = InflightRefreshRegistry::new();
+    let stuck = reg.enter();
+    let t0 = tokio::time::Instant::now();
+    reg.drain(Duration::from_secs(10)).await;
+    reg.drain(Duration::from_secs(10)).await;
+    reg.drain(Duration::from_secs(10)).await;
+    assert_eq!(
+        t0.elapsed(),
+        Duration::from_secs(10),
+        "three drains of a stuck refresh must share one 10s budget"
+    );
+    {
+        let notices = seen.lock().unwrap();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(matches!(
+            notices[0],
+            Notice::RefreshDrain { timeout, .. } if timeout == Duration::from_secs(10)
+        ));
+    }
+    drop(stuck);
+
+    // A new refresh starts a new busy period with a fresh budget.
+    let again = reg.enter();
+    let t1 = tokio::time::Instant::now();
+    reg.drain(Duration::from_secs(3)).await;
+    assert_eq!(t1.elapsed(), Duration::from_secs(3));
+    drop(again);
+    clear_notice_hook();
 }

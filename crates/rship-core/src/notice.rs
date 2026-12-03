@@ -7,7 +7,7 @@
 //!
 //! The `rship` CLI installs a hook at startup to surface notices on `stderr`
 //! (as structured JSONL under `--json-progress` or a single human line in plain
-//! mode, while suppressing output over an active TUI). SDK embedders may install
+//! mode, printed above an active live display). SDK embedders may install
 //! their own hook via [`set_notice_hook`] to integrate notices into their own
 //! UI, event stream, or structured logging.
 
@@ -30,6 +30,14 @@ pub enum Notice {
         /// Elapsed wait duration when this notice was emitted.
         waited: Duration,
         /// Configured wait timeout (`Duration::ZERO` when unbounded).
+        timeout: Duration,
+    },
+    /// Exit is waiting for an in-flight OAuth2 token refresh to persist its rotated
+    /// refresh token (emitted once the wait exceeds `1s`).
+    RefreshDrain {
+        /// Elapsed wait duration when this notice was emitted.
+        waited: Duration,
+        /// Maximum time the drain waits before giving up.
         timeout: Duration,
     },
 }

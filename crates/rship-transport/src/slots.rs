@@ -22,6 +22,11 @@ use std::time::{Duration, Instant};
 /// [`Notice::LockWait`] via the global notice hook.
 const PROCESS_SLOT_WAIT_NOTICE_AFTER: Duration = Duration::from_millis(1_500);
 
+/// Bounded wait (`300s`, matching the cross-process scope-lock timeout) for a slot that a
+/// client must acquire while already holding a slot in a later-ordered quota group. Waiting
+/// indefinitely there could deadlock against a process acquiring in the opposite order.
+pub const OUT_OF_ORDER_SLOT_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// Guard holding an acquired cross-process concurrency slot lock.
 ///
 /// Releasing (dropping) this guard closes the underlying OS file handle and immediately
@@ -123,16 +128,18 @@ pub fn try_acquire_process_slot_once(
 ///
 /// - Probes slots `0..max_slots` non-blocking inside `tokio::task::spawn_blocking`.
 /// - When all slots are busy, polls with bounded jittered `Clock::sleep` (`5ms..=50ms`)
-///   with no timeout; dropping the returned future cancels immediately without stranding
-///   blocking threads.
-/// - Emits [`Notice::LockWait`] (with `timeout = Duration::ZERO`) once after waiting at
-///   least `1.5s`.
+///   until `timeout` (`None` waits indefinitely); dropping the returned future cancels
+///   immediately without stranding blocking threads.
+/// - Returns `ErrorKind::LockBusy` once a bounded `timeout` elapses.
+/// - Emits [`Notice::LockWait`] (with `timeout = Duration::ZERO` for unbounded waits) once
+///   after waiting at least `1.5s`.
 pub async fn acquire_process_slot(
     state_dir: &Path,
     quota_group: &str,
     remote_name: &str,
     max_slots: usize,
     clock: &dyn Clock,
+    timeout: Option<Duration>,
 ) -> Result<ProcessSlotGuard> {
     if max_slots == 0 {
         return Err(Error::config(format!(
@@ -162,13 +169,21 @@ pub async fn acquire_process_slot(
         } else {
             start.elapsed().max(waited)
         };
+        if let Some(limit) = timeout
+            && elapsed >= limit
+        {
+            return Err(Error::lock_busy(format!(
+                "timed out after {}s waiting for one of {max_slots} process slots for remote `{remote_name}` (quota group `{quota_group}`)",
+                limit.as_secs()
+            )));
+        }
         if !noticed && elapsed >= PROCESS_SLOT_WAIT_NOTICE_AFTER {
             noticed = true;
             emit_notice(&Notice::LockWait {
                 resource: format!("process slot ({max_slots} max) for quota group `{quota_group}`"),
                 remote: Some(remote_name.to_string()),
                 waited: elapsed,
-                timeout: Duration::ZERO,
+                timeout: timeout.unwrap_or(Duration::ZERO),
             });
         }
 
@@ -240,13 +255,14 @@ mod tests {
 
     #[tokio::test]
     async fn phase4_process_slots_n2_third_waits_emits_notice_and_acquires_on_drop() {
+        let _hook_lock = crate::NOTICE_HOOK_TEST_LOCK.lock().await;
         let dir = TempDirGuard::new("n2-wait-notice");
         let clock = Arc::new(VirtualClock::new_instant_sleep(1_700_000_000));
 
-        let g1 = acquire_process_slot(dir.path(), "acct-a", "gd-1", 2, clock.as_ref())
+        let g1 = acquire_process_slot(dir.path(), "acct-a", "gd-1", 2, clock.as_ref(), None)
             .await
             .expect("slot 1");
-        let g2 = acquire_process_slot(dir.path(), "acct-a", "gd-2", 2, clock.as_ref())
+        let g2 = acquire_process_slot(dir.path(), "acct-a", "gd-2", 2, clock.as_ref(), None)
             .await
             .expect("slot 2");
         assert_ne!(g1.slot_index(), g2.slot_index());
@@ -260,15 +276,18 @@ mod tests {
         let cap_c = Arc::clone(&captured);
         let not_c = Arc::clone(&noticed);
         rship_core::notice::set_notice_hook(Arc::new(move |n| {
-            cap_c.lock().unwrap().push(n.clone());
-            not_c.notify_waiters();
+            // Only this test's waiter: tests running in parallel emit their own notices.
+            if matches!(n, Notice::LockWait { remote: Some(r), .. } if r == "gd-3") {
+                cap_c.lock().unwrap().push(n.clone());
+                not_c.notify_waiters();
+            }
         }));
         let _clear = ClearNoticeHookOnDrop;
 
         let state_dir = dir.path().to_path_buf();
         let clk_waiter = Arc::clone(&clock);
         let mut waiter = tokio::spawn(async move {
-            acquire_process_slot(&state_dir, "acct-a", "gd-3", 2, clk_waiter.as_ref()).await
+            acquire_process_slot(&state_dir, "acct-a", "gd-3", 2, clk_waiter.as_ref(), None).await
         });
 
         // Wait until the waiter crosses 1.5s virtual wait and emits Notice::LockWait.
@@ -319,12 +338,13 @@ mod tests {
 
     #[tokio::test]
     async fn phase4_process_slots_cancellation_and_zero_validation() {
+        let _hook_lock = crate::NOTICE_HOOK_TEST_LOCK.lock().await;
         let dir = TempDirGuard::new("cancel-and-zero");
         let missing = dir.path().join("never_created");
         let clock = Arc::new(VirtualClock::new_instant_sleep(1_700_000_000));
 
         // max_concurrent_processes = 0 fails with Config error and creates zero files.
-        let err = acquire_process_slot(&missing, "acct-z", "gd-z", 0, clock.as_ref())
+        let err = acquire_process_slot(&missing, "acct-z", "gd-z", 0, clock.as_ref(), None)
             .await
             .unwrap_err();
         assert_eq!(err.kind, ErrorKind::Config);
@@ -334,20 +354,25 @@ mod tests {
         );
 
         // Hold the sole slot (N=1), start a waiter, wait for notice, then drop/cancel the waiter.
-        let g1 = acquire_process_slot(dir.path(), "acct-c", "gd-1", 1, clock.as_ref())
+        let g1 = acquire_process_slot(dir.path(), "acct-c", "gd-1", 1, clock.as_ref(), None)
             .await
             .unwrap();
         let noticed = Arc::new(Notify::new());
         let not_c = Arc::clone(&noticed);
-        rship_core::notice::set_notice_hook(Arc::new(move |_| {
-            not_c.notify_waiters();
+        rship_core::notice::set_notice_hook(Arc::new(move |n| {
+            // Only this test's waiter: tests running in parallel emit their own notices.
+            if matches!(n, Notice::LockWait { resource, remote: Some(r), .. }
+                if r == "gd-2" && resource.contains("`acct-c`"))
+            {
+                not_c.notify_waiters();
+            }
         }));
         let _clear = ClearNoticeHookOnDrop;
 
         let state_dir = dir.path().to_path_buf();
         let clk_c = Arc::clone(&clock);
         let handle = tokio::spawn(async move {
-            acquire_process_slot(&state_dir, "acct-c", "gd-2", 1, clk_c.as_ref()).await
+            acquire_process_slot(&state_dir, "acct-c", "gd-2", 1, clk_c.as_ref(), None).await
         });
         tokio::time::timeout(Duration::from_secs(5), noticed.notified())
             .await

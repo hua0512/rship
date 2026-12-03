@@ -1,9 +1,22 @@
+/// `println!` for command output. A stdout closed by its reader (`rship ls -R | head`)
+/// becomes [`errors::StdoutClosed`], which ends the command quietly with exit code 0,
+/// instead of a panic; other stdout write errors propagate normally.
+macro_rules! outln {
+    () => {
+        $crate::ui::write_stdout_line(::std::format_args!(""))
+    };
+    ($($arg:tt)*) => {
+        $crate::ui::write_stdout_line(::std::format_args!($($arg)*))
+    };
+}
+
 mod allocator;
 mod cli;
 mod errors;
 mod ops;
 mod prompt;
 mod providers;
+mod signals;
 mod tui;
 mod ui;
 
@@ -128,11 +141,17 @@ fn main() -> ExitCode {
     };
 
     let exit_code = match rt.block_on(async {
+        // One signal listener for the whole process, before any command code runs.
+        signals::install();
         let res = Box::pin(run_cli(cli, dump_mode)).await;
+        // Exit cleanup handles a late first signal cooperatively (a second one still exits).
+        signals::ack_cancellation();
         rship_transport::oauth::drain_inflight_refreshes(std::time::Duration::from_secs(10)).await;
         res
     }) {
         Ok(code) => code,
+        // The reader closed stdout (`rship ls -R | head`): end quietly, like `head` expects.
+        Err(e) if errors::is_stdout_closed(&e) => ExitCode::SUCCESS,
         Err(e) => emit_fatal_cli_error(command_name, wants_json, wants_json_progress, &e),
     };
     // Explicitly shut down the runtime with a bounded timeout so pending `spawn_blocking`
@@ -147,10 +166,11 @@ fn install_cli_notice_hook(wants_json_progress: bool) {
         if wants_json_progress {
             let line = errors::format_notice_jsonl(notice);
             errors::write_jsonl_stderr(&line);
-        } else if !tui::is_live_display_active() {
+        } else {
+            // Printed above a live display (never over it, never dropped).
             let st = ui::Style::stderr();
             let msg = errors::format_notice_message(notice);
-            eprintln!("{} {msg}", st.sym_warn());
+            tui::print_notice_line(format!("{} {msg}", st.sym_warn()));
         }
     }));
 }
@@ -350,6 +370,7 @@ async fn run_cli(cli: Cli, dump_mode: rship_transport::HttpDumpMode) -> Result<E
                     runtime_options,
                 )?;
                 let res = run_cancellable(execute_config_test(&remote, json, &mut rt)).await;
+                signals::ack_cancellation();
                 let shutdown_res = rt.shutdown().await;
                 rship_transport::oauth::drain_inflight_refreshes(std::time::Duration::from_secs(
                     10,
@@ -398,6 +419,8 @@ async fn run_cli(cli: Cli, dump_mode: rship_transport::HttpDumpMode) -> Result<E
             } else {
                 run_cancellable(run_runtime_command(cmd, &mut rt)).await
             };
+            // Shutdown flushes the journal and state: a late first signal must not cut it short.
+            signals::ack_cancellation();
             let shutdown_res = rt.shutdown().await;
             rship_transport::oauth::drain_inflight_refreshes(std::time::Duration::from_secs(10))
                 .await;

@@ -432,6 +432,10 @@ pub async fn post_save_interactive(
         };
         let _ = rt.shutdown().await;
         if let Err(e) = test_res {
+            // A signal ends the wizard (exit 130 / 143); never print it and prompt again.
+            if crate::errors::is_signal_cancelled(&e) {
+                return Err(e);
+            }
             crate::ui::print_error(&e);
             if prompt::confirm(
                 &format!("Edit `{remote_name}` settings to fix the issue?"),
@@ -700,6 +704,10 @@ pub async fn execute_config_interactive(
                     };
                     let _ = rt.shutdown().await;
                     if let Err(e) = res {
+                        // A signal ends the menu (exit 130 / 143) instead of continuing it.
+                        if crate::errors::is_signal_cancelled(&e) {
+                            return Err(e);
+                        }
                         crate::ui::print_error(&e);
                     }
                 }

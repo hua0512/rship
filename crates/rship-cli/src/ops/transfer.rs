@@ -321,7 +321,15 @@ pub async fn execute_resolved_transfer(
         },
     }
 
+    // Link this run's cancel flag to the process-lifetime signal listener before anything
+    // else, so a signal during resolution, locking or setup is never lost.
+    let cancel = CancelFlag::new();
+    let signal_tracker = spawn_signal_handler(cancel.clone());
+
     let (resolution, backup_target) = super::run_with_interrupt_signal(async {
+        let mut slot_specs = vec![req.src.as_str(), req.dst.as_str()];
+        slot_specs.extend(opts.backup_dir.as_deref());
+        rt.reserve_process_slots(&slot_specs).await?;
         let resolution = if opts.single_file_rename {
             let (src_backend, src_rel) = rt
                 .resolve_file_target_with_copy_links(
@@ -522,9 +530,6 @@ pub async fn execute_resolved_transfer(
             std::process::id()
         )
     });
-
-    let cancel = CancelFlag::new();
-    let signal_tracker = spawn_signal_handler(cancel.clone());
 
     let mut cfg = EngineConfig::new(job_id.clone(), mode, &req.src, &req.dst);
     cfg.src_prefix = src_prefix;

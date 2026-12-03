@@ -12,7 +12,7 @@ use rship_core::clock::Clock;
 use rship_core::notice::{Notice, emit_notice};
 use rship_core::{Error, ErrorKind, Result, RetryClass};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard};
@@ -27,32 +27,85 @@ pub const PROACTIVE_REFRESH_MARGIN_SECS: i64 = 60;
 
 const OAUTH_LOCK_TIMEOUT: Duration = Duration::from_secs(300);
 const OAUTH_LOCK_WAIT_NOTICE_AFTER: Duration = Duration::from_millis(1500);
+/// Drain wait after which exit announces it is finishing a token refresh.
+const REFRESH_DRAIN_NOTICE_AFTER: Duration = Duration::from_secs(1);
 const MAX_OAUTH_TRANSIENT_OPEN_RETRIES: u32 = 16;
 
+/// Count of shielded refresh tasks still persisting a rotated refresh token. Production uses
+/// the process-wide [`INFLIGHT_REFRESHES`]; tests build private registries so refreshes in
+/// tests running in parallel never affect each other's drains.
 struct InflightRefreshRegistry {
     count: AtomicUsize,
     notify: Notify,
+    /// Set when a drain timed out while refreshes were still in flight; reset whenever the
+    /// in-flight count enters or leaves zero. Later drains return at once while it is set, so
+    /// repeated drains on one exit path share a single budget.
+    gave_up: AtomicBool,
 }
 
 static INFLIGHT_REFRESHES: LazyLock<InflightRefreshRegistry> =
-    LazyLock::new(|| InflightRefreshRegistry {
-        count: AtomicUsize::new(0),
-        notify: Notify::new(),
-    });
+    LazyLock::new(InflightRefreshRegistry::new);
 
-struct InflightRefreshGuard;
+/// Counts one refresh as in flight on its registry until dropped.
+struct InflightRefreshGuard<'a>(&'a InflightRefreshRegistry);
 
-impl InflightRefreshGuard {
-    fn enter() -> Self {
-        INFLIGHT_REFRESHES.count.fetch_add(1, Ordering::AcqRel);
-        Self
+impl InflightRefreshRegistry {
+    fn new() -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            notify: Notify::new(),
+            gave_up: AtomicBool::new(false),
+        }
+    }
+
+    fn enter(&self) -> InflightRefreshGuard<'_> {
+        if self.count.fetch_add(1, Ordering::AcqRel) == 0 {
+            self.gave_up.store(false, Ordering::Release);
+        }
+        InflightRefreshGuard(self)
+    }
+
+    /// See [`drain_inflight_refreshes`].
+    async fn drain(&self, timeout: Duration) {
+        if self.count.load(Ordering::Acquire) == 0 || self.gave_up.load(Ordering::Acquire) {
+            return;
+        }
+        let wait = async {
+            loop {
+                let notified = self.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.count.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                notified.await;
+            }
+        };
+        tokio::pin!(wait);
+        let notice_after = REFRESH_DRAIN_NOTICE_AFTER.min(timeout);
+        if tokio::time::timeout(notice_after, &mut wait).await.is_ok() {
+            return;
+        }
+        rship_core::notice::emit_notice(&rship_core::notice::Notice::RefreshDrain {
+            waited: notice_after,
+            timeout,
+        });
+        if tokio::time::timeout(timeout.saturating_sub(notice_after), &mut wait)
+            .await
+            .is_err()
+            && self.count.load(Ordering::Acquire) > 0
+        {
+            self.gave_up.store(true, Ordering::Release);
+        }
     }
 }
 
-impl Drop for InflightRefreshGuard {
+impl Drop for InflightRefreshGuard<'_> {
     fn drop(&mut self) {
-        if INFLIGHT_REFRESHES.count.fetch_sub(1, Ordering::AcqRel) == 1 {
-            INFLIGHT_REFRESHES.notify.notify_waiters();
+        let reg = self.0;
+        if reg.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            reg.gave_up.store(false, Ordering::Release);
+            reg.notify.notify_waiters();
         }
     }
 }
@@ -62,22 +115,11 @@ impl Drop for InflightRefreshGuard {
 /// `<token_file>.lock` guards.
 ///
 /// Idempotent and safe to call when no refresh is in flight (returns immediately).
+/// Repeated calls share one budget: once a drain has timed out on the refreshes still in
+/// flight, later calls return immediately until those refreshes finish. A wait longer than
+/// `1s` emits [`rship_core::notice::Notice::RefreshDrain`] once.
 pub async fn drain_inflight_refreshes(timeout: Duration) {
-    if INFLIGHT_REFRESHES.count.load(Ordering::Acquire) == 0 {
-        return;
-    }
-    let wait = async {
-        loop {
-            let notified = INFLIGHT_REFRESHES.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if INFLIGHT_REFRESHES.count.load(Ordering::Acquire) == 0 {
-                break;
-            }
-            notified.await;
-        }
-    };
-    let _ = tokio::time::timeout(timeout, wait).await;
+    INFLIGHT_REFRESHES.drain(timeout).await;
 }
 
 fn default_bearer() -> String {
@@ -485,7 +527,7 @@ impl OAuth2TokenManager {
         // store persist, shared cache update, and `<token_file>.lock` release) inside a
         // spawned task so dropping/cancelling the caller future can never strand a
         // rotated refresh token or drop `<token_file>.lock` before persistence completes.
-        let inflight_guard = InflightRefreshGuard::enter();
+        let inflight_guard = INFLIGHT_REFRESHES.enter();
         let cfg = Arc::clone(&self.cfg);
         let transport = self.transport.clone();
         let store = Arc::clone(&self.store);
@@ -542,6 +584,19 @@ async fn save_token_store(
     tokio::task::spawn_blocking(move || store.save_with_margin(&token, refresh_margin_secs))
         .await
         .map_err(|e| Error::protocol(format!("OAuth2 token store save task failed: {e}")))?
+}
+
+/// Limiter scope for OAuth2 token refreshes.
+///
+/// The shared cooldown file is keyed only by quota group and plane, so the quota group is
+/// derived from the token endpoint and principal: a `429` from one provider's token
+/// endpoint must never pause refreshes for unrelated providers or accounts.
+fn oauth_refresh_limiter_scope(cfg: &OAuth2RefreshConfig) -> LimiterScope {
+    LimiterScope::new("oauth2", &cfg.principal).with_quota_group(format!(
+        "oauth2\0{}\0{}",
+        cfg.token_url.trim(),
+        cfg.principal
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -628,7 +683,7 @@ async fn refresh_with_store_lock(
         form.push(("scope", scope));
     }
 
-    let limiter = transport.control_limiter_for(LimiterScope::new("oauth2", &cfg.principal));
+    let limiter = transport.control_limiter_for(oauth_refresh_limiter_scope(cfg));
     let hint_suffix = cfg
         .refresh_error_hint
         .as_deref()

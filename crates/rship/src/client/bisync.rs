@@ -211,6 +211,14 @@ impl<'a> BisyncBuilder<'a> {
             None => FilterSet::from_options(&self.filter_opts)?,
         };
         let job_id = self.job_id.unwrap_or_else(|| next_job_id("bisync"));
+        let cancel = self.cancel.unwrap_or_default();
+        // Take both sides' process slots up front, in one ordered batch.
+        TransferTarget::reserve_slots_for(
+            self.client,
+            &[Some(&self.side_a), Some(&self.side_b)],
+            &cancel,
+        )
+        .await?;
         let (a_b, a_prefix) = self
             .client
             .resolve_target_async(&self.side_a, None, None, self.fsync_mode)
@@ -247,7 +255,7 @@ impl<'a> BisyncBuilder<'a> {
             journal,
             self.client.buffer_pool().clone(),
             self.client.clock().clone(),
-            self.cancel.unwrap_or_default(),
+            cancel,
         );
         if let Some(p) = self.progress {
             engine = engine.with_progress(p);

@@ -344,6 +344,16 @@ pub fn infer_error_hint(full_msg: &str) -> Option<&'static str> {
     }
 }
 
+/// Write one line of command output to stdout (used by `outln!`), mapping a reader that
+/// closed the pipe to [`crate::errors::StdoutClosed`].
+pub fn write_stdout_line(args: std::fmt::Arguments<'_>) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    out.write_fmt(args)
+        .and_then(|()| out.write_all(b"\n"))
+        .map_err(crate::errors::stdout_write_err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

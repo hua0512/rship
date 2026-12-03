@@ -47,6 +47,41 @@ pub fn signal_cancelled_err(msg: impl Into<String>, exit_code: u8) -> anyhow::Er
     .into()
 }
 
+/// Marker error: stdout was closed by its reader (e.g. `rship ls -R | head -n 2`). `main`
+/// ends the command quietly with exit code `0`.
+#[derive(Debug)]
+pub struct StdoutClosed;
+
+impl std::fmt::Display for StdoutClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("stdout closed by its reader")
+    }
+}
+
+impl std::error::Error for StdoutClosed {}
+
+/// Map a stdout write error: a broken pipe becomes [`StdoutClosed`], anything else stays
+/// an I/O error.
+pub fn stdout_write_err(err: io::Error) -> anyhow::Error {
+    if err.kind() == io::ErrorKind::BrokenPipe {
+        StdoutClosed.into()
+    } else {
+        anyhow::Error::new(err).context("write to stdout")
+    }
+}
+
+/// Whether `err` (or any error in its chain) is [`StdoutClosed`].
+pub fn is_stdout_closed(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.downcast_ref::<StdoutClosed>().is_some())
+}
+
+/// Whether `err` (or any error in its chain) is a signal cancellation (`130` / `143`).
+pub fn is_signal_cancelled(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.downcast_ref::<SignalCancelledError>().is_some())
+}
+
 /// Construct a strongly-typed unsupported-feature error (`EXIT_CONFIG = 7`).
 pub fn unsupported_err(msg: impl Into<String>) -> anyhow::Error {
     Error::unsupported(msg).into()
@@ -311,6 +346,10 @@ pub fn format_notice_message(notice: &rship_core::notice::Notice) -> String {
                 )
             }
         }
+        rship_core::notice::Notice::RefreshDrain { timeout, .. } => format!(
+            "finishing an in-flight OAuth token refresh before exit (up to {}s)",
+            timeout.as_secs()
+        ),
         other => format!("runtime notice: {other:?}"),
     }
 }
@@ -342,6 +381,15 @@ pub fn format_notice_jsonl(notice: &rship_core::notice::Notice) -> String {
             })
             .to_string()
         }
+        rship_core::notice::Notice::RefreshDrain { waited, timeout } => serde_json::json!({
+            "event": "notice",
+            "ts_unix_ms": ts_unix_ms,
+            "kind": "refresh_drain",
+            "waited_ms": u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+            "timeout_ms": u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            "message": message,
+        })
+        .to_string(),
         _ => serde_json::json!({
             "event": "notice",
             "ts_unix_ms": ts_unix_ms,
@@ -355,16 +403,52 @@ pub fn format_notice_jsonl(notice: &rship_core::notice::Notice) -> String {
 /// Atomically write one complete JSONL line to `stderr` under the global stderr lock so
 /// concurrent progress ticks, notices, and real-time error events never interleave mid-line.
 pub fn write_jsonl_stderr(line: &str) {
+    // One `write(2)` per line: `stderr` is unbuffered, and separate writes for the line
+    // and its newline can interleave with other processes sharing the same pipe.
+    let mut buf = Vec::with_capacity(line.len() + 1);
+    buf.extend_from_slice(line.as_bytes());
+    buf.push(b'\n');
     let stderr = io::stderr();
     let mut guard = stderr.lock();
-    let _ = guard.write_all(line.as_bytes());
-    let _ = guard.write_all(b"\n");
+    let _ = guard.write_all(&buf);
     let _ = guard.flush();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signal_and_stdout_closed_markers_survive_context_and_only_broken_pipe_is_quiet() {
+        let sig = signal_cancelled_err("connection test interrupted by SIGINT", EXIT_CANCELLED)
+            .context("wizard");
+        assert!(is_signal_cancelled(&sig));
+        assert!(!is_stdout_closed(&sig));
+
+        let closed = stdout_write_err(io::Error::from(io::ErrorKind::BrokenPipe)).context("ls");
+        assert!(is_stdout_closed(&closed));
+        assert!(!is_signal_cancelled(&closed));
+
+        // Any other stdout failure (e.g. a full disk) must still surface as an error.
+        let full = stdout_write_err(io::Error::from(io::ErrorKind::StorageFull));
+        assert!(!is_stdout_closed(&full));
+    }
+
+    #[test]
+    fn refresh_drain_notice_formats_as_plain_line_and_jsonl() {
+        let notice = rship_core::notice::Notice::RefreshDrain {
+            waited: std::time::Duration::from_secs(1),
+            timeout: std::time::Duration::from_secs(10),
+        };
+        let plain = format_notice_message(&notice);
+        assert!(plain.contains("OAuth token refresh"), "{plain}");
+        let line = format_notice_jsonl(&notice);
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["event"], "notice");
+        assert_eq!(v["kind"], "refresh_drain");
+        assert_eq!(v["waited_ms"], 1000);
+        assert_eq!(v["timeout_ms"], 10_000);
+    }
     use std::time::Duration;
 
     #[test]

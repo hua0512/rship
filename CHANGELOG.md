@@ -21,7 +21,11 @@ All notable changes to `rship` are documented in this file.
   - Added `quota_group` and opt-in `max_concurrent_processes` (`>= 1`; `<state_dir>/locks/slots/<sha256(quota_group)>.<i>.lock`; zero filesystem activity when unset) across all 7 HTTP remote configs and wrapper remotes (`crypt`).
 - **Advisory Wait Notice Hook & Structured JSONL Notices (`rship-core`, `rship-state`, `rship-transport`, `rship-cli`)**:
   - Added process-global `rship_core::notice::{Notice, set_notice_hook, emit_notice}` emitting `Notice::LockWait` once after `1.5s` of waiting on scope locks, OAuth2 refresh locks, or process slots.
-  - Wired CLI notices to emit a single warning line on `stderr` (suppressed while live `--tui` is active) or a synchronized `"event": "notice"` JSONL line on `stderr` under `--json-progress`.
+  - Wired CLI notices to emit a single warning line on `stderr` (printed above the live display while `--tui` / `--progress` is active) or a synchronized `"event": "notice"` JSONL line on `stderr` under `--json-progress`.
+
+- **Ordered process-slot reservation & refresh-drain notice (`rship`, `rship-core`, `rship-cli`)**:
+  - Added `RshipClient::reserve_process_slots(remotes, cancel)`, which reserves the `max_concurrent_processes` slots of every remote a job uses, up front and in sorted `quota_group` order. CLI `copy`/`move`/`sync`, `bisync` and `check`, and the SDK transfer and bisync builders, use it before resolving anything.
+  - Added `Notice::RefreshDrain`, emitted when exit waits more than `1s` for an in-flight OAuth token refresh (`"kind":"refresh_drain"` under `--json-progress`).
 
 ### Changed
 - **`use_changes_feed = true` now maps to `metadata_cache = "auto"`**: legacy `use_changes_feed = true` no longer triggers an unconditional upfront full-drive mirror on cold listings (`false` maps to `sparse`; set `metadata_cache = "full"` to force upfront mirror builds). Explicit `metadata_cache` overrides `use_changes_feed`, and `--no-changes-feed` always forces `sparse`.
@@ -32,6 +36,11 @@ All notable changes to `rship` are documented in this file.
 - **TTL-based point-op L1 validation**: Google Drive point operations (`stat`, `mkdir`, `delete`, single-file ops) trust L1 with zero locks/RPCs while `now - validated_at <= l1_validation_ttl` (default `60s`), never wait on locks, never trigger bootstraps, and back off on busy (`2s`) or failure/backlog > 10 pages (`30s`).
 - **Tuned default `sync_changes_mem_cap` to `20_000`**: lowered from `50_000` after isolated-subprocess release RSS measurement showed `106.21 MiB` at `50_000` vs. `57.75 MiB <= 64 MiB` at `20_000`.
 
+- **One process-lifetime signal listener in the CLI**: `SIGINT`/`SIGTERM` are handled by a single listener installed at startup instead of per-phase handlers. A command that does not acknowledge the first signal within `2s` (e.g. blocked writing to a stalled stdout pipe) is exited with `130`/`143`; at a plain prompt the first signal exits at once; a second signal always exits immediately.
+- **Lock-wait notices are visible in the default interactive display**: notices are printed above the live `--tui` / `--progress` frame on its next redraw instead of being suppressed.
+- **One CUBIC cut per contiguous cooldown period**: a shared deadline within `1s` of a process's own throttle deadline is treated as the same storm (no second cut, no jitter, wake at the own exact deadline); a peer deadline counts as a new wave only after a `2.5s` quiet gap.
+- **`max_concurrent_processes` must agree within a `quota_group`**: remotes sharing a group with different (or set vs unset) values now fail with `ErrorKind::Config` naming both remotes.
+
 ### Fixed
 - **Zero cross-process blocking on long Google Drive crawls**: replaced long-held `"sync"` file locks during `bootstrap_inventory` with SQLite leases (`120s` TTL, `30s` heartbeat, liveness verified on heartbeat, chunk write, and commit) so concurrent processes immediately stream live instead of waiting or timing out.
 - **OAuth2 rotating refresh token safety under cancellation**: executed HTTP token refresh + atomic `0600` persistence in a shielded background task holding `<token_file>.lock` until persisted, drained up to `10s` on CLI exit and `RshipClient::shutdown()`, preventing `invalid_grant` races under cancellation.
@@ -40,17 +49,31 @@ All notable changes to `rship` are documented in this file.
 - **Cooldown limiter correctness**: eliminated duplicate CUBIC cuts on own throttles, removed wake jitter on own-throttle pauses, claimed `last_shared_poll_ms` before reading disk to prevent reader stampedes, and separated cooldown sleep from TPS/CUBIC token acquisition to prevent post-window bursts.
 - **Cross-platform clippy cleanliness**: gated `MAX_TRANSIENT_OPEN_DENIED_RETRIES` with `#[cfg(windows)]` to fix `-D warnings` builds on Linux/macOS.
 
+- **Cross-process deadlock with process slots**: two commands copying in opposite directions between remotes with `max_concurrent_processes` no longer deadlock. Slots are reserved in sorted `quota_group` order, and a client already holding a later group waits at most `300s` for an earlier one (`LockBusy`).
+- **Uncancellable SDK slot waits**: a slot wait now ends with `Cancelled` on the job's `CancelFlag` or `RshipClient::shutdown()` (which no longer hangs on it); a slot acquired as shutdown starts is released; a sync `resolve` can no longer strand an async waiter on the same client.
+- **Re-running the S3, WebDAV or Azure Blob wizard dropped `quota_group` and `max_concurrent_processes`**: both keys are now preserved.
+- **OAuth refresh cooldowns were shared across every provider and account**: token-endpoint limiters now use a quota group derived from the token URL and principal.
+- **Cooldown pacing**: permits already sleeping in TPS/CUBIC pacing no longer fire inside a newly opened cooldown window, and tokens accumulated during a window are capped at one so the default burst is not released at once when it ends.
+- **Cooldown broadcasts**: a skipped or failed cooldown-file write is retried by the next throttle, `RshipClient::shutdown()` flushes pending writes, and a throttled `503` records its window before the reconcile probe.
+- **Lost or ignored signals**: signals sent during command startup, while stdout is blocked, or at wizard prompts after a connection test are no longer lost or ignored; a signal during a wizard's connection test or OAuth flow ends the wizard with `130`/`143`.
+- **`rship ls -R | head` panicked with exit 101**: a reader closing stdout now ends `ls`, `tree`, `size`, `hashsum`, `cat`, `check`, `dedupe` and `status` quietly with exit `0`.
+- **Slow exit with a slow token endpoint**: repeated refresh drains on the exit path now share one `10s` budget instead of waiting up to `10s` each.
+- **Interleaved JSONL across processes**: each `--json-progress` line is written with a single `write(2)`.
+
 ### Breaking
 - **`DeltaInventoryStore` & `GdriveBackend` Rust API**:
   - Updated `DeltaInventoryStore` for schema v3 leases and generation-pinned reads (`begin_bootstrap` takes `(scope, now_unix_secs, owner)` and returns `BootstrapBegin`; added `heartbeat_bootstrap`; `write_bootstrap_chunk` takes `now_unix_secs` and returns `BootstrapChunkResult`; `commit_bootstrap` takes `now_unix_secs`; added `get_validation_state`, `get_active_generation`, and `*_at_generation` lookups).
   - `GdriveBackend::new` now takes `scope_locker: Option<Arc<dyn ScopeLocker>>` and `clock: Option<Arc<dyn Clock>>`.
   - Removed `TransportConfig::read_only_state` and `FileCooldownStore::with_read_only_state`.
   - Synchronous `RshipClient::resolve` / `resolve_file` return `Err(ErrorKind::LockBusy)` immediately when all `max_concurrent_processes` slots for a remote's `quota_group` are busy (use `resolve_async` to wait cancellably).
+  - `SharedCooldownStore::record_backoff_until_ms` now returns `bool` (`false` when a deadline that should have been persisted was not), and `rship_transport::acquire_process_slot` takes an optional bounded `timeout`.
 - **Behavioural changes for existing configs & scripts**:
   - `use_changes_feed = true` now maps to `metadata_cache = "auto"` rather than unconditionally bootstrapping on cold listings; `copy` and `move` no longer trigger upfront mirror builds in `auto` mode. Set `metadata_cache = "full"` to force upfront builds.
   - Lock waits on Google Drive `mkdir` and OAuth2 token refresh now fail with exit code `9` (`LockBusy`) after `300s` instead of blocking indefinitely.
   - Read-only commands now update `<state_dir>/cooldowns/*.json` on throttles when `state_dir` exists.
   - Legacy v1 `inventory/*.db` shards (`gdrive_nodes` / `change_tokens`) are superseded by v3 `delta_nodes` shards and pruned automatically by maintenance / `rship gc --prune-inventory`.
+  - Remotes that share a `quota_group` but set different `max_concurrent_processes` values now fail with a configuration error.
+
 
 ## [0.1.1] - 2026-12-02
 

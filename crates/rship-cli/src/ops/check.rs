@@ -288,7 +288,7 @@ impl CheckReport {
         };
 
         if self.json_mode {
-            println!(
+            outln!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "ok": ok,
@@ -319,7 +319,7 @@ impl CheckReport {
                     "errors": self.errors,
                     "error_details": self.error_details,
                 }))?
-            );
+            )?;
         } else {
             let st = Style::stdout();
             let err_st = Style::stderr();
@@ -347,12 +347,12 @@ impl CheckReport {
                 parts.push(st.err_bold(&format!("{} errors", self.errors.len())));
             }
             let dot = format!(" {} ", st.sym_dot());
-            println!(
+            outln!(
                 "{sym} {}  {}  {}",
                 st.bold("check"),
                 parts.join(&dot),
                 st.dim(&format!("({elapsed})"))
-            );
+            )?;
         }
 
         Ok(ExitCode::from(exit_code))
@@ -515,6 +515,8 @@ async fn verify_hash_batch(
 
 pub async fn execute_check(args: CheckArgs, rt: &mut CliRuntime<'_>) -> Result<ExitCode> {
     let started = Instant::now();
+    rt.reserve_process_slots(&[args.src.as_str(), args.dst.as_str()])
+        .await?;
     let src_res = rt.resolve_any_target(&args.src, None).await?;
     let dst_res = rt.resolve_any_target(&args.dst, None).await?;
     let filter = FilterSet::from_options(&rt.build_filter_options(&args.filters)?)?;
@@ -937,19 +939,19 @@ pub async fn execute_tree(args: TreeArgs, rt: &mut CliRuntime<'_>) -> Result<Exi
     }
 
     let st = Style::stdout();
-    println!("{}", st.bold(&args.target));
-    print_tree_children(&root, "", args.sizes, st);
-    println!(
+    outln!("{}", st.bold(&args.target))?;
+    print_tree_children(&root, "", args.sizes, st)?;
+    outln!(
         "\n{}",
         st.dim(&format!(
             "{dirs} directories, {files} files ({})",
             format_human_bytes(total_bytes)
         ))
-    );
+    )?;
     Ok(ExitCode::SUCCESS)
 }
 
-fn print_tree_children(node: &TreeNode, indent: &str, show_sizes: bool, st: Style) {
+fn print_tree_children(node: &TreeNode, indent: &str, show_sizes: bool, st: Style) -> Result<()> {
     let total = node.children.len();
     for (idx, (name, child)) in node.children.iter().enumerate() {
         let is_last = idx + 1 == total;
@@ -964,12 +966,13 @@ fn print_tree_children(node: &TreeNode, indent: &str, show_sizes: bool, st: Styl
         } else {
             name.clone()
         };
-        println!("{}{label}", st.dim(&format!("{indent}{branch}")));
+        outln!("{}{label}", st.dim(&format!("{indent}{branch}")))?;
         if child.is_dir && !child.children.is_empty() {
             let next_indent = format!("{indent}{}", if is_last { "    " } else { "│   " });
-            print_tree_children(child, &next_indent, show_sizes, st);
+            print_tree_children(child, &next_indent, show_sizes, st)?;
         }
     }
+    Ok(())
 }
 
 pub async fn execute_size(args: SizeArgs, rt: &mut CliRuntime<'_>) -> Result<ExitCode> {
@@ -1022,22 +1025,22 @@ pub async fn execute_size(args: SizeArgs, rt: &mut CliRuntime<'_>) -> Result<Exi
     }
 
     if args.json {
-        println!(
+        outln!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "count": count,
                 "bytes": bytes,
             }))?
-        );
+        )?;
     } else {
         let st = Style::stdout();
-        println!("{}  {}", st.dim("Objects"), st.bold(&count.to_string()));
-        println!(
+        outln!("{}  {}", st.dim("Objects"), st.bold(&count.to_string()))?;
+        outln!(
             "{}     {} {}",
             st.dim("Size"),
             st.bold(&format_human_bytes(bytes)),
             st.dim(&format!("({bytes} B)"))
-        );
+        )?;
     }
     Ok(ExitCode::SUCCESS)
 }

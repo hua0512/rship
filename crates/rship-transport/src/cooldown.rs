@@ -61,9 +61,19 @@ pub trait SharedCooldownStore: Send + Sync + std::fmt::Debug {
     /// never shrink an already-longer valid deadline, overwrite invalid/corrupt records,
     /// and never create `state_dir` if absent.
     ///
+    /// Returns `false` only when the deadline should have been persisted but was not (lock
+    /// contention past the retry budget, or an I/O failure), so callers can retry the
+    /// broadcast on their next throttle. Deliberate no-ops (absent `state_dir`, an already
+    /// expired deadline, an existing longer window) return `true`.
+    ///
     /// Note: callers on async runtimes should dispatch this via `tokio::task::spawn_blocking`
     /// so lock/rename I/O never stalls an async worker thread.
-    fn record_backoff_until_ms(&self, scope: &LimiterScope, backoff_until_ms: i64, now_ms: i64);
+    fn record_backoff_until_ms(
+        &self,
+        scope: &LimiterScope,
+        backoff_until_ms: i64,
+        now_ms: i64,
+    ) -> bool;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,14 +167,19 @@ impl SharedCooldownStore for FileCooldownStore {
         Some(record.backoff_until_ms)
     }
 
-    fn record_backoff_until_ms(&self, scope: &LimiterScope, backoff_until_ms: i64, now_ms: i64) {
+    fn record_backoff_until_ms(
+        &self,
+        scope: &LimiterScope,
+        backoff_until_ms: i64,
+        now_ms: i64,
+    ) -> bool {
         // Strict side-effect guard: never create `state_dir` itself on stateless invocations.
         if !self.state_dir.is_dir() {
-            return;
+            return true;
         }
         let max_ms = self.max_cooldown_ms();
         if max_ms <= 0 || backoff_until_ms <= now_ms {
-            return;
+            return true;
         }
         let max_until = now_ms.saturating_add(max_ms);
         let mut final_until = backoff_until_ms.min(max_until);
@@ -176,17 +191,19 @@ impl SharedCooldownStore for FileCooldownStore {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 if !dir.is_dir() {
-                    return;
+                    return false;
                 }
             }
-            Err(_) => return,
+            // `state_dir` vanished concurrently: a deliberate no-op, like the guard above.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) => return false,
         }
 
         let lock_path = self.cooldown_lock_path(scope);
         let Some(_lock_file) = try_acquire_cooldown_lock(&lock_path, COOLDOWN_LOCK_RETRY_BUDGET)
         else {
-            // Contended past the 50ms budget: best-effort skip.
-            return;
+            // Contended past the 50ms budget: best-effort skip (the caller may retry).
+            return false;
         };
 
         let target = self.cooldown_file_path(scope);
@@ -198,7 +215,7 @@ impl SharedCooldownStore for FileCooldownStore {
             let existing_clamped = existing.backoff_until_ms.min(max_until);
             if existing_clamped >= final_until {
                 sweep_stale_cooldown_tmps(&dir);
-                return;
+                return true;
             }
             final_until = final_until.max(existing_clamped);
         }
@@ -208,7 +225,7 @@ impl SharedCooldownStore for FileCooldownStore {
             updated_at_ms: now_ms,
         };
         let Ok(payload) = serde_json::to_vec(&record) else {
-            return;
+            return false;
         };
 
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -221,7 +238,7 @@ impl SharedCooldownStore for FileCooldownStore {
         let tmp_path = dir.join(tmp_name);
         if std::fs::write(&tmp_path, &payload).is_err() {
             let _ = std::fs::remove_file(&tmp_path);
-            return;
+            return false;
         }
 
         // Atomic replacement with bounded retry backoff (1, 2, 4ms) on transient contention
@@ -249,6 +266,7 @@ impl SharedCooldownStore for FileCooldownStore {
         }
 
         sweep_stale_cooldown_tmps(&dir);
+        renamed
     }
 }
 
@@ -504,7 +522,9 @@ mod tests {
                 self.reads.fetch_add(1, Ordering::SeqCst);
                 None
             }
-            fn record_backoff_until_ms(&self, _scope: &LimiterScope, _u: i64, _n: i64) {}
+            fn record_backoff_until_ms(&self, _scope: &LimiterScope, _u: i64, _n: i64) -> bool {
+                true
+            }
         }
 
         let clock = Arc::new(VirtualClock::new_instant_sleep(1_700_000_000));
@@ -626,7 +646,9 @@ mod tests {
                 };
                 (deadline > now_ms).then_some(deadline)
             }
-            fn record_backoff_until_ms(&self, _scope: &LimiterScope, _u: i64, _n: i64) {}
+            fn record_backoff_until_ms(&self, _scope: &LimiterScope, _u: i64, _n: i64) -> bool {
+                true
+            }
         }
 
         let clock = Arc::new(VirtualClock::new_instant_sleep(1_700_000_000));
@@ -996,7 +1018,9 @@ mod tests {
                 self.reads.fetch_add(1, Ordering::SeqCst);
                 None
             }
-            fn record_backoff_until_ms(&self, _scope: &LimiterScope, _u: i64, _n: i64) {}
+            fn record_backoff_until_ms(&self, _scope: &LimiterScope, _u: i64, _n: i64) -> bool {
+                true
+            }
         }
 
         let clock = Arc::new(VirtualClock::new_instant_sleep(1_700_000_000));
@@ -1202,6 +1226,272 @@ mod tests {
         assert!(
             !missing_dir.exists(),
             "absent state_dir must remain untouched with zero files created"
+        );
+    }
+
+    /// Warm a limiter's measured send rate (~100/s) so CUBIC cuts are cleanly observable.
+    fn warm_up(lim: &ScopedLimiter, clock: &VirtualClock) {
+        for _ in 0..50 {
+            lim.record_success(false, false);
+        }
+        clock.advance(Duration::from_millis(500));
+        for _ in 0..50 {
+            lim.record_success(false, false);
+        }
+        clock.advance(Duration::from_millis(500));
+        lim.record_success(false, false);
+    }
+
+    /// Shared store returning a scripted sequence of deadlines (one per read; the last one
+    /// sticks), modelling peers that keep extending the window while this process sleeps.
+    #[derive(Debug, Default)]
+    struct ScriptedStore {
+        script: std::sync::Mutex<std::collections::VecDeque<i64>>,
+        current: std::sync::atomic::AtomicI64,
+    }
+    impl ScriptedStore {
+        fn push(&self, deadline_ms: i64) {
+            self.script.lock().unwrap().push_back(deadline_ms);
+        }
+    }
+    impl SharedCooldownStore for ScriptedStore {
+        fn read_backoff_until_ms(&self, _scope: &LimiterScope, now_ms: i64) -> Option<i64> {
+            if let Some(next) = self.script.lock().unwrap().pop_front() {
+                self.current.store(next, Ordering::SeqCst);
+            }
+            let deadline = self.current.load(Ordering::SeqCst);
+            (deadline > now_ms).then_some(deadline)
+        }
+        fn record_backoff_until_ms(&self, _scope: &LimiterScope, _u: i64, _n: i64) -> bool {
+            true
+        }
+    }
+
+    fn now_ms_of(clock: &VirtualClock) -> i64 {
+        clock.now_unix_nanos() / 1_000_000
+    }
+
+    #[tokio::test]
+    async fn phase6_near_simultaneous_throttles_take_one_cut_and_wake_at_own_deadline() {
+        // A is throttled at t, B at t+200ms, both `Retry-After: 5`. B's merged deadline in the
+        // shared file is the same storm for A: A must wake exactly at its own deadline with no
+        // second CUBIC cut and no wake jitter (and likewise B at its own).
+        let root = TempDirGuard::new("p6-same-storm");
+        let clock = Arc::new(VirtualClock::new_instant_sleep(1_700_000_000));
+        let scope = LimiterScope::control("gdrive", "alice@example.com");
+        let mk = || {
+            ScopedLimiter::with_shared_cooldown(
+                scope.clone(),
+                RateLimiterConfig::new(),
+                clock.clone(),
+                Some(Arc::new(FileCooldownStore::new(root.path())) as Arc<dyn SharedCooldownStore>),
+            )
+        };
+        let (a, b) = (mk(), mk());
+        warm_up(&a, &clock);
+        warm_up(&b, &clock);
+
+        let t0_ms = now_ms_of(&clock);
+        a.record_throttle_with_retry_after(Some(Duration::from_secs(5)));
+        a.flush_shared_cooldown_writes().await;
+        clock.advance(Duration::from_millis(200));
+        b.record_throttle_with_retry_after(Some(Duration::from_secs(5)));
+        b.flush_shared_cooldown_writes().await;
+
+        let fill_a = a.snapshot().fill_rate;
+        a.acquire_send_permit().await;
+        assert_eq!(
+            now_ms_of(&clock) - t0_ms,
+            5_000,
+            "A must wake at its own deadline, not at B's merged deadline plus jitter"
+        );
+        assert!(
+            (a.snapshot().fill_rate - fill_a).abs() < 1e-9,
+            "A must not take a second CUBIC cut for the same storm"
+        );
+
+        let fill_b = b.snapshot().fill_rate;
+        b.acquire_send_permit().await;
+        assert_eq!(now_ms_of(&clock) - t0_ms, 5_200);
+        assert!((b.snapshot().fill_rate - fill_b).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn phase6_idle_observer_cuts_once_per_contiguous_storm_and_again_for_a_new_wave() {
+        let scope = LimiterScope::control("gdrive", "alice@example.com");
+        let run = |extend: bool| {
+            let scope = scope.clone();
+            async move {
+                let clock = Arc::new(VirtualClock::new_instant_sleep(1_700_000_000));
+                let store = Arc::new(ScriptedStore::default());
+                let lim = ScopedLimiter::with_shared_cooldown(
+                    scope,
+                    RateLimiterConfig::new(),
+                    clock.clone(),
+                    Some(store.clone() as Arc<dyn SharedCooldownStore>),
+                );
+                warm_up(&lim, &clock);
+                let t1 = now_ms_of(&clock);
+                store.push(t1 + 3_000);
+                if extend {
+                    // Written by another peer while this observer sleeps through the first window.
+                    store.push(t1 + 7_000);
+                }
+                lim.acquire_send_permit().await;
+                (lim, clock, store, t1)
+            }
+        };
+
+        let (single, _, _, _) = run(false).await;
+        let (extended, clock, store, t1) = run(true).await;
+        assert!(
+            now_ms_of(&clock) >= t1 + 7_000,
+            "observer must honour the extended window"
+        );
+        assert!(
+            (extended.snapshot().fill_rate - single.snapshot().fill_rate).abs() < 1e-9,
+            "an extension of an active window must not cut CUBIC again: extended={} single={}",
+            extended.snapshot().fill_rate,
+            single.snapshot().fill_rate
+        );
+
+        // After a quiet gap, a new peer window is a new wave and cuts again.
+        clock.advance(Duration::from_secs(10));
+        let before = extended.snapshot().fill_rate;
+        store.push(now_ms_of(&clock) + 3_000);
+        extended.acquire_send_permit().await;
+        assert!(
+            extended.snapshot().fill_rate < before,
+            "a separate wave after a quiet gap must cut CUBIC once more"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn phase6_queued_paced_permits_never_fire_inside_a_new_cooldown_window() {
+        // `--tpslimit 1`: six queued permits reserve 0s, 1s, ... 5s. A `429` with
+        // `Retry-After: 30` for an earlier request arrives at 500ms. No queued permit may
+        // fire inside the window, and they must be re-paced (1/s) after it ends.
+        let clock = Arc::new(VirtualClock::new(1_700_000_000));
+        let lim = Arc::new(ScopedLimiter::new(
+            LimiterScope::control("gdrive", "alice@example.com"),
+            RateLimiterConfig::new().with_tps_limit(1.0),
+            clock.clone(),
+        ));
+        warm_up(&lim, &clock);
+        let t0_ns = clock.now_unix_nanos();
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let (lim, clk) = (Arc::clone(&lim), Arc::clone(&clock));
+            handles.push(tokio::spawn(async move {
+                lim.acquire_send_permit().await;
+                (clk.now_unix_nanos() - t0_ns) / 1_000_000
+            }));
+        }
+        {
+            let (lim, clk) = (Arc::clone(&lim), Arc::clone(&clock));
+            tokio::spawn(async move {
+                clk.sleep(Duration::from_millis(500)).await;
+                lim.record_throttle_with_retry_after(Some(Duration::from_secs(30)));
+            })
+            .await
+            .unwrap();
+        }
+        let mut ts = Vec::new();
+        for h in handles {
+            ts.push(h.await.unwrap());
+        }
+        ts.sort_unstable();
+        assert_eq!(
+            ts[0], 0,
+            "the first permit had a token before the throttle: {ts:?}"
+        );
+        for &t in &ts[1..] {
+            assert!(
+                t >= 30_500,
+                "a queued permit fired inside the 30s window: {ts:?}"
+            );
+        }
+        for pair in ts[1..].windows(2) {
+            assert!(
+                pair[1] - pair[0] >= 950,
+                "permits must be re-paced at 1/s after the window: {ts:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn phase6_default_burst_is_not_released_at_once_when_an_own_window_ends() {
+        // `--tpslimit 2` with the DEFAULT burst (2): 8 waiters across a 10s own window all
+        // wake together; the bucket refilled during the window must not release a burst.
+        let clock = Arc::new(VirtualClock::new(1_700_000_000));
+        let lim = Arc::new(ScopedLimiter::new(
+            LimiterScope::control("gdrive", "alice@example.com"),
+            RateLimiterConfig::new().with_tps_limit(2.0),
+            clock.clone(),
+        ));
+        warm_up(&lim, &clock);
+        let t0_ns = clock.now_unix_nanos();
+        lim.record_throttle_with_retry_after(Some(Duration::from_secs(10)));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let (lim, clk) = (Arc::clone(&lim), Arc::clone(&clock));
+            handles.push(tokio::spawn(async move {
+                lim.acquire_send_permit().await;
+                (clk.now_unix_nanos() - t0_ns) / 1_000_000
+            }));
+        }
+        let mut ts = Vec::new();
+        for h in handles {
+            ts.push(h.await.unwrap());
+        }
+        ts.sort_unstable();
+        assert!(ts[0] >= 10_000, "{ts:?}");
+        for (i, &start) in ts.iter().enumerate() {
+            let in_one_sec = ts[i..].iter().take_while(|&&t| t < start + 950).count();
+            assert!(
+                in_one_sec <= 2,
+                "more than --tpslimit permits within one second after the window: {ts:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn phase6_skipped_shared_write_is_retried_by_the_next_throttle() {
+        let root = TempDirGuard::new("p6-write-retry");
+        let store = Arc::new(FileCooldownStore::new(root.path()));
+        let clock = Arc::new(VirtualClock::new_instant_sleep(1_700_000_000));
+        let scope = LimiterScope::control("gdrive", "alice@example.com");
+        let lim = ScopedLimiter::with_shared_cooldown(
+            scope.clone(),
+            RateLimiterConfig::new(),
+            clock.clone(),
+            Some(store.clone() as Arc<dyn SharedCooldownStore>),
+        );
+        std::fs::create_dir_all(store.cooldowns_dir()).unwrap();
+        let t0_ms = now_ms_of(&clock);
+
+        // Another process holds the per-scope lock: the first broadcast is skipped.
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(store.cooldown_lock_path(&scope))
+            .unwrap();
+        lock_file.try_lock().unwrap();
+        lim.record_throttle_with_retry_after(Some(Duration::from_secs(5)));
+        lim.flush_shared_cooldown_writes().await;
+        drop(lock_file);
+        assert_eq!(store.read_backoff_until_ms(&scope, t0_ms), None);
+
+        // The next throttle (inside the 250ms coalescing margin) must retry the broadcast.
+        clock.advance(Duration::from_millis(100));
+        lim.record_throttle_with_retry_after(Some(Duration::from_secs(5)));
+        lim.flush_shared_cooldown_writes().await;
+        assert_eq!(
+            store.read_backoff_until_ms(&scope, t0_ms),
+            Some(t0_ms + 5_100),
+            "a skipped write must not be coalesced away by the next throttle"
         );
     }
 }

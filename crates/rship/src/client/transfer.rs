@@ -389,6 +389,15 @@ impl<'a> TransferBuilder<'a> {
         .with_no_traverse(self.no_traverse)
         .with_baseline_mode(self.baseline_mode);
 
+        // Take every remote's process slot up front, in one ordered batch, so this job never
+        // holds one remote's slot while waiting for another's.
+        TransferTarget::reserve_slots_for(
+            self.client,
+            &[Some(&self.src), Some(&self.dst), self.backup_dir.as_ref()],
+            &cancel,
+        )
+        .await?;
+
         if let Some(bk_target) = &self.backup_dir {
             let (bk_b, bk_prefix) = self
                 .client

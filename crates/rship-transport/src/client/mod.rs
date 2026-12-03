@@ -369,7 +369,8 @@ impl HttpTransport {
     }
 
     /// Wait for any in-flight background shared-cooldown writes dispatched by limiters
-    /// in this transport (primarily useful in deterministic tests).
+    /// in this transport (called by `RshipClient::shutdown` so the last throttle windows
+    /// reach peers before exit).
     pub async fn flush_shared_cooldown_writes(&self) {
         self.limiters.flush_shared_cooldown_writes().await;
     }

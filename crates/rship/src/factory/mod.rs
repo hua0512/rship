@@ -536,6 +536,7 @@ pub(crate) fn collect_process_slot_requirements(
             other => {
                 if let Some(max_slots) = other.max_concurrent_processes() {
                     let qg = other.effective_quota_group(&current_remote).to_string();
+                    check_quota_group_slot_agreement(app_cfg, &current_remote, &qg, max_slots)?;
                     out.push((current_remote, qg, max_slots));
                 }
                 break;
@@ -543,6 +544,36 @@ pub(crate) fn collect_process_slot_requirements(
         }
     }
     Ok(out)
+}
+
+/// Every remote sharing a `quota_group` must agree on `max_concurrent_processes`: an alias
+/// without the key (unlimited) or with a different `N` would bypass or split the group's cap.
+#[cfg(feature = "http")]
+fn check_quota_group_slot_agreement(
+    app_cfg: &AppConfig,
+    remote_name: &str,
+    quota_group: &str,
+    max_slots: usize,
+) -> Result<()> {
+    for (name, rcfg) in &app_cfg.remotes {
+        if name == remote_name
+            || matches!(
+                rcfg,
+                RemoteConfig::Local(_) | RemoteConfig::Sftp(_) | RemoteConfig::Crypt(_)
+            )
+            || rcfg.effective_quota_group(name) != quota_group
+        {
+            continue;
+        }
+        let other = rcfg.max_concurrent_processes();
+        if other != Some(max_slots) {
+            let other = other.map_or_else(|| "unset".to_string(), |n| n.to_string());
+            return Err(Error::config(format!(
+                "remotes `{remote_name}` and `{name}` share quota group `{quota_group}` but set different `max_concurrent_processes` ({max_slots} vs {other}); set the same value on every remote in the group"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Build a concrete [`StorageBackend`] from a declarative [`RemoteConfig`].

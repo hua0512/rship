@@ -55,22 +55,22 @@ pub async fn execute_status(limit: usize, json: bool, rt: &mut CliRuntime<'_>) -
     let jobs = actor.list_jobs(limit).await?;
     let ops = actor.list_active_operations().await?;
     if json {
-        println!(
+        outln!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "jobs": jobs,
                 "active_operations": ops,
             }))?
-        );
+        )?;
     } else {
         let st = ui::Style::stdout();
-        println!(
+        outln!(
             "{} {}",
             st.bold("Recent jobs"),
             st.dim(&format!("({})", jobs.len()))
-        );
+        )?;
         if jobs.is_empty() {
-            println!("  {}", st.dim("No recent jobs."));
+            outln!("  {}", st.dim("No recent jobs."))?;
         } else {
             for j in &jobs {
                 let bytes_str = format!(
@@ -78,7 +78,7 @@ pub async fn execute_status(limit: usize, json: bool, rt: &mut CliRuntime<'_>) -
                     rship_core::progress::format_human_bytes(j.bytes_done),
                     rship_core::progress::format_human_bytes(j.bytes_total)
                 );
-                println!(
+                outln!(
                     "  {}  {:<4}  {}  {}  {}  {} {} {}",
                     st.dim(&j.job_id),
                     st.bold(j.mode.as_str()),
@@ -88,16 +88,16 @@ pub async fn execute_status(limit: usize, json: bool, rt: &mut CliRuntime<'_>) -
                     j.src_spec,
                     st.sym_arrow(),
                     j.dst_spec
-                );
+                )?;
             }
         }
-        println!(
+        outln!(
             "\n{} {}",
             st.bold("Active / resumable operations"),
             st.dim(&format!("({})", ops.len()))
-        );
+        )?;
         if ops.is_empty() {
-            println!("  {}", st.dim("No active operations."));
+            outln!("  {}", st.dim("No active operations."))?;
         } else {
             for o in &ops {
                 let off_str = format!(
@@ -105,14 +105,14 @@ pub async fn execute_status(limit: usize, json: bool, rt: &mut CliRuntime<'_>) -
                     rship_core::progress::format_human_bytes(o.confirmed_offset),
                     rship_core::progress::format_human_bytes(o.src_version.size)
                 );
-                println!(
+                outln!(
                     "  {}  {}  {}  {}  {}",
                     st.dim(&o.op_id),
                     st.dim(&format!("job={}", o.job_id)),
                     st.status_badge(&format!("{:<10}", o.state.as_str())),
                     st.dim(&off_str),
                     o.dst_nfc_path
-                );
+                )?;
             }
         }
     }
@@ -317,7 +317,7 @@ async fn execute_remote_multipart_gc(
     }
 
     if json {
-        println!(
+        outln!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "ok": errors.is_empty(),
@@ -329,11 +329,11 @@ async fn execute_remote_multipart_gc(
                 "skipped_recent": skipped_recent,
                 "errors": errors,
             }))?
-        );
+        )?;
     } else {
         let st = ui::Style::stdout();
         let verb = if dry_run { "would abort" } else { "aborted" };
-        println!(
+        outln!(
             "{} {verb} {} incomplete multipart upload(s) on `{target}` (older than {older_than_str}, {skipped_recent} recent kept)",
             if errors.is_empty() {
                 st.sym_ok()
@@ -341,7 +341,7 @@ async fn execute_remote_multipart_gc(
                 st.sym_warn()
             },
             st.bold(&aborted.to_string()),
-        );
+        )?;
         for e in &errors {
             eprintln!("{} {e}", ui::Style::stderr().sym_err());
         }
@@ -551,10 +551,10 @@ fn gc_summary_json(summary: &GcSummary) -> serde_json::Value {
 
 fn emit_gc_summary(summary: &GcSummary, json: bool) -> Result<ExitCode> {
     if json {
-        println!(
+        outln!(
             "{}",
             serde_json::to_string_pretty(&gc_summary_json(summary))?
-        );
+        )?;
     } else {
         let st = ui::Style::stdout();
         let verb = if summary.dry_run {
@@ -606,7 +606,7 @@ fn emit_gc_summary(summary: &GcSummary, json: bool) -> Result<ExitCode> {
         if summary.vacuumed {
             parts.push("vacuumed journal.db".to_string());
         }
-        println!(
+        outln!(
             "{} {verb} {}",
             if summary.errors.is_empty() {
                 st.sym_ok()
@@ -614,7 +614,7 @@ fn emit_gc_summary(summary: &GcSummary, json: bool) -> Result<ExitCode> {
                 st.sym_warn()
             },
             parts.join(", ")
-        );
+        )?;
         for e in &summary.errors {
             eprintln!("{} {e}", ui::Style::stderr().sym_err());
         }

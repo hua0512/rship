@@ -227,6 +227,26 @@ impl<'a> CliRuntime<'a> {
         Ok(())
     }
 
+    /// Reserve the cross-process `max_concurrent_processes` slots of every remote among
+    /// `specs` in one ordered batch, before resolving any of them, so a command using several
+    /// remotes never holds one remote's slot while waiting for another's (see
+    /// [`rship::RshipClient::reserve_process_slots`]).
+    pub async fn reserve_process_slots(&self, specs: &[&str]) -> Result<()> {
+        let remotes: Vec<String> = specs
+            .iter()
+            .filter_map(|spec| match TargetPath::parse(spec) {
+                Ok(TargetPath::Remote { remote, .. }) => Some(remote),
+                _ => None,
+            })
+            .collect();
+        let refs: Vec<&str> = remotes.iter().map(String::as_str).collect();
+        let cancel = crate::signals::cancel_flag();
+        Ok(self
+            .client
+            .reserve_process_slots(&refs, Some(&cancel))
+            .await?)
+    }
+
     pub async fn resolve_backend(
         &self,
         spec: &str,
@@ -349,54 +369,16 @@ pub fn build_transport(opts: &TransportOverrides) -> Result<HttpTransport> {
     HttpTransport::new(opts.to_transport_config()?).context("failed to initialize HTTP transport")
 }
 
-/// OS termination signal caught by the CLI signal handler.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InterruptSignal {
-    SigInt,
-    #[cfg(unix)]
-    SigTerm,
-}
+pub use crate::signals::InterruptSignal;
 
-impl InterruptSignal {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::SigInt => "SIGINT",
-            #[cfg(unix)]
-            Self::SigTerm => "SIGTERM",
-        }
-    }
-
-    pub fn exit_code(self) -> u8 {
-        match self {
-            Self::SigInt => crate::errors::EXIT_CANCELLED,
-            #[cfg(unix)]
-            Self::SigTerm => crate::errors::EXIT_SIGTERM,
-        }
-    }
-}
-
-/// Records which termination signal first triggered cooperative cancellation so
-/// transfer and bisync paths exit with `130` for `SIGINT` and `143` for `SIGTERM`.
-#[derive(Clone, Default)]
-pub struct SignalExitTracker {
-    code: Arc<std::sync::atomic::AtomicU8>,
-}
+/// Exit code of the signal that cancelled a cooperative transfer / bisync run (backed by
+/// the process-lifetime listener in [`crate::signals`]).
+#[derive(Clone, Copy, Default)]
+pub struct SignalExitTracker;
 
 impl SignalExitTracker {
-    fn record(&self, sig: InterruptSignal) {
-        let _ = self.code.compare_exchange(
-            0,
-            sig.exit_code(),
-            std::sync::atomic::Ordering::AcqRel,
-            std::sync::atomic::Ordering::Acquire,
-        );
-    }
-
     pub fn recorded_exit_code(&self) -> Option<u8> {
-        match self.code.load(std::sync::atomic::Ordering::Acquire) {
-            0 => None,
-            code => Some(code),
-        }
+        crate::signals::recorded_exit_code()
     }
 
     pub fn exit_code_or(&self, fallback: u8) -> u8 {
@@ -404,199 +386,53 @@ impl SignalExitTracker {
     }
 }
 
-/// Wait until `SIGINT` (Ctrl-C) or, on Unix, `SIGTERM` arrives.
+/// Wait for the first `SIGINT` (Ctrl-C) or, on Unix, `SIGTERM` (resolving at once if one
+/// already arrived), then acknowledge it: the caller handles the cancellation itself,
+/// typically by returning a signal-cancel error.
 pub async fn wait_for_interrupt_signal() -> InterruptSignal {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sigint = signal(SignalKind::interrupt()).ok();
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        tokio::select! {
-            _ = async {
-                if let Some(ref mut s) = sigint {
-                    if s.recv().await.is_none() {
-                        std::future::pending::<()>().await;
-                    }
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => InterruptSignal::SigInt,
-            _ = async {
-                if let Some(ref mut s) = sigterm {
-                    if s.recv().await.is_none() {
-                        std::future::pending::<()>().await;
-                    }
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => InterruptSignal::SigTerm,
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            InterruptSignal::SigInt
-        } else {
-            std::future::pending::<InterruptSignal>().await
-        }
-    }
+    let sig = crate::signals::subscribe().interrupted().await;
+    crate::signals::ack_cancellation();
+    crate::tui::restore_cursor_if_hidden();
+    sig
 }
 
-/// Run `fut` while listening for `SIGINT` (and `SIGTERM` on Unix).
+/// Run `fut` until it completes or the first `SIGINT` / `SIGTERM` arrives (including one
+/// that arrived earlier). On a signal, `fut` is dropped and a signal-cancel error carrying
+/// `130` / `143` is returned.
 ///
-/// Signal streams are registered BEFORE `fut` is polled. On the first signal, `fut` is
-/// dropped immediately, cursor visibility is restored, a background second-signal hard-exit
-/// watcher is armed on the SAME signal handles (matching the transfer path), and a typed
-/// cancellation error carrying `130` (`SIGINT`) or `143` (`SIGTERM`) is returned so the
-/// caller still runs `rt.shutdown().await` and `drain_inflight_refreshes`.
+/// A `fut` that blocks its thread (a synchronous stdout write to a stalled pipe) cannot be
+/// dropped here; the process-lifetime listener then exits after
+/// [`crate::signals::SIGNAL_ACK_GRACE`].
 pub async fn run_with_interrupt_signal<T, F>(fut: F) -> Result<T>
 where
     F: std::future::Future<Output = Result<T>>,
 {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sigint = signal(SignalKind::interrupt()).ok();
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        let sig = tokio::select! {
-            res = fut => return res,
-            _ = async {
-                if let Some(ref mut s) = sigint {
-                    if s.recv().await.is_none() {
-                        std::future::pending::<()>().await;
-                    }
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => InterruptSignal::SigInt,
-            _ = async {
-                if let Some(ref mut s) = sigterm {
-                    if s.recv().await.is_none() {
-                        std::future::pending::<()>().await;
-                    }
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => InterruptSignal::SigTerm,
-        };
-        crate::tui::restore_cursor_if_hidden();
-        tokio::spawn(async move {
-            let next = tokio::select! {
-                _ = async {
-                    if let Some(ref mut s) = sigint {
-                        if s.recv().await.is_none() {
-                            std::future::pending::<()>().await;
-                        }
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => InterruptSignal::SigInt,
-                _ = async {
-                    if let Some(ref mut s) = sigterm {
-                        if s.recv().await.is_none() {
-                            std::future::pending::<()>().await;
-                        }
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => InterruptSignal::SigTerm,
-            };
+    let mut sub = crate::signals::subscribe();
+    tokio::select! {
+        res = fut => res,
+        sig = sub.interrupted() => {
+            crate::signals::ack_cancellation();
             crate::tui::restore_cursor_if_hidden();
-            std::process::exit(i32::from(next.exit_code()));
-        });
-        Err(crate::errors::signal_cancelled_err(
-            format!("operation interrupted by {}", sig.as_str()),
-            sig.exit_code(),
-        ))
-    }
-    #[cfg(not(unix))]
-    {
-        tokio::select! {
-            res = fut => return res,
-            _ = async {
-                if tokio::signal::ctrl_c().await.is_err() {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
+            Err(crate::errors::signal_cancelled_err(
+                format!("operation interrupted by {}", sig.as_str()),
+                sig.exit_code(),
+            ))
         }
-        crate::tui::restore_cursor_if_hidden();
-        tokio::spawn(async {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                crate::tui::restore_cursor_if_hidden();
-                std::process::exit(i32::from(InterruptSignal::SigInt.exit_code()));
-            }
-        });
-        Err(crate::errors::signal_cancelled_err(
-            format!(
-                "operation interrupted by {}",
-                InterruptSignal::SigInt.as_str()
-            ),
-            InterruptSignal::SigInt.exit_code(),
-        ))
     }
 }
 
-/// Spawn a cooperative cancellation task listening to both `SIGINT` (Ctrl-C) and,
-/// on Unix containers/supervisors, `SIGTERM` so `rship` flushes SQLite WAL, preserves
-/// resumable upload sessions, and exits cleanly (`130` for `SIGINT`, `143` for `SIGTERM`)
-/// without deleting source files. A second signal forces immediate exit.
+/// Link `cancel` to the process-lifetime signal listener for commands that cancel
+/// cooperatively (transfer, bisync): the first signal, including one that arrived before
+/// this call, cancels `cancel` so the engine flushes the journal, keeps resumable state and
+/// exits with `130` / `143`. A second signal exits immediately.
 pub fn spawn_signal_handler(cancel: CancelFlag) -> SignalExitTracker {
-    let tracker = SignalExitTracker::default();
-    let tracker_task = tracker.clone();
+    let mut sub = crate::signals::subscribe();
     tokio::spawn(async move {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{SignalKind, signal};
-            let mut sigint = signal(SignalKind::interrupt()).ok();
-            let mut sigterm = signal(SignalKind::terminate()).ok();
-            let mut interrupted_once = false;
-            loop {
-                let sig = tokio::select! {
-                    _ = async {
-                        if let Some(ref mut s) = sigint {
-                            if s.recv().await.is_none() {
-                                std::future::pending::<()>().await;
-                            }
-                        } else {
-                            std::future::pending::<()>().await;
-                        }
-                    } => InterruptSignal::SigInt,
-                    _ = async {
-                        if let Some(ref mut s) = sigterm {
-                            if s.recv().await.is_none() {
-                                std::future::pending::<()>().await;
-                            }
-                        } else {
-                            std::future::pending::<()>().await;
-                        }
-                    } => InterruptSignal::SigTerm,
-                };
-                if !interrupted_once {
-                    interrupted_once = true;
-                    tracker_task.record(sig);
-                    cancel.cancel();
-                } else {
-                    crate::tui::restore_cursor_if_hidden();
-                    std::process::exit(i32::from(sig.exit_code()));
-                }
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let mut interrupted_once = false;
-            while tokio::signal::ctrl_c().await.is_ok() {
-                if !interrupted_once {
-                    interrupted_once = true;
-                    tracker_task.record(InterruptSignal::SigInt);
-                    cancel.cancel();
-                } else {
-                    crate::tui::restore_cursor_if_hidden();
-                    std::process::exit(i32::from(InterruptSignal::SigInt.exit_code()));
-                }
-            }
-        }
+        sub.interrupted().await;
+        crate::signals::ack_cancellation();
+        cancel.cancel();
     });
-    tracker
+    SignalExitTracker
 }
 
 pub fn resolve_display_mode(

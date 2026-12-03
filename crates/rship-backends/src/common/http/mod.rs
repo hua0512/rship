@@ -590,30 +590,22 @@ where
 
         let is_timeout = err.kind == ErrorKind::Timeout;
         let is_throttled = err.is_throttled();
+        // Throttle cooldown windows are recorded exactly once per attempt.
+        let mut cooldown_recorded = false;
         let err_for_exhausted = if must_reconcile {
+            if is_throttled {
+                // The reconcile probe is another request against the throttled endpoint:
+                // open the cooldown window BEFORE probing so the probe honours it.
+                limiter
+                    .record_shared_cooldown(throttle_cooldown_window(retry_after, cfg.max_delay));
+                cooldown_recorded = true;
+            }
             match reconcile(err).await {
                 Ok(ReconcileAction::Resolved(val)) => {
                     limiter.record_success(attempt > 0, had_timeout);
                     return Ok(val);
                 }
-                Ok(ReconcileAction::Fail(e)) => {
-                    if is_throttled {
-                        let window = retry_after
-                            .unwrap_or(Duration::ZERO)
-                            .max(rship_transport::MIN_SHARED_THROTTLE_COOLDOWN)
-                            .min(cfg.max_delay);
-                        limiter.record_shared_cooldown(window);
-                    }
-                    return Err(e.with_retries_exhausted());
-                }
-                Err(e) => {
-                    if is_throttled {
-                        let window = retry_after
-                            .unwrap_or(Duration::ZERO)
-                            .max(rship_transport::MIN_SHARED_THROTTLE_COOLDOWN)
-                            .min(cfg.max_delay);
-                        limiter.record_shared_cooldown(window);
-                    }
+                Ok(ReconcileAction::Fail(e)) | Err(e) => {
                     return Err(e.with_retries_exhausted());
                 }
                 // Keep the hook's error intact (kind, message AND `source` chain).
@@ -632,12 +624,11 @@ where
             }
             attempt += 1;
             let delay = limiter.backoff_delay(attempt, cfg.base_delay, cfg.max_delay, retry_after);
-            if is_throttled {
-                let signal = retry_after.unwrap_or(delay);
-                let window = signal
-                    .max(rship_transport::MIN_SHARED_THROTTLE_COOLDOWN)
-                    .min(cfg.max_delay);
-                limiter.record_shared_cooldown(window);
+            if is_throttled && !cooldown_recorded {
+                limiter.record_shared_cooldown(throttle_cooldown_window(
+                    Some(retry_after.unwrap_or(delay)),
+                    cfg.max_delay,
+                ));
             }
             // Sleep through the limiter's injectable clock (identical to `tokio::time::sleep`
             // in production; virtualised under DST).
@@ -645,15 +636,20 @@ where
             continue;
         }
 
-        if is_throttled {
-            let window = retry_after
-                .unwrap_or(Duration::ZERO)
-                .max(rship_transport::MIN_SHARED_THROTTLE_COOLDOWN)
-                .min(cfg.max_delay);
-            limiter.record_shared_cooldown(window);
+        if is_throttled && !cooldown_recorded {
+            limiter.record_shared_cooldown(throttle_cooldown_window(retry_after, cfg.max_delay));
         }
         return Err(err_for_exhausted.with_retries_exhausted());
     }
+}
+
+/// Cooldown window broadcast for a throttle signal: the server hint (or `1s` floor so peers
+/// polling once per second observe it), capped at the policy's `max_delay`.
+fn throttle_cooldown_window(signal: Option<Duration>, max_delay: Duration) -> Duration {
+    signal
+        .unwrap_or(Duration::ZERO)
+        .max(rship_transport::MIN_SHARED_THROTTLE_COOLDOWN)
+        .min(max_delay)
 }
 
 /// Percent-encode a single URI path segment per RFC 3986 (leaving `[A-Za-z0-9._~-]` unescaped;

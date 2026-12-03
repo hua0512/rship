@@ -1,6 +1,6 @@
 # Provider-Agnostic 多进程协作与分层缓存架构方案（v3）
 
-> **状态**：v3 — 已完成 Phase 1–4 落地及 2026-12-03 深度评审修复（全部发现项 R0–R15 已收敛）
+> **状态**：v3 — 已完成 Phase 1–4 落地及 2026-12-03 深度评审修复（全部发现项 R0–R16 已收敛），并完成针对取消、冷却与进程槽位代码的第二轮独立评审修复（槽位有序获取、信号处理、同伴冷却波次语义）
 > **目标版本**：`v0.2.0`（`inventory/*.db` 升级至 schema v3；遗留 v1 分片由自动维护与 `rship gc --prune-inventory` 自动清理）
 > **核心定位**：**CLI 一等公民（单二进制、零强制守护进程、即时 `SIGINT`/`SIGTERM` 取消）** + **跨网盘通用协作基建（Provider-Agnostic Coordination Infrastructure）** + **尊重各网盘原生协议特性** + **有界内存（`<= 64 MiB` RSS）**
 
@@ -53,8 +53,8 @@
 | 操作 / 资源 | 锁与协作机制 | 等待行为与超时 | 通知钩子（`Notice::LockWait`） | 取消能力 | 降级 / 失败行为 |
 |---|---|---|---|---|---|
 | **GDrive `mkdir:<prefix>`**（缓存未命中慢路径） | 进程内弱引用 `tokio::sync::Mutex` + `ScopeLocker::acquire`（持久化模式一律用 `FileScopeLocker`，无视 `metadata_cache`；内存/无 sqlite 模式用 `InProcessScopeLocker`） | 有界抖动轮询（`5..=50ms`），**`300s` 超时**（`DEFAULT_SCOPE_LOCK_TIMEOUT`） | 等待超过 **`1.5s`** 后触发一次（`timeout_ms: 300000`） | Future 丢弃即刻取消 | 超时返回 `Err(ErrorKind::LockBusy)` |
-| **OAuth2 令牌刷新**（`<token_file>.lock`） | 进程内单飞 `Mutex` + `TokenStore::try_lock_refresh_once`（自定义 store 回退至 `spawn_blocking(lock_refresh)`） | 有界抖动轮询（`5..=50ms`），**`300s` 超时**（`OAUTH_LOCK_TIMEOUT`） | 等待超过 **`1.5s`** 后触发一次（`timeout_ms: 300000`） | 等待期间丢弃 Future 即刻取消；一旦获锁，HTTP 刷新与原子落盘在**受保护后台任务（shielded task）**内完成并持续持有 `<token_file>.lock`，进程退出或 `shutdown()` 最多等待 **`10s`** 排空 | 获锁后重读磁盘（同伴已刷新则 0 冗余请求）；等待超时返回 `Err(ErrorKind::LockBusy)` |
-| **进程并发槽位**（`max_concurrent_processes = N`，全部 7 个 HTTP 后端可选启用） | `<state_dir>/locks/slots/<sha256(quota_group)>.<i>.lock`（`i` ∈ `0..N`）；**未配置时零文件系统活动** | **异步入口**（`resolve_async`、CLI、异步 SDK 操作）：无超时限制的有界抖动轮询（`5..=50ms`）。**同步入口**（`RshipClient::resolve`、`resolve_file`）：单次非阻塞探测 | 异步等待超过 **`1.5s`** 后触发一次（`timeout_ms: 0`） | 异步等待在 Future 丢弃时即刻取消 | 持有至 `RshipClient` 释放或 `shutdown()`（每个客户端每个 `quota_group` 最多占 1 槽）。同步 `resolve` 在全部 `N` 槽均被占用时立即返回 **`Err(ErrorKind::LockBusy)`** |
+| **OAuth2 令牌刷新**（`<token_file>.lock`） | 进程内单飞 `Mutex` + `TokenStore::try_lock_refresh_once`（自定义 store 回退至 `spawn_blocking(lock_refresh)`） | 有界抖动轮询（`5..=50ms`），**超时 `300s`**（`OAUTH_LOCK_TIMEOUT`） | 等待 **`1.5s`** 后发出一次（`timeout_ms: 300000`） | 等待中的 Future 被 drop 时立即取消；在途 HTTP 刷新与落盘在持有 `<token_file>.lock` 的**屏蔽任务**中执行，退出 / `shutdown()` 时**总计**最多排空 **`10s`**（多次排空共享同一预算；超过 `1s` 发出 `Notice::RefreshDrain`） | 获锁后重读 store（同伴已刷新则零冗余刷新）；等待超时返回 `Err(ErrorKind::LockBusy)` |
+| **进程并发槽位**（`max_concurrent_processes = N`，全部 7 个 HTTP 后端可选启用） | `<state_dir>/locks/slots/<sha256(quota_group)>.<i>.lock`（`i` ∈ `0..N`）；**未配置时零文件系统活动**；临时（ephemeral）客户端跳过槽位 | 涉及多个远程的命令与 SDK 任务**预先按 `quota_group` 排序一次性预留**全部槽位（`RshipClient::reserve_process_slots`），反向并发任务不会死锁。**异步**：有界抖动轮询（`5..=50ms`）、默认无超时；若客户端已持有排序更靠后的分组，则等待上限为 **`300s`**（`OUT_OF_ORDER_SLOT_WAIT_TIMEOUT`）。**同步**（`RshipClient::resolve`、`resolve_file`）：单次非阻塞探测 | 异步等待 **`1.5s`** 后发出一次（`timeout_ms: 0`，有界时为 `300000`） | Future 被 drop、任务的 `CancelFlag`、CLI 信号或 `shutdown()` 均以 `Cancelled` 结束等待 | 持有至 `RshipClient` 释放 / `shutdown()`（每客户端每 `quota_group` 至多 1 个槽位；关闭开始后绝不再持有）。全部 `N` 个槽位繁忙、或同一客户端正在异步获取该分组时，同步 `resolve` 返回 **`Err(ErrorKind::LockBusy)`**；有界的乱序等待超时同样返回 `LockBusy` |
 | **GDrive `catch_up`（`changes.list` 增量追平）** | 进程内 `sync_lock` + `ScopeLocker::try_acquire("sync")` | 有界 **`2s`**（`CATCH_UP_COALESCE_WAIT`）尝试加锁轮询（`5..=50ms` 抖动） | 无 | Future 丢弃即刻取消 | 超过 `2s` 仍繁忙则无锁继续，靠 Token CAS（`MAX_CATCH_UP_CAS_ATTEMPTS = 3`）保证正确性；CAS 耗尽、超内存上限或 token 过期且禁止重建时返回 `NeedsLive` 并实时流式遍历 |
 | **GDrive 全量 bootstrap（`bootstrap_inventory`）** | **不持有跨进程文件锁**。使用 `scope_meta` 中的 SQLite 租约字段（`lease_generation`、`lease_owner`、`lease_heartbeat_at`；TTL `120s`，心跳 `30s`） | **永不等待** | 无 | Future 丢弃即刻取消（尽力调用 `abort_bootstrap`；崩溃租约在 `120s` 后自动过期） | 若 `begin_bootstrap` 返回 `Busy`，或心跳/分块写入/提交检测到租约丢失（`LeaseLost`），静默中止暂存代并立即改为实时流式遍历 |
 | **GDrive 点操作 L1 校验**（`stat`、`mkdir`、`delete`、单文件读写） | `scope_meta.validated_at` TTL（`l1_validation_ttl`，默认 `60s`）+ 单次非阻塞 `try_lock_owned()` + `ScopeLocker::try_acquire("sync")` | **永不等待、永不重建**；最多拉取 `10` 页 `changes.list`（`MAX_POINT_OP_CHANGE_PAGES`） | 无 | Future 丢弃即刻取消 | 锁忙（退避 `2s`）或出错/溢出/不完整/超 10 页（退避 `30s`，每窗口最多输出 1 条 `warn!`）时立即回退至实时远端查询 + L0 LRU |
@@ -83,16 +83,17 @@ flowchart TD
 2. **受保护 OAuth2 刷新（`rship-transport/src/oauth`）**：
    - `FileTokenStore` 通过非阻塞 `try_lock_refresh_once` 竞争 `<token_file>.lock`（超时 `300s`，等待超过 `1.5s` 触发 `Notice::LockWait`）。
    - 获锁并重读磁盘（若同伴已完成轮转则直接复用新令牌）后，向令牌端点发出的 HTTP 请求与 `0600` 原子落盘在**受保护后台 Tokio 任务**中执行，直至轮转后的令牌安全落盘才释放 `<token_file>.lock`。
-   - `drain_inflight_refreshes(Duration::from_secs(10))`（幂等，无在途刷新时零等待返回）在 CLI 退出和 `RshipClient::shutdown()` 时调用，避免 `SIGINT`/`SIGTERM` 中断正在轮转的 refresh token。
+   - `drain_inflight_refreshes(Duration::from_secs(10))`（幂等，无在途刷新时零等待返回）在 CLI 退出和 `RshipClient::shutdown()` 时调用，避免 `SIGINT`/`SIGTERM` 中断正在轮转的 refresh token。多次排空共享同一预算：一旦某次排空因刷新仍在进行而超时，后续排空立即返回直至该刷新结束，因此退出总等待不超过 `10s`；等待超过 `1s` 时发出 `Notice::RefreshDrain`（“退出前正在完成进行中的 OAuth 令牌刷新”）。
 3. **统一 CLI 取消与 `Notice` 钩子**：
-   - 全部 CLI 命令统一捕获 `SIGINT`（退出码 **`130`**）与 Unix `SIGTERM`（退出码 **`143`**）；第二次信号立即强退。取消路径仍会正常刷写日志 WAL、关闭 `StateActor` 并执行 `drain_inflight_refreshes(10s)`，最后以 `rt.shutdown_timeout(500ms)` 限定运行时关闭耗时。
+   - 启动时安装唯一一个贯穿进程生命周期的信号监听器（`rship-cli/src/signals.rs`），命令各阶段之间不会丢失任何信号。首个 `SIGINT`（退出码 **`130`**）/ Unix `SIGTERM`（退出码 **`143`**）取消当前运行；命令在开始协作式清理（刷写日志 WAL、关闭 `StateActor`、`drain_inflight_refreshes`，随后 `rt.shutdown_timeout(500ms)`）时确认该信号。若无协作订阅者（如普通交互提示），进程立即退出；若命令在 **`2s`**（`SIGNAL_ACK_GRACE`）内未确认（例如阻塞在写入停滞的 stdout 管道或熟模式提示中），进程以该信号的退出码强制退出；第二次信号立即退出。交互式向导的连接测试或 OAuth 授权过程中收到信号时，向导以 `130`/`143` 结束，不再重复提示。
+   - 读端提前关闭 stdout（`rship ls -R | head -n 2`）时，`ls`、`tree`、`size`、`hashsum`、`cat`、`check`、`dedupe` 与 `status` 静默以退出码 `0` 结束，不再因 broken pipe 崩溃；其他 stdout 写错误仍按失败处理。
    - `rship_core::notice::{Notice, set_notice_hook, emit_notice}` 将等待提示与终端渲染解耦。当范围锁、OAuth2 刷新锁或进程槽位等待超过 `1.5s` 时，触发一次 `Notice::LockWait { resource, remote, waited, timeout }`：
-     - 普通 CLI 模式：向 `stderr` 输出单行告警（实时 `--tui` 活跃时静默）。
-     - `--json-progress` 模式：通过 `errors::format_notice_jsonl` 序列化并经由与进度/错误事件共享的 `errors::write_jsonl_stderr` 写出单行 JSONL（绝不发生行内交错）：
+     - 普通 CLI 模式：向 `stderr` 输出单行告警；实时显示（`--tui` / `--progress`，终端下的默认模式）活跃期间，该行会在下一帧重绘时打印在面板上方，不再被丢弃。
+     - `--json-progress` 模式：通过 `errors::format_notice_jsonl` 序列化并经由与进度/错误事件共享的 `errors::write_jsonl_stderr` 写出单行 JSONL（每行一次 `write(2)`，绝不发生行内交错）：
        ```json
        {"event":"notice","kind":"lock_wait","message":"waiting for another rship process holding `mkdir:2026` on `gdrive` (1.5s elapsed, timeout 300s)","remote":"gdrive","resource":"mkdir:2026","timeout_ms":300000,"ts_unix_ms":1700000000000,"waited_ms":1500}
        ```
-       （`timeout_ms: 0` 表示无超时上限的等待，例如进程并发槽位）。
+       （`timeout_ms: 0` 表示无超时上限的等待，例如进程并发槽位）。退出时的刷新排空发出 `"kind":"refresh_drain"`，附带 `waited_ms` / `timeout_ms`。
 
 ### 4.2 模块 B：元数据缓存策略、决策矩阵、L0 LRU 与租约化 L1 Inventory
 
@@ -142,18 +143,22 @@ flowchart TD
 1. **零 SQLite 耦合的冷却存储（`rship-transport/src/cooldown.rs`）**：
    - 存放于 `<state_dir>/cooldowns/<hash>.json`，`<hash>` 为 `sha256("rship-cooldown-v2\0" + effective_quota_group + "\0" + plane)` 的前 24 位小写十六进制字符（`plane` ∈ `"control" | "data" | "any"`）。`effective_quota_group` 默认取 `remote_name`，配置 `quota_group` 后多个指向同一账号的远程别名可共享同一冷却窗口。
    - **无状态目录零副作用**：若磁盘上不存在 `state_dir`，读取返回 `None` 且写入静默跳过；`cooldowns/` 通过非递归 `create_dir` 创建。移除了旧的 `read_only_state` 限制，只要 `state_dir` 存在，只读命令（`ls`、`check`、`cat`）也会参与共享冷却。
-   - **脱离异步 worker 的串行单调合并写**：`ScopedLimiter` 通过发后即忘（fire-and-forget）的 `tokio::task::spawn_blocking` 异步写盘。写入端先争抢同 scope 锁文件 `cooldowns/<hash>.lock`（非阻塞 `try_lock` 预算 `50ms`，争用则尽力跳过），重读并仅对合法窗口取最大值合并，写入独立临时文件并以 `(1, 2, 4ms)` 瞬态退避原子 `rename`，同时顺带清理超过 `1h` 的残留 `.*.tmp` 文件。
+   - **脱离异步 worker 的串行单调合并写**：`ScopedLimiter` 通过发后即忘（fire-and-forget）的 `tokio::task::spawn_blocking` 异步写盘。写入端先争抢同 scope 锁文件 `cooldowns/<hash>.lock`（非阻塞 `try_lock` 预算 `50ms`，争用则尽力跳过），重读并仅对合法窗口取最大值合并，写入独立临时文件并以 `(1, 2, 4ms)` 瞬态退避原子 `rename`，同时顺带清理超过 `1h` 的残留 `.*.tmp` 文件。 写入因锁争用被跳过或失败时，限速器会重置写入标记，由下一次限流信号重试广播；`RshipClient::shutdown()` 会在 `1s` 内冲刷待写入的冷却记录，确保最后的窗口对同伴可见。
    - **时钟偏移与损坏校验**：若 `updated_at_ms > now + 5s`、`backoff_until_ms - updated_at_ms` 超出 `[0, max_cooldown]` 或 `backoff_until_ms > now + max_cooldown + 5s`（`DEFAULT_SHARED_COOLDOWN_MAX = 30s`），该记录在读取时被忽略、在写入时被直接覆盖。
 2. **限流器语义（`rship-transport/src/limiter.rs`）**：
    - **双平面 1s 下限**：`record_throttle_cooldown` 在控制面与数据面均执行 `clamp(max(signal, 1s), max_cooldown)`（`MIN_SHARED_THROTTLE_COOLDOWN = 1s`），确保每秒轮询一次的同伴进程能可靠观察到冷却窗口。
-   - **本地与同伴语义分离**：`record_throttle` 执行单次 CUBIC 乘性降速（`0.5s` 合并窗口）。进程自身触发的暂停（`local_backoff_until_ms`）按精确窗口休眠，**不附加唤醒抖动，也不重复触发 CUBIC 降速**（无论是否接入 `SharedCooldownStore` 行为一致）。从磁盘读到更长的同伴窗口（`peer_backoff_until_ms`）时，休眠剩余时间加 `0..=1500ms` 防惊群随机抖动，且每轮新同伴波次仅执行一次 CUBIC 降速。
-   - **零读盘惊群与窗口后限速对齐**：`acquire_send_permit` 在读文件*之前*即在互斥锁内抢占 `last_shared_poll_ms`（每 scope 每秒最多 1 次极小文件读），且先完成 Phase 1 冷却休眠，再进入 Phase 2 申请 TPS / CUBIC 令牌，杜绝冷却结束瞬间的突发请求击穿 `--tpslimit`。
+   - **本地与同伴语义分离**：`record_throttle` 执行单次 CUBIC 乘性降速（`0.5s` 合并窗口）。进程自身触发的暂停（`local_backoff_until_ms`）按精确窗口休眠，**不附加唤醒抖动，也不重复触发 CUBIC 降速**（无论是否接入共享存储）。从磁盘读到的同伴更晚窗口（`peer_backoff_until_ms`）休眠剩余时长并附加 `0..=1500ms` 防二次突发抖动。
+   - **每个连续冷却期仅降速一次**：与本进程自身限流截止时间相差不超过 `1s`（`PEER_WAVE_TOLERANCE_MS`）的共享截止时间视为同一波风暴并被忽略，近乎同时被限流的各进程按各自的精确截止时间唤醒。只有在上一个窗口结束后静默超过 `2.5s`（`PEER_WAVE_GAP_MS` = 最大抖动 + 轮询间隔）才出现的同伴截止时间才算新一波（降速一次并附加抖动）；此后的延长只会拉长等待。
+   - **零读盘惊群与窗口后限速对齐**：`acquire_send_permit` 在读文件*之前*即在互斥锁内抢占 `last_shared_poll_ms`（每 scope 每秒最多 1 次极小文件读），且先完成 Phase 1 冷却休眠，再进入 Phase 2 申请 TPS / CUBIC 令牌。冷却休眠结束后累积的 TPS / CUBIC 令牌被限制为至多 1 个，同时唤醒的等待者按 `--tpslimit` 匀速放行而非突发；已在 Phase 2 休眠的许可若遇到新开启的窗口，会先等待窗口结束再重新限速，绝不在窗口内发送。
+   - **令牌端点与对账探测**：OAuth2 刷新限速器的配额分组由令牌 URL 与主体派生，某个提供商令牌端点的 `429` 不会暂停其他提供商或账户的刷新。非幂等请求遇到限流 `503` 时，先记录冷却窗口再发起对账探测，使探测同样遵守该窗口。
    - 全部 7 个 HTTP 后端（`gdrive`、`s3`、`gcs`、`azureblob`、`dropbox`、`onedrive`、`webdav`）的控制面与数据面均已接入。
 3. **可选跨进程并发槽位（`rship-transport/src/slots.rs`、`rship/src/client/mod.rs`）**：
    - 全部 7 个 HTTP 远程配置均支持 `max_concurrent_processes = N`（`N >= 1`；`0` 报 `ErrorKind::Config`；未设置则不限制且零文件系统活动）。
    - 使用 `N` 个 OS 建议排他锁文件 `<state_dir>/locks/slots/<sha256(quota_group)>.<i>.lock`（`i` ∈ `0..N`，64 位十六进制摘要）。
-   - 每个 `RshipClient` 对同一 `quota_group` 最多持有 1 个槽位直至 `shutdown()` 或释放；进程崩溃时由操作系统内核自动回收。包装远程（如 `crypt`）自动继承内层远程的槽位约束。
-   - 异步入口（`resolve_async`、CLI 命令、异步 SDK 构建器）采用可取消的有界抖动轮询（`5..=50ms`），超过 `1.5s` 触发 `Notice::LockWait`。同步入口 `RshipClient::resolve` / `resolve_file` 仅做单次非阻塞探测，全部 `N` 槽占满时立即返回 `ErrorKind::LockBusy`。
+   - 每个 `RshipClient` 对同一 `quota_group` 最多持有 1 个槽位直至 `shutdown()` 或释放；进程崩溃时由操作系统内核自动回收。包装远程（如 `crypt`）自动继承内层远程的槽位约束。临时（ephemeral）客户端跳过槽位，底层 `rship::factory::resolve_backend` API 从不获取槽位。
+   - 涉及多个远程的命令与 SDK 任务（`copy`/`move`/`sync` 及可选备份目录、`bisync`、`check`）通过 `RshipClient::reserve_process_slots` 预先按 `quota_group` 排序一次性预留全部槽位，因此 `copy a: b:` 与 `copy b: a:` 并发也不会死锁。已持有排序更靠后分组的客户端等待更靠前分组最多 `300s`（`OUT_OF_ORDER_SLOT_WAIT_TIMEOUT`），超时返回 `LockBusy`。
+   - 异步等待采用有界抖动轮询（`5..=50ms`），超过 `1.5s` 发出 `Notice::LockWait`，并在 Future 被 drop、任务的 `CancelFlag`、CLI 信号或 `shutdown()` 时以 `Cancelled` 结束（关闭开始后绝不再持有槽位）。同步入口 `RshipClient::resolve` / `resolve_file` 仅做单次探测，在全部 `N` 个槽位繁忙、或同一客户端正在异步获取同一分组时返回 `ErrorKind::LockBusy`。
+   - 共享同一 `quota_group` 的远程必须设置相同的 `max_concurrent_processes`（已设置与未设置视为不一致）；不一致时返回 `ErrorKind::Config` 并列出两个远程名。
 
 ---
 
@@ -165,10 +170,10 @@ flowchart TD
 | **同伴 bootstrap 与点操作零互锁等待** | 同一 `state_dir` 上开启两个独立 `StateActor`：进程 A 停在 bootstrap 中途时，进程 B 的 `list`、`stat`、`mkdir` 立即完成，零等待（`phase1_*` 一致性测试）。 |
 | **取消场景下的 OAuth2 令牌轮转安全** | 并发进程与 `SIGINT`/`SIGTERM` 取消下实现 **零 `invalid_grant`**（受保护刷新任务持 `<token_file>.lock` + 退出 `10s` 排空）。*明确排除范围*：若服务端完成轮转后、本地原子 rename 完成前遭遇不可捕获强杀（`SIGKILL` / 断电），属于无服务端幂等键的 OAuth2 协议固有边界，不在本机制覆盖范围内。 |
 | **`sync_changes` 峰值内存有界（`<= 64 MiB`）** | 在独立子进程 release 模式下实测（`acceptance_gdrive_sync_changes_mem_cap_rss_under_64mib`，`#[ignore]`，Linux `VmHWM`，`mimalloc` v3，最坏情形下全量更新既有节点）：原默认上限 `50,000` 测得峰值 RSS 为 **`106.21 MiB`**（超标）；将默认 `sync_changes_mem_cap` 下调至 **`20,000`** 后，实测峰值 RSS 为 **`57.75 MiB <= 64.0 MiB`**。 |
-| **即时 `SIGINT` / `SIGTERM` 取消** | `SIGINT` 返回 `130`，Unix `SIGTERM` 返回 `143`，第二次信号立即强退；取消路径完整刷写 WAL 与关闭 `StateActor`，并由 `rt.shutdown_timeout(500ms)` 约束退出耗时。 |
+| **即时 `SIGINT` / `SIGTERM` 取消** | `SIGINT` 返回 `130`，Unix `SIGTERM` 返回 `143`，第二次信号立即强退；取消路径完整刷写 WAL 与关闭 `StateActor`，并由 `rt.shutdown_timeout(500ms)` 约束退出耗时。命令各阶段之间不会丢失信号；阻塞在停滞 stdout 管道上的命令也会在 `2s` 内退出（`phase6_early_sigterm_never_leaves_a_copy_running`、`phase6_sigint_exits_130_while_stdout_is_a_stalled_pipe`）。 |
 | **L0 LRU 16,384 容量稳定性** | 120,000 次确定性随机操作对比参考模型，验证严格 LRU 淘汰顺序、插入零悬崖式清空，以及全部失效后内部索引（`by_key`、`by_parent`、`by_folder`）与 `free` 槽位表 100% 归零一致（`phase5_indexed_dir_lru_16384_capacity_100k_ops_model_check_and_cleanup`）。 |
 | **跨进程 429 风暴抑制** | 多客户端共享 `FileCooldownStore` 对战 `429 + Retry-After: 5` 模拟服务端，验证总限流请求数受控、窗口过期后无超出 `--tpslimit` 的突发、`state_dir` 不存在时零文件写入，并验证 S3 `SlowDown` 数据面链路。 |
-| **跨进程锁等待语义** | 采用**有界抖动轮询（`5..=50ms`）**，`mkdir`/OAuth2 超时 `300s`、进程槽位无超时，等待 `1.5s` 发出 `Notice::LockWait`；**不承诺**跨进程严格 FIFO 公平。 |
+| **跨进程锁等待语义** | 采用**有界抖动轮询（`5..=50ms`）**，`mkdir`/OAuth2 超时 `300s`，进程槽位默认无超时（乱序获取时 `300s`），等待 `1.5s` 发出 `Notice::LockWait`；**不承诺**跨进程严格 FIFO 公平。 |
 
 ---
 
@@ -184,7 +189,7 @@ flowchart TD
 | `sync_changes_mem_cap` | `[remotes.<name>]`（`gdrive`）、`GdriveConfig` | **`20_000`** | 必须 `> 0`。根据 release RSS 实测从 `50_000` 下调，确保最坏情形峰值 RSS `<= 64 MiB`（实测 `57.75 MiB`）。 |
 | `l1_validation_ttl` | `[remotes.<name>]`（`gdrive`）、`GdriveConfig` | `"60s"` | 时长字符串（`"0s"` 关闭点操作对 L1 的信任）。 |
 | `quota_group` | `[remotes.<name>]`（全部 7 个 HTTP 后端）、`*Config` | 远程名 | 非空字符串；将指向同一账号的多个远程别名聚合至同一冷却文件与进程槽位组。 |
-| `max_concurrent_processes` | `[remotes.<name>]`（全部 7 个 HTTP 后端） | 未设置（不限） | 设置时必须 `>= 1`。未设置时零文件系统活动。 |
+| `max_concurrent_processes` | `[remotes.<name>]`（全部 7 个 HTTP 后端） | 未设置（不限） | 设置时必须 `>= 1`，且同一 `quota_group` 内所有远程须取相同值。未设置时零文件系统活动。 |
 | `max_cooldown` | `FileCooldownStore::with_max_cooldown`（SDK） | `30s` | 持久化与执行共享冷却窗口的硬上限（`DEFAULT_SHARED_COOLDOWN_MAX`）。 |
 
 ### 6.2 编译期常量
@@ -206,7 +211,7 @@ flowchart TD
 | `OAUTH_LOCK_TIMEOUT` | `rship-transport::oauth` | `300s` | `<token_file>.lock` 异步等待超时 |
 | 锁/槽位等待通知阈值 | `lock.rs`、`oauth/mod.rs`、`slots.rs` | `1.5s` | 触发 `Notice::LockWait` 的等待时长阈值 |
 | 锁/槽位轮询抖动区间 | `lock.rs`、`oauth/mod.rs`、`slots.rs` | `5..=50ms` | 有界抖动 `Clock::sleep` 轮询间隔 |
-| OAuth 刷新排空预算 | `rship/client`、`rship-cli/main` | `10s` | 退出或 `shutdown()` 调用 `drain_inflight_refreshes` 的最大等待时长 |
+| OAuth 刷新排空预算 | `rship/client`、`rship-cli/main` | `10s` | 退出或 `shutdown()` 调用 `drain_inflight_refreshes` 的总等待上限（多次排空共享该预算） |
 | CLI 运行时关闭超时 | `rship-cli/main.rs` | `500ms` | 结束或取消后 `rt.shutdown_timeout` 的退出兜底时限 |
 | `SHARED_COOLDOWN_POLL_INTERVAL_MS` | `rship-transport::limiter` | `1_000ms` | 单 scope 磁盘轮询 `cooldowns/<hash>.json` 的最小间隔 |
 | `SHARED_COOLDOWN_WAKE_JITTER_MAX_MS` | `rship-transport::limiter` | `1_500ms` | 仅对同伴冷却窗口附加的防惊群随机唤醒抖动上限 |
@@ -215,3 +220,8 @@ flowchart TD
 | `COOLDOWN_CLOCK_SKEW_TOLERANCE_MS` | `rship-transport::cooldown` | `5_000ms` | 校验落盘冷却时间戳时允许的前向时钟偏移 |
 | `COOLDOWN_LOCK_RETRY_BUDGET` | `rship-transport::cooldown` | `50ms` | `FileCooldownStore` 争抢 scope 写锁的预算（超时尽力跳过） |
 | `STALE_COOLDOWN_TMP_MAX_AGE` | `rship-transport::cooldown` | `3_600s`（`1h`） | 清理残留 `cooldowns/.*.tmp` 文件的最小存活时间 |
+| `PEER_WAVE_TOLERANCE_MS` | `rship-transport::limiter` | `1_000ms` | 与自身限流截止时间相差在此范围内的共享截止时间视为同一波风暴（忽略） |
+| `PEER_WAVE_GAP_MS` | `rship-transport::limiter` | `2_500ms` | 上一个窗口结束后需静默多久，同伴截止时间才算新一波（触发一次 CUBIC 降速） |
+| `OUT_OF_ORDER_SLOT_WAIT_TIMEOUT` | `rship-transport::slots` | `300s` | 客户端已持有排序更靠后的 `quota_group` 时的槽位等待上限 |
+| `SIGNAL_ACK_GRACE` | `rship-cli::signals` | `2s` | 已订阅信号的命令确认首个信号的宽限期，超时后进程退出 |
+| `REFRESH_DRAIN_NOTICE_AFTER` | `rship-transport::oauth` | `1s` | 排空等待超过该时长后发出 `Notice::RefreshDrain` |

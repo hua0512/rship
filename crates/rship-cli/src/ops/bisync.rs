@@ -68,7 +68,14 @@ pub async fn execute_bisync(args: BisyncArgs, rt: &mut CliRuntime<'_>) -> Result
     let budget = MemoryBudget::resolve(user_buf_cap);
     let pool = BufferPool::new(budget.buffer_pool_bytes, budget.stream_slice_bytes)?;
 
+    // Link this run's cancel flag to the process-lifetime signal listener before anything
+    // else, so a signal during resolution, locking or setup is never lost.
+    let cancel = CancelFlag::new();
+    let signal_tracker = spawn_signal_handler(cancel.clone());
+
     let ((a_backend, a_prefix), (b_backend, b_prefix)) = super::run_with_interrupt_signal(async {
+        rt.reserve_process_slots(&[args.path_a.as_str(), args.path_b.as_str()])
+            .await?;
         let a = rt
             .resolve_backend_with_options(
                 &args.path_a,
@@ -112,9 +119,6 @@ pub async fn execute_bisync(args: BisyncArgs, rt: &mut CliRuntime<'_>) -> Result
         run_dir.clone(),
         rship_state::DEFAULT_RAM_SPILL_THRESHOLD,
     ));
-
-    let cancel = CancelFlag::new();
-    let signal_tracker = spawn_signal_handler(cancel.clone());
 
     let mut cfg = BisyncConfig::new(job_id.clone(), &args.path_a, &args.path_b);
     cfg.a_prefix = a_prefix;

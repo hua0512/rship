@@ -36,6 +36,13 @@ pub use limiter::{
     MIN_SHARED_THROTTLE_COOLDOWN, RateLimiterConfig, RetryQuotaConfig, ScopedLimiter,
 };
 pub use slots::{
-    ProcessSlotGuard, acquire_process_slot, process_slot_lock_path, try_acquire_process_slot_once,
+    OUT_OF_ORDER_SLOT_WAIT_TIMEOUT, ProcessSlotGuard, acquire_process_slot, process_slot_lock_path,
+    try_acquire_process_slot_once,
 };
 pub use watchdog::{ProgressHandle, ProgressWatchdog, StallWatchdogStream, WatchedByteStream};
+
+/// Serializes unit tests that install the process-global notice hook. `cargo test` runs a
+/// binary's tests on parallel threads, where one test's `set_notice_hook` would replace
+/// another's.
+#[cfg(test)]
+pub(crate) static NOTICE_HOOK_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

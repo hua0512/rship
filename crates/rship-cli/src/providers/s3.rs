@@ -502,6 +502,9 @@ pub(super) fn handle_auth(args: S3AuthArgs, ctx: &mut AuthContext<'_>) -> Result
     scfg.kms_key_id = kms_key_id;
     scfg.send_upload_checksum = send_upload_checksum;
     scfg.list_prefix_concurrency = existing.as_ref().and_then(|s| s.list_prefix_concurrency);
+    // Keep keys the wizard never prompts for (cross-process coordination settings).
+    scfg.quota_group = existing.as_ref().and_then(|s| s.quota_group.clone());
+    scfg.max_concurrent_processes = existing.as_ref().and_then(|s| s.max_concurrent_processes);
 
     let msg = format!(
         "configured S3 remote `{}` (provider={}) in {}",

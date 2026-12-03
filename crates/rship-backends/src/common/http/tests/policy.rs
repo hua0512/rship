@@ -1230,3 +1230,66 @@ async fn phase4_r5d_control_plane_429_enforces_1s_shared_window_floor_and_retry_
         Some(t1_ms + 6_000)
     );
 }
+
+/// A throttled `503` on a non-idempotent request triggers a reconcile probe. The probe is
+/// another request against the throttled endpoint, so it must wait out the cooldown window
+/// recorded from the throttle (`Retry-After: 4`) instead of going out immediately.
+#[tokio::test]
+async fn phase6_throttled_503_opens_cooldown_before_reconcile_probe() {
+    let clock = Arc::new(VirtualClock::new_instant_sleep(1_700_000_000));
+    let t0_ms = clock.now_unix_nanos() / 1_000_000;
+    let limiter = Arc::new(ScopedLimiter::new(
+        LimiterScope::control("reconcile-cooldown", "u"),
+        RateLimiterConfig::new(),
+        clock.clone(),
+    ));
+    let cfg = RetryPolicyConfig::new()
+        .with_max_retries(3)
+        .with_delays(Duration::from_millis(20), Duration::from_secs(30));
+    let mut hdrs = HeaderMap::new();
+    hdrs.insert(http::header::RETRY_AFTER, HeaderValue::from_static("4"));
+    let mut steps = VecDeque::from([Ok((
+        http_resp(StatusCode::SERVICE_UNAVAILABLE, hdrs, "SlowDown"),
+        (),
+    ))]);
+    let probe_at_ms = Arc::new(std::sync::Mutex::new(None::<i64>));
+    let probe_at_c = probe_at_ms.clone();
+    let limiter_c = limiter.clone();
+    let clock_c = clock.clone();
+
+    let val = execute_policy_loop(
+        &limiter,
+        "reconcile-after-503",
+        &cfg,
+        Idempotency::NonIdempotent,
+        || {
+            let next = steps.pop_front().expect("only one send expected");
+            async move { next }
+        },
+        |()| async { Ok(false) },
+        |resp| {
+            let ra = parse_retry_after(&resp.headers);
+            PolicyDecision::Retry(Error::rate_limited("503 SlowDown", ra))
+        },
+        |_err| {
+            let limiter = limiter_c.clone();
+            let clock = clock_c.clone();
+            let probe_at = probe_at_c.clone();
+            async move {
+                // The reconcile probe goes through the same limiter as any request.
+                limiter.acquire_send_permit().await;
+                *probe_at.lock().unwrap() = Some(clock.now_unix_nanos() / 1_000_000);
+                Ok(ReconcileAction::Resolved("committed".to_string()))
+            }
+        },
+    )
+    .await
+    .expect("reconcile resolves");
+    assert_eq!(val, "committed");
+    let probe_ms = probe_at_ms.lock().unwrap().expect("probe ran");
+    assert!(
+        probe_ms >= t0_ms + 4_000,
+        "reconcile probe must wait out the 4s throttle window, went out after {}ms",
+        probe_ms - t0_ms
+    );
+}
