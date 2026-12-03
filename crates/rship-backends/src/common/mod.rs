@@ -15,6 +15,7 @@ pub mod checksum;
 pub mod crc;
 #[cfg(any(feature = "s3", feature = "azureblob"))]
 pub mod crypto;
+pub mod delta;
 #[cfg(any(feature = "gdrive", feature = "gcs"))]
 pub mod google_sa;
 #[cfg(any(
@@ -205,6 +206,77 @@ where
 
     pub fn remove(&mut self, key: &K) -> Option<V> {
         self.entries.remove(key).map(|s| s.value)
+    }
+}
+
+/// Memory-bounded FIFO-evicting set of opaque string IDs (e.g. positively observed regular
+/// file IDs or negative-cached probe keys), preventing unbounded heap growth on large trees
+/// while avoiding redundant L1/RPC probes on repeated point operations.
+#[derive(Debug)]
+pub struct BoundedIdSet {
+    cap: usize,
+    set: std::collections::HashSet<String>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl BoundedIdSet {
+    /// Create a bounded ID set holding at most `cap.max(1)` live entries.
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            set: std::collections::HashSet::new(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// Number of currently tracked live IDs.
+    pub fn len(&self) -> usize {
+        self.set.len()
+    }
+
+    /// Returns `true` when no IDs are currently tracked.
+    pub fn is_empty(&self) -> bool {
+        self.set.is_empty()
+    }
+
+    fn compact_order(&mut self) {
+        if self.order.len() > self.cap.saturating_mul(2) {
+            self.order.retain(|id| self.set.contains(id));
+        }
+    }
+
+    /// Insert `id`, evicting the oldest live ID if at capacity.
+    pub fn insert(&mut self, id: &str) {
+        if self.set.contains(id) {
+            return;
+        }
+        while self.set.len() >= self.cap {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.set.remove(&oldest);
+        }
+        let owned = id.to_string();
+        self.set.insert(owned.clone());
+        self.order.push_back(owned);
+        self.compact_order();
+    }
+
+    /// Returns `true` if `id` is present in the bounded set.
+    pub fn contains(&self, id: &str) -> bool {
+        self.set.contains(id)
+    }
+
+    /// Remove `id` if present.
+    pub fn remove(&mut self, id: &str) {
+        self.set.remove(id);
+        self.compact_order();
+    }
+
+    /// Clear all entries and reset FIFO tracking.
+    pub fn clear(&mut self) {
+        self.set.clear();
+        self.order.clear();
     }
 }
 
@@ -469,5 +541,36 @@ mod tests {
         // Accessing "a" past its refreshed TTL returns None and removes it.
         assert_eq!(map.get_mut_at(&"a", t0 + Duration::from_secs(16)), None);
         assert!(map.is_empty());
+    }
+
+    #[test]
+    fn bounded_id_set_evicts_fifo_and_compacts_under_churn() {
+        let mut ids = BoundedIdSet::new(3);
+        ids.insert("f1");
+        ids.insert("f2");
+        ids.insert("f3");
+        assert_eq!(ids.len(), 3);
+        assert!(ids.contains("f1"));
+
+        // Duplicate insert is a no-op and must not evict live entries.
+        ids.insert("f2");
+        assert_eq!(ids.len(), 3);
+        assert!(ids.contains("f1"));
+
+        // Inserting a 4th distinct ID evicts the oldest ("f1").
+        ids.insert("f4");
+        assert_eq!(ids.len(), 3);
+        assert!(!ids.contains("f1"));
+        assert!(ids.contains("f2") && ids.contains("f3") && ids.contains("f4"));
+
+        // Heavy remove/re-insert churn keeps the backing FIFO queue bounded.
+        for i in 0..50 {
+            let key = format!("churn-{i}");
+            ids.insert(&key);
+            ids.remove(&key);
+        }
+        assert!(ids.order.len() <= ids.cap * 2);
+        ids.clear();
+        assert!(ids.is_empty());
     }
 }

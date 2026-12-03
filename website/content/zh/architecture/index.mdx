@@ -16,8 +16,8 @@ section: sdk
 | :--- | :--- |
 | **`rship`** | 顶层 Rust SDK 入口：提供 `RshipClient`（惰性初始化 `HttpTransport` 和 `StateActor`）、`ClientBuilder`、`TransferBuilder`、`BisyncBuilder`、`TransferTarget`、`ResolvedTarget`、`#[non_exhaustive]` `*RemoteConfig` 链式构造器、带缓存的后端注册表、共享 `config` / `secrets` / `factory` 以及优雅 `shutdown()`；默认仅启用 `local` 特性。 |
 | **`rship-core`** | 零 I/O 核心传输、同步与双向同步引擎（`engine/run/{mod,streaming,delete}.rs`）：包含 `JoinSet` 并发分片、Falcon 自适应调度器、`BufferPool`、`ChunkStrategy`、`FilterSet`、`FailoverPool`、带 panic 隔离和严格序号的 `TransferEvent` / `EventSink`、`MemoryJournalStore`、`MemorySyncIndex`、`rclone_ini`、`ChaosBackend` 确定性仿真测试（DST）与通用一致性测试套件。 |
-| **`rship-state`** | 内置 SQLite 状态层：`StateActor`（`actor/{mod,worker,baselines,delta}.rs`，WAL + `NORMAL` 组提交 + `ActiveOpIndex` + 优雅 `shutdown()`）、临时 `SqliteSyncIndex`、`DeltaInventoryStore` 与跨平台安全建议锁 `ProcessLock`。 |
-| **`rship-transport`** | 传输与 OAuth 层：拆分 HTTP/2 控制面与 HTTP/1.1 数据面，统一支持 `--proxy`、`--ca-cert`、无进度停滞看门狗、CUBIC 自适应限流、重试配额、写 QPS 令牌桶与共享 `oauth` PKCE / 刷新引擎。 |
+| **`rship-state`** | 内置 SQLite 状态层：`StateActor`（`actor/{mod,worker,baselines,delta}.rs`，`journal.db` 采用 `WAL + FULL`，独立 `rship-inventory-actor` 线程维护 schema v3 租约化 `delta_nodes` 分片、`ActiveOpIndex` 与优雅 `shutdown()`）、临时 `SqliteSyncIndex`、`DeltaInventoryStore` 与跨平台安全锁 `ProcessLock` / `FileScopeLocker`。 |
+| **`rship-transport`** | 传输与协作层：拆分 HTTP/2 控制面与 HTTP/1.1 数据面，统一支持 `--proxy`、`--ca-cert`、无进度停滞看门狗、CUBIC 自适应限流、重试配额、写 QPS 令牌桶、跨进程 `FileCooldownStore`、可选进程并发槽位与受保护 `oauth` PKCE / 刷新引擎。 |
 | **`rship-crypto`** | `#![forbid(unsafe_code)]` 客户端加密层：基于 `aws-lc-rs` 硬件加速与 `HChaCha20` 的 STREAM OAE2 可随机读取 64 KiB `XChaCha20-Poly1305` 加密、Argon2id / HKDF / `zeroize` 密钥管理，以及 SIV base32 文件名加密。 |
 | **`rship-backends`** | 按特性编译的统一存储驱动库：涵盖 `local`、`gdrive`、`s3`（12 个预设）、`dropbox`、`gcs`、`azureblob`、`onedrive`、`webdav`、`sftp`，以及共享的 `common` 辅助层（`rx_to_entry_stream`、`http`、`crc`、`StrictBodyStream`、`ExactDownloadStream`、`google_sa`、`xml`）。 |
 | **`rship-cli`** | 模块化 CLI 入口：包含语义化终端样式（`ui.rs`）、复用 `RshipClient` 的命令实现（`ops/`）、基于 `ProviderAdapter` 的认证/凭据包/GC 注册表（`providers/{mod,bundle,oauth,filters}.rs`）、系统密钥环集成与实时 TUI 看板。 |

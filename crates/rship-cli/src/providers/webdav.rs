@@ -253,6 +253,9 @@ pub(super) fn handle_auth(args: WebdavAuthArgs, ctx: &mut AuthContext<'_>) -> Re
         .map(|w| w.headers.clone())
         .unwrap_or_default();
     wcfg.chunked_upload_root = chunked_upload_root;
+    // Keep keys the wizard never prompts for (cross-process coordination settings).
+    wcfg.quota_group = existing.as_ref().and_then(|w| w.quota_group.clone());
+    wcfg.max_concurrent_processes = existing.as_ref().and_then(|w| w.max_concurrent_processes);
 
     let msg = format!(
         "configured WebDAV remote `{}` (vendor={}) in {}",

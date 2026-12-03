@@ -527,10 +527,10 @@ where
                                     if !err.is_retryable() {
                                         return Err(err);
                                     }
+                                    let ra = err.retry_after;
                                     if err.is_throttled() {
                                         limiter.record_throttle();
                                     }
-                                    let ra = err.retry_after;
                                     (err, false, ra)
                                 }
                             }
@@ -543,17 +543,17 @@ where
                     }
                     PolicyDecision::Fail(err) => return Err(err),
                     PolicyDecision::Reconcile(err) => {
+                        let ra = err.retry_after.or(header_retry_after);
                         if err.is_throttled() {
                             limiter.record_throttle();
                         }
-                        let ra = err.retry_after.or(header_retry_after);
                         (err, true, ra)
                     }
                     PolicyDecision::Retry(err) => {
+                        let ra = err.retry_after.or(header_retry_after);
                         if err.is_throttled() {
                             limiter.record_throttle();
                         }
-                        let ra = err.retry_after.or(header_retry_after);
                         // RFC 6585: a `429` means the request was NOT processed, so even a
                         // non-idempotent request can be resent without reconciling first
                         // (a reconcile probe would just add another throttled request).
@@ -570,33 +570,48 @@ where
                 if !err.is_retryable() {
                     return Err(err);
                 }
+                let ra = err.retry_after;
                 if err.is_throttled() {
                     limiter.record_throttle();
                 }
-                let ra = err.retry_after;
                 (err, false, ra)
             }
             Err(SendStepError::Transport(err)) => {
                 if !err.is_retryable() {
                     return Err(err);
                 }
+                let ra = err.retry_after;
                 if err.is_throttled() {
                     limiter.record_throttle();
                 }
-                let ra = err.retry_after;
                 (err, idempotency == Idempotency::NonIdempotent, ra)
             }
         };
 
         let is_timeout = err.kind == ErrorKind::Timeout;
+        let is_throttled = err.is_throttled();
+        // Throttle cooldown windows are recorded exactly once per attempt.
+        let mut cooldown_recorded = false;
+        let mut reconcile_cooldown_started_ns: Option<i64> = None;
         let err_for_exhausted = if must_reconcile {
+            if is_throttled {
+                // The reconcile probe is another request against the throttled endpoint:
+                // open the cooldown window BEFORE probing so the probe honours any explicit
+                // `Retry-After` and peers observe the 1s cross-process broadcast floor.
+                let local_pause = retry_after.unwrap_or(Duration::ZERO).min(cfg.max_delay);
+                let shared_window = throttle_cooldown_window(retry_after, cfg.max_delay);
+                limiter.record_throttle_cooldown(local_pause, shared_window);
+                cooldown_recorded = true;
+                reconcile_cooldown_started_ns = Some(limiter.clock().now_unix_nanos());
+            }
             match reconcile(err).await {
                 Ok(ReconcileAction::Resolved(val)) => {
                     limiter.record_success(attempt > 0, had_timeout);
                     return Ok(val);
                 }
-                Ok(ReconcileAction::Fail(e)) => return Err(e.with_retries_exhausted()),
-                Err(e) => return Err(e.with_retries_exhausted()),
+                Ok(ReconcileAction::Fail(e)) | Err(e) => {
+                    return Err(e.with_retries_exhausted());
+                }
                 // Keep the hook's error intact (kind, message AND `source` chain).
                 Ok(ReconcileAction::Retry(e)) => match (e.retry_after, retry_after) {
                     (None, Some(ra)) => e.with_retry_after(ra),
@@ -613,14 +628,46 @@ where
             }
             attempt += 1;
             let delay = limiter.backoff_delay(attempt, cfg.base_delay, cfg.max_delay, retry_after);
+            if is_throttled && !cooldown_recorded {
+                let local_pause = retry_after.unwrap_or(Duration::ZERO).min(cfg.max_delay);
+                let shared_window =
+                    throttle_cooldown_window(Some(retry_after.unwrap_or(delay)), cfg.max_delay);
+                limiter.record_throttle_cooldown(local_pause, shared_window);
+            }
+            // If the reconcile probe already waited out an explicit `Retry-After` window
+            // before returning `Retry`, credit that elapsed wait so we do not sleep twice.
+            let sleep_delay = if let Some(started_ns) = reconcile_cooldown_started_ns {
+                let elapsed_ns = limiter
+                    .clock()
+                    .now_unix_nanos()
+                    .saturating_sub(started_ns)
+                    .max(0) as u64;
+                delay.saturating_sub(Duration::from_nanos(elapsed_ns))
+            } else {
+                delay
+            };
             // Sleep through the limiter's injectable clock (identical to `tokio::time::sleep`
             // in production; virtualised under DST).
-            limiter.sleep(delay).await;
+            limiter.sleep(sleep_delay).await;
             continue;
         }
 
+        if is_throttled && !cooldown_recorded {
+            let local_pause = retry_after.unwrap_or(Duration::ZERO).min(cfg.max_delay);
+            let shared_window = throttle_cooldown_window(retry_after, cfg.max_delay);
+            limiter.record_throttle_cooldown(local_pause, shared_window);
+        }
         return Err(err_for_exhausted.with_retries_exhausted());
     }
+}
+
+/// Cooldown window broadcast for a throttle signal: the server hint (or `1s` floor so peers
+/// polling once per second observe it), capped at the policy's `max_delay`.
+fn throttle_cooldown_window(signal: Option<Duration>, max_delay: Duration) -> Duration {
+    signal
+        .unwrap_or(Duration::ZERO)
+        .max(rship_transport::MIN_SHARED_THROTTLE_COOLDOWN)
+        .min(max_delay)
 }
 
 /// Percent-encode a single URI path segment per RFC 3986 (leaving `[A-Za-z0-9._~-]` unescaped;

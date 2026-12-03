@@ -1,9 +1,22 @@
+/// `println!` for command output. A stdout closed by its reader (`rship ls -R | head`)
+/// becomes [`errors::StdoutClosed`], which ends the command quietly with exit code 0,
+/// instead of a panic; other stdout write errors propagate normally.
+macro_rules! outln {
+    () => {
+        $crate::ui::write_stdout_line(::std::format_args!(""))
+    };
+    ($($arg:tt)*) => {
+        $crate::ui::write_stdout_line(::std::format_args!($($arg)*))
+    };
+}
+
 mod allocator;
 mod cli;
 mod errors;
 mod ops;
 mod prompt;
 mod providers;
+mod signals;
 mod tui;
 mod ui;
 
@@ -91,6 +104,7 @@ fn main() -> ExitCode {
     ) {
         return emit_fatal_cli_error(command_name, wants_json, wants_json_progress, &e);
     }
+    install_cli_notice_hook(wants_json_progress);
 
     // Direct SQLite external-sort temp files onto disk-backed `<state_dir>/runs/sqlite-tmp`
     // BEFORE spawning the multi-threaded Tokio runtime (so `set_var` is single-threaded
@@ -126,10 +140,39 @@ fn main() -> ExitCode {
         }
     };
 
-    match rt.block_on(Box::pin(run_cli(cli, dump_mode))) {
+    let exit_code = match rt.block_on(async {
+        // One signal listener for the whole process, before any command code runs.
+        signals::install();
+        let res = Box::pin(run_cli(cli, dump_mode)).await;
+        // Exit cleanup handles a late first signal cooperatively (a second one still exits).
+        signals::ack_cancellation();
+        rship_transport::oauth::drain_inflight_refreshes(std::time::Duration::from_secs(10)).await;
+        res
+    }) {
         Ok(code) => code,
+        // The reader closed stdout (`rship ls -R | head`): end quietly, like `head` expects.
+        Err(e) if errors::is_stdout_closed(&e) => ExitCode::SUCCESS,
         Err(e) => emit_fatal_cli_error(command_name, wants_json, wants_json_progress, &e),
-    }
+    };
+    // Explicitly shut down the runtime with a bounded timeout so pending `spawn_blocking`
+    // work (such as blocked `tokio::io::stdin()` reads in `rcat` or local hashing) can never
+    // hang CLI exit after cancellation or completion.
+    rt.shutdown_timeout(std::time::Duration::from_millis(500));
+    exit_code
+}
+
+fn install_cli_notice_hook(wants_json_progress: bool) {
+    rship_core::notice::set_notice_hook(std::sync::Arc::new(move |notice| {
+        if wants_json_progress {
+            let line = errors::format_notice_jsonl(notice);
+            errors::write_jsonl_stderr(&line);
+        } else {
+            // Printed above a live display (never over it, never dropped).
+            let st = ui::Style::stderr();
+            let msg = errors::format_notice_message(notice);
+            tui::print_notice_line(format!("{} {msg}", st.sym_warn()));
+        }
+    }));
 }
 
 fn emit_fatal_cli_error(
@@ -257,9 +300,14 @@ async fn run_cli(cli: Cli, dump_mode: rship_transport::HttpDumpMode) -> Result<E
     let paths = AppPaths::resolve(cli.config.clone(), cli.state_dir.clone());
     let mut app_cfg = load_config(&paths.config_file)?;
     let active_profile = app_cfg.resolve_profile(cli.profile.as_deref())?;
+    let metadata_cache = match cli.metadata_cache.as_deref() {
+        Some(raw) => Some(raw.parse::<rship::MetadataCacheMode>()?),
+        None => None,
+    };
     let runtime_options = rship::RuntimeOptions::new()
         .with_gdrive_stop_on_upload_limit(cli.drive_stop_on_upload_limit)
-        .with_gdrive_low_level_retries(cli.low_level_retries.or(active_profile.low_level_retries));
+        .with_gdrive_low_level_retries(cli.low_level_retries.or(active_profile.low_level_retries))
+        .with_metadata_cache(metadata_cache);
     let t_opts = TransportOverrides::from_cli_and_profile(&cli, &active_profile, dump_mode)?;
     ops::validate_transport_overrides(&t_opts)?;
     let allow_changes_feed = !cli.no_changes_feed;
@@ -321,8 +369,15 @@ async fn run_cli(cli: Cli, dump_mode: rship_transport::HttpDumpMode) -> Result<E
                     false,
                     runtime_options,
                 )?;
-                let code = execute_config_test(&remote, json, &mut rt).await?;
-                rt.shutdown().await?;
+                let res = run_cancellable(execute_config_test(&remote, json, &mut rt)).await;
+                signals::ack_cancellation();
+                let shutdown_res = rt.shutdown().await;
+                rship_transport::oauth::drain_inflight_refreshes(std::time::Duration::from_secs(
+                    10,
+                ))
+                .await;
+                let code = res?;
+                shutdown_res?;
                 Ok(code)
             }
             Some(ConfigAction::Rm { remote }) => execute_config_rm(&remote, &paths, &mut app_cfg),
@@ -359,13 +414,28 @@ async fn run_cli(cli: Cli, dump_mode: rship_transport::HttpDumpMode) -> Result<E
                 allow_changes_feed,
                 runtime_options,
             )?;
-            let res = run_runtime_command(cmd, &mut rt).await;
+            let res = if cmd.manages_own_signals() {
+                run_runtime_command(cmd, &mut rt).await
+            } else {
+                run_cancellable(run_runtime_command(cmd, &mut rt)).await
+            };
+            // Shutdown flushes the journal and state: a late first signal must not cut it short.
+            signals::ack_cancellation();
             let shutdown_res = rt.shutdown().await;
+            rship_transport::oauth::drain_inflight_refreshes(std::time::Duration::from_secs(10))
+                .await;
             let code = res?;
             shutdown_res?;
             Ok(code)
         }
     }
+}
+
+async fn run_cancellable<F>(fut: F) -> Result<ExitCode>
+where
+    F: std::future::Future<Output = Result<ExitCode>>,
+{
+    ops::run_with_interrupt_signal(fut).await
 }
 
 async fn run_runtime_command(cmd: Command, rt: &mut CliRuntime<'_>) -> Result<ExitCode> {

@@ -1182,3 +1182,164 @@ async fn s3_control_and_data_plane_limiters_are_isolated() {
         "GetObject data-plane throttling must NOT affect control_limiter"
     );
 }
+
+#[tokio::test]
+async fn phase4_s3_data_plane_slowdown_writes_shared_cooldown_honored_by_peer() {
+    use rship_core::clock::{Clock as _, VirtualClock};
+    use rship_transport::{FileCooldownStore, SharedCooldownStore};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let srv = MockS3Server::start("p4-s3-shared", "us-east-1").await;
+    let faults = srv.fault_injector();
+
+    let store_a: Arc<dyn SharedCooldownStore> = Arc::new(FileCooldownStore::new(tmp.path()));
+    let store_b: Arc<dyn SharedCooldownStore> = Arc::new(FileCooldownStore::new(tmp.path()));
+    let clock_a = Arc::new(VirtualClock::new_instant_sleep(1_700_000_000));
+    let clock_b = Arc::new(VirtualClock::new_instant_sleep(1_700_000_000));
+    let t0_ms = clock_a.now_unix_nanos() / 1_000_000;
+
+    let transport_a = HttpTransport::new_with_clock(
+        TransportConfig::default().with_shared_cooldown(Arc::clone(&store_a)),
+        clock_a.clone(),
+    )
+    .unwrap();
+    let transport_b = HttpTransport::new_with_clock(
+        TransportConfig::default().with_shared_cooldown(Arc::clone(&store_b)),
+        clock_b.clone(),
+    )
+    .unwrap();
+
+    // Two distinct remote aliases sharing `quota_group = "aws-acct-shared"`.
+    let mut cfg_a = srv.config(S3Provider::Aws, "p4-s3-shared", "us-east-1");
+    cfg_a.remote_name = "s3-alias-a".to_string();
+    cfg_a = cfg_a.with_quota_group("aws-acct-shared");
+
+    let mut cfg_b = srv.config(S3Provider::Aws, "p4-s3-shared", "us-east-1");
+    cfg_b.remote_name = "s3-alias-b".to_string();
+    cfg_b = cfg_b.with_quota_group("aws-acct-shared");
+
+    let scope_b = LimiterScope::new(
+        &cfg_b.remote_name,
+        format!("{}:{}", cfg_b.credentials.access_key_id, cfg_b.bucket),
+    )
+    .with_quota_group("aws-acct-shared");
+
+    let s3_a = S3Backend::new(cfg_a, transport_a.clone(), Some(clock_a.clone())).unwrap();
+    let s3_b = S3Backend::new(cfg_b, transport_b.clone(), Some(clock_b.clone())).unwrap();
+    let ctrl_b = transport_b.control_limiter_for(scope_b.clone());
+    let data_b = transport_b.data_limiter_for(scope_b.clone());
+
+    // 1. Backend A hits data-plane 503 SlowDown (no Retry-After -> 1s shared floor).
+    faults.push("PutObject", InjectedFault::s3_slow_down(None));
+    let init_a = UploadInit {
+        op_id: "op-s3-p4-a".into(),
+        dst_path: RelPath::parse("a.bin").unwrap(),
+        existing_node_id: None,
+        pregenerated_id: None,
+        total_size: 5,
+        src_mtime_ns: 1_700_000_000_000_000_000,
+        planned_chunk_size: 5,
+        checksums: vec![],
+        precondition: DstPrecondition::Absent,
+        src_etag: None,
+    };
+    let err = s3_a
+        .put_single_shot(
+            &init_a,
+            Box::pin(futures::stream::once(async {
+                Ok(Bytes::from_static(b"hello"))
+            })),
+        )
+        .await
+        .expect_err("503 SlowDown must fail PutObject");
+    assert_eq!(err.kind, ErrorKind::RateLimited);
+    transport_a.flush_shared_cooldown_writes().await;
+
+    // Cooldown file must now contain a valid >= 1s record for the shared quota_group's data plane.
+    let data_scope =
+        LimiterScope::data("s3-alias-b", "ignored").with_quota_group("aws-acct-shared");
+    let persisted = store_b
+        .read_backoff_until_ms(&data_scope, t0_ms)
+        .expect("S3 data-plane SlowDown must persist shared cooldown record");
+    assert_eq!(persisted, t0_ms + 1_000);
+
+    // 2. Peer Backend B (different alias, same quota_group) issues a data-plane PutObject
+    //    and honours Backend A's 1s data-plane cooldown + jitter, engaging data CUBIC only.
+    assert!(!data_b.snapshot().cubic_enabled);
+    assert!(!ctrl_b.snapshot().cubic_enabled);
+    let init_b = UploadInit {
+        op_id: "op-s3-p4-b".into(),
+        dst_path: RelPath::parse("b.bin").unwrap(),
+        existing_node_id: None,
+        pregenerated_id: None,
+        total_size: 5,
+        src_mtime_ns: 1_700_000_000_000_000_000,
+        planned_chunk_size: 5,
+        checksums: vec![],
+        precondition: DstPrecondition::Absent,
+        src_etag: None,
+    };
+    let before_b_ns = clock_b.now_unix_nanos();
+    let receipt = s3_b
+        .put_single_shot(
+            &init_b,
+            Box::pin(futures::stream::once(async {
+                Ok(Bytes::from_static(b"world"))
+            })),
+        )
+        .await
+        .expect("peer PutObject succeeds after honoring shared cooldown");
+    assert_eq!(receipt.size, 5);
+    let waited_b_ms = (clock_b.now_unix_nanos() - before_b_ns) / 1_000_000;
+    assert!(
+        (1_000..=2_500).contains(&waited_b_ms),
+        "peer S3 data plane must honor 1s SlowDown cooldown + 0..=1500ms jitter, got {waited_b_ms}ms"
+    );
+    assert!(
+        data_b.snapshot().cubic_enabled,
+        "peer S3 data_limiter must engage CUBIC on observed shared data cooldown"
+    );
+    assert!(
+        !ctrl_b.snapshot().cubic_enabled,
+        "data-plane shared cooldown must remain isolated from peer control_limiter"
+    );
+
+    // 3. Absent state_dir produces zero files even on S3 data-plane SlowDown.
+    let absent_dir = tmp.path().join("absent-s3-state");
+    let absent_store: Arc<dyn SharedCooldownStore> = Arc::new(FileCooldownStore::new(&absent_dir));
+    let clock_c = Arc::new(VirtualClock::new_instant_sleep(1_700_000_000));
+    let transport_c = HttpTransport::new_with_clock(
+        TransportConfig::default().with_shared_cooldown(absent_store),
+        clock_c.clone(),
+    )
+    .unwrap();
+    let cfg_c = srv.config(S3Provider::Aws, "p4-s3-shared", "us-east-1");
+    let s3_c = S3Backend::new(cfg_c, transport_c.clone(), Some(clock_c)).unwrap();
+    faults.push("PutObject", InjectedFault::s3_slow_down(None));
+    let init_c = UploadInit {
+        op_id: "op-s3-p4-c".into(),
+        dst_path: RelPath::parse("c.bin").unwrap(),
+        existing_node_id: None,
+        pregenerated_id: None,
+        total_size: 5,
+        src_mtime_ns: 1_700_000_000_000_000_000,
+        planned_chunk_size: 5,
+        checksums: vec![],
+        precondition: DstPrecondition::Absent,
+        src_etag: None,
+    };
+    let _ = s3_c
+        .put_single_shot(
+            &init_c,
+            Box::pin(futures::stream::once(async {
+                Ok(Bytes::from_static(b"abcde"))
+            })),
+        )
+        .await
+        .expect_err("SlowDown expected");
+    transport_c.flush_shared_cooldown_writes().await;
+    assert!(
+        !absent_dir.exists(),
+        "S3 SlowDown with absent state_dir must create zero files"
+    );
+}

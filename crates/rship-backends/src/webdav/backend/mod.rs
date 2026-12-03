@@ -119,7 +119,8 @@ impl WebdavBackend {
             WebdavAuth::Bearer { .. } => "bearer".to_string(),
             WebdavAuth::None => "anonymous".to_string(),
         };
-        let scope = LimiterScope::new(&cfg.remote_name, principal);
+        let scope = LimiterScope::new(&cfg.remote_name, principal)
+            .with_opt_quota_group(cfg.quota_group.clone());
         let limiter_cfg = transport.config().default_rate_limit.clone();
         let control_limiter =
             transport.control_limiter_for_with_config(scope.clone(), limiter_cfg.clone());
@@ -378,17 +379,17 @@ impl WebdavBackend {
                         }
                         PolicyDecision::Fail(err) => return Err(err),
                         PolicyDecision::Reconcile(err) => {
+                            let ra = err.retry_after.or(header_retry_after);
                             if err.is_throttled() {
                                 limiter.record_throttle();
                             }
-                            let ra = err.retry_after.or(header_retry_after);
                             (err, true, ra)
                         }
                         PolicyDecision::Retry(err) => {
+                            let ra = err.retry_after.or(header_retry_after);
                             if err.is_throttled() {
                                 limiter.record_throttle();
                             }
-                            let ra = err.retry_after.or(header_retry_after);
                             let rejected_unprocessed = status == StatusCode::TOO_MANY_REQUESTS;
                             (
                                 err,
@@ -402,23 +403,48 @@ impl WebdavBackend {
                     if !err.is_retryable() {
                         return Err(err);
                     }
+                    let ra = err.retry_after;
                     if err.is_throttled() {
                         limiter.record_throttle();
                     }
-                    let ra = err.retry_after;
                     (err, idempotency == Idempotency::NonIdempotent, ra)
                 }
             };
 
             let is_timeout = err.kind == ErrorKind::Timeout;
+            let is_throttled = err.is_throttled();
             let err_for_exhausted = if must_reconcile {
                 match reconcile(err).await {
                     Ok(ReconcileAction::Resolved(val)) => {
                         limiter.record_success(attempt > 0, had_timeout);
                         return Ok(val);
                     }
-                    Ok(ReconcileAction::Fail(e)) => return Err(e.with_retries_exhausted()),
-                    Err(e) => return Err(e.with_retries_exhausted()),
+                    Ok(ReconcileAction::Fail(e)) => {
+                        if is_throttled {
+                            let local_pause = retry_after
+                                .unwrap_or(Duration::ZERO)
+                                .min(policy_cfg.max_delay);
+                            let shared_window = retry_after
+                                .unwrap_or(Duration::ZERO)
+                                .max(rship_transport::MIN_SHARED_THROTTLE_COOLDOWN)
+                                .min(policy_cfg.max_delay);
+                            limiter.record_throttle_cooldown(local_pause, shared_window);
+                        }
+                        return Err(e.with_retries_exhausted());
+                    }
+                    Err(e) => {
+                        if is_throttled {
+                            let local_pause = retry_after
+                                .unwrap_or(Duration::ZERO)
+                                .min(policy_cfg.max_delay);
+                            let shared_window = retry_after
+                                .unwrap_or(Duration::ZERO)
+                                .max(rship_transport::MIN_SHARED_THROTTLE_COOLDOWN)
+                                .min(policy_cfg.max_delay);
+                            limiter.record_throttle_cooldown(local_pause, shared_window);
+                        }
+                        return Err(e.with_retries_exhausted());
+                    }
                     Ok(ReconcileAction::Retry(e)) => match (e.retry_after, retry_after) {
                         (None, Some(ra)) => e.with_retry_after(ra),
                         _ => e,
@@ -439,10 +465,30 @@ impl WebdavBackend {
                     policy_cfg.max_delay,
                     retry_after,
                 );
+                if is_throttled {
+                    let local_pause = retry_after
+                        .unwrap_or(Duration::ZERO)
+                        .min(policy_cfg.max_delay);
+                    let signal = retry_after.unwrap_or(delay);
+                    let shared_window = signal
+                        .max(rship_transport::MIN_SHARED_THROTTLE_COOLDOWN)
+                        .min(policy_cfg.max_delay);
+                    limiter.record_throttle_cooldown(local_pause, shared_window);
+                }
                 limiter.sleep(delay).await;
                 continue;
             }
 
+            if is_throttled {
+                let local_pause = retry_after
+                    .unwrap_or(Duration::ZERO)
+                    .min(policy_cfg.max_delay);
+                let shared_window = retry_after
+                    .unwrap_or(Duration::ZERO)
+                    .max(rship_transport::MIN_SHARED_THROTTLE_COOLDOWN)
+                    .min(policy_cfg.max_delay);
+                limiter.record_throttle_cooldown(local_pause, shared_window);
+            }
             return Err(err_for_exhausted.with_retries_exhausted());
         }
     }

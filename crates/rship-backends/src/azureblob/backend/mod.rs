@@ -95,7 +95,8 @@ impl AzureBlobBackend {
                 "Azure Blob container name must not be empty",
             ));
         }
-        let scope = LimiterScope::new(&cfg.remote_name, auth.principal(&cfg.account));
+        let scope = LimiterScope::new(&cfg.remote_name, auth.principal(&cfg.account))
+            .with_opt_quota_group(cfg.quota_group.clone());
         let rate_cfg = transport.config().default_rate_limit.clone();
         let control_limiter =
             transport.control_limiter_for_with_config(scope.clone(), rate_cfg.clone());

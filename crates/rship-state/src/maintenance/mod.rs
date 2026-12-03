@@ -81,6 +81,8 @@ pub struct InventoryPruneReport {
     pub removed_idle: usize,
     /// Empty 0-row leftover shards removed.
     pub removed_empty: usize,
+    /// Legacy v1 inventory shards (`gdrive_nodes`/`change_tokens` without `scope_meta`) removed.
+    pub removed_legacy: usize,
     /// Estimated total bytes reclaimed (`.db` + `-wal` + `-shm`).
     pub reclaimed_bytes: u64,
     /// Shards skipped because another process held an active lock or the file was unreadable.
@@ -90,7 +92,7 @@ pub struct InventoryPruneReport {
 impl InventoryPruneReport {
     /// Total number of inventory shards removed (or matched in dry-run mode).
     pub fn total_removed(&self) -> usize {
-        self.removed_orphans + self.removed_idle + self.removed_empty
+        self.removed_orphans + self.removed_idle + self.removed_empty + self.removed_legacy
     }
 }
 
@@ -107,7 +109,7 @@ pub struct MaintenancePolicy {
     pub jobs: JobPrunePolicy,
     /// Automatic dead `operations` pruning policy.
     pub operations: OperationPrunePolicy,
-    /// Whether automatic maintenance should remove empty 0-row leftover inventory shards.
+    /// Whether automatic maintenance should remove empty 0-row leftover and legacy v1 inventory shards.
     pub prune_empty_inventories: bool,
     /// Minimum age before an empty 0-row inventory shard may be removed automatically.
     pub empty_inventory_min_age: Duration,
@@ -139,4 +141,5 @@ pub struct MaintenanceReport {
     pub pruned_jobs: usize,
     pub pruned_operations: usize,
     pub pruned_empty_inventories: usize,
+    pub pruned_legacy_inventories: usize,
 }

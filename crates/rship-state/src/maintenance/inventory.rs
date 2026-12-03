@@ -1,6 +1,7 @@
 //! Provider-agnostic `<state_dir>/inventory/*.db` inspection, classification,
 //! race-free unlinking, and orphan/idle/empty pruning.
 
+use rship_core::state::BOOTSTRAP_LEASE_TTL_SECS;
 use rship_core::{Error, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::collections::HashSet;
@@ -20,6 +21,8 @@ use super::throttle::maybe_vacuum_conn;
 pub(crate) struct ShardInspection {
     pub(crate) remotes: HashSet<String>,
     pub(crate) has_any_rows: bool,
+    pub(crate) has_live_lease: bool,
+    pub(crate) is_legacy_v1: bool,
     pub(crate) max_updated_at: Option<i64>,
 }
 
@@ -27,6 +30,7 @@ pub(crate) struct ShardInspection {
 /// `prune_inventories_in_memory` so priority rules stay strictly identical.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum InventoryPruneAction {
+    RemoveLegacy,
     RemoveEmpty,
     RemoveOrphan,
     RemoveIdle,
@@ -231,30 +235,122 @@ fn collect_distinct_remotes_skip_scan(
     Ok(())
 }
 
+fn scope_meta_has_lease_columns(conn: &Connection) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare("PRAGMA table_info(\"scope_meta\");")?;
+    let mut rows = stmt.query([])?;
+    let mut has_gen = false;
+    let mut has_hb = false;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == "lease_generation" {
+            has_gen = true;
+        } else if name == "lease_heartbeat_at" {
+            has_hb = true;
+        }
+    }
+    Ok(has_gen && has_hb)
+}
+
 /// Inspect an already-open inventory connection requesting only the fields the caller needs.
 ///
 /// - When `need_remotes == false && need_max_updated_at == false`: returns as soon as ANY
 ///   user table contains a single row (`O(1)` single-page read).
+/// - A v3 shard whose `scope_meta` holds a live bootstrap lease
+///   (`lease_heartbeat_at >= now_unix_secs - BOOTSTRAP_LEASE_TTL_SECS`) is never classified
+///   as empty regardless of `delta_nodes` row count.
 pub(crate) fn inspect_inventory_conn_with_need(
     conn: &Connection,
     need_remotes: bool,
     need_max_updated_at: bool,
+    now_unix_secs: i64,
 ) -> Result<Option<ShardInspection>> {
     let tables = match list_user_tables(conn) {
         Ok(t) => t,
         Err(_) => return Ok(None),
     };
+    let has_scope_meta = tables.iter().any(|t| t == "scope_meta");
+    let has_legacy_v1_tables = tables
+        .iter()
+        .any(|t| t == "gdrive_nodes" || t == "change_tokens");
+    if has_legacy_v1_tables && !has_scope_meta {
+        return Ok(Some(ShardInspection {
+            is_legacy_v1: true,
+            ..ShardInspection::default()
+        }));
+    }
+    let has_v2_meta_and_nodes = has_scope_meta && tables.iter().any(|t| t == "delta_nodes");
     let mut out = ShardInspection::default();
     for table in tables {
         let qt = quote_sql_ident(&table);
-        let has_row = match conn
-            .query_row(&format!("SELECT 1 FROM {qt} LIMIT 1"), [], |r| {
-                r.get::<_, i64>(0)
-            })
-            .optional()
-        {
-            Ok(v) => v.is_some(),
-            Err(_) => return Ok(None),
+        let has_row = if has_v2_meta_and_nodes && table == "scope_meta" {
+            // In v2/v3 single-scope shards, a bare `scope_meta` row with no token, no
+            // overflow marker, no live bootstrap lease, and 0 `delta_nodes` rows
+            // (e.g. aborted or expired first bootstrap) is logically empty so `RemoveEmpty`
+            // can reclaim the shard.
+            let live_lease = match scope_meta_has_lease_columns(conn) {
+                Ok(true) => {
+                    let lease_cutoff = now_unix_secs.saturating_sub(BOOTSTRAP_LEASE_TTL_SECS);
+                    match conn
+                        .query_row(
+                            "SELECT 1 FROM scope_meta
+                             WHERE lease_generation IS NOT NULL
+                               AND lease_heartbeat_at IS NOT NULL
+                               AND lease_heartbeat_at >= ?1
+                             LIMIT 1",
+                            [lease_cutoff],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .optional()
+                    {
+                        Ok(v) => v.is_some(),
+                        Err(_) => return Ok(None),
+                    }
+                }
+                Ok(false) => false,
+                Err(_) => return Ok(None),
+            };
+            if live_lease {
+                out.has_live_lease = true;
+            }
+            let meta_has_state = if live_lease {
+                true
+            } else {
+                match conn
+                    .query_row(
+                        "SELECT 1 FROM scope_meta WHERE token IS NOT NULL OR overflowed_at IS NOT NULL LIMIT 1",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()
+                {
+                    Ok(v) => v.is_some(),
+                    Err(_) => return Ok(None),
+                }
+            };
+            let nodes_has_row = if meta_has_state {
+                false
+            } else {
+                match conn
+                    .query_row("SELECT 1 FROM delta_nodes LIMIT 1", [], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .optional()
+                {
+                    Ok(v) => v.is_some(),
+                    Err(_) => return Ok(None),
+                }
+            };
+            meta_has_state || nodes_has_row
+        } else {
+            match conn
+                .query_row(&format!("SELECT 1 FROM {qt} LIMIT 1"), [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .optional()
+            {
+                Ok(v) => v.is_some(),
+                Err(_) => return Ok(None),
+            }
         };
         if !has_row {
             continue;
@@ -276,7 +372,11 @@ pub(crate) fn inspect_inventory_conn_with_need(
         {
             return Ok(None);
         }
-        if need_max_updated_at && has_updated_at {
+        // On v2/v3 single-scope shards, `scope_meta.updated_at` is atomically updated on
+        // every write (bootstrap, change batch, overflow). Reading `MAX(updated_at)` from
+        // the 1-row `scope_meta` table avoids a full table scan of `delta_nodes`.
+        let skip_node_scan = has_v2_meta_and_nodes && table == "delta_nodes";
+        if need_max_updated_at && has_updated_at && !skip_node_scan {
             let max_ts: Option<i64> = match conn
                 .query_row(&format!("SELECT MAX(updated_at) FROM {qt}"), [], |r| {
                     r.get::<_, Option<i64>>(0)
@@ -300,10 +400,11 @@ pub(crate) fn inspect_inventory_conn_with_need(
 
 /// Decide the pruning action for an inspected inventory shard (shared by on-disk and in-memory
 /// pruning). Priority order:
-/// 1. Empty 0-row shard (subject to `empty_min_age` against `mtime_secs`).
-/// 2. Fully orphaned shard (all discovered `remote_name`s absent from `active_remotes`).
-/// 3. Idle shard (effective activity `max(mtime_secs, max_updated_at)` older than `max_idle_age`).
-/// 4. Partially orphaned multi-remote shard (only remove orphaned remote rows).
+/// 1. Legacy v1 shard (`gdrive_nodes`/`change_tokens` tables with no `scope_meta`).
+/// 2. Empty 0-row shard (subject to `empty_min_age` against `mtime_secs`).
+/// 3. Fully orphaned shard (all discovered `remote_name`s absent from `active_remotes`).
+/// 4. Idle shard (effective activity `max(mtime_secs, max_updated_at)` older than `max_idle_age`).
+/// 5. Partially orphaned multi-remote shard (only remove orphaned remote rows).
 pub(crate) fn classify_inventory_shard(
     inspection: &ShardInspection,
     mtime_secs: Option<i64>,
@@ -312,6 +413,12 @@ pub(crate) fn classify_inventory_shard(
     empty_min_age: Duration,
     now_unix_secs: i64,
 ) -> Option<InventoryPruneAction> {
+    if inspection.has_live_lease {
+        return None;
+    }
+    if inspection.is_legacy_v1 {
+        return Some(InventoryPruneAction::RemoveLegacy);
+    }
     if !inspection.has_any_rows {
         let empty_min_secs = i64::try_from(empty_min_age.as_secs()).unwrap_or(i64::MAX);
         let too_fresh = !empty_min_age.is_zero()
@@ -521,9 +628,10 @@ pub(crate) fn delete_remote_rows_in_conn(conn: &Connection, remote_name: &str) -
         return Ok(0);
     }
     let mut total_deleted = 0usize;
+    let mut deleted_scope_meta = false;
     for table in &matching_tables {
         let qt = quote_sql_ident(table);
-        total_deleted += conn
+        let n = conn
             .execute(
                 &format!("DELETE FROM {qt} WHERE remote_name = ?1"),
                 [remote_name],
@@ -531,6 +639,15 @@ pub(crate) fn delete_remote_rows_in_conn(conn: &Connection, remote_name: &str) -
             .map_err(|e| {
                 Error::state_store(format!("delete remote `{remote_name}` from `{table}`: {e}"))
             })?;
+        if table == "scope_meta" && n > 0 {
+            deleted_scope_meta = true;
+        }
+        total_deleted += n;
+    }
+    if deleted_scope_meta {
+        // In v2 single-scope shards, `delta_nodes` omits `remote_name`; once `scope_meta`
+        // for that remote is deleted, cascade-delete `delta_nodes` so no orphan rows remain.
+        let _ = conn.execute("DELETE FROM delta_nodes", []);
     }
     Ok(total_deleted)
 }
@@ -655,8 +772,6 @@ pub(crate) fn prune_inventory_dir(
         return Ok(report);
     };
 
-    let empty_only_mode = active_remotes.is_none() && max_idle_age.is_none();
-    let empty_min_secs = i64::try_from(empty_min_age.as_secs()).unwrap_or(i64::MAX);
     let idle_secs = max_idle_age.map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
 
     for entry in entries.flatten() {
@@ -670,15 +785,6 @@ pub(crate) fn prune_inventory_dir(
         let mtime_secs = sqlite_file_group_mtime_secs(&path);
         let group_bytes = sqlite_file_group_bytes(&path);
 
-        // Fast path for empty-only sweeps (hourly automatic maintenance): skip fresh shards
-        // via `stat` without opening SQLite at all.
-        if empty_only_mode
-            && !empty_min_age.is_zero()
-            && mtime_secs.is_some_and(|m| m <= now_unix_secs && now_unix_secs - m < empty_min_secs)
-        {
-            continue;
-        }
-
         // Only scan `MAX(updated_at)` when `max_idle_age` is requested AND `mtime_secs` is
         // already old enough to potentially be idle.
         let need_remotes = active_remotes.is_some();
@@ -691,8 +797,12 @@ pub(crate) fn prune_inventory_dir(
             report.skipped_busy += 1;
             continue;
         };
-        let inspection_res =
-            inspect_inventory_conn_with_need(&conn, need_remotes, need_max_updated_at);
+        let inspection_res = inspect_inventory_conn_with_need(
+            &conn,
+            need_remotes,
+            need_max_updated_at,
+            now_unix_secs,
+        );
         drop(conn);
 
         let Some(inspection) = inspection_res? else {
@@ -728,7 +838,8 @@ pub(crate) fn prune_inventory_dir(
                 }
                 report.removed_orphans += 1;
             }
-            InventoryPruneAction::RemoveEmpty
+            InventoryPruneAction::RemoveLegacy
+            | InventoryPruneAction::RemoveEmpty
             | InventoryPruneAction::RemoveOrphan
             | InventoryPruneAction::RemoveIdle => {
                 if !dry_run {
@@ -740,6 +851,7 @@ pub(crate) fn prune_inventory_dir(
                 }
                 report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(group_bytes);
                 match action {
+                    InventoryPruneAction::RemoveLegacy => report.removed_legacy += 1,
                     InventoryPruneAction::RemoveEmpty => report.removed_empty += 1,
                     InventoryPruneAction::RemoveOrphan => report.removed_orphans += 1,
                     InventoryPruneAction::RemoveIdle => report.removed_idle += 1,

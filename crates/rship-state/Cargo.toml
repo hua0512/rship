@@ -18,7 +18,7 @@ sha2.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-rship-core = { version = "0.1.0", path = "../rship-core", features = ["test-utils"] }
+rship-core = { version = "0.1.1", path = "../rship-core", features = ["test-utils"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 

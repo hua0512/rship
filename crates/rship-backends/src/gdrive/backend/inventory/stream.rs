@@ -1,531 +1,37 @@
-//! Google Drive incremental `changes.list` inventory sync and ID-graph projection.
+//! Cached ID-graph projection and generation-pinned streaming traversal for Google Drive.
 
 use rship_core::backend::{EntryStream, ListOptions};
 use rship_core::path::RelPath;
-use rship_core::state::{DeltaChangeBatch, DeltaNodeRecord, DeltaScope};
+use rship_core::state::DeltaNodeRecord;
 use rship_core::types::{Entry, EntryKind, NodeId};
 use rship_core::{Error, ErrorKind, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
 use tokio::sync::mpsc;
 use tracing::warn;
-use unicode_normalization::UnicodeNormalization;
 
 use crate::gdrive::changes::{
-    ChangesSyncReport, MAX_SHORTCUT_CHAIN_HOPS, ShortcutTargetKind, decode_shortcut_ref,
-    delta_node_to_entry, encode_shortcut_ref, join_raw_seg, project_graph_to_entries,
-    shortcut_target_to_entry,
+    MAX_SHORTCUT_CHAIN_HOPS, ShortcutTargetKind, decode_shortcut_ref, delta_node_to_entry,
+    join_raw_seg, project_graph_to_entries, shortcut_target_to_entry,
 };
 use crate::gdrive::query::{
     FOLDER_MIME, SHORTCUT_MIME, is_exportable_workspace_doc, parse_rfc3339_nanos,
 };
 
-use super::tree::listing::{
+use super::super::GdriveBackend;
+use super::super::tree::listing::{
     AncestorNode, BoundedDirTracker, PendingFileShortcut, resolve_and_emit_file_shortcuts,
 };
-use super::tree::{ChangesPageOutcome, ProbeFileOutcome, ResolvedDriveNode};
-use super::{DriveChange, DriveFile, GdriveBackend, MAX_ANCESTOR_HOPS};
-
-const INVENTORY_FLUSH_BATCH: usize = 2_000;
-const MAX_ANCESTRY_CACHE_ENTRIES: usize = 16_384;
-const MAX_CRAWL_CONCURRENCY: usize = 8;
+use super::super::tree::{ProbeFileOutcome, ResolvedDriveNode};
 
 impl GdriveBackend {
-    /// Crawl `seed_dirs` concurrently (8-way BFS). When `flush_scope` is `Some(scope)`
-    /// (used by `bootstrap_inventory`), upserts are flushed in `INVENTORY_FLUSH_BATCH`
-    /// chunks with `new_start_page_token = None` to bound RAM. When `flush_scope` is
-    /// `None` (used by `sync_changes`), nothing is written to SQLite during the crawl so
-    /// an incomplete/failed crawl never leaves `was_known.is_some()` directories behind.
-    async fn crawl_subtrees(
-        &self,
-        seed_dirs: Vec<String>,
-        flush_scope: Option<&DeltaScope>,
-        upserts: &mut HashMap<String, DeltaNodeRecord>,
-        seen_upserted_ids: &mut HashSet<String>,
-        report: &mut ChangesSyncReport,
-    ) -> Result<()> {
-        if seed_dirs.is_empty() {
-            return Ok(());
-        }
-
-        let mut visited_dirs: HashSet<String> = HashSet::new();
-        let mut queue: VecDeque<String> = VecDeque::new();
-        for dir_id in seed_dirs {
-            if visited_dirs.insert(dir_id.clone()) {
-                queue.push_back(dir_id);
-            }
-        }
-
-        type BfsListItem = (String, Result<(Vec<DriveFile>, bool)>);
-        let mut in_flight: tokio::task::JoinSet<BfsListItem> = tokio::task::JoinSet::new();
-
-        loop {
-            while in_flight.len() < MAX_CRAWL_CONCURRENCY {
-                let Some(dir_id) = queue.pop_front() else {
-                    break;
-                };
-                let b = self.clone();
-                in_flight.spawn(async move {
-                    let res = b.list_children_remote(&dir_id).await;
-                    (dir_id, res)
-                });
-            }
-            let Some(joined) = in_flight.join_next().await else {
-                break;
-            };
-            let (dir_id, res) = joined
-                .map_err(|e| Error::protocol(format!("gdrive inventory crawl task failed: {e}")))?;
-            let (children, incomplete) = match res {
-                Ok(v) => v,
-                Err(e) => {
-                    in_flight.abort_all();
-                    return Err(e);
-                }
-            };
-            if flush_scope.is_some() {
-                report.pages_processed += 1;
-            } else {
-                report.crawled_moved_in_dirs += 1;
-            }
-            if incomplete {
-                report.incomplete_search = true;
-            }
-            for f in children {
-                if (!self.inner.cfg.trashed_only && f.trashed)
-                    || is_exportable_workspace_doc(&f.mime_type)
-                {
-                    continue;
-                }
-                if f.mime_type == SHORTCUT_MIME {
-                    let Some(sd) = &f.shortcut_details else {
-                        continue;
-                    };
-                    if sd.target_mime_type != FOLDER_MIME
-                        && is_exportable_workspace_doc(&sd.target_mime_type)
-                    {
-                        continue;
-                    }
-                    self.record_shortcut_target(&f.id, &sd.target_id, &sd.target_mime_type);
-                }
-                let rec = self.drive_file_to_node(&f, Some(&dir_id));
-                if rec.kind == EntryKind::Directory {
-                    self.insert_dir_cache(&dir_id, &f.name, &f.id);
-                    if visited_dirs.insert(rec.file_id.clone()) {
-                        queue.push_back(rec.file_id.clone());
-                    }
-                }
-                seen_upserted_ids.insert(rec.file_id.clone());
-                upserts.insert(rec.file_id.clone(), rec);
-
-                if let Some(scope) = flush_scope
-                    && upserts.len() >= INVENTORY_FLUSH_BATCH
-                {
-                    let batch: Vec<DeltaNodeRecord> = upserts.drain().map(|(_, v)| v).collect();
-                    report.upserted_nodes += batch.len();
-                    self.inner
-                        .inventory
-                        .apply_change_batch(
-                            scope,
-                            DeltaChangeBatch {
-                                upserts: batch,
-                                remove_file_ids: vec![],
-                                evict_subtree_root_ids: vec![],
-                                new_start_page_token: None,
-                                updated_at: self.inner.clock.now_unix_secs(),
-                            },
-                        )
-                        .await?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub async fn bootstrap_inventory(&self) -> Result<ChangesSyncReport> {
-        let scope = self.scope();
-        let start_token = self.get_start_page_token().await?;
-
-        // Clear any stale inventory before streaming chunks into SQLite so peak RAM
-        // stays O(INVENTORY_FLUSH_BATCH) even on million-file Drives.
-        self.inner.inventory.clear_inventory(&scope).await?;
-
-        let mut report = ChangesSyncReport {
-            bootstrapped: true,
-            ..Default::default()
-        };
-        let mut upserts: HashMap<String, DeltaNodeRecord> =
-            HashMap::with_capacity(INVENTORY_FLUSH_BATCH);
-        let mut seen_upserted_ids: HashSet<String> = HashSet::new();
-        self.crawl_subtrees(
-            vec![scope.root_id.clone()],
-            Some(&scope),
-            &mut upserts,
-            &mut seen_upserted_ids,
-            &mut report,
-        )
-        .await?;
-
-        let batch: Vec<DeltaNodeRecord> = upserts.into_values().collect();
-        report.upserted_nodes += batch.len();
-        let now = self.inner.clock.now_unix_secs();
-
-        // Observation Completeness Gate: do NOT persist `startPageToken` if Drive
-        // reported `incompleteSearch=true`!
-        let token_to_commit = if report.incomplete_search {
-            None
-        } else {
-            report.new_start_page_token = Some(start_token.clone());
-            Some(start_token)
-        };
-
-        if !batch.is_empty() || token_to_commit.is_some() {
-            self.inner
-                .inventory
-                .apply_change_batch(
-                    &scope,
-                    DeltaChangeBatch {
-                        upserts: batch,
-                        remove_file_ids: vec![],
-                        evict_subtree_root_ids: vec![],
-                        new_start_page_token: token_to_commit,
-                        updated_at: now,
-                    },
-                )
-                .await?;
-        }
-
-        Ok(report)
-    }
-
-    /// Incrementally replay Google Drive `changes.list` into `gdrive_nodes`:
-    /// - Automatically resets & re-bootstraps on expired `pageToken` (`410`/`400`).
-    /// - Handles `removed: true` with empty `file`.
-    /// - Handles `trashed: true` (evicting entire descendant subtrees for real folders).
-    /// - Tracks file & folder shortcuts as `EntryKind::Symlink` nodes.
-    /// - Detects folders moved **into** `root_id` and recursively crawls their children
-    ///   without flushing mid-crawl (`incompleteSearch=true` aborts DB mutation atomically).
-    /// - Detects folders moved **out of** `root_id` and recursively evicts their subtrees.
-    pub async fn sync_changes(&self) -> Result<ChangesSyncReport> {
-        let scope = self.scope();
-        let Some(mut page_token) = self.inner.inventory.get_change_token(&scope).await? else {
-            return self.bootstrap_inventory().await;
-        };
-
-        let mut report = ChangesSyncReport::default();
-        let mut all_changes: Vec<DriveChange> = Vec::new();
-        let final_new_token: Option<String> = loop {
-            match self.fetch_changes_page(&page_token).await? {
-                ChangesPageOutcome::TokenExpired => {
-                    warn!(
-                        remote = %scope.remote_name,
-                        "Google Drive changes pageToken expired (410/400); clearing inventory and re-bootstrapping"
-                    );
-                    self.inner.inventory.clear_inventory(&scope).await?;
-                    return self.bootstrap_inventory().await;
-                }
-                ChangesPageOutcome::Page(page) => {
-                    report.pages_processed += 1;
-                    all_changes.extend(page.changes);
-
-                    if let Some(next) = page.next_page_token
-                        && !next.is_empty()
-                    {
-                        page_token = next;
-                        continue;
-                    }
-                    break page.new_start_page_token;
-                }
-            }
-        };
-
-        // Query ONLY the changed `file_id`s from persistent inventory (O(delta) instead of
-        // loading the entire million-node Drive graph into RAM).
-        let mut unique_changed_ids: Vec<String> = Vec::with_capacity(all_changes.len());
-        {
-            let mut seen_ids = HashSet::with_capacity(all_changes.len());
-            for ch in &all_changes {
-                if seen_ids.insert(ch.file_id.clone()) {
-                    unique_changed_ids.push(ch.file_id.clone());
-                }
-            }
-        }
-        let mut existing_nodes: HashMap<String, DeltaNodeRecord> =
-            HashMap::with_capacity(unique_changed_ids.len());
-        for chunk in unique_changed_ids.chunks(INVENTORY_FLUSH_BATCH) {
-            let part = self
-                .inner
-                .inventory
-                .get_nodes_batch(&scope.remote_name, &scope.corpus_id, chunk)
-                .await?;
-            existing_nodes.extend(part);
-        }
-
-        let (shared_top_files, shared_top_ids, shared_top_incomplete) =
-            if self.inner.cfg.shared_with_me {
-                let (files, inc) = self.list_children_remote(&scope.root_id).await?;
-                let mut ids = HashSet::with_capacity(files.len());
-                for f in &files {
-                    if (self.inner.cfg.trashed_only || !f.trashed)
-                        && !is_exportable_workspace_doc(&f.mime_type)
-                    {
-                        ids.insert(f.id.clone());
-                    }
-                }
-                (files, ids, inc)
-            } else {
-                (Vec::new(), HashSet::new(), false)
-            };
-        if shared_top_incomplete {
-            report.incomplete_search = true;
-        }
-
-        // Pre-populate updated parent pointers from all non-removed changes so a child
-        // appearing before its newly-moved parent in the same batch resolves cleanly.
-        let mut batch_parents: HashMap<String, Option<String>> = HashMap::new();
-        for ch in &all_changes {
-            if ch.removed {
-                batch_parents.insert(ch.file_id.clone(), None);
-            } else if let Some(f) = &ch.file {
-                if !self.inner.cfg.trashed_only && f.trashed {
-                    batch_parents.insert(f.id.clone(), None);
-                } else if self.inner.cfg.shared_with_me
-                    && !f.trashed
-                    && (f.shared_with_me_time.is_some() || shared_top_ids.contains(&f.id))
-                {
-                    batch_parents.insert(f.id.clone(), Some(scope.root_id.clone()));
-                } else {
-                    batch_parents.insert(f.id.clone(), f.parents.first().cloned());
-                }
-            }
-        }
-        let mut ancestry_cache: HashMap<String, Option<String>> = HashMap::new();
-
-        let mut upserts: HashMap<String, DeltaNodeRecord> = HashMap::new();
-        let mut seen_upserted_ids: HashSet<String> = HashSet::new();
-        let mut remove_file_ids: Vec<String> = Vec::new();
-        let mut evict_subtree_root_ids: Vec<String> = Vec::new();
-        let mut moved_in_dirs: Vec<String> = Vec::new();
-        let mut suppressed_ids: HashSet<String> = HashSet::new();
-
-        for ch in all_changes {
-            let was_known = existing_nodes.get(&ch.file_id);
-
-            // Case 1: `removed: true` (often accompanied by `file: null`!)
-            if ch.removed || ch.file.is_none() {
-                self.invalidate_dir_cache_for_id(&ch.file_id);
-                if was_known.is_some_and(|n| n.kind == EntryKind::Directory) {
-                    evict_subtree_root_ids.push(ch.file_id.clone());
-                    report.evicted_subtrees += 1;
-                } else {
-                    remove_file_ids.push(ch.file_id.clone());
-                    report.removed_nodes += 1;
-                }
-                upserts.remove(&ch.file_id);
-                seen_upserted_ids.remove(&ch.file_id);
-                suppressed_ids.insert(ch.file_id);
-                continue;
-            }
-
-            let file = ch.file.unwrap();
-
-            // Case 2: Trashed item -> evict subtree for directories, remove file/shortcut otherwise.
-            if !self.inner.cfg.trashed_only && file.trashed {
-                self.invalidate_dir_cache_for_id(&file.id);
-                if file.mime_type == FOLDER_MIME
-                    || was_known.is_some_and(|n| n.kind == EntryKind::Directory)
-                {
-                    evict_subtree_root_ids.push(file.id.clone());
-                    report.evicted_subtrees += 1;
-                } else {
-                    remove_file_ids.push(file.id.clone());
-                    report.removed_nodes += 1;
-                }
-                upserts.remove(&file.id);
-                seen_upserted_ids.remove(&file.id);
-                suppressed_ids.insert(file.id);
-                continue;
-            }
-
-            // Case 3: Export-only Workspace docs (and shortcuts to them) are excluded.
-            let is_workspace_doc_shortcut = file.mime_type == SHORTCUT_MIME
-                && file.shortcut_details.as_ref().is_none_or(|sd| {
-                    sd.target_mime_type != FOLDER_MIME
-                        && is_exportable_workspace_doc(&sd.target_mime_type)
-                });
-            if is_exportable_workspace_doc(&file.mime_type) || is_workspace_doc_shortcut {
-                self.invalidate_dir_cache_for_id(&file.id);
-                if was_known.is_some() {
-                    remove_file_ids.push(file.id.clone());
-                    report.removed_nodes += 1;
-                }
-                suppressed_ids.insert(file.id);
-                continue;
-            }
-
-            // Case 4: Live file/folder/shortcut -> check whether its current ancestry leads to `scope.root_id`!
-            let mut in_scope = self
-                .is_under_root(
-                    &scope,
-                    &file.id,
-                    file.parents.first().map(String::as_str),
-                    &scope.root_id,
-                    &batch_parents,
-                    &mut ancestry_cache,
-                )
-                .await?;
-            let mut fallback_parent: Option<&str> = None;
-            if !in_scope
-                && self.inner.cfg.shared_with_me
-                && (file.shared_with_me_time.is_some() || shared_top_ids.contains(&file.id))
-            {
-                in_scope = true;
-                fallback_parent = Some(scope.root_id.as_str());
-            }
-
-            if !in_scope {
-                // Moved OUT of tracked root -> evict entire subtree if it was tracked!
-                self.invalidate_dir_cache_for_id(&file.id);
-                if let Some(prev) = was_known {
-                    if prev.kind == EntryKind::Directory || file.mime_type == FOLDER_MIME {
-                        evict_subtree_root_ids.push(file.id.clone());
-                        report.evicted_subtrees += 1;
-                    } else {
-                        remove_file_ids.push(file.id.clone());
-                        report.removed_nodes += 1;
-                    }
-                }
-                upserts.remove(&file.id);
-                seen_upserted_ids.remove(&file.id);
-                continue;
-            }
-
-            // Inside tracked root!
-            if file.mime_type == SHORTCUT_MIME
-                && let Some(sd) = &file.shortcut_details
-            {
-                self.record_shortcut_target(&file.id, &sd.target_id, &sd.target_mime_type);
-            }
-            if file.mime_type == FOLDER_MIME {
-                self.invalidate_dir_cache_for_id(&file.id);
-            }
-            let rec = self.drive_file_to_node(&file, fallback_parent);
-            let is_dir = rec.kind == EntryKind::Directory;
-            seen_upserted_ids.insert(rec.file_id.clone());
-            upserts.insert(rec.file_id.clone(), rec);
-
-            // If this is a real directory that was NOT previously tracked (newly created or
-            // moved IN from outside `root_id`), crawl its subtree because Drive's
-            // `changes.list` does NOT emit change events for pre-existing descendants!
-            if is_dir && was_known.is_none() {
-                moved_in_dirs.push(file.id.clone());
-            }
-        }
-
-        if self.inner.cfg.shared_with_me && !shared_top_files.is_empty() {
-            let mut dir_ids_to_check: Vec<String> = Vec::new();
-            for f in &shared_top_files {
-                if f.mime_type == FOLDER_MIME
-                    && (self.inner.cfg.trashed_only || !f.trashed)
-                    && !suppressed_ids.contains(&f.id)
-                    && !upserts.contains_key(&f.id)
-                    && !existing_nodes.contains_key(&f.id)
-                {
-                    dir_ids_to_check.push(f.id.clone());
-                }
-            }
-            let known_shared_dirs = if dir_ids_to_check.is_empty() {
-                HashMap::new()
-            } else {
-                self.inner
-                    .inventory
-                    .get_nodes_batch(&scope.remote_name, &scope.corpus_id, &dir_ids_to_check)
-                    .await?
-            };
-            for f in shared_top_files {
-                if (!self.inner.cfg.trashed_only && f.trashed)
-                    || is_exportable_workspace_doc(&f.mime_type)
-                    || suppressed_ids.contains(&f.id)
-                    || upserts.contains_key(&f.id)
-                {
-                    continue;
-                }
-                if f.mime_type == SHORTCUT_MIME {
-                    let Some(sd) = &f.shortcut_details else {
-                        continue;
-                    };
-                    if sd.target_mime_type != FOLDER_MIME
-                        && is_exportable_workspace_doc(&sd.target_mime_type)
-                    {
-                        continue;
-                    }
-                    self.record_shortcut_target(&f.id, &sd.target_id, &sd.target_mime_type);
-                }
-                let rec = self.drive_file_to_node(&f, Some(scope.root_id.as_str()));
-                let is_dir = rec.kind == EntryKind::Directory;
-                let dir_was_known =
-                    existing_nodes.contains_key(&f.id) || known_shared_dirs.contains_key(&f.id);
-                seen_upserted_ids.insert(rec.file_id.clone());
-                upserts.insert(rec.file_id.clone(), rec);
-                if is_dir && !dir_was_known {
-                    moved_in_dirs.push(f.id);
-                }
-            }
-        }
-
-        // Prune any directory that was moved-in earlier in the batch and later
-        // removed, trashed, or moved out before crawling its subtree.
-        moved_in_dirs.retain(|id| upserts.contains_key(id));
-
-        // Crawl moved-in directories WITHOUT flushing mid-crawl (`flush_scope = None`).
-        self.crawl_subtrees(
-            moved_in_dirs,
-            None,
-            &mut upserts,
-            &mut seen_upserted_ids,
-            &mut report,
-        )
-        .await?;
-
-        let upsert_vec: Vec<DeltaNodeRecord> = upserts.into_values().collect();
-        report.upserted_nodes = seen_upserted_ids.len();
-
-        // Atomic Observation Completeness Gate: when `incompleteSearch=true` occurred,
-        // skip `apply_change_batch` completely so `gdrive_nodes` and `change_tokens`
-        // remain at the prior atomic checkpoint and moved-in directories will be
-        // re-crawled on the next `sync_changes` retry.
-        if report.incomplete_search {
-            return Ok(report);
-        }
-
-        report.new_start_page_token = final_new_token.clone();
-        self.inner
-            .inventory
-            .apply_change_batch(
-                &scope,
-                DeltaChangeBatch {
-                    upserts: upsert_vec,
-                    remove_file_ids,
-                    evict_subtree_root_ids,
-                    new_start_page_token: final_new_token,
-                    updated_at: self.inner.clock.now_unix_secs(),
-                },
-            )
-            .await?;
-
-        Ok(report)
-    }
-
-    /// Project the cached `gdrive_nodes` ID graph into [`Entry`] items.
+    /// Project the cached `delta_nodes` ID graph into [`Entry`] items.
     pub async fn project_cached_entries(
         &self,
         prefix: &RelPath,
         recursive: bool,
     ) -> Result<Vec<Entry>> {
         let scope = self.scope();
-        let nodes = self
-            .inner
-            .inventory
-            .list_all_nodes(&scope.remote_name, &scope.corpus_id)
-            .await?;
+        let nodes = self.inner.inventory.list_all_nodes(&scope).await?;
         Ok(project_graph_to_entries(
             &nodes,
             &scope.root_id,
@@ -543,6 +49,11 @@ impl GdriveBackend {
         options: &ListOptions,
     ) -> Result<EntryStream> {
         let scope = self.scope();
+        let Some(pinned_gen) = self.inner.inventory.get_active_generation(&scope).await? else {
+            return Err(Error::state_store(
+                "Google Drive inventory snapshot was cleared or deactivated before listing",
+            ));
+        };
         let base_depth = prefix.segments().count();
         let effective_max_depth = options.effective_max_depth();
 
@@ -556,11 +67,16 @@ impl GdriveBackend {
             let segs: Vec<&str> = prefix.segments().collect();
             for (idx, seg) in segs.iter().enumerate() {
                 let is_last = idx + 1 == segs.len();
-                let mut kids = self
+                let Some(mut kids) = self
                     .inner
                     .inventory
-                    .find_children_by_name(&scope.remote_name, &scope.corpus_id, &current_id, seg)
-                    .await?;
+                    .find_children_by_name_at_generation(&scope, pinned_gen, &current_id, seg)
+                    .await?
+                else {
+                    return Err(Error::state_store(
+                        "Google Drive inventory generation changed or was cleared during prefix resolution; aborting to prevent torn observation",
+                    ));
+                };
                 kids.sort_by(|a, b| a.nfc_name.cmp(&b.nfc_name).then(a.file_id.cmp(&b.file_id)));
                 let next = kids.into_iter().find(|k| {
                     let is_dir_or_dir_sc = k.kind == EntryKind::Directory
@@ -604,12 +120,17 @@ impl GdriveBackend {
                                 resolved_root = true;
                                 break;
                             }
-                            if let Some(t) = self
+                            let Some(target_node_opt) = self
                                 .inner
                                 .inventory
-                                .get_node(&scope.remote_name, &scope.corpus_id, &target_id_owned)
+                                .get_node_at_generation(&scope, pinned_gen, &target_id_owned)
                                 .await?
-                            {
+                            else {
+                                return Err(Error::state_store(
+                                    "Google Drive inventory generation changed or was cleared during shortcut prefix resolution; aborting to prevent torn observation",
+                                ));
+                            };
+                            if let Some(t) = target_node_opt {
                                 if !self.inner.cfg.trashed_only && t.trashed {
                                     return Ok(Box::pin(futures::stream::empty()));
                                 }
@@ -660,17 +181,25 @@ impl GdriveBackend {
                                 }
                                 target_kind = ShortcutTargetKind::Folder;
                                 target_id_owned = target.id;
-                                let in_corpus = target_id_owned == scope.root_id
-                                    || self
+                                let in_corpus = if target_id_owned == scope.root_id {
+                                    true
+                                } else {
+                                    let Some(node_opt) = self
                                         .inner
                                         .inventory
-                                        .get_node(
-                                            &scope.remote_name,
-                                            &scope.corpus_id,
+                                        .get_node_at_generation(
+                                            &scope,
+                                            pinned_gen,
                                             &target_id_owned,
                                         )
                                         .await?
-                                        .is_some();
+                                    else {
+                                        return Err(Error::state_store(
+                                            "Google Drive inventory generation changed or was cleared during shortcut prefix resolution; aborting to prevent torn observation",
+                                        ));
+                                    };
+                                    node_opt.is_some()
+                                };
                                 if in_corpus {
                                     if start_ancestors.contains(&target_id_owned) {
                                         return Ok(Box::pin(futures::stream::empty()));
@@ -771,6 +300,14 @@ impl GdriveBackend {
             return Ok(Box::pin(futures::stream::empty()));
         }
 
+        if !prefix.is_root()
+            && self.inner.inventory.get_active_generation(&scope).await? != Some(pinned_gen)
+        {
+            return Err(Error::state_store(
+                "Google Drive inventory generation changed during prefix resolution; aborting to prevent torn observation",
+            ));
+        }
+
         enum QueueSource {
             Local {
                 dir_id: String,
@@ -812,10 +349,18 @@ impl GdriveBackend {
                 match item.source {
                     QueueSource::Local { dir_id } => {
                         let mut children = match inventory
-                            .list_children(&scope.remote_name, &scope.corpus_id, &dir_id)
+                            .list_children_at_generation(&scope, pinned_gen, &dir_id)
                             .await
                         {
-                            Ok(c) => c,
+                            Ok(Some(c)) => c,
+                            Ok(None) => {
+                                let _ = tx
+                                    .send(Err(Error::state_store(
+                                        "Google Drive inventory generation changed or was cleared during listing; aborting to prevent torn observation",
+                                    )))
+                                    .await;
+                                return;
+                            }
                             Err(e) => {
                                 let _ = tx.send(Err(e)).await;
                                 return;
@@ -845,12 +390,27 @@ impl GdriveBackend {
                                 lookup_ids.push(tid.to_string());
                             }
                         }
-                        if !lookup_ids.is_empty()
-                            && let Ok(found) = inventory
-                                .get_nodes_batch(&scope.remote_name, &scope.corpus_id, &lookup_ids)
+                        if !lookup_ids.is_empty() {
+                            match inventory
+                                .get_nodes_batch_at_generation(&scope, pinned_gen, &lookup_ids)
                                 .await
-                        {
-                            in_corpus_targets = found;
+                            {
+                                Ok(Some(found)) => {
+                                    in_corpus_targets = found;
+                                }
+                                Ok(None) => {
+                                    let _ = tx
+                                        .send(Err(Error::state_store(
+                                            "Google Drive inventory generation changed or was cleared during shortcut target resolution; aborting to prevent torn observation",
+                                        )))
+                                        .await;
+                                    return;
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(Err(e)).await;
+                                    return;
+                                }
+                            }
                         }
 
                         for child in children {
@@ -872,6 +432,11 @@ impl GdriveBackend {
                                 let tid_owned = tid.to_string();
                                 match tk {
                                     ShortcutTargetKind::Folder => {
+                                        backend.record_shortcut_target(
+                                            &child.file_id,
+                                            &tid_owned,
+                                            FOLDER_MIME,
+                                        );
                                         if pruner.as_ref().is_some_and(|p| p(&child_nfc)) {
                                             continue;
                                         }
@@ -914,6 +479,15 @@ impl GdriveBackend {
                                             {
                                                 continue;
                                             }
+                                            backend.record_shortcut_target(
+                                                &child.file_id,
+                                                &tid_owned,
+                                                if target_rec.kind == EntryKind::Directory {
+                                                    FOLDER_MIME
+                                                } else {
+                                                    "application/octet-stream"
+                                                },
+                                            );
                                             let entry = shortcut_target_to_entry(
                                                 &child.file_id,
                                                 child.parent_id.as_deref(),
@@ -956,15 +530,26 @@ impl GdriveBackend {
                                             let next_rec = if hop == 0 {
                                                 in_corpus_targets.get(&cur_tid).cloned()
                                             } else {
-                                                inventory
-                                                    .get_node(
-                                                        &scope.remote_name,
-                                                        &scope.corpus_id,
-                                                        &cur_tid,
+                                                match inventory
+                                                    .get_node_at_generation(
+                                                        &scope, pinned_gen, &cur_tid,
                                                     )
                                                     .await
-                                                    .ok()
-                                                    .flatten()
+                                                {
+                                                    Ok(Some(opt)) => opt,
+                                                    Ok(None) => {
+                                                        let _ = tx
+                                                            .send(Err(Error::state_store(
+                                                                "Google Drive inventory generation changed or was cleared during chained shortcut resolution; aborting to prevent torn observation",
+                                                            )))
+                                                            .await;
+                                                        return;
+                                                    }
+                                                    Err(e) => {
+                                                        let _ = tx.send(Err(e)).await;
+                                                        return;
+                                                    }
+                                                }
                                             };
                                             let Some(rec) = next_rec else {
                                                 external_tid = Some(cur_tid);
@@ -1016,6 +601,15 @@ impl GdriveBackend {
                                         } else if let Some(target_rec) = local_resolved {
                                             let target_is_dir =
                                                 target_rec.kind == EntryKind::Directory;
+                                            backend.record_shortcut_target(
+                                                &child.file_id,
+                                                &target_rec.file_id,
+                                                if target_is_dir {
+                                                    FOLDER_MIME
+                                                } else {
+                                                    "application/octet-stream"
+                                                },
+                                            );
                                             if target_is_dir {
                                                 if pruner.as_ref().is_some_and(|p| p(&child_nfc)) {
                                                     continue;
@@ -1124,8 +718,13 @@ impl GdriveBackend {
                             }
 
                             let is_dir = child.kind == EntryKind::Directory;
-                            if is_dir && pruner.as_ref().is_some_and(|p| p(&child_nfc)) {
-                                continue;
+                            if is_dir {
+                                backend.insert_dir_cache(&dir_id, &child.raw_name, &child.file_id);
+                                if pruner.as_ref().is_some_and(|p| p(&child_nfc)) {
+                                    continue;
+                                }
+                            } else {
+                                backend.record_regular_file(&child.file_id);
                             }
                             let next_id = if is_dir
                                 && can_descend
@@ -1168,13 +767,28 @@ impl GdriveBackend {
 
                         for (_sc, _is_folder, child_raw, child_nfc, tid_owned) in local_shortcut_ids
                         {
-                            let in_corpus = tid_owned == scope.root_id
-                                || matches!(
-                                    inventory
-                                        .get_node(&scope.remote_name, &scope.corpus_id, &tid_owned)
-                                        .await,
-                                    Ok(Some(_))
-                                );
+                            let in_corpus = if tid_owned == scope.root_id {
+                                true
+                            } else {
+                                match inventory
+                                    .get_node_at_generation(&scope, pinned_gen, &tid_owned)
+                                    .await
+                                {
+                                    Ok(Some(opt)) => opt.is_some(),
+                                    Ok(None) => {
+                                        let _ = tx
+                                            .send(Err(Error::state_store(
+                                                "Google Drive inventory generation changed or was cleared during folder shortcut resolution; aborting to prevent torn observation",
+                                            )))
+                                            .await;
+                                        return;
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(Err(e)).await;
+                                        return;
+                                    }
+                                }
+                            };
                             let next_anc = AncestorNode::push(&item.ancestors, tid_owned.as_str());
                             let source = if in_corpus {
                                 QueueSource::Local { dir_id: tid_owned }
@@ -1424,247 +1038,5 @@ impl GdriveBackend {
         });
 
         Ok(crate::common::rx_to_entry_stream(rx))
-    }
-
-    pub(super) async fn is_under_root(
-        &self,
-        scope: &DeltaScope,
-        file_id: &str,
-        initial_parent: Option<&str>,
-        root_id: &str,
-        batch_parents: &HashMap<String, Option<String>>,
-        ancestry_cache: &mut HashMap<String, Option<String>>,
-    ) -> Result<bool> {
-        if file_id == root_id {
-            return Ok(true);
-        }
-        let mut cursor = initial_parent.map(str::to_string);
-        let mut seen = HashSet::new();
-        seen.insert(file_id.to_string());
-
-        for _ in 0..MAX_ANCESTOR_HOPS {
-            let Some(pid) = cursor else {
-                return Ok(false);
-            };
-            if pid == root_id
-                || (root_id == "root"
-                    && self
-                        .inner
-                        .actual_root_id
-                        .get()
-                        .is_some_and(|actual| actual == &pid))
-            {
-                return Ok(true);
-            }
-            if !seen.insert(pid.clone()) {
-                // Parent cycle -> treat as outside root.
-                return Ok(false);
-            }
-            if let Some(next_p) = batch_parents.get(&pid) {
-                cursor = next_p.clone();
-                continue;
-            }
-            if let Some(next_p) = ancestry_cache.get(&pid) {
-                cursor = next_p.clone();
-                continue;
-            }
-            // Check persistent SQLite inventory before probing Drive over HTTP!
-            if let Some(local_node) = self
-                .inner
-                .inventory
-                .get_node(&scope.remote_name, &scope.corpus_id, &pid)
-                .await?
-            {
-                if ancestry_cache.len() >= MAX_ANCESTRY_CACHE_ENTRIES {
-                    ancestry_cache.clear();
-                }
-                if !self.inner.cfg.trashed_only && local_node.trashed {
-                    ancestry_cache.insert(pid, None);
-                    return Ok(false);
-                }
-                let next_p = local_node.parent_id;
-                ancestry_cache.insert(pid, next_p.clone());
-                cursor = next_p;
-                continue;
-            }
-            // If tracking `"root"` (and not in `shared_with_me` mode), resolve its real
-            // alphanumeric Drive ID once before treating an uncached top-level parent as outside root!
-            if root_id == "root"
-                && !self.inner.cfg.shared_with_me
-                && self.inner.actual_root_id.get().is_none()
-                && let Some(actual_root) = self.ensure_actual_root_id().await?
-                && actual_root == pid
-            {
-                return Ok(true);
-            }
-            // Unknown parent not in local graph -> probe Drive once, tolerating 403 on
-            // unrelated Shared Drive / "Shared with me" parent folders!
-            if ancestry_cache.len() >= MAX_ANCESTRY_CACHE_ENTRIES {
-                ancestry_cache.clear();
-            }
-            match self.get_file_by_id_tolerating_403(&pid).await? {
-                ProbeFileOutcome::Found(parent_file)
-                    if self.inner.cfg.trashed_only || !parent_file.trashed =>
-                {
-                    let next_p = parent_file.parents.first().cloned();
-                    ancestry_cache.insert(pid, next_p.clone());
-                    cursor = next_p;
-                }
-                ProbeFileOutcome::Found(_)
-                | ProbeFileOutcome::NotFound
-                | ProbeFileOutcome::Forbidden => {
-                    ancestry_cache.insert(pid, None);
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(false)
-    }
-
-    pub(super) fn drive_file_to_node(
-        &self,
-        f: &DriveFile,
-        fallback_parent: Option<&str>,
-    ) -> DeltaNodeRecord {
-        let mtime_ns = f
-            .modified_time
-            .as_deref()
-            .map(parse_rfc3339_nanos)
-            .unwrap_or(0);
-        let nfc_name: String = f.name.nfc().collect();
-        let (kind, size, md5) = if f.mime_type == SHORTCUT_MIME {
-            let encoded = f
-                .shortcut_details
-                .as_ref()
-                .map(|sd| encode_shortcut_ref(&sd.target_mime_type, &sd.target_id));
-            (EntryKind::Symlink, 0, encoded)
-        } else if f.mime_type == FOLDER_MIME {
-            (EntryKind::Directory, 0, f.md5_checksum.clone())
-        } else {
-            (EntryKind::File, f.size, f.md5_checksum.clone())
-        };
-        DeltaNodeRecord {
-            file_id: f.id.clone(),
-            parent_id: self.normalize_parent_id(f.parents.first().cloned(), fallback_parent),
-            raw_name: f.name.clone(),
-            nfc_name,
-            kind,
-            size,
-            mtime_ns,
-            md5,
-            trashed: f.trashed,
-            generation: 1,
-            updated_at: self.inner.clock.now_unix_secs(),
-        }
-    }
-
-    pub(super) fn drive_file_to_entry(
-        &self,
-        f: &DriveFile,
-        raw_path: impl AsRef<str>,
-        nfc_path: RelPath,
-    ) -> Entry {
-        let is_dir = f.mime_type == FOLDER_MIME
-            || (f.mime_type == SHORTCUT_MIME
-                && f.shortcut_details
-                    .as_ref()
-                    .is_some_and(|sd| sd.target_mime_type == FOLDER_MIME));
-        let kind = if is_dir {
-            EntryKind::Directory
-        } else {
-            EntryKind::File
-        };
-        let mtime_ns = f
-            .modified_time
-            .as_deref()
-            .map(parse_rfc3339_nanos)
-            .unwrap_or(0);
-        let checksum = if is_dir { None } else { f.best_checksum() };
-        Entry {
-            node_id: Some(NodeId(f.id.clone())),
-            parent_id: f.parents.first().cloned().map(NodeId),
-            raw_path: rship_core::types::raw_path_override(&nfc_path, raw_path.as_ref()),
-            nfc_path,
-            kind,
-            size: if is_dir { 0 } else { f.size },
-            mtime_ns,
-            ctime_ns: None,
-            etag: if is_dir { None } else { f.md5_checksum.clone() },
-            checksum,
-        }
-    }
-
-    /// Persist a single Drive file/shortcut metadata record into the local `inventory` cache.
-    pub(super) async fn cache_node(&self, f: &DriveFile, fallback_parent: Option<&str>) {
-        if (!self.inner.cfg.trashed_only && f.trashed) || is_exportable_workspace_doc(&f.mime_type)
-        {
-            return;
-        }
-        if f.mime_type == SHORTCUT_MIME
-            && f.shortcut_details.as_ref().is_none_or(|sd| {
-                sd.target_mime_type != FOLDER_MIME
-                    && is_exportable_workspace_doc(&sd.target_mime_type)
-            })
-        {
-            return;
-        }
-        if fallback_parent.is_none()
-            && !self.inner.cfg.shared_with_me
-            && self.inner.cfg.effective_root_id() == "root"
-            && self.inner.actual_root_id.get().is_none()
-            && f.parents.first().is_some_and(|p| p != "root")
-        {
-            let _ = self.ensure_actual_root_id().await;
-        }
-        let scope = self.scope();
-        let rec = self.drive_file_to_node(f, fallback_parent);
-        let _ = self
-            .inner
-            .inventory
-            .apply_change_batch(
-                &scope,
-                DeltaChangeBatch {
-                    upserts: vec![rec],
-                    remove_file_ids: vec![],
-                    evict_subtree_root_ids: vec![],
-                    new_start_page_token: None,
-                    updated_at: self.inner.clock.now_unix_secs(),
-                },
-            )
-            .await;
-    }
-
-    pub(super) async fn cache_nodes_batch(&self, files: &[DriveFile], fallback_parent: &str) {
-        let upserts: Vec<DeltaNodeRecord> = files
-            .iter()
-            .filter(|f| {
-                (self.inner.cfg.trashed_only || !f.trashed)
-                    && !is_exportable_workspace_doc(&f.mime_type)
-                    && (f.mime_type != SHORTCUT_MIME
-                        || f.shortcut_details.as_ref().is_some_and(|sd| {
-                            sd.target_mime_type == FOLDER_MIME
-                                || !is_exportable_workspace_doc(&sd.target_mime_type)
-                        }))
-            })
-            .map(|f| self.drive_file_to_node(f, Some(fallback_parent)))
-            .collect();
-        if upserts.is_empty() {
-            return;
-        }
-        let scope = self.scope();
-        let _ = self
-            .inner
-            .inventory
-            .apply_change_batch(
-                &scope,
-                DeltaChangeBatch {
-                    upserts,
-                    remove_file_ids: vec![],
-                    evict_subtree_root_ids: vec![],
-                    new_start_page_token: None,
-                    updated_at: self.inner.clock.now_unix_secs(),
-                },
-            )
-            .await;
     }
 }

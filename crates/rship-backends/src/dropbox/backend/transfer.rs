@@ -123,7 +123,13 @@ impl RemoteRangeReadable for DropboxRangeReader {
                 let err =
                     classify_dropbox_error("Dropbox files/download", status, &resp_headers, &body);
                 if err.is_throttled() {
-                    self.backend.inner.data_limiter.record_throttle();
+                    self.backend
+                        .inner
+                        .data_limiter
+                        .record_throttle_with_cooldown(
+                            err.retry_after,
+                            rship_transport::DEFAULT_DATA_THROTTLE_COOLDOWN,
+                        );
                 }
                 return Err(err);
             }
@@ -315,7 +321,10 @@ impl DropboxBackend {
 
         let err = classify_dropbox_error(context, status, &resp_headers, &resp_body);
         if err.is_throttled() {
-            self.inner.data_limiter.record_throttle();
+            self.inner.data_limiter.record_throttle_with_cooldown(
+                err.retry_after,
+                rship_transport::DEFAULT_DATA_THROTTLE_COOLDOWN,
+            );
         }
         Err(err)
     }

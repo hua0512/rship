@@ -160,6 +160,15 @@ pub struct Cli {
     )]
     pub no_changes_feed: bool,
 
+    /// Metadata cache policy for delta-capable cloud backends (`auto`, `sparse`, `full`, `off`)
+    #[arg(
+        long,
+        global = true,
+        env = "RSHIP_METADATA_CACHE",
+        help_heading = HEADING_BACKEND
+    )]
+    pub metadata_cache: Option<String>,
+
     /// [Google Drive] Fail fast with QuotaExceeded on `403 userRateLimitExceeded` uploads (750 GiB/day cap; also configurable per remote via `stop_on_upload_limit`)
     #[arg(
         long,
@@ -1223,6 +1232,23 @@ impl Command {
             Self::Config { .. } => "config",
         }
     }
+
+    /// Returns `true` for transfer/bisync commands that install their own cooperative
+    /// `CancelFlag` signal handler so interrupted runs persist resumable journal state
+    /// cleanly before exiting `130`. All other runtime commands are cancelled via
+    /// top-level future drop on `SIGINT`/`SIGTERM`.
+    pub fn manages_own_signals(&self) -> bool {
+        matches!(
+            self,
+            Self::Copy(_)
+                | Self::Copyto(_)
+                | Self::Sync(_)
+                | Self::Move(_)
+                | Self::Moveto(_)
+                | Self::Bisync(_)
+                | Self::Resume { .. }
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1243,7 +1269,14 @@ mod tests {
         let short_help = copy.render_help().to_string();
         let long_help = copy.render_long_help().to_string();
 
-        // Short help stays focused on everyday options and omits deep tuning/backend overrides.
+        // Short help stays focused on everyday options and omits deep tuning/backend overrides,
+        // while keeping `--metadata-cache` visible in `-h`.
+        let root_short_help = Cli::command().render_help().to_string();
+        assert!(
+            root_short_help.contains("--metadata-cache"),
+            "--metadata-cache must be visible in top-level `-h`"
+        );
+        assert!(short_help.contains("--metadata-cache"));
         assert!(short_help.contains("--transfers"));
         assert!(short_help.contains("--adaptive"));
         assert!(short_help.contains("--dry-run"));

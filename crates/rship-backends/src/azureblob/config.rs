@@ -38,6 +38,8 @@ pub struct AzureBlobConfig {
     pub base_retry_delay: Duration,
     /// Maximum delay ceiling applied to both exponential backoff and `Retry-After` hints.
     pub max_retry_delay: Duration,
+    /// Optional cross-process quota group name (defaults to `remote_name`).
+    pub quota_group: Option<String>,
 }
 
 impl AzureBlobConfig {
@@ -59,7 +61,13 @@ impl AzureBlobConfig {
             max_retries: retry.max_retries,
             base_retry_delay: retry.base_delay,
             max_retry_delay: retry.max_delay,
+            quota_group: None,
         }
+    }
+
+    pub fn with_quota_group(mut self, quota_group: impl Into<String>) -> Self {
+        self.quota_group = Some(quota_group.into());
+        self
     }
 
     pub fn with_max_retries(mut self, max_retries: u32) -> Self {

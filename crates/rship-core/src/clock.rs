@@ -115,7 +115,12 @@ impl Clock for VirtualClock {
                 tokio::task::yield_now().await;
             })
         } else {
-            Box::pin(tokio::time::sleep(duration))
+            let add = i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX);
+            let target = self.now_unix_nanos().saturating_add(add);
+            Box::pin(async move {
+                tokio::time::sleep(duration).await;
+                let _ = self.nanos.fetch_max(target, Ordering::SeqCst);
+            })
         }
     }
 

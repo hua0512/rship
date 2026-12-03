@@ -227,24 +227,46 @@ impl<'a> CliRuntime<'a> {
         Ok(())
     }
 
-    pub fn resolve_backend(
+    /// Reserve the cross-process `max_concurrent_processes` slots of every remote among
+    /// `specs` in one ordered batch, before resolving any of them, so a command using several
+    /// remotes never holds one remote's slot while waiting for another's (see
+    /// [`rship::RshipClient::reserve_process_slots`]).
+    pub async fn reserve_process_slots(&self, specs: &[&str]) -> Result<()> {
+        let remotes: Vec<String> = specs
+            .iter()
+            .filter_map(|spec| match TargetPath::parse(spec) {
+                Ok(TargetPath::Remote { remote, .. }) => Some(remote),
+                _ => None,
+            })
+            .collect();
+        let refs: Vec<&str> = remotes.iter().map(String::as_str).collect();
+        let cancel = crate::signals::cancel_flag();
+        Ok(self
+            .client
+            .reserve_process_slots(&refs, Some(&cancel))
+            .await?)
+    }
+
+    pub async fn resolve_backend(
         &self,
         spec: &str,
         pool: Option<BufferPool>,
     ) -> Result<(Arc<dyn StorageBackend>, RelPath)> {
         self.resolve_backend_with_copy_links(spec, pool, false)
+            .await
     }
 
-    pub fn resolve_backend_with_copy_links(
+    pub async fn resolve_backend_with_copy_links(
         &self,
         spec: &str,
         pool: Option<BufferPool>,
         copy_links: bool,
     ) -> Result<(Arc<dyn StorageBackend>, RelPath)> {
         self.resolve_backend_with_options(spec, pool, copy_links, None)
+            .await
     }
 
-    pub fn resolve_backend_with_options(
+    pub async fn resolve_backend_with_options(
         &self,
         spec: &str,
         pool: Option<BufferPool>,
@@ -254,19 +276,21 @@ impl<'a> CliRuntime<'a> {
         self.ensure_remote_configured(spec)?;
         Ok(self
             .client
-            .resolve_with_fsync(spec, pool, Some(copy_links), fsync_mode)?)
+            .resolve_with_fsync_async(spec, pool, Some(copy_links), fsync_mode)
+            .await?)
     }
 
-    pub fn resolve_file_target(
+    pub async fn resolve_file_target(
         &self,
         spec: &str,
         create_local_parent: bool,
         pool: Option<BufferPool>,
     ) -> Result<(Arc<dyn StorageBackend>, RelPath)> {
         self.resolve_file_target_with_options(spec, create_local_parent, pool, false, None)
+            .await
     }
 
-    pub fn resolve_file_target_with_copy_links(
+    pub async fn resolve_file_target_with_copy_links(
         &self,
         spec: &str,
         create_local_parent: bool,
@@ -274,9 +298,10 @@ impl<'a> CliRuntime<'a> {
         copy_links: bool,
     ) -> Result<(Arc<dyn StorageBackend>, RelPath)> {
         self.resolve_file_target_with_options(spec, create_local_parent, pool, copy_links, None)
+            .await
     }
 
-    pub fn resolve_file_target_with_options(
+    pub async fn resolve_file_target_with_options(
         &self,
         spec: &str,
         create_local_parent: bool,
@@ -285,13 +310,16 @@ impl<'a> CliRuntime<'a> {
         fsync_mode: Option<FsyncMode>,
     ) -> Result<(Arc<dyn StorageBackend>, RelPath)> {
         self.ensure_remote_configured(spec)?;
-        Ok(self.client.resolve_file_with_fsync(
-            spec,
-            create_local_parent,
-            pool,
-            Some(copy_links),
-            fsync_mode,
-        )?)
+        Ok(self
+            .client
+            .resolve_file_with_fsync_async(
+                spec,
+                create_local_parent,
+                pool,
+                Some(copy_links),
+                fsync_mode,
+            )
+            .await?)
     }
 
     /// Resolve a CLI target that may be either a directory/prefix OR a single file
@@ -341,62 +369,70 @@ pub fn build_transport(opts: &TransportOverrides) -> Result<HttpTransport> {
     HttpTransport::new(opts.to_transport_config()?).context("failed to initialize HTTP transport")
 }
 
-/// Spawn a cooperative cancellation task listening to both `SIGINT` (Ctrl-C) and,
-/// on Unix containers/supervisors, `SIGTERM` so `rship` flushes SQLite WAL, preserves
-/// resumable upload sessions, and exits cleanly (`130`) without deleting source files.
-pub fn spawn_signal_handler(cancel: CancelFlag) {
+pub use crate::signals::InterruptSignal;
+
+/// Exit code of the signal that cancelled a cooperative transfer / bisync run (backed by
+/// the process-lifetime listener in [`crate::signals`]).
+#[derive(Clone, Copy, Default)]
+pub struct SignalExitTracker;
+
+impl SignalExitTracker {
+    pub fn recorded_exit_code(&self) -> Option<u8> {
+        crate::signals::recorded_exit_code()
+    }
+
+    pub fn exit_code_or(&self, fallback: u8) -> u8 {
+        self.recorded_exit_code().unwrap_or(fallback)
+    }
+}
+
+/// Wait for the first `SIGINT` (Ctrl-C) or, on Unix, `SIGTERM` (resolving at once if one
+/// already arrived), then acknowledge it: the caller handles the cancellation itself,
+/// typically by returning a signal-cancel error.
+pub async fn wait_for_interrupt_signal() -> InterruptSignal {
+    let sig = crate::signals::subscribe().interrupted().await;
+    crate::signals::ack_cancellation();
+    crate::tui::restore_cursor_if_hidden();
+    sig
+}
+
+/// Run `fut` until it completes or the first `SIGINT` / `SIGTERM` arrives (including one
+/// that arrived earlier). On a signal, `fut` is dropped and a signal-cancel error carrying
+/// `130` / `143` is returned.
+///
+/// A `fut` that blocks its thread (a synchronous stdout write to a stalled pipe) cannot be
+/// dropped here; the process-lifetime listener then exits after
+/// [`crate::signals::SIGNAL_ACK_GRACE`].
+pub async fn run_with_interrupt_signal<T, F>(fut: F) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    let mut sub = crate::signals::subscribe();
+    tokio::select! {
+        res = fut => res,
+        sig = sub.interrupted() => {
+            crate::signals::ack_cancellation();
+            crate::tui::restore_cursor_if_hidden();
+            Err(crate::errors::signal_cancelled_err(
+                format!("operation interrupted by {}", sig.as_str()),
+                sig.exit_code(),
+            ))
+        }
+    }
+}
+
+/// Link `cancel` to the process-lifetime signal listener for commands that cancel
+/// cooperatively (transfer, bisync): the first signal, including one that arrived before
+/// this call, cancels `cancel` so the engine flushes the journal, keeps resumable state and
+/// exits with `130` / `143`. A second signal exits immediately.
+pub fn spawn_signal_handler(cancel: CancelFlag) -> SignalExitTracker {
+    let mut sub = crate::signals::subscribe();
     tokio::spawn(async move {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{SignalKind, signal};
-            let mut sigterm = signal(SignalKind::terminate()).ok();
-            let mut interrupted_once = false;
-            loop {
-                tokio::select! {
-                    res = tokio::signal::ctrl_c() => {
-                        if res.is_err() {
-                            break;
-                        }
-                        if !interrupted_once {
-                            interrupted_once = true;
-                            cancel.cancel();
-                        } else {
-                            crate::tui::restore_cursor_if_hidden();
-                            std::process::exit(130);
-                        }
-                    }
-                    _ = async {
-                        if let Some(ref mut s) = sigterm {
-                            s.recv().await;
-                        } else {
-                            std::future::pending::<()>().await;
-                        }
-                    } => {
-                        if !interrupted_once {
-                            interrupted_once = true;
-                            cancel.cancel();
-                        } else {
-                            crate::tui::restore_cursor_if_hidden();
-                            std::process::exit(143);
-                        }
-                    }
-                }
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let mut interrupted_once = false;
-            while tokio::signal::ctrl_c().await.is_ok() {
-                if !interrupted_once {
-                    interrupted_once = true;
-                    cancel.cancel();
-                } else {
-                    crate::tui::restore_cursor_if_hidden();
-                    std::process::exit(130);
-                }
-            }
-        }
+        sub.interrupted().await;
+        crate::signals::ack_cancellation();
+        cancel.cancel();
     });
+    SignalExitTracker
 }
 
 pub fn resolve_display_mode(
@@ -437,7 +473,9 @@ pub(super) async fn observe_into_index(
 ) -> (bool, Vec<TransferErrorInfo>) {
     let mut errors = Vec::new();
     let mut complete = true;
-    let list_opts = ListOptions::recursive().with_filter_pruning(filter, prefix);
+    let list_opts = ListOptions::recursive()
+        .with_prefer_full_sync(true)
+        .with_filter_pruning(filter, prefix);
     let mut stream = match backend.list_with_options(prefix, &list_opts).await {
         Ok(s) => s,
         Err(e) => {

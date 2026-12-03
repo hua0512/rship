@@ -38,6 +38,26 @@ fn redact_opt(field: &mut Option<String>) {
     }
 }
 
+pub(crate) fn validate_quota_coordination(
+    remote_name: &str,
+    quota_group: Option<&str>,
+    max_concurrent_processes: Option<usize>,
+) -> rship_core::Result<()> {
+    if let Some(qg) = quota_group
+        && qg.trim().is_empty()
+    {
+        return Err(rship_core::Error::config(format!(
+            "invalid `quota_group` for remote `{remote_name}`: must not be empty"
+        )));
+    }
+    if let Some(0) = max_concurrent_processes {
+        return Err(rship_core::Error::config(format!(
+            "invalid `max_concurrent_processes` `0` for remote `{remote_name}`: must be >= 1"
+        )));
+    }
+    Ok(())
+}
+
 /// Declarative Google Drive v3 remote configuration.
 #[must_use]
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -70,6 +90,28 @@ pub struct GdriveRemoteConfig {
     /// Enable incremental `changes.list` local SQLite inventory syncing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub use_changes_feed: Option<bool>,
+    /// Metadata cache policy (`auto`, `sparse`, `full`, `off`). Overrides `use_changes_feed`
+    /// when set (`auto` avoids cold full-drive bootstrapping on narrow/streaming listings).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_cache: Option<rship_core::state::MetadataCacheMode>,
+    /// Maximum node budget for cold full inventory bootstrap under `metadata_cache = "auto"`
+    /// (must be `> 0`; default: `500_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_inventory_nodes: Option<usize>,
+    /// Cooldown duration after hitting `max_inventory_nodes` during which `auto` skips
+    /// repeated cold bootstraps (e.g. `"7d"`, `"12h"`, `"0s"`; default: `"7d"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overflow_cooldown: Option<String>,
+    /// Maximum cumulative changes / moved-in nodes buffered in RAM during incremental
+    /// `changes.list` catch-up before switching to a streaming shadow-generation rebuild
+    /// (must be `> 0`; default: `20_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_changes_mem_cap: Option<usize>,
+    /// Duration for which a validated L1 persistent inventory cursor is trusted by point
+    /// operations without re-checking `changes.list` (e.g. `"60s"`, `"5m"`; `"0s"` disables
+    /// trusting L1 for point operations; default: `"60s"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l1_validation_ttl: Option<String>,
     /// Only list/query files shared with the user (`sharedWithMe = true`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_with_me: Option<bool>,
@@ -100,6 +142,14 @@ pub struct GdriveRemoteConfig {
     /// Optional static Bearer access token (testing or short-lived automation).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_token: Option<String>,
+    /// Optional cross-process quota group name sharing 429 cooldowns and process slots
+    /// across multiple remote aliases targeting the same account (defaults to remote name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_group: Option<String>,
+    /// Optional opt-in cap on concurrent `rship` processes using this remote's quota group
+    /// (`>= 1`; unset = unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_processes: Option<usize>,
 }
 
 impl GdriveRemoteConfig {
@@ -162,6 +212,106 @@ impl GdriveRemoteConfig {
         self
     }
 
+    /// Configure the metadata cache policy (`auto`, `sparse`, `full`, `off`).
+    pub fn with_metadata_cache(mut self, mode: rship_core::state::MetadataCacheMode) -> Self {
+        self.metadata_cache = Some(mode);
+        self
+    }
+
+    /// Set the maximum node budget for cold full inventory bootstrap in `auto` mode (`> 0`).
+    pub fn with_max_inventory_nodes(mut self, max_nodes: usize) -> Self {
+        self.max_inventory_nodes = Some(max_nodes);
+        self
+    }
+
+    /// Set the cooldown duration string after hitting `max_inventory_nodes` (e.g. `"7d"`, `"12h"`).
+    pub fn with_overflow_cooldown(mut self, cooldown: impl Into<String>) -> Self {
+        self.overflow_cooldown = Some(cooldown.into());
+        self
+    }
+
+    /// Set the maximum cumulative change-feed / moved-in nodes buffered in RAM during catch-up (`> 0`).
+    pub fn with_sync_changes_mem_cap(mut self, cap: usize) -> Self {
+        self.sync_changes_mem_cap = Some(cap);
+        self
+    }
+
+    /// Set the L1 validation TTL duration string for point operations (e.g. `"60s"`, `"0s"` to disable).
+    pub fn with_l1_validation_ttl(mut self, ttl: impl Into<String>) -> Self {
+        self.l1_validation_ttl = Some(ttl.into());
+        self
+    }
+
+    /// Parse and validate [`Self::overflow_cooldown`] into whole seconds.
+    pub fn parse_overflow_cooldown_secs(
+        &self,
+        remote_name: &str,
+    ) -> rship_core::Result<Option<i64>> {
+        let Some(raw) = self.overflow_cooldown.as_deref() else {
+            return Ok(None);
+        };
+        let nanos = rship_core::filter::parse_duration_nanos(raw).map_err(|e| {
+            rship_core::Error::config(format!(
+                "invalid `overflow_cooldown` `{raw}` for gdrive remote `{remote_name}`: {e}"
+            ))
+        })?;
+        if nanos < 0 {
+            return Err(rship_core::Error::config(format!(
+                "invalid `overflow_cooldown` `{raw}` for gdrive remote `{remote_name}`: duration must be non-negative"
+            )));
+        }
+        if nanos > 0 && nanos < 1_000_000_000 {
+            return Err(rship_core::Error::config(format!(
+                "invalid `overflow_cooldown` `{raw}` for gdrive remote `{remote_name}`: duration must be at least 1s or `0s`"
+            )));
+        }
+        Ok(Some(nanos / 1_000_000_000))
+    }
+
+    /// Parse and validate [`Self::l1_validation_ttl`] into a [`std::time::Duration`].
+    pub fn parse_l1_validation_ttl(
+        &self,
+        remote_name: &str,
+    ) -> rship_core::Result<Option<std::time::Duration>> {
+        let Some(raw) = self.l1_validation_ttl.as_deref() else {
+            return Ok(None);
+        };
+        let nanos = rship_core::filter::parse_duration_nanos(raw).map_err(|e| {
+            rship_core::Error::config(format!(
+                "invalid `l1_validation_ttl` `{raw}` for gdrive remote `{remote_name}`: {e}"
+            ))
+        })?;
+        if nanos < 0 {
+            return Err(rship_core::Error::config(format!(
+                "invalid `l1_validation_ttl` `{raw}` for gdrive remote `{remote_name}`: duration must be non-negative"
+            )));
+        }
+        Ok(Some(std::time::Duration::from_nanos(nanos as u64)))
+    }
+
+    /// Validate all Google Drive tuning settings, returning [`rship_core::ErrorKind::Config`]
+    /// with a descriptive message on invalid values.
+    pub fn validate(&self, remote_name: &str) -> rship_core::Result<()> {
+        if let Some(0) = self.max_inventory_nodes {
+            return Err(rship_core::Error::config(format!(
+                "invalid `max_inventory_nodes` `0` for gdrive remote `{remote_name}`: must be greater than 0"
+            )));
+        }
+        if let Some(0) = self.sync_changes_mem_cap {
+            return Err(rship_core::Error::config(format!(
+                "invalid `sync_changes_mem_cap` `0` for gdrive remote `{remote_name}`: must be greater than 0"
+            )));
+        }
+        let _ = self.parse_overflow_cooldown_secs(remote_name)?;
+        let _ = self.parse_l1_validation_ttl(remote_name)?;
+        validate_quota_coordination(
+            remote_name,
+            self.quota_group.as_deref(),
+            self.max_concurrent_processes,
+        )?;
+        Ok(())
+    }
+
     /// Filter listings to files shared with the user (`sharedWithMe = true`).
     pub fn with_shared_with_me(mut self, enabled: bool) -> Self {
         self.shared_with_me = Some(enabled);
@@ -221,6 +371,18 @@ impl GdriveRemoteConfig {
         self.access_token = Some(token.into());
         self
     }
+
+    /// Set the cross-process quota group name sharing 429 cooldowns and process slots.
+    pub fn with_quota_group(mut self, quota_group: impl Into<String>) -> Self {
+        self.quota_group = Some(quota_group.into());
+        self
+    }
+
+    /// Limit concurrent `rship` processes sharing this remote's quota group (`>= 1`).
+    pub fn with_max_concurrent_processes(mut self, max_processes: usize) -> Self {
+        self.max_concurrent_processes = Some(max_processes);
+        self
+    }
 }
 
 impl std::fmt::Debug for GdriveRemoteConfig {
@@ -235,6 +397,11 @@ impl std::fmt::Debug for GdriveRemoteConfig {
             .field("impersonate", &self.impersonate)
             .field("use_trash", &self.use_trash)
             .field("use_changes_feed", &self.use_changes_feed)
+            .field("metadata_cache", &self.metadata_cache)
+            .field("max_inventory_nodes", &self.max_inventory_nodes)
+            .field("overflow_cooldown", &self.overflow_cooldown)
+            .field("sync_changes_mem_cap", &self.sync_changes_mem_cap)
+            .field("l1_validation_ttl", &self.l1_validation_ttl)
             .field("shared_with_me", &self.shared_with_me)
             .field("trashed_only", &self.trashed_only)
             .field("write_qps", &self.write_qps)
@@ -245,6 +412,8 @@ impl std::fmt::Debug for GdriveRemoteConfig {
             .field("token_url", &self.token_url)
             .field("auth_url", &self.auth_url)
             .field("access_token", &debug_secret_opt(&self.access_token))
+            .field("quota_group", &self.quota_group)
+            .field("max_concurrent_processes", &self.max_concurrent_processes)
             .finish()
     }
 }
@@ -312,6 +481,14 @@ pub struct S3RemoteConfig {
     /// Parallel prefix listing worker count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_prefix_concurrency: Option<usize>,
+    /// Optional cross-process quota group name sharing 429 cooldowns and process slots
+    /// across multiple remote aliases (defaults to remote name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_group: Option<String>,
+    /// Optional opt-in cap on concurrent `rship` processes using this remote's quota group
+    /// (`>= 1`; unset = unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_processes: Option<usize>,
 }
 
 impl Default for S3RemoteConfig {
@@ -336,6 +513,8 @@ impl Default for S3RemoteConfig {
             kms_key_id: None,
             send_upload_checksum: None,
             list_prefix_concurrency: None,
+            quota_group: None,
+            max_concurrent_processes: None,
         }
     }
 }
@@ -467,6 +646,18 @@ impl S3RemoteConfig {
         self.list_prefix_concurrency = Some(concurrency);
         self
     }
+
+    /// Set the cross-process quota group name sharing 429 cooldowns and process slots.
+    pub fn with_quota_group(mut self, quota_group: impl Into<String>) -> Self {
+        self.quota_group = Some(quota_group.into());
+        self
+    }
+
+    /// Limit concurrent `rship` processes sharing this remote's quota group (`>= 1`).
+    pub fn with_max_concurrent_processes(mut self, max_processes: usize) -> Self {
+        self.max_concurrent_processes = Some(max_processes);
+        self
+    }
 }
 
 impl std::fmt::Debug for S3RemoteConfig {
@@ -494,6 +685,8 @@ impl std::fmt::Debug for S3RemoteConfig {
             .field("kms_key_id", &self.kms_key_id)
             .field("send_upload_checksum", &self.send_upload_checksum)
             .field("list_prefix_concurrency", &self.list_prefix_concurrency)
+            .field("quota_group", &self.quota_group)
+            .field("max_concurrent_processes", &self.max_concurrent_processes)
             .finish()
     }
 }
@@ -540,6 +733,14 @@ pub struct OnedriveRemoteConfig {
     /// Optional static Bearer access token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_token: Option<String>,
+    /// Optional cross-process quota group name sharing 429 cooldowns and process slots
+    /// across multiple remote aliases (defaults to remote name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_group: Option<String>,
+    /// Optional opt-in cap on concurrent `rship` processes using this remote's quota group
+    /// (`>= 1`; unset = unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_processes: Option<usize>,
 }
 
 impl OnedriveRemoteConfig {
@@ -613,6 +814,18 @@ impl OnedriveRemoteConfig {
         self.access_token = Some(token.into());
         self
     }
+
+    /// Set the cross-process quota group name sharing 429 cooldowns and process slots.
+    pub fn with_quota_group(mut self, quota_group: impl Into<String>) -> Self {
+        self.quota_group = Some(quota_group.into());
+        self
+    }
+
+    /// Limit concurrent `rship` processes sharing this remote's quota group (`>= 1`).
+    pub fn with_max_concurrent_processes(mut self, max_processes: usize) -> Self {
+        self.max_concurrent_processes = Some(max_processes);
+        self
+    }
 }
 
 impl std::fmt::Debug for OnedriveRemoteConfig {
@@ -629,6 +842,8 @@ impl std::fmt::Debug for OnedriveRemoteConfig {
             .field("auth_url", &self.auth_url)
             .field("token_url", &self.token_url)
             .field("access_token", &debug_secret_opt(&self.access_token))
+            .field("quota_group", &self.quota_group)
+            .field("max_concurrent_processes", &self.max_concurrent_processes)
             .finish()
     }
 }
@@ -663,6 +878,14 @@ pub struct WebdavRemoteConfig {
     /// Custom Nextcloud/OwnCloud chunked upload staging URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunked_upload_root: Option<String>,
+    /// Optional cross-process quota group name sharing 429 cooldowns and process slots
+    /// across multiple remote aliases (defaults to remote name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_group: Option<String>,
+    /// Optional opt-in cap on concurrent `rship` processes using this remote's quota group
+    /// (`>= 1`; unset = unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_processes: Option<usize>,
 }
 
 impl WebdavRemoteConfig {
@@ -732,6 +955,18 @@ impl WebdavRemoteConfig {
         self.chunked_upload_root = Some(root.into());
         self
     }
+
+    /// Set the cross-process quota group name sharing 429 cooldowns and process slots.
+    pub fn with_quota_group(mut self, quota_group: impl Into<String>) -> Self {
+        self.quota_group = Some(quota_group.into());
+        self
+    }
+
+    /// Limit concurrent `rship` processes sharing this remote's quota group (`>= 1`).
+    pub fn with_max_concurrent_processes(mut self, max_processes: usize) -> Self {
+        self.max_concurrent_processes = Some(max_processes);
+        self
+    }
 }
 
 impl std::fmt::Debug for WebdavRemoteConfig {
@@ -748,6 +983,8 @@ impl std::fmt::Debug for WebdavRemoteConfig {
             )
             .field("headers", &debug_secret_headers(&self.headers))
             .field("chunked_upload_root", &self.chunked_upload_root)
+            .field("quota_group", &self.quota_group)
+            .field("max_concurrent_processes", &self.max_concurrent_processes)
             .finish()
     }
 }
@@ -901,6 +1138,14 @@ pub struct DropboxRemoteConfig {
     /// Optional static Bearer access token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_token: Option<String>,
+    /// Optional cross-process quota group name sharing 429 cooldowns and process slots
+    /// across multiple remote aliases (defaults to remote name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_group: Option<String>,
+    /// Optional opt-in cap on concurrent `rship` processes using this remote's quota group
+    /// (`>= 1`; unset = unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_processes: Option<usize>,
 }
 
 impl DropboxRemoteConfig {
@@ -974,6 +1219,18 @@ impl DropboxRemoteConfig {
         self.access_token = Some(token.into());
         self
     }
+
+    /// Set the cross-process quota group name sharing 429 cooldowns and process slots.
+    pub fn with_quota_group(mut self, quota_group: impl Into<String>) -> Self {
+        self.quota_group = Some(quota_group.into());
+        self
+    }
+
+    /// Limit concurrent `rship` processes sharing this remote's quota group (`>= 1`).
+    pub fn with_max_concurrent_processes(mut self, max_processes: usize) -> Self {
+        self.max_concurrent_processes = Some(max_processes);
+        self
+    }
 }
 
 impl std::fmt::Debug for DropboxRemoteConfig {
@@ -990,6 +1247,8 @@ impl std::fmt::Debug for DropboxRemoteConfig {
             .field("auth_url", &self.auth_url)
             .field("token_url", &self.token_url)
             .field("access_token", &debug_secret_opt(&self.access_token))
+            .field("quota_group", &self.quota_group)
+            .field("max_concurrent_processes", &self.max_concurrent_processes)
             .finish()
     }
 }
@@ -1053,6 +1312,14 @@ pub struct GcsRemoteConfig {
     /// Optional static Bearer access token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_token: Option<String>,
+    /// Optional cross-process quota group name sharing 429 cooldowns and process slots
+    /// across multiple remote aliases (defaults to remote name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_group: Option<String>,
+    /// Optional opt-in cap on concurrent `rship` processes using this remote's quota group
+    /// (`>= 1`; unset = unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_processes: Option<usize>,
 }
 
 impl GcsRemoteConfig {
@@ -1168,6 +1435,18 @@ impl GcsRemoteConfig {
         self.access_token = Some(token.into());
         self
     }
+
+    /// Set the cross-process quota group name sharing 429 cooldowns and process slots.
+    pub fn with_quota_group(mut self, quota_group: impl Into<String>) -> Self {
+        self.quota_group = Some(quota_group.into());
+        self
+    }
+
+    /// Limit concurrent `rship` processes sharing this remote's quota group (`>= 1`).
+    pub fn with_max_concurrent_processes(mut self, max_processes: usize) -> Self {
+        self.max_concurrent_processes = Some(max_processes);
+        self
+    }
 }
 
 impl std::fmt::Debug for GcsRemoteConfig {
@@ -1191,6 +1470,8 @@ impl std::fmt::Debug for GcsRemoteConfig {
             .field("auth_url", &self.auth_url)
             .field("token_url", &self.token_url)
             .field("access_token", &debug_secret_opt(&self.access_token))
+            .field("quota_group", &self.quota_group)
+            .field("max_concurrent_processes", &self.max_concurrent_processes)
             .finish()
     }
 }
@@ -1224,6 +1505,14 @@ pub struct AzureblobRemoteConfig {
     /// Access public containers anonymously.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anonymous: Option<bool>,
+    /// Optional cross-process quota group name sharing 429 cooldowns and process slots
+    /// across multiple remote aliases (defaults to remote name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_group: Option<String>,
+    /// Optional opt-in cap on concurrent `rship` processes using this remote's quota group
+    /// (`>= 1`; unset = unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_processes: Option<usize>,
 }
 
 impl AzureblobRemoteConfig {
@@ -1279,6 +1568,18 @@ impl AzureblobRemoteConfig {
         self.anonymous = Some(anonymous);
         self
     }
+
+    /// Set the cross-process quota group name sharing 429 cooldowns and process slots.
+    pub fn with_quota_group(mut self, quota_group: impl Into<String>) -> Self {
+        self.quota_group = Some(quota_group.into());
+        self
+    }
+
+    /// Limit concurrent `rship` processes sharing this remote's quota group (`>= 1`).
+    pub fn with_max_concurrent_processes(mut self, max_processes: usize) -> Self {
+        self.max_concurrent_processes = Some(max_processes);
+        self
+    }
 }
 
 impl std::fmt::Debug for AzureblobRemoteConfig {
@@ -1292,6 +1593,8 @@ impl std::fmt::Debug for AzureblobRemoteConfig {
             .field("endpoint", &self.endpoint)
             .field("access_tier", &self.access_tier)
             .field("anonymous", &self.anonymous)
+            .field("quota_group", &self.quota_group)
+            .field("max_concurrent_processes", &self.max_concurrent_processes)
             .finish()
     }
 }
@@ -1489,6 +1792,76 @@ impl RemoteConfig {
             Self::Azureblob(_) => BackendKind::Azureblob,
             Self::Crypt(_) => BackendKind::Crypt,
         }
+    }
+
+    /// Whether constructing this backend retains `ctx.buffer_pool` inside the returned
+    /// `StorageBackend` instance.
+    ///
+    /// Kept as an exhaustive `match` (no `_` wildcard) so every future `RemoteConfig` variant
+    /// or overlay must declare its pool-retention semantics at compile time:
+    /// - `false`: safely shares `RshipClient`'s strong `backend_cache` even when a per-job
+    ///   `pool_override` is passed (preserving L0 caches and in-process locks across `src`,
+    ///   `dst`, and `--backup-dir`).
+    /// - `true`: cached via `ephemeral_pool_backend_cache` (`Weak` keyed by `(key, pool_id)`)
+    ///   when a `pool_override` is passed so ephemeral job pools are never retained across jobs.
+    pub(crate) fn retains_buffer_pool(&self) -> bool {
+        match self {
+            Self::Crypt(_) => true,
+            Self::Local(_)
+            | Self::Gdrive(_)
+            | Self::S3(_)
+            | Self::Onedrive(_)
+            | Self::Webdav(_)
+            | Self::Sftp(_)
+            | Self::Dropbox(_)
+            | Self::Gcs(_)
+            | Self::Azureblob(_) => false,
+        }
+    }
+
+    /// Configured optional `quota_group` on HTTP remotes (`None` for non-HTTP remotes or default).
+    pub fn configured_quota_group(&self) -> Option<&str> {
+        match self {
+            Self::Gdrive(c) => c.quota_group.as_deref(),
+            Self::S3(c) => c.quota_group.as_deref(),
+            Self::Onedrive(c) => c.quota_group.as_deref(),
+            Self::Webdav(c) => c.quota_group.as_deref(),
+            Self::Dropbox(c) => c.quota_group.as_deref(),
+            Self::Gcs(c) => c.quota_group.as_deref(),
+            Self::Azureblob(c) => c.quota_group.as_deref(),
+            Self::Local(_) | Self::Sftp(_) | Self::Crypt(_) => None,
+        }
+    }
+
+    /// Effective cross-process quota group name for `remote_name` (defaults to `remote_name`).
+    pub fn effective_quota_group<'a>(&'a self, remote_name: &'a str) -> &'a str {
+        self.configured_quota_group()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(remote_name)
+    }
+
+    /// Configured optional `max_concurrent_processes` limit on HTTP remotes (`None` = unlimited).
+    pub fn max_concurrent_processes(&self) -> Option<usize> {
+        match self {
+            Self::Gdrive(c) => c.max_concurrent_processes,
+            Self::S3(c) => c.max_concurrent_processes,
+            Self::Onedrive(c) => c.max_concurrent_processes,
+            Self::Webdav(c) => c.max_concurrent_processes,
+            Self::Dropbox(c) => c.max_concurrent_processes,
+            Self::Gcs(c) => c.max_concurrent_processes,
+            Self::Azureblob(c) => c.max_concurrent_processes,
+            Self::Local(_) | Self::Sftp(_) | Self::Crypt(_) => None,
+        }
+    }
+
+    /// Validate cross-process coordination keys (`quota_group`, `max_concurrent_processes`).
+    pub fn validate_coordination(&self, remote_name: &str) -> rship_core::Result<()> {
+        validate_quota_coordination(
+            remote_name,
+            self.configured_quota_group(),
+            self.max_concurrent_processes(),
+        )
     }
 
     /// Visit every `(field_name, field_value)` secret slot on this remote configuration.
@@ -1875,6 +2248,121 @@ bucket = "my-gcs"
                 assert_eq!(s.key_pem.as_deref(), Some(REDACTED_SECRET));
             }
             other => panic!("expected Sftp, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn phase2_metadata_cache_mode_serde_and_gdrive_tuning_validation() {
+        use rship_core::ErrorKind;
+        use rship_core::state::MetadataCacheMode;
+        use std::time::Duration;
+
+        // 1. MetadataCacheMode custom Deserialize accepts any case + `none` alias in JSON & TOML;
+        //    Serialize always stays lowercase.
+        for (raw, expected, canonical) in [
+            ("auto", MetadataCacheMode::Auto, "auto"),
+            ("AUTO", MetadataCacheMode::Auto, "auto"),
+            ("Auto", MetadataCacheMode::Auto, "auto"),
+            ("SpArSe", MetadataCacheMode::Sparse, "sparse"),
+            ("FULL", MetadataCacheMode::Full, "full"),
+            ("Off", MetadataCacheMode::Off, "off"),
+            ("none", MetadataCacheMode::Off, "off"),
+            ("NONE", MetadataCacheMode::Off, "off"),
+        ] {
+            let json_in = format!("\"{raw}\"");
+            let from_json: MetadataCacheMode = serde_json::from_str(&json_in).unwrap();
+            assert_eq!(from_json, expected);
+            assert_eq!(
+                serde_json::to_string(&from_json).unwrap(),
+                format!("\"{canonical}\"")
+            );
+
+            let toml_in = format!(
+                "[remotes.gd]\ntype = \"gdrive\"\nmetadata_cache = \"{raw}\"\naccess_token = \"t\"\n"
+            );
+            let app: AppConfig = toml::from_str(&toml_in).unwrap();
+            let RemoteConfig::Gdrive(g) = app.remotes.get("gd").unwrap() else {
+                panic!("expected gdrive");
+            };
+            assert_eq!(g.metadata_cache, Some(expected));
+            let toml_out = toml::to_string(&app).unwrap();
+            assert!(
+                toml_out.contains(&format!("metadata_cache = \"{canonical}\"")),
+                "expected lowercase serialization `{canonical}`, got:\n{toml_out}"
+            );
+        }
+
+        // Unknown metadata_cache value must fail deserialization in both JSON and TOML.
+        assert!(serde_json::from_str::<MetadataCacheMode>("\"invalid\"").is_err());
+        assert!(
+            toml::from_str::<AppConfig>(
+                "[remotes.gd]\ntype = \"gdrive\"\nmetadata_cache = \"bogus\"\n"
+            )
+            .is_err()
+        );
+
+        // 2. Parse & roundtrip the 4 new gdrive tuning keys.
+        let toml_cfg = r#"
+[remotes.gd]
+type = "gdrive"
+metadata_cache = "AUTO"
+max_inventory_nodes = 250000
+overflow_cooldown = "12h"
+sync_changes_mem_cap = 10000
+l1_validation_ttl = "0s"
+access_token = "tok"
+"#;
+        let app: AppConfig = toml::from_str(toml_cfg).unwrap();
+        let RemoteConfig::Gdrive(g) = app.remotes.get("gd").unwrap() else {
+            panic!("expected gdrive");
+        };
+        assert_eq!(g.metadata_cache, Some(MetadataCacheMode::Auto));
+        assert_eq!(g.max_inventory_nodes, Some(250_000));
+        assert_eq!(g.overflow_cooldown.as_deref(), Some("12h"));
+        assert_eq!(g.sync_changes_mem_cap, Some(10_000));
+        assert_eq!(g.l1_validation_ttl.as_deref(), Some("0s"));
+        g.validate("gd").unwrap();
+        assert_eq!(
+            g.parse_overflow_cooldown_secs("gd").unwrap(),
+            Some(12 * 3600)
+        );
+        assert_eq!(
+            g.parse_l1_validation_ttl("gd").unwrap(),
+            Some(Duration::ZERO)
+        );
+
+        let seven_days = GdriveRemoteConfig::new()
+            .with_overflow_cooldown("7d")
+            .with_l1_validation_ttl("90s")
+            .with_max_inventory_nodes(100)
+            .with_sync_changes_mem_cap(50);
+        seven_days.validate("gd2").unwrap();
+        assert_eq!(
+            seven_days.parse_overflow_cooldown_secs("gd2").unwrap(),
+            Some(7 * 86_400)
+        );
+        assert_eq!(
+            seven_days.parse_l1_validation_ttl("gd2").unwrap(),
+            Some(Duration::from_secs(90))
+        );
+
+        // 3. Invalid values must fail with ErrorKind::Config and clear messages.
+        let bad_cases = [
+            GdriveRemoteConfig::new().with_max_inventory_nodes(0),
+            GdriveRemoteConfig::new().with_sync_changes_mem_cap(0),
+            GdriveRemoteConfig::new().with_overflow_cooldown(""),
+            GdriveRemoteConfig::new().with_overflow_cooldown("-7d"),
+            GdriveRemoteConfig::new().with_overflow_cooldown("7q"),
+            GdriveRemoteConfig::new().with_overflow_cooldown("500ms"),
+            GdriveRemoteConfig::new().with_l1_validation_ttl(""),
+            GdriveRemoteConfig::new().with_l1_validation_ttl("-10s"),
+            GdriveRemoteConfig::new().with_l1_validation_ttl("bogus"),
+        ];
+        for bad in bad_cases {
+            let err = bad
+                .validate("gd_bad")
+                .expect_err("invalid gdrive tuning config must fail validation");
+            assert_eq!(err.kind, ErrorKind::Config, "unexpected error kind: {err}");
         }
     }
 }

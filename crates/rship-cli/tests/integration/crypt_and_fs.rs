@@ -665,3 +665,267 @@ fn cli_dogfood_regressions_single_file_ops_crypt_subprefix_and_bisync_resync() {
     assert_eq!(resync_json["copied_b_to_a"], 1);
     assert_eq!(std::fs::read(ba.join("keep.txt")).unwrap(), b"v1");
 }
+
+#[cfg(unix)]
+mod unix_signal_tests {
+    use crate::rship_bin;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    use tempfile::TempDir;
+
+    fn wait_for_rcat_spool_dir(runs_dir: &Path, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Ok(entries) = std::fs::read_dir(runs_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if name.to_string_lossy().starts_with("run-rcat-")
+                        && entry.path().join("spool").is_dir()
+                    {
+                        return true;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    fn run_rcat_and_signal(sig: libc::c_int, expected_exit_code: i32, label: &str) {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let dst_file = tmp.path().join("out.bin");
+
+        let mut child = Command::new(rship_bin())
+            .args([
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+                "rcat",
+                dst_file.to_str().unwrap(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        // Keep stdin open and never write to it so `tokio::io::stdin()` stays blocked
+        // in its `spawn_blocking` read thread.
+        let _open_stdin = child.stdin.take().expect("piped stdin");
+
+        // Wait until `rcat` has created `<state_dir>/runs/rcat-*/spool`, proving Tokio
+        // and `run_cancellable`'s signal handlers are registered and `stdin.read` is live.
+        if !wait_for_rcat_spool_dir(&state_dir.join("runs"), Duration::from_secs(5)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{label}: rcat never reached stdin spool stage");
+        }
+        // Tiny yield so `SpoolSeekableSource::from_stream` enters its first `stdin.read().await`.
+        std::thread::sleep(Duration::from_millis(30));
+
+        let pid = child.id() as libc::pid_t;
+        let sent_at = Instant::now();
+        // SAFETY: sending a standard POSIX signal to our own live child process PID.
+        let rc = unsafe { libc::kill(pid, sig) };
+        assert_eq!(rc, 0, "{label}: libc::kill failed");
+
+        let deadline = sent_at + Duration::from_secs(2);
+        let status = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "{label}: `rship rcat` hung for >2s after signal (runtime drop blocked on stdin)"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let elapsed = sent_at.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "{label}: exit took too long: {elapsed:?}"
+        );
+        assert_eq!(
+            status.code(),
+            Some(expected_exit_code),
+            "{label}: expected exit code {expected_exit_code}, got status {status:?}"
+        );
+    }
+
+    #[test]
+    fn phase3_r7_rcat_exits_130_on_sigint_and_143_on_sigterm_within_2s() {
+        run_rcat_and_signal(libc::SIGINT, 130, "SIGINT");
+        run_rcat_and_signal(libc::SIGTERM, 143, "SIGTERM");
+    }
+
+    fn send(child: &std::process::Child, sig: libc::c_int) {
+        // SAFETY: sending a standard POSIX signal to our own live child process PID.
+        let rc = unsafe { libc::kill(child.id() as libc::pid_t, sig) };
+        assert_eq!(rc, 0, "libc::kill failed");
+    }
+
+    fn wait_until(
+        child: &mut std::process::Child,
+        timeout: Duration,
+        label: &str,
+    ) -> std::process::ExitStatus {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                return st;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{label}: still running {timeout:?} after the signal");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A signal sent at any point during startup (resolution, locking, journal setup) must
+    /// end the run: either the handler is not installed yet (default disposition kills the
+    /// process) or the process-lifetime listener handles it (exit 143). It is never lost.
+    #[test]
+    fn phase6_early_sigterm_never_leaves_a_copy_running() {
+        use std::os::unix::process::ExitStatusExt;
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("big.bin"), vec![7u8; 2 * 1024 * 1024]).unwrap();
+        // Fine steps across process startup (where a signal used to fall between the
+        // resolve-phase listener and the transfer's handler), then a few later points.
+        let delays = (0..=80u64).step_by(2).chain([100, 125, 150]);
+        for delay_ms in delays {
+            let dst = tmp.path().join(format!("dst-{delay_ms}"));
+            let state = tmp.path().join(format!("state-{delay_ms}"));
+            let mut child = Command::new(rship_bin())
+                .args([
+                    "--state-dir",
+                    state.to_str().unwrap(),
+                    "copy",
+                    src.to_str().unwrap(),
+                    dst.to_str().unwrap(),
+                    "--bwlimit",
+                    "100k",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            send(&child, libc::SIGTERM);
+            let label = format!("SIGTERM after {delay_ms}ms");
+            let status = wait_until(&mut child, Duration::from_secs(5), &label);
+            assert!(
+                status.code() == Some(143) || status.signal() == Some(libc::SIGTERM),
+                "{label}: unexpected status {status:?}"
+            );
+        }
+    }
+
+    /// With stdout a pipe nobody reads, the command blocks writing. SIGINT must still end
+    /// the process with 130: `cat` is cancellable directly, `ls -R` (blocked in a synchronous
+    /// write) via the listener's acknowledgement grace period.
+    #[test]
+    fn phase6_sigint_exits_130_while_stdout_is_a_stalled_pipe() {
+        let tmp = TempDir::new().unwrap();
+        let big = tmp.path().join("big.bin");
+        std::fs::write(&big, vec![1u8; 8 * 1024 * 1024]).unwrap();
+        let tree = tmp.path().join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        for i in 0..4000 {
+            std::fs::write(tree.join(format!("file-{i:05}.txt")), b"").unwrap();
+        }
+        let cases: [(&str, Vec<&str>); 2] = [
+            ("cat", vec!["cat", big.to_str().unwrap()]),
+            ("ls -R", vec!["ls", "--recursive", tree.to_str().unwrap()]),
+        ];
+        for (label, args) in cases {
+            let state = tmp.path().join(format!("state-{}", label.replace(' ', "")));
+            let mut child = Command::new(rship_bin())
+                .args(["--state-dir", state.to_str().unwrap()])
+                .args(&args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            // Keep the read end open but never read: the 64 KiB pipe buffer fills up.
+            let _stalled = child.stdout.take();
+            std::thread::sleep(Duration::from_millis(800));
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "{label}: must be blocked on the stalled pipe"
+            );
+            let sent_at = Instant::now();
+            send(&child, libc::SIGINT);
+            let status = wait_until(&mut child, Duration::from_secs(5), label);
+            assert_eq!(status.code(), Some(130), "{label}: {status:?}");
+            assert!(
+                sent_at.elapsed() < Duration::from_secs(4),
+                "{label}: took {:?}",
+                sent_at.elapsed()
+            );
+        }
+    }
+
+    /// `rship ls -R | head -n 2` and friends: a reader closing the pipe ends the command
+    /// quietly with exit 0 instead of a broken-pipe panic or error.
+    #[test]
+    fn phase6_closed_stdout_pipe_exits_0_quietly() {
+        use std::io::{BufRead, BufReader, Read};
+        let tmp = TempDir::new().unwrap();
+        let tree = tmp.path().join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        for i in 0..3000 {
+            std::fs::write(tree.join(format!("file-{i:05}.txt")), b"x").unwrap();
+        }
+        let big = tmp.path().join("big.bin");
+        std::fs::write(&big, vec![2u8; 8 * 1024 * 1024]).unwrap();
+        let cases: [(&str, Vec<&str>); 3] = [
+            ("ls -R", vec!["ls", "--recursive", tree.to_str().unwrap()]),
+            ("hashsum", vec!["hashsum", "sha256", tree.to_str().unwrap()]),
+            ("cat", vec!["cat", big.to_str().unwrap()]),
+        ];
+        for (label, args) in cases {
+            let state = tmp.path().join(format!("state-{label}").replace(' ', ""));
+            let mut child = Command::new(rship_bin())
+                .args(["--state-dir", state.to_str().unwrap()])
+                .args(&args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            {
+                // Read a little, then close the pipe like `head -n 2` does.
+                let mut reader = BufReader::new(child.stdout.take().unwrap());
+                let mut line = String::new();
+                if label == "cat" {
+                    let mut buf = [0u8; 4096];
+                    reader.read_exact(&mut buf).unwrap();
+                } else {
+                    reader.read_line(&mut line).unwrap();
+                    reader.read_line(&mut line).unwrap();
+                }
+            }
+            let status = wait_until(&mut child, Duration::from_secs(20), label);
+            let mut stderr = String::new();
+            child
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut stderr)
+                .unwrap();
+            assert_eq!(
+                status.code(),
+                Some(0),
+                "{label}: {status:?}, stderr: {stderr}"
+            );
+            assert!(stderr.is_empty(), "{label}: unexpected stderr: {stderr}");
+        }
+    }
+}

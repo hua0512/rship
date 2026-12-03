@@ -419,9 +419,23 @@ pub async fn post_save_interactive(
             false,
             ctx.runtime_options.clone(),
         )?;
-        let test_res = execute_config_test(remote_name, false, &mut rt).await;
+        let test_res = tokio::select! {
+            biased;
+            sig = super::wait_for_interrupt_signal() => {
+                crate::tui::restore_cursor_if_hidden();
+                Err(crate::errors::signal_cancelled_err(
+                    format!("connection test interrupted by {}", sig.as_str()),
+                    sig.exit_code(),
+                ))
+            }
+            res = execute_config_test(remote_name, false, &mut rt) => res,
+        };
         let _ = rt.shutdown().await;
         if let Err(e) = test_res {
+            // A signal ends the wizard (exit 130 / 143); never print it and prompt again.
+            if crate::errors::is_signal_cancelled(&e) {
+                return Err(e);
+            }
             crate::ui::print_error(&e);
             if prompt::confirm(
                 &format!("Edit `{remote_name}` settings to fix the issue?"),
@@ -677,9 +691,23 @@ pub async fn execute_config_interactive(
                         false,
                         rship::RuntimeOptions::default(),
                     )?;
-                    let res = execute_config_test(target, false, &mut rt).await;
+                    let res = tokio::select! {
+                        biased;
+                        sig = super::wait_for_interrupt_signal() => {
+                            crate::tui::restore_cursor_if_hidden();
+                            Err(crate::errors::signal_cancelled_err(
+                                format!("connection test interrupted by {}", sig.as_str()),
+                                sig.exit_code(),
+                            ))
+                        }
+                        r = execute_config_test(target, false, &mut rt) => r,
+                    };
                     let _ = rt.shutdown().await;
                     if let Err(e) = res {
+                        // A signal ends the menu (exit 130 / 143) instead of continuing it.
+                        if crate::errors::is_signal_cancelled(&e) {
+                            return Err(e);
+                        }
                         crate::ui::print_error(&e);
                     }
                 }
@@ -783,7 +811,7 @@ pub async fn execute_config_test(
     let (endpoint, quota) = if let Some(ep) = service_ep {
         (ep, None)
     } else {
-        let (backend, prefix) = rt.resolve_backend(&spec, None)?;
+        let (backend, prefix) = rt.resolve_backend(&spec, None).await?;
         let mut ls = backend.list_stream(&prefix, false).await?;
         if let Some(Err(e)) = ls.next().await {
             return Err(e.into());

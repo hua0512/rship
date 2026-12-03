@@ -71,6 +71,16 @@ pub struct TransferEngine {
     events: Option<Arc<dyn EventSink>>,
 }
 
+/// Whether a transfer job in `mode` should request a full persistent mirror sync
+/// (`ListOptions::prefer_full_sync`) when listing endpoints.
+///
+/// Only [`JobMode::Sync`] sets `prefer_full_sync = true`; [`JobMode::Copy`] and
+/// [`JobMode::Move`] stream directly without triggering a cold full-drive bootstrap.
+#[inline]
+pub(crate) fn mode_prefers_full_sync(mode: JobMode) -> bool {
+    matches!(mode, JobMode::Sync)
+}
+
 impl TransferEngine {
     /// Build an engine copying `src` to `dst`.
     ///
@@ -437,17 +447,27 @@ impl TransferEngine {
         &self,
         backend: &Arc<dyn StorageBackend>,
         prefix: &RelPath,
-        filter: &FilterSet,
+        cfg: &EngineConfig,
         scan_started_ns: i64,
         is_src: bool,
         index: &Arc<dyn SyncDiffIndex>,
     ) -> (bool, u64, Vec<TransferErrorInfo>, ProtectedDirs) {
+        let filter = &cfg.filter;
         let mut errors = Vec::new();
         let mut complete = true;
         let mut files_observed = 0u64;
         let mut protected_dirs = ProtectedDirs::default();
-        let list_opts = ListOptions::recursive().with_filter_pruning(filter, prefix);
-        let stream = match backend.list_with_options(prefix, &list_opts).await {
+        let list_opts = ListOptions::recursive()
+            .with_prefer_full_sync(mode_prefers_full_sync(cfg.mode))
+            .with_filter_pruning(filter, prefix);
+        let stream_res = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => {
+                return (false, 0, errors, protected_dirs);
+            }
+            res = backend.list_with_options(prefix, &list_opts) => res,
+        };
+        let stream = match stream_res {
             Ok(s) => s,
             Err(e) if !is_src && backend.kind() == "local" && e.kind == ErrorKind::NotFound => {
                 // Brand-new local destination directory (e.g. `rship copy ./src ./new_dst`):
@@ -467,11 +487,20 @@ impl TransferEngine {
 
         let mut stream = stream;
         let mut batch = Vec::with_capacity(OBSERVE_BATCH_SIZE);
-        while let Some(item) = stream.next().await {
-            if self.cancel.is_cancelled() {
-                complete = false;
-                break;
-            }
+        let cancelled = self.cancel.cancelled();
+        tokio::pin!(cancelled);
+        loop {
+            let item = tokio::select! {
+                biased;
+                () = &mut cancelled => {
+                    complete = false;
+                    break;
+                }
+                next = stream.next() => match next {
+                    Some(item) => item,
+                    None => break,
+                },
+            };
             match item {
                 Ok(mut entry) => {
                     // Strip prefix so `nfc_path` and `raw_path` are relative to the sync root.

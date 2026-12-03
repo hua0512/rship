@@ -1119,3 +1119,259 @@ fn policy_decision_and_classify_common_http_status_helpers() {
         PolicyDecision::AuthRefresh
     ));
 }
+
+#[tokio::test]
+async fn phase4_r5d_control_plane_429_enforces_1s_shared_window_floor_and_retry_after() {
+    use rship_transport::{FileCooldownStore, SharedCooldownStore};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let store: Arc<dyn SharedCooldownStore> = Arc::new(FileCooldownStore::new(tmp.path()));
+
+    // 1. 429 with NO Retry-After and small base_delay (200ms) -> shared window MUST be >= 1s
+    //    so peers polling once per second reliably observe it.
+    let clock = Arc::new(VirtualClock::new_instant_sleep(1_700_000_000));
+    let t0_ms = clock.now_unix_nanos() / 1_000_000;
+    let scope = LimiterScope::control("gdrive-r5d", "u").with_quota_group("r5d-grp");
+    let limiter = Arc::new(ScopedLimiter::with_shared_cooldown(
+        scope.clone(),
+        RateLimiterConfig::new(),
+        clock.clone(),
+        Some(Arc::clone(&store)),
+    ));
+    let cfg = RetryPolicyConfig::new()
+        .with_max_retries(2)
+        .with_delays(Duration::from_millis(200), Duration::from_secs(30));
+    let mut steps = VecDeque::from([
+        Ok((
+            http_resp(StatusCode::TOO_MANY_REQUESTS, HeaderMap::new(), "slow"),
+            (),
+        )),
+        Ok((http_resp(StatusCode::OK, HeaderMap::new(), "ok"), ())),
+    ]);
+
+    execute_policy_loop(
+        &limiter,
+        "r5d-no-ra",
+        &cfg,
+        Idempotency::Idempotent,
+        || {
+            let next = steps.pop_front().expect("step");
+            async move { next }
+        },
+        |()| async { Ok(false) },
+        |resp| {
+            if resp.status.is_success() {
+                PolicyDecision::Ok(())
+            } else {
+                PolicyDecision::Retry(Error::rate_limited("429", None))
+            }
+        },
+        |err| async move { Ok(ReconcileAction::Fail(err)) },
+    )
+    .await
+    .expect("must recover");
+    limiter.flush_shared_cooldown_writes().await;
+
+    let persisted = store
+        .read_backoff_until_ms(&scope, t0_ms)
+        .expect("control-plane 429 without Retry-After must write a shared cooldown record");
+    assert_eq!(
+        persisted,
+        t0_ms + 1_000,
+        "shared window for sub-1s backoff delay must be clamped up to 1s floor"
+    );
+    // Without an explicit `Retry-After`, local retry uses the sub-1s full-jitter backoff
+    // (<= 400ms on attempt 1 with base_delay=200ms) instead of freezing in-process workers
+    // for the 1s cross-process broadcast floor, AND must not mistake its own 1s broadcast
+    // file for a peer cooldown wave.
+    let elapsed_ms = (clock.now_unix_nanos() / 1_000_000) - t0_ms;
+    assert!(
+        elapsed_ms <= 400,
+        "headerless control-plane 429 must not freeze locally for 1s, got {elapsed_ms}ms"
+    );
+
+    // 2. 429 with Retry-After: 6 -> writes exact 6s window from when the 429 is observed,
+    //    and local own-throttle pause honors the exact 6s window with zero wake jitter.
+    let clock2 = Arc::new(VirtualClock::new_instant_sleep(1_700_000_100));
+    let t1_ms = clock2.now_unix_nanos() / 1_000_000;
+    let limiter2 = Arc::new(ScopedLimiter::with_shared_cooldown(
+        scope.clone(),
+        RateLimiterConfig::new(),
+        clock2.clone(),
+        Some(Arc::clone(&store)),
+    ));
+    let mut hdrs_6 = HeaderMap::new();
+    hdrs_6.insert(http::header::RETRY_AFTER, HeaderValue::from_static("6"));
+    let mut steps2 = VecDeque::from([
+        Ok((http_resp(StatusCode::TOO_MANY_REQUESTS, hdrs_6, "slow"), ())),
+        Ok((http_resp(StatusCode::OK, HeaderMap::new(), "ok"), ())),
+    ]);
+    execute_policy_loop(
+        &limiter2,
+        "r5d-ra-6",
+        &cfg,
+        Idempotency::Idempotent,
+        || {
+            let next = steps2.pop_front().expect("step");
+            async move { next }
+        },
+        |()| async { Ok(false) },
+        |resp| {
+            if resp.status.is_success() {
+                PolicyDecision::Ok(())
+            } else {
+                let ra = parse_retry_after(&resp.headers);
+                PolicyDecision::Retry(Error::rate_limited("429", ra))
+            }
+        },
+        |err| async move { Ok(ReconcileAction::Fail(err)) },
+    )
+    .await
+    .expect("must recover after Retry-After: 6");
+    limiter2.flush_shared_cooldown_writes().await;
+    assert_eq!(
+        store.read_backoff_until_ms(&scope, t1_ms),
+        Some(t1_ms + 6_000)
+    );
+    let elapsed_ra_ms = (clock2.now_unix_nanos() / 1_000_000) - t1_ms;
+    assert_eq!(
+        elapsed_ra_ms, 6_000,
+        "explicit Retry-After: 6 must pause locally for the exact 6s window without jitter"
+    );
+}
+
+/// A throttled `503` on a non-idempotent request triggers a reconcile probe. The probe is
+/// another request against the throttled endpoint, so it must wait out the cooldown window
+/// recorded from the throttle (`Retry-After: 4`) instead of going out immediately.
+#[tokio::test]
+async fn phase6_throttled_503_opens_cooldown_before_reconcile_probe() {
+    let clock = Arc::new(VirtualClock::new_instant_sleep(1_700_000_000));
+    let t0_ms = clock.now_unix_nanos() / 1_000_000;
+    let limiter = Arc::new(ScopedLimiter::new(
+        LimiterScope::control("reconcile-cooldown", "u"),
+        RateLimiterConfig::new(),
+        clock.clone(),
+    ));
+    let cfg = RetryPolicyConfig::new()
+        .with_max_retries(3)
+        .with_delays(Duration::from_millis(20), Duration::from_secs(30));
+    let mut hdrs = HeaderMap::new();
+    hdrs.insert(http::header::RETRY_AFTER, HeaderValue::from_static("4"));
+    let mut steps = VecDeque::from([Ok((
+        http_resp(StatusCode::SERVICE_UNAVAILABLE, hdrs, "SlowDown"),
+        (),
+    ))]);
+    let probe_at_ms = Arc::new(std::sync::Mutex::new(None::<i64>));
+    let probe_at_c = probe_at_ms.clone();
+    let limiter_c = limiter.clone();
+    let clock_c = clock.clone();
+
+    let val = execute_policy_loop(
+        &limiter,
+        "reconcile-after-503",
+        &cfg,
+        Idempotency::NonIdempotent,
+        || {
+            let next = steps.pop_front().expect("only one send expected");
+            async move { next }
+        },
+        |()| async { Ok(false) },
+        |resp| {
+            let ra = parse_retry_after(&resp.headers);
+            PolicyDecision::Retry(Error::rate_limited("503 SlowDown", ra))
+        },
+        |_err| {
+            let limiter = limiter_c.clone();
+            let clock = clock_c.clone();
+            let probe_at = probe_at_c.clone();
+            async move {
+                // The reconcile probe goes through the same limiter as any request.
+                limiter.acquire_send_permit().await;
+                *probe_at.lock().unwrap() = Some(clock.now_unix_nanos() / 1_000_000);
+                Ok(ReconcileAction::Resolved("committed".to_string()))
+            }
+        },
+    )
+    .await
+    .expect("reconcile resolves");
+    assert_eq!(val, "committed");
+    let probe_ms = probe_at_ms.lock().unwrap().expect("probe ran");
+    assert!(
+        probe_ms >= t0_ms + 4_000,
+        "reconcile probe must wait out the 4s throttle window, went out after {}ms",
+        probe_ms - t0_ms
+    );
+}
+
+#[tokio::test]
+async fn perf_throttled_503_reconcile_retry_does_not_double_sleep_retry_after() {
+    // When a non-idempotent 503 with `Retry-After: 4` opens the cooldown window before
+    // `reconcile` and the reconcile probe already waited out those 4s before returning `Retry`,
+    // the retry loop must NOT sleep a second 4s (8s total).
+    let clock = Arc::new(VirtualClock::new_instant_sleep(1_700_000_000));
+    let limiter = Arc::new(ScopedLimiter::new(
+        LimiterScope::control("reconcile-no-double-sleep", "u"),
+        RateLimiterConfig::new(),
+        clock.clone(),
+    ));
+    // Warm up measured send rate (~100 req/s) so post-4s CUBIC pacing is ~14ms rather than
+    // the cold 0.7 req/s floor (~1428ms).
+    for _ in 0..50 {
+        limiter.record_success(false, false);
+    }
+    clock.advance(Duration::from_millis(500));
+    for _ in 0..50 {
+        limiter.record_success(false, false);
+    }
+    clock.advance(Duration::from_millis(500));
+    limiter.record_success(false, false);
+    let t0_ms = clock.now_unix_nanos() / 1_000_000;
+    let cfg = RetryPolicyConfig::new()
+        .with_max_retries(3)
+        .with_delays(Duration::from_millis(20), Duration::from_secs(30));
+    let mut hdrs = HeaderMap::new();
+    hdrs.insert(http::header::RETRY_AFTER, HeaderValue::from_static("4"));
+    let mut steps = VecDeque::from([
+        Ok((
+            http_resp(StatusCode::SERVICE_UNAVAILABLE, hdrs, "SlowDown"),
+            (),
+        )),
+        Ok((http_resp(StatusCode::OK, HeaderMap::new(), "ok"), ())),
+    ]);
+    let limiter_c = limiter.clone();
+
+    let val = execute_policy_loop(
+        &limiter,
+        "reconcile-retry-503",
+        &cfg,
+        Idempotency::NonIdempotent,
+        || {
+            let next = steps.pop_front().expect("step");
+            async move { next }
+        },
+        |()| async { Ok(false) },
+        |resp| {
+            if resp.status.is_success() {
+                PolicyDecision::Ok("done".to_string())
+            } else {
+                let ra = parse_retry_after(&resp.headers);
+                PolicyDecision::Retry(Error::rate_limited("503 SlowDown", ra))
+            }
+        },
+        |err| {
+            let limiter = limiter_c.clone();
+            async move {
+                limiter.acquire_send_permit().await;
+                Ok(ReconcileAction::Retry(err))
+            }
+        },
+    )
+    .await
+    .expect("retry succeeds");
+    assert_eq!(val, "done");
+    let elapsed_ms = (clock.now_unix_nanos() / 1_000_000) - t0_ms;
+    assert!(
+        (4_000..4_200).contains(&elapsed_ms),
+        "reconcile retry must credit the 4s already waited by the probe instead of sleeping 8s, got {elapsed_ms}ms"
+    );
+}

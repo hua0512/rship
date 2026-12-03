@@ -14,6 +14,7 @@ use rship_core::source::{ByteStream, DataSource};
 use rship_core::state::{DstPrecondition, OperationRecord};
 use rship_core::types::{ByteRange, Checksum, Entry, EntryKind, HashKind};
 use rship_core::{Error, Result, RetryClass};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex as StdMutex};
 use tracing::debug;
 
@@ -33,8 +34,14 @@ use crate::gdrive::query::{
 };
 
 use super::streams::GdriveRangeReader;
-use super::tree::ProbeFileOutcome;
+use super::tree::{EnsuredDir, ProbeFileOutcome};
 use super::{DriveFile, GdriveBackend, GdriveSessionMeta};
+
+struct PreparedUploadTarget {
+    file_name: String,
+    parent: EnsuredDir,
+    existing_id: Option<String>,
+}
 
 impl GdriveBackend {
     pub(super) async fn open_read_impl(
@@ -102,41 +109,44 @@ impl GdriveBackend {
                     }
                 }
 
-                if !resolved_to_non_shortcut && self.inner.cfg.use_changes_feed {
+                if !resolved_to_non_shortcut && self.is_known_regular_file(&resolved_id) {
+                    resolved_to_non_shortcut = true;
+                }
+
+                if !resolved_to_non_shortcut {
                     let scope = self.scope();
-                    for _ in 0..8 {
-                        let Ok(Some(rec)) = self
-                            .inner
-                            .inventory
-                            .get_node(&scope.remote_name, &scope.corpus_id, &resolved_id)
-                            .await
-                        else {
-                            break;
-                        };
-                        if rec.kind == EntryKind::Directory {
-                            return Err(Error::invalid_path(format!(
-                                "cannot open directory `{}` for reading",
-                                path.nfc_path
-                            )));
-                        }
-                        if let Some((tk, tid)) = decode_shortcut_ref(&rec) {
-                            if tk == ShortcutTargetKind::Folder {
+                    if self.ensure_l1_ready_for_point_op(&scope).await? {
+                        for _ in 0..8 {
+                            let Ok(Some(rec)) =
+                                self.inner.inventory.get_node(&scope, &resolved_id).await
+                            else {
+                                break;
+                            };
+                            if rec.kind == EntryKind::Directory {
                                 return Err(Error::invalid_path(format!(
                                     "cannot open directory `{}` for reading",
                                     path.nfc_path
                                 )));
                             }
-                            if !visited.insert(tid.to_string()) {
+                            if let Some((tk, tid)) = decode_shortcut_ref(&rec) {
+                                if tk == ShortcutTargetKind::Folder {
+                                    return Err(Error::invalid_path(format!(
+                                        "cannot open directory `{}` for reading",
+                                        path.nfc_path
+                                    )));
+                                }
+                                if !visited.insert(tid.to_string()) {
+                                    break;
+                                }
+                                resolved_id = tid.to_string();
+                                if tk == ShortcutTargetKind::File {
+                                    // Check next iteration only if target happens to be in inventory;
+                                    // if external, `get_node` returns `None` and breaks with `tid`.
+                                    continue;
+                                }
+                            } else {
                                 break;
                             }
-                            resolved_id = tid.to_string();
-                            if tk == ShortcutTargetKind::File {
-                                // Check next iteration only if target happens to be in inventory;
-                                // if external, `get_node` returns `None` and breaks with `tid`.
-                                continue;
-                            }
-                        } else {
-                            break;
                         }
                     }
                 }
@@ -181,18 +191,26 @@ impl GdriveBackend {
     async fn prepare_upload_target(
         &self,
         init: &UploadInit,
-    ) -> Result<(String, String, Option<String>)> {
+        stale_dir_ids: Option<&HashSet<String>>,
+    ) -> Result<PreparedUploadTarget> {
         let file_name = init
             .dst_path
             .file_name()
             .ok_or_else(|| Error::invalid_path("cannot upload to root path"))?
             .to_string();
         let parent_rel = init.dst_path.parent().unwrap_or_else(RelPath::root);
-        let parent_id = self.ensure_dir_chain(&parent_rel).await?;
+        let parent = match stale_dir_ids {
+            Some(stale) => self.ensure_dir_chain_bypassing(&parent_rel, stale).await?,
+            None => self.ensure_dir_chain(&parent_rel).await?,
+        };
         let existing_id = self
-            .resolve_existing_file_id_for_upload(init, &parent_id, &file_name)
+            .resolve_existing_file_id_for_upload(init, &parent.id, &file_name)
             .await?;
-        Ok((file_name, parent_id, existing_id))
+        Ok(PreparedUploadTarget {
+            file_name,
+            parent,
+            existing_id,
+        })
     }
 
     /// Single-shot `uploadType=multipart` (`multipart/related`) for small files (`<= 5 MiB`).
@@ -204,7 +222,14 @@ impl GdriveBackend {
         init: &UploadInit,
         body: ByteStream,
     ) -> Result<Entry> {
-        let (file_name, parent_id, existing_id) = self.prepare_upload_target(init).await?;
+        let target = self.prepare_upload_target(init, None).await?;
+        let PreparedUploadTarget {
+            file_name,
+            parent,
+            existing_id,
+        } = target;
+        let parent_id = parent.id;
+        let cached_ancestors = parent.cached_ancestors;
 
         let mtime_rfc3339 = format_rfc3339_millis(init.src_mtime_ns);
         let (method, url, meta_json, new_file_id) = if let Some(fid) = existing_id {
@@ -357,8 +382,20 @@ impl GdriveBackend {
                 false,
                 self.inner.cfg.stop_on_upload_limit,
             );
+            if err.is_not_found()
+                && new_file_id.is_some()
+                && !cached_ancestors.is_empty()
+                && self.heal_stale_dir_cache(&cached_ancestors).await
+            {
+                return Err(Error::network(format!(
+                    "stale cached parent directory `{parent_id}` returned 404 during multipart upload; cache refreshed, retry single-shot"
+                )));
+            }
             if err.retry == RetryClass::Throttled {
-                self.inner.data_limiter.record_throttle();
+                self.inner.data_limiter.record_throttle_with_cooldown(
+                    err.retry_after,
+                    rship_transport::DEFAULT_DATA_THROTTLE_COOLDOWN,
+                );
             }
             return Err(err);
         }
@@ -383,7 +420,39 @@ impl GdriveBackend {
     /// - New destination object -> pre-generates `fileId` (`files.generateIds`) and issues
     ///   `POST /upload/drive/v3/files?uploadType=resumable` with `id` + `appProperties.rship_op_id`.
     pub(super) async fn begin_upload_impl(&self, init: &UploadInit) -> Result<UploadSessionInit> {
-        let (file_name, parent_id, existing_id) = self.prepare_upload_target(init).await?;
+        let mut stale_ancestors = None;
+        match self
+            .begin_upload_once(init, None, &mut stale_ancestors)
+            .await
+        {
+            Ok(session) => Ok(session),
+            Err(err) if err.is_not_found() => {
+                let Some(ancestors) = stale_ancestors else {
+                    return Err(err);
+                };
+                self.heal_stale_dir_cache(&ancestors).await;
+                let stale_ids: HashSet<String> = ancestors.into_iter().collect();
+                let mut ignored = None;
+                self.begin_upload_once(init, Some(&stale_ids), &mut ignored)
+                    .await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn begin_upload_once(
+        &self,
+        init: &UploadInit,
+        stale_dir_ids: Option<&HashSet<String>>,
+        stale_on_err: &mut Option<Vec<String>>,
+    ) -> Result<UploadSessionInit> {
+        let PreparedUploadTarget {
+            file_name,
+            parent,
+            existing_id,
+        } = self.prepare_upload_target(init, stale_dir_ids).await?;
+        let parent_id = parent.id;
+        let cached_ancestors = parent.cached_ancestors;
 
         let mtime_rfc3339 = format_rfc3339_millis(init.src_mtime_ns);
         let (method, url, meta_json, file_id, is_update) = if let Some(fid) = existing_id {
@@ -433,7 +502,7 @@ impl GdriveBackend {
         let policy_cfg = self.retry_policy_config(true);
         let stop_on_upload_limit = self.inner.cfg.stop_on_upload_limit;
 
-        let session_uri = execute_with_auth_policy(
+        let session_uri = match execute_with_auth_policy(
             &self.inner.transport,
             &self.inner.control_limiter,
             "gdrive begin_upload",
@@ -505,7 +574,16 @@ impl GdriveBackend {
                 }
             },
         )
-        .await?;
+        .await
+        {
+            Ok(uri) => uri,
+            Err(err) => {
+                if !is_update && err.is_not_found() && !cached_ancestors.is_empty() {
+                    *stale_on_err = Some(cached_ancestors);
+                }
+                return Err(err);
+            }
+        };
 
         let backend_meta = serde_json::to_string(&GdriveSessionMeta {
             file_id: file_id.clone(),
@@ -742,7 +820,10 @@ impl GdriveBackend {
             self.inner.cfg.stop_on_upload_limit,
         );
         if err.retry == RetryClass::Throttled {
-            self.inner.data_limiter.record_throttle();
+            self.inner.data_limiter.record_throttle_with_cooldown(
+                err.retry_after,
+                rship_transport::DEFAULT_DATA_THROTTLE_COOLDOWN,
+            );
         }
         Err(err)
     }
@@ -1034,42 +1115,46 @@ impl GdriveBackend {
                     }
                 }
 
+                if resolved_file_id.is_none() && self.is_known_regular_file(&cur_id) {
+                    resolved_file_id = Some(cur_id.clone());
+                }
+
                 if resolved_file_id.is_none() {
                     let scope = self.scope();
-                    let mut last_sc_kind: Option<ShortcutTargetKind> = None;
-                    let mut hopped_in_inventory = false;
-                    for _ in 0..8 {
-                        if let Ok(Some(rec)) = self
-                            .inner
-                            .inventory
-                            .get_node(&scope.remote_name, &scope.corpus_id, &cur_id)
-                            .await
-                        {
-                            if (!self.inner.cfg.trashed_only && rec.trashed)
-                                || rec.kind == EntryKind::Directory
+                    if self.ensure_l1_ready_for_point_op(&scope).await? {
+                        let mut last_sc_kind: Option<ShortcutTargetKind> = None;
+                        let mut hopped_in_inventory = false;
+                        for _ in 0..8 {
+                            if let Ok(Some(rec)) =
+                                self.inner.inventory.get_node(&scope, &cur_id).await
                             {
-                                return Ok(None);
-                            }
-                            if let Some((tk, tid)) = decode_shortcut_ref(&rec) {
-                                if tk == ShortcutTargetKind::Folder {
+                                if (!self.inner.cfg.trashed_only && rec.trashed)
+                                    || rec.kind == EntryKind::Directory
+                                {
                                     return Ok(None);
                                 }
-                                if !visited.insert(tid.to_string()) {
-                                    return Ok(None);
+                                if let Some((tk, tid)) = decode_shortcut_ref(&rec) {
+                                    if tk == ShortcutTargetKind::Folder {
+                                        return Ok(None);
+                                    }
+                                    if !visited.insert(tid.to_string()) {
+                                        return Ok(None);
+                                    }
+                                    cur_id = tid.to_string();
+                                    last_sc_kind = Some(tk);
+                                    hopped_in_inventory = true;
+                                    continue;
                                 }
-                                cur_id = tid.to_string();
-                                last_sc_kind = Some(tk);
-                                hopped_in_inventory = true;
-                                continue;
+                                resolved_file_id = Some(rec.file_id);
+                                break;
+                            } else {
+                                if hopped_in_inventory
+                                    && last_sc_kind == Some(ShortcutTargetKind::File)
+                                {
+                                    resolved_file_id = Some(cur_id.clone());
+                                }
+                                break;
                             }
-                            resolved_file_id = Some(rec.file_id);
-                            break;
-                        } else {
-                            if hopped_in_inventory && last_sc_kind == Some(ShortcutTargetKind::File)
-                            {
-                                resolved_file_id = Some(cur_id.clone());
-                            }
-                            break;
                         }
                     }
                 }
@@ -1098,6 +1183,7 @@ impl GdriveBackend {
                         }
                         target.id
                     } else {
+                        self.record_regular_file(&f.id);
                         f.id
                     }
                 }
@@ -1118,10 +1204,10 @@ impl GdriveBackend {
             }
         };
 
-        let (file_name, parent_id, existing_id) = self.prepare_upload_target(init).await?;
+        let target = self.prepare_upload_target(init, None).await?;
 
         // Preserve fileId & revision history on overwrite by falling back to PATCH upload.
-        if existing_id.is_some() {
+        if target.existing_id.is_some() {
             return Ok(None);
         }
 
@@ -1136,28 +1222,61 @@ impl GdriveBackend {
         )?;
 
         let mtime_rfc3339 = format_rfc3339_millis(init.src_mtime_ns);
-        let meta = serde_json::json!({
-            "id": copy_id,
-            "name": file_name,
-            "parents": [parent_id],
-            "modifiedTime": mtime_rfc3339,
-            "appProperties": {
-                "rship_op_id": init.op_id,
-            }
-        });
+        let build_copy_meta = |parent_id: &str| {
+            serde_json::json!({
+                "id": copy_id,
+                "name": target.file_name,
+                "parents": [parent_id],
+                "modifiedTime": mtime_rfc3339,
+                "appProperties": {
+                    "rship_op_id": init.op_id,
+                }
+            })
+        };
 
-        let copied = self
+        let mut parent_id = target.parent.id;
+        let copied = match self
             .control_create_with_id(
                 "files.copy",
-                url,
-                &meta,
+                url.clone(),
+                &build_copy_meta(&parent_id),
                 &copy_id,
                 Some(&init.op_id),
                 false,
                 self.inner.cfg.stop_on_upload_limit,
                 Some(self.inner.transport.config().long_control_timeout),
             )
-            .await?;
+            .await
+        {
+            Ok(file) => file,
+            Err(err) if err.is_not_found() && !target.parent.cached_ancestors.is_empty() => {
+                self.heal_stale_dir_cache(&target.parent.cached_ancestors)
+                    .await;
+                let stale_ids: HashSet<String> =
+                    target.parent.cached_ancestors.into_iter().collect();
+                let fresh = self.prepare_upload_target(init, Some(&stale_ids)).await?;
+                if fresh.existing_id.is_some() {
+                    return Ok(None);
+                }
+                if fresh.parent.id == parent_id {
+                    // Destination parent is still valid; 404 belonged to `src_file_id`.
+                    return Err(err);
+                }
+                parent_id = fresh.parent.id;
+                self.control_create_with_id(
+                    "files.copy",
+                    url,
+                    &build_copy_meta(&parent_id),
+                    &copy_id,
+                    Some(&init.op_id),
+                    false,
+                    self.inner.cfg.stop_on_upload_limit,
+                    Some(self.inner.transport.config().long_control_timeout),
+                )
+                .await?
+            }
+            Err(err) => return Err(err),
+        };
         self.cache_node(&copied, Some(&parent_id)).await;
 
         Ok(Some(self.drive_file_to_entry(

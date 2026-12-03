@@ -2796,7 +2796,7 @@ dependencies = [
 
 [[package]]
 name = "rship"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "directories",
  "futures",
@@ -2815,7 +2815,7 @@ dependencies = [
 
 [[package]]
 name = "rship-backends"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2850,7 +2850,7 @@ dependencies = [
 
 [[package]]
 name = "rship-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2878,7 +2878,7 @@ dependencies = [
 
 [[package]]
 name = "rship-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "async-trait",
@@ -2900,7 +2900,7 @@ dependencies = [
 
 [[package]]
 name = "rship-crypto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2",
  "async-trait",
@@ -2924,7 +2924,7 @@ dependencies = [
 
 [[package]]
 name = "rship-state"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "hex",
@@ -2938,7 +2938,7 @@ dependencies = [
 
 [[package]]
 name = "rship-transport"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "axum",

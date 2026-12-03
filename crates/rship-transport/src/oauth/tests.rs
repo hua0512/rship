@@ -560,7 +560,7 @@ async fn oauth2_refresh_retries_429_and_503_with_retry_after_and_persists_rotate
     let start_nanos = clock.now_unix_nanos();
     let mgr = OAuth2TokenManager::new(
         make_refresh_cfg(format!("http://{addr}/token")),
-        HttpTransport::new(TransportConfig::default()).unwrap(),
+        HttpTransport::new_with_clock(TransportConfig::default(), clock.clone()).unwrap(),
         store.clone(),
         clock.clone(),
     )
@@ -789,4 +789,717 @@ async fn static_bearer_auth_preserves_principal_token_order_and_redacts_debug() 
     let err = auth.force_refresh("old").await.unwrap_err();
     assert_eq!(err.kind, ErrorKind::PermissionDenied);
     assert_eq!(err.retry_class(), RetryClass::Permanent);
+}
+
+#[tokio::test]
+async fn phase1_oauth2_async_refresh_lock_cancels_on_drop_and_recovers_after_leader_crash() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = calls.clone();
+    let app = Router::new().route(
+        "/token",
+        post(move || {
+            let calls_c = calls_c.clone();
+            async move {
+                let n = calls_c.fetch_add(1, Ordering::SeqCst) + 1;
+                Json(serde_json::json!({
+                    "access_token": format!("acc-rotated-{n}"),
+                    "refresh_token": format!("rt-rotated-{n}"),
+                    "token_type": "Bearer",
+                    "expires_in": 3600
+                }))
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = TempDirGuard::new("async-refresh");
+    let token_path = tmp.path().join("oauth.json");
+    let store_leader = Arc::new(FileTokenStore::new(&token_path));
+    store_leader
+        .save(&OAuthToken {
+            access_token: "acc-expired".into(),
+            refresh_token: Some("rt-initial".into()),
+            token_type: "Bearer".into(),
+            expires_at_unix_secs: 1_699_999_000,
+            scope: None,
+        })
+        .unwrap();
+
+    // Simulate a competing CLI process holding `<token_file>.lock`.
+    let leader_lock = match store_leader.try_lock_refresh_once().unwrap() {
+        TokenLockAttempt::Acquired(g) => g,
+        other => panic!(
+            "expected Acquired on fresh token lock, got {}",
+            match other {
+                TokenLockAttempt::NotNeeded => "NotNeeded",
+                TokenLockAttempt::Busy => "Busy",
+                TokenLockAttempt::TransientContention(_) => "TransientContention",
+                TokenLockAttempt::Unsupported => "Unsupported",
+                TokenLockAttempt::Acquired(_) => "Acquired",
+            }
+        ),
+    };
+    assert!(matches!(
+        store_leader.try_lock_refresh_once().unwrap(),
+        TokenLockAttempt::Busy
+    ));
+
+    let make_mgr = || {
+        let store = Arc::new(FileTokenStore::new(&token_path));
+        let clock = Arc::new(VirtualClock::new(1_700_000_000));
+        OAuth2TokenManager::new(
+            make_refresh_cfg(format!("http://{addr}/token")),
+            HttpTransport::new(TransportConfig::default()).unwrap(),
+            store,
+            clock,
+        )
+        .unwrap()
+    };
+
+    // 1. A waiting OAuth2 manager must cancel cleanly on Future Drop without making HTTP calls.
+    let cancelled_mgr = make_mgr();
+    let timed_out =
+        tokio::time::timeout(Duration::from_millis(45), cancelled_mgr.access_token()).await;
+    assert!(
+        timed_out.is_err(),
+        "refresh wait must cancel promptly on future drop while lock is held"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // 2. Simulate Leader crash/drop WITHOUT persisting a new token, then run 3 concurrent
+    //    CLI managers sharing the token file: lock-then-reread ensures ONLY ONE refreshes and
+    //    the remaining two adopt the rotated token with zero duplicate refresh requests!
+    let m1 = Arc::new(make_mgr());
+    let m2 = Arc::new(make_mgr());
+    let m3 = Arc::new(make_mgr());
+    let h1 = tokio::spawn({
+        let m = m1.clone();
+        async move { m.access_token().await }
+    });
+    let h2 = tokio::spawn({
+        let m = m2.clone();
+        async move { m.access_token().await }
+    });
+    let h3 = tokio::spawn({
+        let m = m3.clone();
+        async move { m.access_token().await }
+    });
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    drop(leader_lock);
+
+    let t1 = h1.await.unwrap().unwrap();
+    let t2 = h2.await.unwrap().unwrap();
+    let t3 = h3.await.unwrap().unwrap();
+    assert_eq!(t1, "acc-rotated-1");
+    assert_eq!(t2, "acc-rotated-1");
+    assert_eq!(t3, "acc-rotated-1");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "serialized lock-then-reread must refresh exactly once across competing CLI processes"
+    );
+    let persisted = store_leader.load().unwrap().unwrap();
+    assert_eq!(persisted.refresh_token.as_deref(), Some("rt-rotated-1"));
+}
+
+#[tokio::test]
+async fn phase1_oauth2_lock_virtual_clock_timeout_and_transient_contention_fail_fast() {
+    struct ScriptedLockStore {
+        always_transient: bool,
+        attempts: Arc<AtomicUsize>,
+    }
+
+    impl TokenStore for ScriptedLockStore {
+        fn load(&self) -> Result<Option<OAuthToken>> {
+            Ok(Some(OAuthToken {
+                access_token: "acc-expired".into(),
+                refresh_token: Some("rt-1".into()),
+                token_type: "Bearer".into(),
+                expires_at_unix_secs: 1_699_999_000,
+                scope: None,
+            }))
+        }
+
+        fn save(&self, _token: &OAuthToken) -> Result<()> {
+            Ok(())
+        }
+
+        fn try_lock_refresh_once(&self) -> Result<TokenLockAttempt> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            if self.always_transient {
+                Ok(TokenLockAttempt::TransientContention(Error::io(
+                    "open token lock",
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, "read-only"),
+                )))
+            } else {
+                Ok(TokenLockAttempt::Busy)
+            }
+        }
+    }
+
+    // 1. Contended `Busy` hits deterministic 300s timeout under VirtualClock::new_instant_sleep.
+    let busy_attempts = Arc::new(AtomicUsize::new(0));
+    let vclock = Arc::new(VirtualClock::new_instant_sleep(1_700_000_000));
+    let start_ns = vclock.now_unix_nanos();
+    let mgr_busy = OAuth2TokenManager::new(
+        make_refresh_cfg("http://127.0.0.1:9/token".into()),
+        HttpTransport::new(TransportConfig::default()).unwrap(),
+        Arc::new(ScriptedLockStore {
+            always_transient: false,
+            attempts: busy_attempts.clone(),
+        }),
+        vclock.clone(),
+    )
+    .unwrap();
+    let err = mgr_busy.access_token().await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::LockBusy);
+    assert!(
+        err.message().contains("300s") && err.message().contains("OAuth2 token refresh lock"),
+        "timeout error must name the OAuth2 refresh lock and 300s timeout: {}",
+        err.message()
+    );
+    assert_eq!(
+        (vclock.now_unix_nanos() - start_ns) / 1_000_000,
+        300_000,
+        "Busy lock wait must advance VirtualClock to exact 300s timeout"
+    );
+
+    // 2. Persistent `TransientContention` (e.g. permanent read-only ACL on Windows) fails fast
+    //    with real `ErrorKind::Io` after 16 probes instead of hanging for 60s as `LockBusy`.
+    let perm_attempts = Arc::new(AtomicUsize::new(0));
+    let vclock2 = Arc::new(VirtualClock::new_instant_sleep(1_700_000_000));
+    let start2_ns = vclock2.now_unix_nanos();
+    let mgr_perm = OAuth2TokenManager::new(
+        make_refresh_cfg("http://127.0.0.1:9/token".into()),
+        HttpTransport::new(TransportConfig::default()).unwrap(),
+        Arc::new(ScriptedLockStore {
+            always_transient: true,
+            attempts: perm_attempts.clone(),
+        }),
+        vclock2.clone(),
+    )
+    .unwrap();
+    let err2 = mgr_perm.access_token().await.unwrap_err();
+    assert_eq!(err2.kind, ErrorKind::PermissionDenied);
+    assert_eq!(perm_attempts.load(Ordering::SeqCst), 16);
+    assert!(
+        (vclock2.now_unix_nanos() - start2_ns) / 1_000_000 < 2_000,
+        "permanent open PermissionDenied must fail fast (<2s virtual time), not wait 60s"
+    );
+}
+
+#[tokio::test]
+async fn phase3_r4_cancel_during_rotating_token_post_persists_rotated_token_and_holds_lock() {
+    use tokio::sync::Notify;
+
+    let post_count = Arc::new(AtomicUsize::new(0));
+    let invalid_grants = Arc::new(AtomicUsize::new(0));
+    let active_rt = Arc::new(StdMutex::new("rt-0".to_string()));
+    let post_received = Arc::new(Notify::new());
+    let release_response = Arc::new(Notify::new());
+    let gate_first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+    let pc = Arc::clone(&post_count);
+    let ig = Arc::clone(&invalid_grants);
+    let rt_state = Arc::clone(&active_rt);
+    let pr = Arc::clone(&post_received);
+    let rr = Arc::clone(&release_response);
+    let gf = Arc::clone(&gate_first);
+
+    let app = Router::new().route(
+        "/token",
+        post(move |Form(params): Form<HashMap<String, String>>| {
+            let pc = Arc::clone(&pc);
+            let ig = Arc::clone(&ig);
+            let rt_state = Arc::clone(&rt_state);
+            let pr = Arc::clone(&pr);
+            let rr = Arc::clone(&rr);
+            let gf = Arc::clone(&gf);
+            async move {
+                let call_no = pc.fetch_add(1, Ordering::SeqCst) + 1;
+                let sent_rt = params.get("refresh_token").cloned().unwrap_or_default();
+                let next_rt = {
+                    let mut current = rt_state.lock().unwrap();
+                    if sent_rt != *current {
+                        ig.fetch_add(1, Ordering::SeqCst);
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({
+                                "error": "invalid_grant",
+                                "error_description": format!("replayed refresh_token `{sent_rt}`")
+                            })),
+                        );
+                    }
+                    let next = format!("rt-{call_no}");
+                    *current = next.clone();
+                    next
+                };
+                // Gate the first response AFTER rotating on the server, before writing the body.
+                if gf.swap(false, Ordering::SeqCst) {
+                    pr.notify_one();
+                    rr.notified().await;
+                }
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "access_token": format!("acc-{call_no}"),
+                        "refresh_token": next_rt,
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                    })),
+                )
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // A drain is idempotent and returns immediately when nothing is in flight. Checked on a
+    // private registry: under `cargo test`, other tests' refreshes use the process-wide one.
+    let idle = InflightRefreshRegistry::new();
+    let idle_t0 = std::time::Instant::now();
+    idle.drain(Duration::from_secs(5)).await;
+    idle.drain(Duration::from_secs(5)).await;
+    assert!(idle_t0.elapsed() < Duration::from_millis(100));
+
+    let tmp = TempDirGuard::new("r4-cancel-rotate");
+    let tok_path = tmp.path().join("token.json");
+    let seed_store = FileTokenStore::new(&tok_path);
+    seed_store
+        .save(&OAuthToken {
+            access_token: "acc-0".into(),
+            refresh_token: Some("rt-0".into()),
+            token_type: "Bearer".into(),
+            expires_at_unix_secs: 1_700_000_000,
+            scope: None,
+        })
+        .unwrap();
+
+    let clock = Arc::new(VirtualClock::new(1_700_001_000));
+    let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+    let cfg = make_refresh_cfg(format!("http://{addr}/token"));
+
+    let mgr1 = OAuth2TokenManager::new(
+        cfg.clone(),
+        transport.clone(),
+        Arc::new(FileTokenStore::new(&tok_path)),
+        clock.clone(),
+    )
+    .unwrap();
+
+    // Start refresh and cancel the caller future AFTER the server received POST & rotated rt-0 -> rt-1.
+    {
+        let mut fut = Box::pin(mgr1.access_token());
+        tokio::select! {
+            _ = &mut fut => panic!("response was gated; caller should not finish yet"),
+            () = post_received.notified() => {
+                // Dropping `fut` here simulates Ctrl-C / caller cancellation mid-POST!
+            }
+        }
+    }
+
+    // While the shielded task is still awaiting the response, `<token_file>.lock` MUST remain held.
+    assert!(
+        matches!(
+            seed_store.try_lock_refresh_once().unwrap(),
+            TokenLockAttempt::Busy
+        ),
+        "shielded refresh task must hold `<token_file>.lock` until rotated token is persisted"
+    );
+
+    // Release server response and wait for shielded task via `drain_inflight_refreshes`.
+    release_response.notify_one();
+    drain_inflight_refreshes(Duration::from_secs(5)).await;
+    // Idempotent second drain after completion returns immediately.
+    drain_inflight_refreshes(Duration::from_secs(5)).await;
+
+    // Lock must now be released, and the rotated refresh token must be persisted on disk.
+    assert!(
+        matches!(
+            seed_store.try_lock_refresh_once().unwrap(),
+            TokenLockAttempt::Acquired(_)
+        ),
+        "`<token_file>.lock` must be released after shielded refresh completes"
+    );
+    let persisted = seed_store.load().unwrap().unwrap();
+    assert_eq!(persisted.access_token, "acc-1");
+    assert_eq!(persisted.refresh_token.as_deref(), Some("rt-1"));
+
+    // A fresh manager adopts the persisted rotated token (0 extra POSTs) and can later
+    // rotate `rt-1` -> `rt-2` with zero `invalid_grant`.
+    let mgr2 = OAuth2TokenManager::new(
+        cfg.clone(),
+        transport.clone(),
+        Arc::new(FileTokenStore::new(&tok_path)),
+        clock.clone(),
+    )
+    .unwrap();
+    assert_eq!(mgr2.access_token().await.unwrap(), "acc-1");
+    assert_eq!(post_count.load(Ordering::SeqCst), 1);
+
+    clock.advance(Duration::from_secs(4000));
+    assert_eq!(mgr2.access_token().await.unwrap(), "acc-2");
+    assert_eq!(post_count.load(Ordering::SeqCst), 2);
+    assert_eq!(invalid_grants.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        seed_store.load().unwrap().unwrap().refresh_token.as_deref(),
+        Some("rt-2")
+    );
+
+    // Same-process `InMemoryTokenStore` also sees the rotated token after caller cancellation!
+    gate_first.store(true, Ordering::SeqCst);
+    let mem_store = Arc::new(InMemoryTokenStore::new(Some(OAuthToken {
+        access_token: "acc-2".into(),
+        refresh_token: Some("rt-2".into()),
+        token_type: "Bearer".into(),
+        expires_at_unix_secs: 1_700_000_000,
+        scope: None,
+    })));
+    let mgr_mem = OAuth2TokenManager::new(cfg, transport, mem_store.clone(), clock).unwrap();
+    {
+        let mut fut = Box::pin(mgr_mem.access_token());
+        tokio::select! {
+            _ = &mut fut => panic!("response was gated"),
+            () = post_received.notified() => {}
+        }
+    }
+    release_response.notify_one();
+    drain_inflight_refreshes(Duration::from_secs(5)).await;
+    assert_eq!(mgr_mem.access_token().await.unwrap(), "acc-3");
+    assert_eq!(
+        post_count.load(Ordering::SeqCst),
+        3,
+        "later same-process caller on InMemoryTokenStore must reuse shielded refresh result"
+    );
+    assert_eq!(invalid_grants.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn phase3_r4_eight_managers_concurrent_refresh_rotating_mock_single_post() {
+    let post_count = Arc::new(AtomicUsize::new(0));
+    let invalid_grants = Arc::new(AtomicUsize::new(0));
+    let active_rt = Arc::new(StdMutex::new("rt-init".to_string()));
+
+    let pc = Arc::clone(&post_count);
+    let ig = Arc::clone(&invalid_grants);
+    let rt_state = Arc::clone(&active_rt);
+    let app = Router::new().route(
+        "/token",
+        post(move |Form(params): Form<HashMap<String, String>>| {
+            let pc = Arc::clone(&pc);
+            let ig = Arc::clone(&ig);
+            let rt_state = Arc::clone(&rt_state);
+            async move {
+                let call_no = pc.fetch_add(1, Ordering::SeqCst) + 1;
+                let sent_rt = params.get("refresh_token").cloned().unwrap_or_default();
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let mut current = rt_state.lock().unwrap();
+                if sent_rt != *current {
+                    ig.fetch_add(1, Ordering::SeqCst);
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "error": "invalid_grant",
+                            "error_description": format!("replayed refresh_token `{sent_rt}`")
+                        })),
+                    );
+                }
+                let next = format!("rt-rot-{call_no}");
+                *current = next.clone();
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "access_token": format!("acc-rot-{call_no}"),
+                        "refresh_token": next,
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                    })),
+                )
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = TempDirGuard::new("r4-eight-mgrs");
+    let tok_path = tmp.path().join("token.json");
+    let seed = FileTokenStore::new(&tok_path);
+    seed.save(&OAuthToken {
+        access_token: "acc-expired".into(),
+        refresh_token: Some("rt-init".into()),
+        token_type: "Bearer".into(),
+        expires_at_unix_secs: 1_700_000_000,
+        scope: None,
+    })
+    .unwrap();
+
+    let clock: Arc<dyn Clock> = Arc::new(VirtualClock::new(1_700_001_000));
+    let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+    let cfg = make_refresh_cfg(format!("http://{addr}/token"));
+
+    let mut handles = Vec::with_capacity(8);
+    for _ in 0..8 {
+        let mgr = OAuth2TokenManager::new(
+            cfg.clone(),
+            transport.clone(),
+            Arc::new(FileTokenStore::new(&tok_path)),
+            clock.clone(),
+        )
+        .unwrap();
+        handles.push(tokio::spawn(async move { mgr.access_token().await }));
+    }
+
+    for h in handles {
+        let tok = h.await.unwrap().unwrap();
+        assert_eq!(tok, "acc-rot-1");
+    }
+    assert_eq!(
+        post_count.load(Ordering::SeqCst),
+        1,
+        "8 concurrent managers must issue exactly one token POST"
+    );
+    assert_eq!(invalid_grants.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        seed.load().unwrap().unwrap().refresh_token.as_deref(),
+        Some("rt-rot-1")
+    );
+}
+
+#[tokio::test]
+async fn phase3_r12_oauth_lock_wait_emits_lock_wait_notice() {
+    struct AlwaysBusyStore;
+
+    impl TokenStore for AlwaysBusyStore {
+        fn load(&self) -> Result<Option<OAuthToken>> {
+            Ok(Some(OAuthToken {
+                access_token: "acc-expired".into(),
+                refresh_token: Some("rt-1".into()),
+                token_type: "Bearer".into(),
+                expires_at_unix_secs: 1_699_999_000,
+                scope: None,
+            }))
+        }
+        fn save(&self, _token: &OAuthToken) -> Result<()> {
+            Ok(())
+        }
+        fn try_lock_refresh_once(&self) -> Result<TokenLockAttempt> {
+            Ok(TokenLockAttempt::Busy)
+        }
+    }
+
+    // A principal no other test uses, so the hook counts only this test's waits.
+    const PRINCIPAL: &str = "r12-lock-wait@example.com";
+    let _hook_lock = crate::NOTICE_HOOK_TEST_LOCK.lock().await;
+    let captured: Arc<StdMutex<Vec<Notice>>> = Arc::new(StdMutex::new(Vec::new()));
+    let cap_c = Arc::clone(&captured);
+    rship_core::notice::set_notice_hook(Arc::new(move |n| {
+        if matches!(n, Notice::LockWait { remote: Some(r), .. } if r == PRINCIPAL) {
+            cap_c.lock().unwrap().push(n.clone());
+        }
+    }));
+
+    let vclock = Arc::new(VirtualClock::new_instant_sleep(1_700_000_000));
+    let mut cfg = make_refresh_cfg("http://127.0.0.1:9/token".into());
+    cfg.principal = PRINCIPAL.into();
+    let mgr = OAuth2TokenManager::new(
+        cfg,
+        HttpTransport::new(TransportConfig::default()).unwrap(),
+        Arc::new(AlwaysBusyStore),
+        vclock,
+    )
+    .unwrap();
+    let err = mgr.access_token().await.unwrap_err();
+    rship_core::notice::clear_notice_hook();
+
+    assert_eq!(err.kind, ErrorKind::LockBusy);
+    let notices = captured.lock().unwrap();
+    assert_eq!(
+        notices.len(),
+        1,
+        "OAuth lock wait >1.5s must emit exactly one LockWait notice"
+    );
+    match &notices[0] {
+        Notice::LockWait {
+            resource,
+            remote,
+            waited,
+            timeout,
+        } => {
+            assert_eq!(resource, "oauth2_refresh");
+            assert_eq!(remote.as_deref(), Some(PRINCIPAL));
+            assert!(*waited >= Duration::from_millis(1500));
+            assert_eq!(*timeout, Duration::from_secs(300));
+        }
+        other => panic!("unexpected notice: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn phase3_r16_default_try_lock_refresh_once_returns_unsupported_and_manager_uses_spawn_blocking()
+ {
+    use std::thread::ThreadId;
+
+    struct CustomBlockingOnlyStore {
+        runtime_tid: ThreadId,
+        lock_calls: AtomicUsize,
+        inner: StdMutex<Option<OAuthToken>>,
+    }
+
+    impl TokenStore for CustomBlockingOnlyStore {
+        fn load(&self) -> Result<Option<OAuthToken>> {
+            Ok(self.inner.lock().unwrap().clone())
+        }
+        fn save(&self, token: &OAuthToken) -> Result<()> {
+            *self.inner.lock().unwrap() = Some(token.clone());
+            Ok(())
+        }
+        fn lock_refresh(&self) -> Result<Option<Box<dyn Send>>> {
+            assert_ne!(
+                std::thread::current().id(),
+                self.runtime_tid,
+                "fallback blocking lock_refresh must run inside spawn_blocking"
+            );
+            self.lock_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(Box::new(())))
+        }
+        // Intentionally uses the default `try_lock_refresh_once` implementation!
+    }
+
+    let store = Arc::new(CustomBlockingOnlyStore {
+        runtime_tid: std::thread::current().id(),
+        lock_calls: AtomicUsize::new(0),
+        inner: StdMutex::new(Some(OAuthToken {
+            access_token: "stale".into(),
+            refresh_token: Some("rt-custom".into()),
+            token_type: "Bearer".into(),
+            expires_at_unix_secs: 1_699_999_000,
+            scope: None,
+        })),
+    });
+
+    // Default `try_lock_refresh_once` must NOT block or invoke `lock_refresh`.
+    assert!(matches!(
+        store.try_lock_refresh_once().unwrap(),
+        TokenLockAttempt::Unsupported
+    ));
+    assert_eq!(store.lock_calls.load(Ordering::SeqCst), 0);
+
+    let app = Router::new().route(
+        "/token",
+        post(|| async {
+            Json(serde_json::json!({
+                "access_token": "acc-custom-fresh",
+                "refresh_token": "rt-custom-2",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+            }))
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mgr = OAuth2TokenManager::new(
+        make_refresh_cfg(format!("http://{addr}/token")),
+        HttpTransport::new(TransportConfig::default()).unwrap(),
+        store.clone(),
+        Arc::new(VirtualClock::new(1_700_000_000)),
+    )
+    .unwrap();
+    let tok = mgr.access_token().await.unwrap();
+    assert_eq!(tok, "acc-custom-fresh");
+    assert_eq!(
+        store.lock_calls.load(Ordering::SeqCst),
+        1,
+        "OAuth2TokenManager must fall back to lock_refresh inside spawn_blocking for Unsupported stores"
+    );
+}
+
+#[test]
+fn oauth_refresh_shared_cooldown_key_is_per_token_endpoint_and_principal() {
+    let key = |url: &str, principal: &str| {
+        let mut cfg = make_refresh_cfg(url.to_string());
+        cfg.principal = principal.to_string();
+        let scope = oauth_refresh_limiter_scope(&cfg).for_plane(crate::LimiterPlane::Control);
+        crate::cooldown::cooldown_scope_hash(&scope)
+    };
+    let google_alice = key("https://oauth2.googleapis.com/token", "alice");
+    // Same endpoint + principal -> same cross-process cooldown file.
+    assert_eq!(
+        google_alice,
+        key("https://oauth2.googleapis.com/token", "alice")
+    );
+    // A 429 from one provider's token endpoint must not pause another provider's refreshes.
+    assert_ne!(
+        google_alice,
+        key(
+            "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+            "alice"
+        )
+    );
+    // ...nor another account's refreshes on the same endpoint.
+    assert_ne!(
+        google_alice,
+        key("https://oauth2.googleapis.com/token", "bob")
+    );
+}
+
+/// Repeated drains on one exit path share a single budget (a stuck refresh costs one
+/// timeout, not one per drain call), announce the wait once, and a later busy period gets a
+/// fresh budget.
+#[tokio::test(start_paused = true)]
+async fn phase6_repeated_refresh_drains_share_one_budget_and_announce_the_wait() {
+    use rship_core::notice::{Notice, clear_notice_hook, set_notice_hook};
+    let _hook_lock = crate::NOTICE_HOOK_TEST_LOCK.lock().await;
+    let seen: Arc<StdMutex<Vec<Notice>>> = Arc::new(StdMutex::new(Vec::new()));
+    let seen_c = Arc::clone(&seen);
+    set_notice_hook(Arc::new(move |n| {
+        if matches!(n, Notice::RefreshDrain { .. }) {
+            seen_c.lock().unwrap().push(n.clone());
+        }
+    }));
+
+    // A private registry: under `cargo test`, other tests' refreshes are in flight on the
+    // process-wide one at the same time.
+    let reg = InflightRefreshRegistry::new();
+    let stuck = reg.enter();
+    let t0 = tokio::time::Instant::now();
+    reg.drain(Duration::from_secs(10)).await;
+    reg.drain(Duration::from_secs(10)).await;
+    reg.drain(Duration::from_secs(10)).await;
+    assert_eq!(
+        t0.elapsed(),
+        Duration::from_secs(10),
+        "three drains of a stuck refresh must share one 10s budget"
+    );
+    {
+        let notices = seen.lock().unwrap();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(matches!(
+            notices[0],
+            Notice::RefreshDrain { timeout, .. } if timeout == Duration::from_secs(10)
+        ));
+    }
+    drop(stuck);
+
+    // A new refresh starts a new busy period with a fresh budget.
+    let again = reg.enter();
+    let t1 = tokio::time::Instant::now();
+    reg.drain(Duration::from_secs(3)).await;
+    assert_eq!(t1.elapsed(), Duration::from_secs(3));
+    drop(again);
+    clear_notice_hook();
 }

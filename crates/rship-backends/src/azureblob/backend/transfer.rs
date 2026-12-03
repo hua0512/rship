@@ -250,7 +250,10 @@ impl RemoteRangeReadable for AzureBlobRangeReader {
                 &body,
             );
             if err.is_throttled() {
-                self.inner.data_limiter.record_throttle();
+                self.inner.data_limiter.record_throttle_with_cooldown(
+                    err.retry_after,
+                    rship_transport::DEFAULT_DATA_THROTTLE_COOLDOWN,
+                );
             }
             return Err(err);
         }
@@ -443,7 +446,10 @@ impl AzureBlobBackend {
                 &resp_body,
             );
             if err.is_throttled() {
-                self.inner.data_limiter.record_throttle();
+                self.inner.data_limiter.record_throttle_with_cooldown(
+                    err.retry_after,
+                    rship_transport::DEFAULT_DATA_THROTTLE_COOLDOWN,
+                );
             }
             return Err(err);
         }
@@ -688,7 +694,10 @@ impl AzureBlobBackend {
                 &resp_body,
             );
             if err.is_throttled() {
-                self.inner.data_limiter.record_throttle();
+                self.inner.data_limiter.record_throttle_with_cooldown(
+                    err.retry_after,
+                    rship_transport::DEFAULT_DATA_THROTTLE_COOLDOWN,
+                );
             }
             return Err(err);
         }

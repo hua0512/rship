@@ -22,59 +22,59 @@ use crate::ops::CliRuntime;
 use crate::ui::Style;
 
 pub async fn execute_about(target: &str, json: bool, rt: &mut CliRuntime<'_>) -> Result<ExitCode> {
-    let (backend, _) = rt.resolve_backend(target, None)?;
+    let (backend, _) = rt.resolve_backend(target, None).await?;
 
     let quota = backend.about().await?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&quota)?);
+        outln!("{}", serde_json::to_string_pretty(&quota)?)?;
     } else if let Some(q) = quota {
         let st = Style::stdout();
-        println!("{}  {}", st.bold(target), st.accent(backend.kind()));
+        outln!("{}  {}", st.bold(target), st.accent(backend.kind()))?;
         if let (Some(u), Some(t)) = (q.used_bytes, q.total_bytes)
             && t > 0
         {
             let ratio = u as f64 / t as f64;
-            println!("  {}  {:>5.1}%", st.quota_bar(ratio, 26), ratio * 100.0);
+            outln!("  {}  {:>5.1}%", st.quota_bar(ratio, 26), ratio * 100.0)?;
         }
         if let Some(t) = q.total_bytes {
-            println!(
+            outln!(
                 "  {} {:>10}  {}",
                 st.dim("Total  "),
                 st.bold(&format_human_bytes(t)),
                 st.dim(&format!("({t} B)"))
-            );
+            )?;
         }
         if let Some(u) = q.used_bytes {
-            println!(
+            outln!(
                 "  {} {:>10}  {}",
                 st.dim("Used   "),
                 st.bold(&format_human_bytes(u)),
                 st.dim(&format!("({u} B)"))
-            );
+            )?;
         }
         if let Some(f) = q.free_bytes {
-            println!(
+            outln!(
                 "  {} {:>10}  {}",
                 st.dim("Free   "),
                 st.ok(&format_human_bytes(f)),
                 st.dim(&format!("({f} B)"))
-            );
+            )?;
         }
         if let Some(tr) = q.trashed_bytes {
-            println!(
+            outln!(
                 "  {} {:>10}  {}",
                 st.dim("Trashed"),
                 st.dim(&format_human_bytes(tr)),
                 st.dim(&format!("({tr} B)"))
-            );
+            )?;
         }
     } else {
         let st = Style::stdout();
-        println!(
+        outln!(
             "{} target `{target}` {} does not report storage quota",
             st.dim("·"),
             st.dim(&format!("({})", backend.kind()))
-        );
+        )?;
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -180,7 +180,7 @@ pub async fn execute_hashsum(args: HashsumArgs, rt: &mut CliRuntime<'_>) -> Resu
                     json_rows.push((p, h, None));
                 } else {
                     match h {
-                        Some(hex) => println!("{hex}  {p}"),
+                        Some(hex) => outln!("{hex}  {p}")?,
                         None => {
                             eprintln!("warning: hash `{}` unavailable for `{p}`", kind.as_str())
                         }
@@ -219,7 +219,7 @@ pub async fn execute_hashsum(args: HashsumArgs, rt: &mut CliRuntime<'_>) -> Resu
                 row
             })
             .collect();
-        println!("{}", serde_json::to_string_pretty(&out)?);
+        outln!("{}", serde_json::to_string_pretty(&out)?)?;
     }
     let exit_code = if error_details.is_empty() {
         EXIT_OK
@@ -245,7 +245,7 @@ pub async fn execute_dedupe(args: DedupeArgs, rt: &mut CliRuntime<'_>) -> Result
         .into());
     }
 
-    let (backend, prefix) = rt.resolve_backend(&args.target, None)?;
+    let (backend, prefix) = rt.resolve_backend(&args.target, None).await?;
 
     // Spill observed entries into a temporary SQLite index so unique files never
     // accumulate in RAM on million-file Google Drive / cloud listings; only paths with
@@ -258,7 +258,12 @@ pub async fn execute_dedupe(args: DedupeArgs, rt: &mut CliRuntime<'_>) -> Result
     let sync_index = SqliteSyncIndex::open_temp(&rt.paths.ephemeral_dir(), &run_id)?;
 
     let mut batch: Vec<Entry> = Vec::with_capacity(2000);
-    let mut stream = backend.list_stream(&prefix, true).await?;
+    let mut stream = backend
+        .list_with_options(
+            &prefix,
+            &ListOptions::recursive().with_prefer_full_sync(true),
+        )
+        .await?;
     while let Some(item) = stream.next().await {
         let entry = item?;
         if entry.kind != EntryKind::File {
@@ -323,7 +328,7 @@ pub async fn execute_dedupe(args: DedupeArgs, rt: &mut CliRuntime<'_>) -> Result
             "skip" => {
                 skipped += (entries.len() - 1) as u64;
                 if !args.json {
-                    println!("DUPLICATE ({} copies): {path}", entries.len());
+                    outln!("DUPLICATE ({} copies): {path}", entries.len())?;
                 }
             }
             "newest" | "oldest" | "largest" => {
@@ -337,10 +342,10 @@ pub async fn execute_dedupe(args: DedupeArgs, rt: &mut CliRuntime<'_>) -> Result
                     if args.dry_run {
                         deleted += 1;
                         if !args.json {
-                            println!(
+                            outln!(
                                 "would delete duplicate `{path}` (id={})",
                                 dup.node_id.as_ref().map(|n| n.as_str()).unwrap_or("-")
-                            );
+                            )?;
                         }
                         continue;
                     }
@@ -369,10 +374,10 @@ pub async fn execute_dedupe(args: DedupeArgs, rt: &mut CliRuntime<'_>) -> Result
                     if args.dry_run {
                         renamed += 1;
                         if !args.json {
-                            println!(
+                            outln!(
                                 "would rename duplicate `{path}` (id={}) -> `{new_name}`",
                                 dup.node_id.as_ref().map(|n| n.as_str()).unwrap_or("-")
-                            );
+                            )?;
                         }
                         continue;
                     }
@@ -407,7 +412,7 @@ pub async fn execute_dedupe(args: DedupeArgs, rt: &mut CliRuntime<'_>) -> Result
         .unwrap_or(EXIT_OK);
 
     if args.json {
-        println!(
+        outln!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "ok": errors.is_empty(),
@@ -422,7 +427,7 @@ pub async fn execute_dedupe(args: DedupeArgs, rt: &mut CliRuntime<'_>) -> Result
                 "errors": errors,
                 "error_details": error_details,
             }))?
-        );
+        )?;
     } else {
         let st = Style::stdout();
         let sym = if !errors.is_empty() {
@@ -433,7 +438,7 @@ pub async fn execute_dedupe(args: DedupeArgs, rt: &mut CliRuntime<'_>) -> Result
             st.sym_ok()
         };
         let dry_tag = if args.dry_run { " (dry-run)" } else { "" };
-        println!(
+        outln!(
             "{sym} {}  {duplicate_groups} group(s) {} {deleted} deleted {} {renamed} renamed {} {skipped} skipped{}",
             st.bold(&format!("dedupe:{mode}{dry_tag}")),
             st.sym_dot(),
@@ -448,7 +453,7 @@ pub async fn execute_dedupe(args: DedupeArgs, rt: &mut CliRuntime<'_>) -> Result
                     st.err_bold(&format!("{} error(s)", errors.len()))
                 )
             }
-        );
+        )?;
         let err_st = Style::stderr();
         for e in &errors {
             eprintln!("{} {}", err_st.sym_err(), e);

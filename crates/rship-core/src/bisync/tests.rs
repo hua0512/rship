@@ -1253,3 +1253,209 @@ async fn bisync_never_trusts_a_corrupt_object_flagged_by_an_integrity_marker() {
             .is_some()
     );
 }
+
+#[tokio::test]
+async fn phase3_r10_cancel_during_last_chunk_mkdir_records_paused_and_skips_bisync_state_update() {
+    use crate::backend::{
+        ChunkAck, ChunkUpload, CompletedPart, EntryStream, ReconcileOutcome, UploadInit,
+        UploadProgress, UploadSessionInit,
+    };
+    use crate::source::{ByteStream, DataSource};
+    use crate::state::{JobStatus, JournalStore, OperationRecord, compute_pair_key};
+    use crate::types::{ByteRange, Checksum, HashKind};
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct CancelOnMkdirBackend {
+        inner: Arc<ChaosBackend>,
+        cancel: CancelFlag,
+        trigger: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl StorageBackend for CancelOnMkdirBackend {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn kind(&self) -> &'static str {
+            self.inner.kind()
+        }
+        fn endpoint_identity(&self) -> String {
+            self.inner.endpoint_identity()
+        }
+        fn capabilities(&self) -> crate::types::Capabilities {
+            self.inner.capabilities()
+        }
+        async fn stat(&self, path: &BackendPath) -> crate::Result<Option<crate::types::Entry>> {
+            self.inner.stat(path).await
+        }
+        async fn list_stream(
+            &self,
+            prefix: &RelPath,
+            recursive: bool,
+        ) -> crate::Result<EntryStream> {
+            self.inner.list_stream(prefix, recursive).await
+        }
+        async fn list_with_options(
+            &self,
+            prefix: &RelPath,
+            options: &crate::backend::ListOptions,
+        ) -> crate::Result<EntryStream> {
+            self.inner.list_with_options(prefix, options).await
+        }
+        async fn list_ordered_page(
+            &self,
+            prefix: &RelPath,
+            start_after: Option<&str>,
+            continuation: Option<&str>,
+            max_keys: u32,
+        ) -> crate::Result<crate::backend::OrderedListPage> {
+            self.inner
+                .list_ordered_page(prefix, start_after, continuation, max_keys)
+                .await
+        }
+        async fn mkdir(&self, path: &RelPath) -> crate::Result<()> {
+            if self.trigger.load(Ordering::Acquire) {
+                self.cancel.cancel();
+                futures::future::pending::<()>().await;
+            }
+            self.inner.mkdir(path).await
+        }
+        async fn delete(&self, path: &BackendPath) -> crate::Result<()> {
+            self.inner.delete(path).await
+        }
+        async fn compute_hash(
+            &self,
+            path: &BackendPath,
+            kind: HashKind,
+        ) -> crate::Result<Option<Checksum>> {
+            self.inner.compute_hash(path, kind).await
+        }
+        async fn open_read(
+            &self,
+            path: &BackendPath,
+            range: Option<ByteRange>,
+        ) -> crate::Result<DataSource> {
+            self.inner.open_read(path, range).await
+        }
+        async fn put_single_shot(
+            &self,
+            init: &UploadInit,
+            body: ByteStream,
+        ) -> crate::Result<crate::types::Entry> {
+            self.inner.put_single_shot(init, body).await
+        }
+        async fn begin_upload(&self, init: &UploadInit) -> crate::Result<UploadSessionInit> {
+            self.inner.begin_upload(init).await
+        }
+        async fn query_upload(&self, op: &OperationRecord) -> crate::Result<UploadProgress> {
+            self.inner.query_upload(op).await
+        }
+        async fn upload_chunk(
+            &self,
+            op: &OperationRecord,
+            chunk: ChunkUpload,
+        ) -> crate::Result<ChunkAck> {
+            self.inner.upload_chunk(op, chunk).await
+        }
+        async fn finish_upload(
+            &self,
+            op: &OperationRecord,
+            parts: &[CompletedPart],
+        ) -> crate::Result<crate::types::Entry> {
+            self.inner.finish_upload(op, parts).await
+        }
+        async fn abort_upload(&self, op: &OperationRecord) -> crate::Result<()> {
+            self.inner.abort_upload(op).await
+        }
+        async fn reconcile_operation(
+            &self,
+            op: &OperationRecord,
+        ) -> crate::Result<ReconcileOutcome> {
+            self.inner.reconcile_operation(op).await
+        }
+    }
+
+    // Use ordered UTF-8 case-sensitive backends so bisync exercises the streaming branch!
+    let clock = Arc::new(VirtualClock::new(1_700_000_000));
+    let raw_a = Arc::new(
+        ChaosBackend::parallel_s3_like("r10-a", 64 * 1024)
+            .with_caps(|c| c.supports_ordered_utf8_list = true),
+    );
+    let raw_b = Arc::new(
+        ChaosBackend::parallel_s3_like("r10-b", 64 * 1024)
+            .with_caps(|c| c.supports_ordered_utf8_list = true),
+    );
+    raw_a.insert_file("seed.txt", b"hello".to_vec(), 1_700_000_000_000_000_000);
+    let journal = Arc::new(InMemoryJournal::default());
+    let pool = BufferPool::new(1024 * 1024, 64 * 1024).unwrap();
+    let trigger = Arc::new(AtomicBool::new(false));
+    let cancel = CancelFlag::new();
+
+    let side_b: Arc<dyn StorageBackend> = Arc::new(CancelOnMkdirBackend {
+        inner: raw_b.clone(),
+        cancel: cancel.clone(),
+        trigger: trigger.clone(),
+    });
+    let engine = BisyncEngine::new(
+        raw_a.clone(),
+        side_b,
+        journal.clone(),
+        pool,
+        clock.clone(),
+        cancel,
+    );
+
+    // Round 1: initial convergence persists bisync_state at t1.
+    let r1 = engine
+        .run(
+            &BisyncConfig::new("bs-r10-1", "a", "b"),
+            Arc::new(InMemorySyncIndex::default()),
+        )
+        .await
+        .unwrap();
+    assert!(r1.is_success(), "{:?}", r1.errors);
+    let pair_key = compute_pair_key(&raw_a.endpoint_identity(), &raw_b.endpoint_identity());
+    let state_before = journal
+        .get_bisync_state(&pair_key)
+        .await
+        .unwrap()
+        .expect("round 1 must persist bisync_state");
+    assert_eq!(state_before.updated_at, 1_700_000_000);
+
+    // Round 2: add a new directory on A so the last (only) chunk runs a mkdir batch on B;
+    // cancel fires mid-mkdir!
+    clock.advance(Duration::from_secs(60));
+    raw_a
+        .mkdir(&RelPath::parse("new_dir").unwrap())
+        .await
+        .unwrap();
+    trigger.store(true, Ordering::Release);
+
+    let r2 = engine
+        .run(
+            &BisyncConfig::new("bs-r10-2", "a", "b"),
+            Arc::new(InMemorySyncIndex::default()),
+        )
+        .await
+        .unwrap();
+    assert!(
+        r2.cancelled,
+        "cancel during last-chunk mkdir batch must set report.cancelled = true"
+    );
+    let job2 = journal.get_job("bs-r10-2").await.unwrap().unwrap();
+    assert_eq!(
+        job2.status,
+        JobStatus::Paused,
+        "cancelled bisync run must be persisted as Paused, not Completed"
+    );
+    let state_after = journal
+        .get_bisync_state(&pair_key)
+        .await
+        .unwrap()
+        .expect("prior bisync_state must still exist");
+    assert_eq!(
+        state_after.updated_at, state_before.updated_at,
+        "cancelled bisync run must NOT update bisync_state"
+    );
+}

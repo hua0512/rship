@@ -26,7 +26,7 @@ fn test_backend(api_base_url: String) -> GdriveBackend {
     cfg.max_retry_delay = Duration::from_millis(20);
     let transport = HttpTransport::new(TransportConfig::default()).unwrap();
     let auth = Arc::new(StaticBearerAuth::new("test-user", "test-token"));
-    GdriveBackend::new(cfg, transport, auth, None, None)
+    GdriveBackend::new(cfg, transport, auth, None, None, None)
 }
 
 fn parse_parent_id(q: &str) -> String {
@@ -323,8 +323,17 @@ async fn list_stream_resolves_file_shortcuts_concurrently_with_dedup_and_cache()
         let _ = axum::serve(listener, app).await;
     });
 
-    let backend = test_backend(format!("http://{addr}/drive/v3"));
-    // Pre-populate `target-cached` in local inventory so `get_nodes_batch` resolves it.
+    let mut cfg = GdriveConfig::new("gdrive-tree-test");
+    cfg.api_base_url = format!("http://{addr}/drive/v3");
+    cfg.write_qps = None;
+    cfg.base_retry_delay = Duration::from_millis(5);
+    cfg.max_retry_delay = Duration::from_millis(20);
+    cfg.use_changes_feed = true;
+    let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+    let auth = Arc::new(StaticBearerAuth::new("test-user", "test-token"));
+    let backend = GdriveBackend::new(cfg, transport, auth, None, None, None);
+    // Pre-populate `target-cached` in a cursor-validated delta inventory so
+    // `get_nodes_batch` resolves it during remote shortcut-target listing.
     backend
         .inventory()
         .apply_change_batch(
@@ -343,13 +352,22 @@ async fn list_stream_resolves_file_shortcuts_concurrently_with_dedup_and_cache()
                     generation: 1,
                     updated_at: 1_700_000_000,
                 }],
+                new_start_page_token: Some("tok-shortcut-1".into()),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
 
-    let mut stream = backend.list_stream(&RelPath::root(), true).await.unwrap();
+    let mut stream = backend.stream_remote_dir_from_id(
+        "root".into(),
+        String::new(),
+        RelPath::root(),
+        0,
+        None,
+        true,
+        None,
+    );
     let mut by_path: HashMap<String, Entry> = HashMap::new();
     while let Some(item) = tokio::time::timeout(Duration::from_secs(5), stream.next())
         .await

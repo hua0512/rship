@@ -338,6 +338,10 @@ impl CryptoBackend {
 
 #[async_trait]
 impl StorageBackend for CryptoBackend {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     fn name(&self) -> &str {
         &self.cfg.remote_name
     }
@@ -463,7 +467,9 @@ impl StorageBackend for CryptoBackend {
         let inner_opts = if pass_pruner_down {
             options.clone()
         } else {
-            let mut o = ListOptions::new().with_recursive(options.recursive);
+            let mut o = ListOptions::new()
+                .with_recursive(options.recursive)
+                .with_prefer_full_sync(options.prefer_full_sync);
             if let Some(d) = options.max_depth {
                 o = o.with_max_depth(d);
             }

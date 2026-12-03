@@ -12,7 +12,7 @@ use rship_transport::oauth::{OAuthToken, PkceSession, TokenStore};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 
-use crate::errors::{cancelled_err, config_err};
+use crate::errors::config_err;
 use crate::prompt::{self, SecretOutcome, SelectItem};
 
 use super::wizard::PromptWizard;
@@ -416,7 +416,10 @@ pub(super) async fn complete_pkce_session(
     let clock = SystemClock::shared();
     tokio::select! {
         res = session.wait_and_exchange(transport, &clock) => Ok(res?),
-        _ = tokio::signal::ctrl_c() => Err(cancelled_err("OAuth2 authorization cancelled by user")),
+        sig = crate::ops::wait_for_interrupt_signal() => Err(crate::errors::signal_cancelled_err(
+            format!("OAuth2 authorization interrupted by {}", sig.as_str()),
+            sig.exit_code(),
+        )),
     }
 }
 

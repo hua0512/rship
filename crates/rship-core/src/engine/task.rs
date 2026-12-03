@@ -602,14 +602,25 @@ async fn transfer_attempt(
         && op.existing_dst_node_id.is_none()
         && dst_caps.allows_duplicate_names
         && op.session_token.is_none()
-        && let Some(pre_id) = dst.prepare_operation_id(&init).await?
     {
-        op.remote_op_id = Some(pre_id.0.clone());
-        op.updated_at = clock.now_unix_secs();
-        if op_persisted {
-            journal.put_operation(&op).await?;
+        if cancel.is_cancelled() {
+            return Err(Error::cancelled("transfer cancelled by user"));
         }
-        init.pregenerated_id = Some(pre_id);
+        let prepared = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return Err(Error::cancelled("transfer cancelled by user"));
+            }
+            res = dst.prepare_operation_id(&init) => res?,
+        };
+        if let Some(pre_id) = prepared {
+            op.remote_op_id = Some(pre_id.0.clone());
+            op.updated_at = clock.now_unix_secs();
+            if op_persisted {
+                journal.put_operation(&op).await?;
+            }
+            init.pregenerated_id = Some(pre_id);
+        }
     }
 
     let dst_sync_bp = BackendPath::from_rel(dst_full_rel.clone());

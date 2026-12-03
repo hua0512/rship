@@ -1841,7 +1841,7 @@ async fn tier2_gdrive_sync_changes_atomic_completeness_gate_mid_crawl_500() {
                 .with_api_base_url(srv.base_url())
                 .with_upload_base_url(srv.base_url())
                 .with_access_token("tok")
-                .with_use_changes_feed(true)
+                .with_metadata_cache(rship_core::state::MetadataCacheMode::Full)
                 .with_max_retries(0),
         )
         .build()
@@ -2006,7 +2006,7 @@ async fn tier2_gdrive_changes_list_410_and_400_expired_token_auto_reset_recovery
                 .with_api_base_url(srv.base_url())
                 .with_upload_base_url(srv.base_url())
                 .with_access_token("tok")
-                .with_use_changes_feed(true),
+                .with_metadata_cache(rship_core::state::MetadataCacheMode::Full),
         )
         .build()
         .unwrap();
@@ -2292,7 +2292,7 @@ async fn tier2_gdrive_changes_403_unrelated_parent_tolerance_and_restrict_to_my_
                 .with_api_base_url(srv.base_url())
                 .with_upload_base_url(srv.base_url())
                 .with_access_token("tok")
-                .with_use_changes_feed(true),
+                .with_metadata_cache(rship_core::state::MetadataCacheMode::Full),
         )
         .build()
         .unwrap();

@@ -14,6 +14,7 @@ pub use remotes::{
     SftpRemoteConfig, WebdavRemoteConfig,
 };
 
+use rship_core::state::MetadataCacheMode;
 use rship_core::types::FsyncMode;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -41,6 +42,9 @@ pub struct RuntimeOptions {
     pub sftp_connect_timeout: Option<Duration>,
     /// Optional explicit I/O stall timeout for SFTP backends (decoupled from the `http` feature).
     pub sftp_io_timeout: Option<Duration>,
+    /// Optional metadata cache policy override for delta-capable cloud backends
+    /// (`--metadata-cache=auto|sparse|full|off`).
+    pub metadata_cache: Option<MetadataCacheMode>,
 }
 
 impl RuntimeOptions {
@@ -82,6 +86,12 @@ impl RuntimeOptions {
     /// Override the SFTP I/O stall timeout for SFTP backends.
     pub fn with_sftp_io_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.sftp_io_timeout = timeout;
+        self
+    }
+
+    /// Override the metadata cache policy for delta-capable cloud backends.
+    pub fn with_metadata_cache(mut self, mode: Option<MetadataCacheMode>) -> Self {
+        self.metadata_cache = mode;
         self
     }
 }

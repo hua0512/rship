@@ -17,16 +17,9 @@ use super::baselines::{
     flush_pending_baseline_deletes_for_pair, flush_pending_baselines_for_pair, query_baseline,
     query_baselines_batch, query_next_baseline_page,
 };
-use super::delta::{
-    apply_inventory_write, query_all_gdrive_nodes, query_change_token, query_gdrive_children,
-    query_gdrive_children_by_name, query_gdrive_node, query_gdrive_nodes_batch,
-};
-use super::prune::{
-    delete_remote_inventories_in_memory, execute_prune_expired_operations, execute_prune_jobs,
-    prune_inventories_in_memory,
-};
+use super::prune::{execute_prune_expired_operations, execute_prune_jobs};
 use super::{ActiveOpIndex, ActorState, Cmd, MAX_GROUP_COMMIT_BATCH, OpIndexDelta, WriteCmd};
-use crate::maintenance::{delete_remote_inventories_inner, maybe_vacuum_conn, prune_inventory_dir};
+use crate::maintenance::maybe_vacuum_conn;
 
 enum JournalWrite {
     UpsertJob(Box<JobRecord>),
@@ -112,57 +105,6 @@ pub(super) fn actor_loop(
             Cmd::GetBisyncState(pair_key, reply) => {
                 let _ = reply.send(query_bisync_state(&state.journal, &pair_key));
             }
-            Cmd::GetChangeToken(scope, reply) => {
-                let res =
-                    match state.get_inventory_conn_existing(&scope.remote_name, &scope.corpus_id) {
-                        Ok(Some(conn)) => query_change_token(conn, &scope),
-                        Ok(None) => Ok(None),
-                        Err(e) => Err(e),
-                    };
-                let _ = reply.send(res);
-            }
-            Cmd::GetGdriveNode(remote, corpus, file_id, reply) => {
-                let res = match state.get_inventory_conn_existing(&remote, &corpus) {
-                    Ok(Some(conn)) => query_gdrive_node(conn, &remote, &corpus, &file_id),
-                    Ok(None) => Ok(None),
-                    Err(e) => Err(e),
-                };
-                let _ = reply.send(res);
-            }
-            Cmd::GetGdriveNodesBatch(remote, corpus, file_ids, reply) => {
-                let res = match state.get_inventory_conn_existing(&remote, &corpus) {
-                    Ok(Some(conn)) => query_gdrive_nodes_batch(conn, &remote, &corpus, &file_ids),
-                    Ok(None) => Ok(HashMap::new()),
-                    Err(e) => Err(e),
-                };
-                let _ = reply.send(res);
-            }
-            Cmd::ListGdriveChildren(remote, corpus, parent_id, reply) => {
-                let res = match state.get_inventory_conn_existing(&remote, &corpus) {
-                    Ok(Some(conn)) => query_gdrive_children(conn, &remote, &corpus, &parent_id),
-                    Ok(None) => Ok(Vec::new()),
-                    Err(e) => Err(e),
-                };
-                let _ = reply.send(res);
-            }
-            Cmd::FindGdriveChildrenByName(remote, corpus, parent_id, name, reply) => {
-                let res = match state.get_inventory_conn_existing(&remote, &corpus) {
-                    Ok(Some(conn)) => {
-                        query_gdrive_children_by_name(conn, &remote, &corpus, &parent_id, &name)
-                    }
-                    Ok(None) => Ok(Vec::new()),
-                    Err(e) => Err(e),
-                };
-                let _ = reply.send(res);
-            }
-            Cmd::ListAllGdriveNodes(remote, corpus, reply) => {
-                let res = match state.get_inventory_conn_existing(&remote, &corpus) {
-                    Ok(Some(conn)) => query_all_gdrive_nodes(conn, &remote, &corpus),
-                    Ok(None) => Ok(Vec::new()),
-                    Err(e) => Err(e),
-                };
-                let _ = reply.send(res);
-            }
             Cmd::Flush(reply) => {
                 let _ = reply.send(state.checkpoint_all());
             }
@@ -202,45 +144,6 @@ pub(super) fn actor_loop(
                     crate::schema::STATE_DB_BUSY_TIMEOUT,
                 ));
             }
-            Cmd::DeleteRemoteInventories { remote_name, reply } => {
-                let res = match state.storage.clone_disk_root() {
-                    Some(root) => delete_remote_inventories_inner(
-                        &root.join("inventory"),
-                        &remote_name,
-                        |p| state.close_inventory_by_path(p),
-                    ),
-                    None => delete_remote_inventories_in_memory(&mut state, &remote_name),
-                };
-                let _ = reply.send(res);
-            }
-            Cmd::PruneInventories {
-                active_remotes,
-                max_idle_age,
-                empty_min_age,
-                dry_run,
-                now_unix_secs,
-                reply,
-            } => {
-                let res = match state.storage.clone_disk_root() {
-                    Some(root) => prune_inventory_dir(
-                        &root.join("inventory"),
-                        active_remotes.as_ref(),
-                        max_idle_age,
-                        empty_min_age,
-                        dry_run,
-                        now_unix_secs,
-                        |p| state.close_inventory_by_path(p),
-                    ),
-                    None => prune_inventories_in_memory(
-                        &mut state,
-                        active_remotes.as_ref(),
-                        max_idle_age,
-                        dry_run,
-                        now_unix_secs,
-                    ),
-                };
-                let _ = reply.send(res);
-            }
             #[cfg(test)]
             Cmd::JournalSynchronousMode(reply) => {
                 let res = state
@@ -273,7 +176,6 @@ fn execute_write_batch(
     let mut journal_writes: Vec<(usize, JournalWrite)> = Vec::new();
     let mut job_deltas: HashMap<String, (i64, i64, i64)> = HashMap::new();
     let mut job_delta_indices: Vec<usize> = Vec::new();
-    let mut inventory_cmds: Vec<(usize, WriteCmd)> = Vec::new();
 
     for (idx, (cmd, reply)) in batch.into_iter().enumerate() {
         replies.push(reply);
@@ -347,9 +249,6 @@ fn execute_write_batch(
             WriteCmd::UpsertBisyncState(bs) => {
                 journal_writes.push((idx, JournalWrite::UpsertBisyncState(bs)));
             }
-            inv @ (WriteCmd::ApplyGdriveChangeBatch(_, _) | WriteCmd::ClearGdriveInventory(_)) => {
-                inventory_cmds.push((idx, inv));
-            }
         }
     }
 
@@ -371,13 +270,6 @@ fn execute_write_batch(
             active_ops,
             &mut results,
         );
-    }
-
-    // 3. Apply any delta inventory mutations to their per-scope shard DBs.
-    for (idx, cmd) in inventory_cmds {
-        if let Err(e) = apply_inventory_write(state, cmd) {
-            results[idx] = Err(e);
-        }
     }
 
     for (res, reply) in results.into_iter().zip(replies) {
@@ -890,7 +782,6 @@ mod tests {
             storage: StorageMode::Memory,
             journal: conn,
             baselines: HashMap::new(),
-            inventories: HashMap::new(),
             known_baseline_pairs: Arc::new(RwLock::new(HashSet::new())),
             tick: 0,
         };
@@ -980,7 +871,6 @@ mod tests {
             storage: StorageMode::Memory,
             journal: conn,
             baselines: HashMap::new(),
-            inventories: HashMap::new(),
             known_baseline_pairs: Arc::new(RwLock::new(HashSet::new())),
             tick: 0,
         };

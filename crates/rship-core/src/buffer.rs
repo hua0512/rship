@@ -114,6 +114,12 @@ impl BufferPool {
         self.inner.max_units * BUFFER_UNIT_BYTES
     }
 
+    /// Stable process-local identity key for this shared [`BufferPool`] instance,
+    /// suitable for keying ephemeral backend caches without cloning or retaining the pool.
+    pub fn identity_key(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
+
     pub fn available_bytes(&self) -> usize {
         self.inner.semaphore.available_permits() * BUFFER_UNIT_BYTES
     }

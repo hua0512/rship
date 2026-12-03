@@ -98,9 +98,103 @@ pub(crate) struct MockCounters {
     pub(crate) chunk_put_calls: usize,
     pub(crate) token_refreshes: usize,
     pub(crate) folder_creates: usize,
+    pub(crate) start_page_token_calls: usize,
     pub(crate) list_queries: Vec<String>,
     pub(crate) list_params: Vec<HashMap<String, String>>,
     pub(crate) change_params: Vec<HashMap<String, String>>,
+}
+
+/// Deterministic async gate used by conformance tests to pause matching `files.list`
+/// or `changes.list` responses in-flight without real-time sleeps.
+pub(crate) struct MockListGate {
+    parent_filter: Option<String>,
+    only_bearer: Option<String>,
+    hit_count: std::sync::atomic::AtomicUsize,
+    released: std::sync::atomic::AtomicBool,
+    hit_notify: tokio::sync::Notify,
+    release_notify: tokio::sync::Notify,
+}
+
+impl std::fmt::Debug for MockListGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MockListGate")
+            .field("parent_filter", &self.parent_filter)
+            .field("only_bearer", &self.only_bearer)
+            .field(
+                "hit_count",
+                &self.hit_count.load(std::sync::atomic::Ordering::Relaxed),
+            )
+            .field(
+                "released",
+                &self.released.load(std::sync::atomic::Ordering::Relaxed),
+            )
+            .finish()
+    }
+}
+
+impl MockListGate {
+    pub(crate) fn new(parent_filter: Option<&str>, only_bearer: Option<&str>) -> Arc<Self> {
+        Arc::new(Self {
+            parent_filter: parent_filter.map(str::to_string),
+            only_bearer: only_bearer.map(|t| format!("Bearer {t}")),
+            hit_count: std::sync::atomic::AtomicUsize::new(0),
+            released: std::sync::atomic::AtomicBool::new(false),
+            hit_notify: tokio::sync::Notify::new(),
+            release_notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn matches(&self, parent: Option<&str>, headers: &HeaderMap) -> bool {
+        if let Some(ref want_parent) = self.parent_filter
+            && parent != Some(want_parent.as_str())
+        {
+            return false;
+        }
+        if let Some(ref want_auth) = self.only_bearer {
+            let actual = headers
+                .get(http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok());
+            if actual != Some(want_auth.as_str()) {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn wait_if_blocked(&self) {
+        use std::sync::atomic::Ordering;
+        if self.released.load(Ordering::Acquire) {
+            return;
+        }
+        let release_fut = self.release_notify.notified();
+        tokio::pin!(release_fut);
+        release_fut.as_mut().enable();
+        self.hit_count.fetch_add(1, Ordering::Release);
+        self.hit_notify.notify_waiters();
+        if self.released.load(Ordering::Acquire) {
+            return;
+        }
+        release_fut.await;
+    }
+
+    pub(crate) async fn wait_until_hit(&self) {
+        use std::sync::atomic::Ordering;
+        loop {
+            let fut = self.hit_notify.notified();
+            tokio::pin!(fut);
+            fut.as_mut().enable();
+            if self.hit_count.load(Ordering::Acquire) > 0 {
+                return;
+            }
+            fut.await;
+        }
+    }
+
+    pub(crate) fn release(&self) {
+        use std::sync::atomic::Ordering;
+        self.released.store(true, Ordering::Release);
+        self.release_notify.notify_waiters();
+    }
 }
 
 #[derive(Debug, Default)]
@@ -128,6 +222,14 @@ pub(crate) struct MockFaults {
     pub(crate) corrupt_download_body_once: bool,
     /// File/folder IDs that return HTTP `403 insufficientFilePermissions` on `files.get` / `files.list`.
     pub(crate) forbidden_file_ids: HashSet<String>,
+    /// Enforce Drive parent existence on `files.create`, upload POST, and `files.copy`:
+    /// missing parent IDs return HTTP `404 File not found: <parent>.` and trashed parents
+    /// mark newly created children as `trashed: true`.
+    pub(crate) enforce_parent_exists: bool,
+    /// Optional async gate pausing matching `files.list` requests until released.
+    pub(crate) list_gate: Option<Arc<MockListGate>>,
+    /// Optional async gate pausing matching `changes.list` requests until released.
+    pub(crate) changes_gate: Option<Arc<MockListGate>>,
 }
 
 #[derive(Debug, Clone)]
@@ -190,6 +292,39 @@ impl MockDriveState {
             .get(http::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v == format!("Bearer {expected}"))
+    }
+
+    fn validate_parents(&self, parents: &[String]) -> Result<bool, Response> {
+        if !self.faults.enforce_parent_exists {
+            return Ok(false);
+        }
+        let mut any_trashed = false;
+        for pid in parents {
+            if matches!(pid.as_str(), "root" | "appDataFolder" | "sharedWithMe") {
+                continue;
+            }
+            let Some(parent) = self.files.get(pid) else {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    Json(json!({
+                        "error": {
+                            "code": 404,
+                            "message": format!("File not found: {pid}."),
+                            "errors": [{
+                                "domain": "global",
+                                "reason": "notFound",
+                                "message": format!("File not found: {pid}.")
+                            }]
+                        }
+                    })),
+                )
+                    .into_response());
+            };
+            if parent.trashed {
+                any_trashed = true;
+            }
+        }
+        Ok(any_trashed)
     }
 }
 
@@ -258,7 +393,7 @@ impl MockGdriveServer {
     pub(crate) fn backend(&self, remote_name: &str) -> GdriveBackend {
         let transport = HttpTransport::new(TransportConfig::default()).unwrap();
         let auth = Arc::new(StaticBearerAuth::new("test-user", "test-token"));
-        GdriveBackend::new(self.config(remote_name), transport, auth, None, None)
+        GdriveBackend::new(self.config(remote_name), transport, auth, None, None, None)
     }
 }
 
@@ -414,7 +549,7 @@ async fn handle_list_files(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    let fault = {
+    let (fault, gate) = {
         let mut g = st.lock().unwrap();
         if !g.check_auth(&headers) {
             return unauthorized_resp();
@@ -422,8 +557,19 @@ async fn handle_list_files(
         if let Some((status, body)) = g.faults.queued_control_errors.pop_front() {
             return (status, body).into_response();
         }
-        g.fault_injector.next_fault("files.list")
+        let q = params.get("q").map(String::as_str).unwrap_or("");
+        let parent_filter = parse_parent_in_q(q);
+        let gate = g
+            .faults
+            .list_gate
+            .as_ref()
+            .filter(|gt| gt.matches(parent_filter.as_deref(), &headers))
+            .cloned();
+        (g.fault_injector.next_fault("files.list"), gate)
     };
+    if let Some(gt) = gate {
+        gt.wait_if_blocked().await;
+    }
     let post = match apply_fault_before_commit(fault).await {
         Ok(p) => p,
         Err(resp) => return *resp,
@@ -597,6 +743,10 @@ async fn handle_create_metadata(
                     .collect()
             })
             .unwrap_or_else(|| vec!["root".to_string()]);
+        let parent_trashed = match g.validate_parents(&parents) {
+            Ok(t) => t,
+            Err(resp) => return resp,
+        };
         let file = MockFile {
             id: id.clone(),
             name: body["name"].as_str().unwrap_or("").to_string(),
@@ -607,7 +757,7 @@ async fn handle_create_metadata(
                 .unwrap_or("2026-11-24T00:00:00.000Z")
                 .to_string(),
             data: vec![],
-            trashed: false,
+            trashed: parent_trashed,
             shortcut_target: None,
             app_properties: parse_app_props(&body),
         };
@@ -919,6 +1069,10 @@ async fn handle_upload_init_or_multipart(
                             .collect()
                     })
                     .unwrap_or_else(|| vec!["root".to_string()]);
+                let parent_trashed = match g.validate_parents(&parents) {
+                    Ok(t) => t,
+                    Err(resp) => return resp,
+                };
                 let file = MockFile {
                     id: id.clone(),
                     name: meta["name"].as_str().unwrap_or("").to_string(),
@@ -929,7 +1083,7 @@ async fn handle_upload_init_or_multipart(
                         .unwrap_or("2026-11-24T00:00:00.000Z")
                         .to_string(),
                     data: media,
-                    trashed: false,
+                    trashed: parent_trashed,
                     shortcut_target: None,
                     app_properties: parse_app_props(&meta),
                 };
@@ -985,6 +1139,9 @@ async fn handle_upload_init_or_multipart(
                             .collect()
                     })
                     .unwrap_or_else(|| vec!["root".to_string()]);
+                if let Err(resp) = g.validate_parents(&parents) {
+                    return resp;
+                }
                 (fid, name, parents, false)
             };
 
@@ -1262,10 +1419,11 @@ async fn handle_start_page_token(
     State(st): State<Arc<Mutex<MockDriveState>>>,
     headers: HeaderMap,
 ) -> Response {
-    let g = st.lock().unwrap();
+    let mut g = st.lock().unwrap();
     if !g.check_auth(&headers) {
         return unauthorized_resp();
     }
+    g.counters.start_page_token_calls += 1;
     Json(json!({ "startPageToken": g.start_page_token })).into_response()
 }
 
@@ -1274,14 +1432,23 @@ async fn handle_list_changes(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    let fault = {
+    let (fault, gate) = {
         let mut g = st.lock().unwrap();
         if !g.check_auth(&headers) {
             return unauthorized_resp();
         }
         g.counters.change_params.push(params.clone());
-        g.fault_injector.next_fault("changes.list")
+        let gate = g
+            .faults
+            .changes_gate
+            .as_ref()
+            .filter(|gt| gt.matches(None, &headers))
+            .cloned();
+        (g.fault_injector.next_fault("changes.list"), gate)
     };
+    if let Some(gt) = gate {
+        gt.wait_if_blocked().await;
+    }
     let post = match apply_fault_before_commit(fault).await {
         Ok(p) => p,
         Err(resp) => return *resp,
@@ -1465,6 +1632,10 @@ async fn handle_copy_file(
                     .collect()
             })
             .unwrap_or_else(|| src.parents.clone());
+        let parent_trashed = match g.validate_parents(&parents) {
+            Ok(t) => t,
+            Err(resp) => return resp,
+        };
         let modified_time = body["modifiedTime"]
             .as_str()
             .unwrap_or(&src.modified_time)
@@ -1484,7 +1655,7 @@ async fn handle_copy_file(
             parents,
             modified_time,
             data: src.data,
-            trashed: false,
+            trashed: parent_trashed,
             shortcut_target: None,
             app_properties,
         };

@@ -55,22 +55,22 @@ pub async fn execute_status(limit: usize, json: bool, rt: &mut CliRuntime<'_>) -
     let jobs = actor.list_jobs(limit).await?;
     let ops = actor.list_active_operations().await?;
     if json {
-        println!(
+        outln!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "jobs": jobs,
                 "active_operations": ops,
             }))?
-        );
+        )?;
     } else {
         let st = ui::Style::stdout();
-        println!(
+        outln!(
             "{} {}",
             st.bold("Recent jobs"),
             st.dim(&format!("({})", jobs.len()))
-        );
+        )?;
         if jobs.is_empty() {
-            println!("  {}", st.dim("No recent jobs."));
+            outln!("  {}", st.dim("No recent jobs."))?;
         } else {
             for j in &jobs {
                 let bytes_str = format!(
@@ -78,7 +78,7 @@ pub async fn execute_status(limit: usize, json: bool, rt: &mut CliRuntime<'_>) -
                     rship_core::progress::format_human_bytes(j.bytes_done),
                     rship_core::progress::format_human_bytes(j.bytes_total)
                 );
-                println!(
+                outln!(
                     "  {}  {:<4}  {}  {}  {}  {} {} {}",
                     st.dim(&j.job_id),
                     st.bold(j.mode.as_str()),
@@ -88,16 +88,16 @@ pub async fn execute_status(limit: usize, json: bool, rt: &mut CliRuntime<'_>) -
                     j.src_spec,
                     st.sym_arrow(),
                     j.dst_spec
-                );
+                )?;
             }
         }
-        println!(
+        outln!(
             "\n{} {}",
             st.bold("Active / resumable operations"),
             st.dim(&format!("({})", ops.len()))
-        );
+        )?;
         if ops.is_empty() {
-            println!("  {}", st.dim("No active operations."));
+            outln!("  {}", st.dim("No active operations."))?;
         } else {
             for o in &ops {
                 let off_str = format!(
@@ -105,14 +105,14 @@ pub async fn execute_status(limit: usize, json: bool, rt: &mut CliRuntime<'_>) -
                     rship_core::progress::format_human_bytes(o.confirmed_offset),
                     rship_core::progress::format_human_bytes(o.src_version.size)
                 );
-                println!(
+                outln!(
                     "  {}  {}  {}  {}  {}",
                     st.dim(&o.op_id),
                     st.dim(&format!("job={}", o.job_id)),
                     st.status_badge(&format!("{:<10}", o.state.as_str())),
                     st.dim(&off_str),
                     o.dst_nfc_path
-                );
+                )?;
             }
         }
     }
@@ -276,7 +276,7 @@ async fn execute_remote_multipart_gc(
     let now_secs = rship_core::time::now_unix_secs();
     let cutoff_secs = now_secs.saturating_sub(older_than_secs);
 
-    let (backend, prefix) = rt.resolve_backend(&target, None)?;
+    let (backend, prefix) = rt.resolve_backend(&target, None).await?;
     let uploads = backend.list_incomplete_uploads(&prefix).await?;
     let mut eligible = Vec::new();
     let mut skipped_recent = 0usize;
@@ -317,7 +317,7 @@ async fn execute_remote_multipart_gc(
     }
 
     if json {
-        println!(
+        outln!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "ok": errors.is_empty(),
@@ -329,11 +329,11 @@ async fn execute_remote_multipart_gc(
                 "skipped_recent": skipped_recent,
                 "errors": errors,
             }))?
-        );
+        )?;
     } else {
         let st = ui::Style::stdout();
         let verb = if dry_run { "would abort" } else { "aborted" };
-        println!(
+        outln!(
             "{} {verb} {} incomplete multipart upload(s) on `{target}` (older than {older_than_str}, {skipped_recent} recent kept)",
             if errors.is_empty() {
                 st.sym_ok()
@@ -341,7 +341,7 @@ async fn execute_remote_multipart_gc(
                 st.sym_warn()
             },
             st.bold(&aborted.to_string()),
-        );
+        )?;
         for e in &errors {
             eprintln!("{} {e}", ui::Style::stderr().sym_err());
         }
@@ -532,24 +532,29 @@ pub async fn execute_gc(req: GcRequest, rt: &mut CliRuntime<'_>) -> Result<ExitC
     emit_gc_summary(&summary, json)
 }
 
+fn gc_summary_json(summary: &GcSummary) -> serde_json::Value {
+    serde_json::json!({
+        "ok": summary.errors.is_empty(),
+        "dry_run": summary.dry_run,
+        "cleaned_operations": summary.cleaned_operations,
+        "pruned_jobs": summary.pruned_jobs,
+        "swept_run_dirs": summary.swept_runs,
+        "swept_sqlite_tmp": summary.swept_sqlite_tmp,
+        "swept_locks": summary.swept_locks,
+        "pruned_inventory_shards": summary.inventory.total_removed(),
+        "pruned_legacy_inventory_shards": summary.inventory.removed_legacy,
+        "reclaimed_inventory_bytes": summary.inventory.reclaimed_bytes,
+        "vacuumed": summary.vacuumed,
+        "errors": summary.errors,
+    })
+}
+
 fn emit_gc_summary(summary: &GcSummary, json: bool) -> Result<ExitCode> {
     if json {
-        println!(
+        outln!(
             "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "ok": summary.errors.is_empty(),
-                "dry_run": summary.dry_run,
-                "cleaned_operations": summary.cleaned_operations,
-                "pruned_jobs": summary.pruned_jobs,
-                "swept_run_dirs": summary.swept_runs,
-                "swept_sqlite_tmp": summary.swept_sqlite_tmp,
-                "swept_locks": summary.swept_locks,
-                "pruned_inventory_shards": summary.inventory.total_removed(),
-                "reclaimed_inventory_bytes": summary.inventory.reclaimed_bytes,
-                "vacuumed": summary.vacuumed,
-                "errors": summary.errors,
-            }))?
-        );
+            serde_json::to_string_pretty(&gc_summary_json(summary))?
+        )?;
     } else {
         let st = ui::Style::stdout();
         let verb = if summary.dry_run {
@@ -568,10 +573,16 @@ fn emit_gc_summary(summary: &GcSummary, json: bool) -> Result<ExitCode> {
             ));
         }
         if summary.inventory.total_removed() > 0 {
+            let legacy_note = if summary.inventory.removed_legacy > 0 {
+                format!(", {} legacy v1", summary.inventory.removed_legacy)
+            } else {
+                String::new()
+            };
             parts.push(format!(
-                "{} inventory shard(s) ({})",
+                "{} inventory shard(s) ({}{})",
                 st.bold(&summary.inventory.total_removed().to_string()),
-                rship_core::progress::format_human_bytes(summary.inventory.reclaimed_bytes)
+                rship_core::progress::format_human_bytes(summary.inventory.reclaimed_bytes),
+                legacy_note,
             ));
         }
         if summary.swept_runs > 0 {
@@ -595,7 +606,7 @@ fn emit_gc_summary(summary: &GcSummary, json: bool) -> Result<ExitCode> {
         if summary.vacuumed {
             parts.push("vacuumed journal.db".to_string());
         }
-        println!(
+        outln!(
             "{} {verb} {}",
             if summary.errors.is_empty() {
                 st.sym_ok()
@@ -603,7 +614,7 @@ fn emit_gc_summary(summary: &GcSummary, json: bool) -> Result<ExitCode> {
                 st.sym_warn()
             },
             parts.join(", ")
-        );
+        )?;
         for e in &summary.errors {
             eprintln!("{} {e}", ui::Style::stderr().sym_err());
         }
@@ -613,4 +624,21 @@ fn emit_gc_summary(summary: &GcSummary, json: bool) -> Result<ExitCode> {
     } else {
         ExitCode::from(errors::EXIT_ERROR)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase3_r11_gc_summary_json_reports_legacy_inventory_shards() {
+        let mut summary = GcSummary::default();
+        summary.inventory.removed_legacy = 2;
+        summary.inventory.removed_empty = 1;
+        summary.inventory.reclaimed_bytes = 65_536;
+        let json = gc_summary_json(&summary);
+        assert_eq!(json["pruned_inventory_shards"], 3);
+        assert_eq!(json["pruned_legacy_inventory_shards"], 2);
+        assert_eq!(json["reclaimed_inventory_bytes"], 65_536);
+    }
 }

@@ -419,6 +419,9 @@ pub(super) fn handle_auth(
     acfg.endpoint = endpoint;
     acfg.access_tier = access_tier;
     acfg.anonymous = anonymous;
+    // Keep keys the wizard never prompts for (cross-process coordination settings).
+    acfg.quota_group = existing.as_ref().and_then(|a| a.quota_group.clone());
+    acfg.max_concurrent_processes = existing.as_ref().and_then(|a| a.max_concurrent_processes);
 
     let msg = format!(
         "configured Azure Blob remote `{}` (account={}) in {}",

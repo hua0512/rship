@@ -32,7 +32,7 @@ pub use rship_core::progress::{
 };
 pub use rship_core::state::{
     BaselineMode, JobMode, JobRecord, JobStatus, JournalStore, MemoryJournalStore, MemorySyncIndex,
-    SyncConflict, SyncDiffIndex,
+    MetadataCacheMode, SyncConflict, SyncDiffIndex,
 };
 pub use rship_core::types::{
     BackendKind, ByteRange, Capabilities, Checksum, Entry, EntryKind, FsyncMode, HashKind, NodeId,

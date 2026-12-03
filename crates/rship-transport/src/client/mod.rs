@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::cooldown::SharedCooldownStore;
 use crate::limiter::{
     LimiterPlane, LimiterRegistry, LimiterScope, RateLimiterConfig, ScopedLimiter,
 };
@@ -86,6 +87,8 @@ pub struct TransportConfig {
     pub default_rate_limit: RateLimiterConfig,
     /// Optional redacted HTTP wire diagnostic dump mode (`--dump headers`).
     pub dump_mode: HttpDumpMode,
+    /// Optional decoupled cross-process 429 shared cooldown store (`<state_dir>/cooldowns/*.json`).
+    pub shared_cooldown: Option<Arc<dyn SharedCooldownStore>>,
 }
 
 impl std::fmt::Debug for TransportConfig {
@@ -109,6 +112,7 @@ impl std::fmt::Debug for TransportConfig {
             .field("user_agent", &self.user_agent)
             .field("default_rate_limit", &self.default_rate_limit)
             .field("dump_mode", &self.dump_mode)
+            .field("shared_cooldown", &self.shared_cooldown.is_some())
             .finish()
     }
 }
@@ -130,6 +134,7 @@ impl Default for TransportConfig {
             user_agent: format!("rship/{}", env!("CARGO_PKG_VERSION")),
             default_rate_limit: RateLimiterConfig::default(),
             dump_mode: HttpDumpMode::None,
+            shared_cooldown: None,
         }
     }
 }
@@ -216,6 +221,11 @@ impl TransportConfig {
 
     pub fn with_dump_mode(mut self, mode: HttpDumpMode) -> Self {
         self.dump_mode = mode;
+        self
+    }
+
+    pub fn with_shared_cooldown(mut self, store: Arc<dyn SharedCooldownStore>) -> Self {
+        self.shared_cooldown = Some(store);
         self
     }
 }
@@ -326,7 +336,11 @@ impl HttpTransport {
             .build()
             .map_err(|e| Error::protocol(format!("build data-plane HTTP client: {e}")))?;
 
-        let limiters = LimiterRegistry::with_clock(config.default_rate_limit.clone(), clock);
+        let limiters = LimiterRegistry::with_clock_and_cooldown(
+            config.default_rate_limit.clone(),
+            clock,
+            config.shared_cooldown.clone(),
+        );
 
         Ok(Self {
             control,
@@ -352,6 +366,13 @@ impl HttpTransport {
 
     pub fn limiters(&self) -> &LimiterRegistry {
         &self.limiters
+    }
+
+    /// Wait for any in-flight background shared-cooldown writes dispatched by limiters
+    /// in this transport (called by `RshipClient::shutdown` so the last throttle windows
+    /// reach peers before exit).
+    pub async fn flush_shared_cooldown_writes(&self) {
+        self.limiters.flush_shared_cooldown_writes().await;
     }
 
     /// Obtain or initialize the isolated rate limiter for `(remote, principal)`.

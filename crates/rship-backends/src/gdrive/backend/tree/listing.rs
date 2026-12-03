@@ -4,6 +4,7 @@
 use futures::StreamExt;
 use rship_core::backend::{DirPruner, EntryStream, ListOptions};
 use rship_core::path::RelPath;
+use rship_core::state::MetadataCacheMode;
 use rship_core::types::{Entry, EntryKind, NodeId};
 use rship_core::{Error, ErrorKind, Result};
 use std::collections::HashMap;
@@ -16,8 +17,17 @@ use crate::gdrive::query::{
     FOLDER_MIME, SHORTCUT_MIME, is_exportable_workspace_doc, parse_rfc3339_nanos,
 };
 
-use super::super::{DriveFile, GdriveBackend};
+use super::super::GdriveBackend;
+use super::super::inventory::{CatchUpOutcome, CatchUpPolicy, MAX_POINT_OP_CHANGE_PAGES};
 use super::{ProbeFileOutcome, RemoteChildrenPage, ResolvedDriveNode};
+
+/// Maximum prefix depth (`prefix.segments().count()`) eligible for cold full-drive
+/// inventory bootstrap in [`MetadataCacheMode::Auto`] when
+/// [`ListOptions::prefer_full_sync`] is `true`.
+///
+/// Cold deep-prefix syncs (depth > 1, e.g. `records/2026/12/02`) stream live without
+/// crawling the entire remote drive root.
+pub const AUTO_MIRROR_MAX_PREFIX_DEPTH: usize = 1;
 
 /// Maximum concurrent `files.list` page RPCs during directory traversal.
 const MAX_LIST_CONCURRENCY: usize = 8;
@@ -136,17 +146,75 @@ impl GdriveBackend {
         let base_depth = prefix.segments().count();
         let effective_max_depth = options.effective_max_depth();
 
-        if self.inner.cfg.use_changes_feed {
-            let report = self.sync_changes().await?;
-            if report.incomplete_search {
-                return Err(Error::protocol(
-                    "Google Drive returned incompleteSearch=true during incremental changes.list sync; blocking incomplete observation",
-                ));
+        let mode = self.inner.cfg.effective_metadata_cache();
+        let mut fell_back_from_inventory = false;
+        if matches!(mode, MetadataCacheMode::Auto | MetadataCacheMode::Full) {
+            let scope = self.scope();
+            let vs = self.inner.inventory.get_validation_state(&scope).await?;
+            let now_secs = self.inner.clock.now_unix_secs();
+            let in_auto_cooldown = mode == MetadataCacheMode::Auto
+                && self.is_overflowed_at_in_cooldown(
+                    vs.as_ref().and_then(|s| s.overflowed_at),
+                    now_secs,
+                );
+            if !in_auto_cooldown {
+                let allow_rebuild = mode == MetadataCacheMode::Full
+                    || (mode == MetadataCacheMode::Auto
+                        && options.prefer_full_sync
+                        && base_depth <= AUTO_MIRROR_MAX_PREFIX_DEPTH);
+                let persisted_token = vs.and_then(|s| s.token);
+
+                if let Some(token) = persisted_token {
+                    if !allow_rebuild && self.is_token_marked_stale(&token) {
+                        // Already observed this exact token exceeding catch-up bounds / expired
+                        // while rebuild is disallowed: stream live immediately with 0 wasted RPCs.
+                        fell_back_from_inventory = true;
+                    } else {
+                        match self
+                            .catch_up(CatchUpPolicy {
+                                allow_rebuild,
+                                // Narrow/read-only listings (`!allow_rebuild`) bound catch-up page
+                                // fetches so a large backlog falls back quickly to live traversal.
+                                max_pages: (!allow_rebuild).then_some(MAX_POINT_OP_CHANGE_PAGES),
+                            })
+                            .await?
+                        {
+                            CatchUpOutcome::Fresh(report) | CatchUpOutcome::Rebuilt(report) => {
+                                if report.incomplete_search {
+                                    return Err(Error::protocol(
+                                        "Google Drive returned incompleteSearch=true during incremental changes.list sync; blocking incomplete observation",
+                                    ));
+                                }
+                                if !report.overflowed && !report.bootstrap_busy {
+                                    return self.stream_cached_entries(prefix, options).await;
+                                }
+                                fell_back_from_inventory = true;
+                            }
+                            CatchUpOutcome::NeedsLive(_reason) => {
+                                fell_back_from_inventory = true;
+                            }
+                        }
+                    }
+                } else if allow_rebuild {
+                    let report = self.bootstrap_inventory().await?;
+                    if report.incomplete_search {
+                        return Err(Error::protocol(
+                            "Google Drive returned incompleteSearch=true during inventory bootstrap; blocking incomplete observation",
+                        ));
+                    }
+                    if !report.overflowed && !report.bootstrap_busy {
+                        return self.stream_cached_entries(prefix, options).await;
+                    }
+                    fell_back_from_inventory = true;
+                }
+                // No token and `!allow_rebuild` -> stream live with zero change-feed calls.
             }
-            return self.stream_cached_entries(prefix, options).await;
         }
 
-        let Some(start_resolved) = self.resolve_rel_path_raw(prefix, true).await? else {
+        let Some(start_resolved) = self
+            .resolve_rel_path_raw_opts(prefix, true, !fell_back_from_inventory)
+            .await?
+        else {
             // Conformance invariant (`list_not_found_and_empty`): missing prefix -> empty stream.
             return Ok(Box::pin(futures::stream::empty()));
         };
@@ -291,7 +359,9 @@ impl GdriveBackend {
                             continue;
                         }
                         if e.is_not_found() {
-                            backend.evict_cached_dir(&work.dir_id).await;
+                            backend
+                                .heal_stale_dir_cache(std::slice::from_ref(&work.dir_id))
+                                .await;
                         }
                         let _ = tx.send(Err(e)).await;
                         in_flight.abort_all();
@@ -322,7 +392,6 @@ impl GdriveBackend {
                 }
                 let actual_root_id = backend.inner.actual_root_id.get().map(String::as_str);
 
-                let mut batch_to_cache: Vec<DriveFile> = Vec::with_capacity(page.files.len());
                 let mut pending_file_shortcuts: Vec<PendingFileShortcut> = Vec::new();
                 let mut discovered_subdirs: Vec<PendingDirPage> = Vec::new();
 
@@ -477,6 +546,8 @@ impl GdriveBackend {
                         if pruner.as_ref().is_some_and(|p| p(&child_nfc)) {
                             continue;
                         }
+                    } else {
+                        backend.record_regular_file(&file.id);
                     }
                     let entry =
                         backend.drive_file_to_entry(&file, child_raw.clone(), child_nfc.clone());
@@ -495,10 +566,6 @@ impl GdriveBackend {
                     } else {
                         None
                     };
-                    if !is_dir && !backend.inner.cfg.use_changes_feed && !work.from_shortcut {
-                        batch_to_cache.push(file);
-                    }
-
                     if tx.send(Ok(entry)).await.is_err() {
                         in_flight.abort_all();
                         return;
@@ -512,15 +579,6 @@ impl GdriveBackend {
                 if tx.is_closed() {
                     in_flight.abort_all();
                     return;
-                }
-
-                if !batch_to_cache.is_empty()
-                    && !backend.inner.cfg.use_changes_feed
-                    && !work.from_shortcut
-                {
-                    backend
-                        .cache_nodes_batch(&batch_to_cache, &work.dir_id)
-                        .await;
                 }
 
                 if !pending_file_shortcuts.is_empty()
@@ -587,20 +645,35 @@ pub(in crate::gdrive::backend) async fn resolve_and_emit_file_shortcuts(
     }
 
     let scope = backend.scope();
-    let cached_nodes = match backend
-        .inner
-        .inventory
-        .get_nodes_batch(&scope.remote_name, &scope.corpus_id, &unique_ids)
-        .await
-    {
-        Ok(map) => map,
-        Err(e) => {
-            warn!(
-                error = %e,
-                "gdrive inventory batch lookup failed during shortcut resolution; falling back to remote"
-            );
-            HashMap::new()
+    let can_read_inventory = backend.inner.cfg.effective_use_changes_feed()
+        && !(backend.inner.cfg.effective_metadata_cache() == MetadataCacheMode::Auto
+            && backend.is_in_overflow_cooldown(&scope).await)
+        && backend
+            .inner
+            .inventory
+            .get_change_token(&scope)
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+    let cached_nodes = if can_read_inventory {
+        match backend
+            .inner
+            .inventory
+            .get_nodes_batch(&scope, &unique_ids)
+            .await
+        {
+            Ok(map) => map,
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "gdrive inventory batch lookup failed during shortcut resolution; falling back to remote"
+                );
+                HashMap::new()
+            }
         }
+    } else {
+        HashMap::new()
     };
 
     let mut missing_ids: Vec<String> = Vec::new();

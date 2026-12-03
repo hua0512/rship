@@ -8,7 +8,7 @@ mod tests;
 use http::{Method, StatusCode};
 use rship_core::backend::{BackendPath, UploadInit};
 use rship_core::path::RelPath;
-use rship_core::state::{DeltaChangeBatch, DstPrecondition};
+use rship_core::state::{DeltaChangeBatch, DeltaScope, DstPrecondition};
 use rship_core::types::{Checksum, Entry, EntryKind, HashKind, NodeId};
 use rship_core::{Error, Result, RetryClass};
 use std::collections::{HashMap, HashSet};
@@ -46,6 +46,12 @@ pub(super) enum ProbeFileOutcome {
     Found(Box<DriveFile>),
     NotFound,
     Forbidden,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::gdrive::backend) struct EnsuredDir {
+    pub id: String,
+    pub cached_ancestors: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -664,15 +670,111 @@ impl GdriveBackend {
         .await
     }
 
-    pub(super) async fn ensure_dir_chain(&self, dir_path: &RelPath) -> Result<String> {
+    /// Look up a cached directory ID for `(parent_id, seg)` in L0 (`dir_id_cache`) first,
+    /// then lazily validate and check L1 (`inventory`) ONLY on L0 miss (avoiding SQLite actor
+    /// IPCs on L0 hits), skipping any IDs in `stale_ids`. Promotes L1 hits into L0.
+    async fn lookup_cached_dir_segment(
+        &self,
+        scope: &DeltaScope,
+        allow_l1: bool,
+        use_l1_cached: &mut Option<bool>,
+        parent_id: &str,
+        seg: &str,
+        stale_ids: &HashSet<String>,
+    ) -> Result<Option<String>> {
+        if let Some(dir_id) = self.lookup_dir_cache(parent_id, seg)
+            && !stale_ids.contains(&dir_id)
+        {
+            return Ok(Some(dir_id));
+        }
+        if allow_l1 {
+            let use_l1 = match *use_l1_cached {
+                Some(v) => v,
+                None => {
+                    let ready = self.ensure_l1_ready_for_point_op(scope).await?;
+                    *use_l1_cached = Some(ready);
+                    ready
+                }
+            };
+            if use_l1 {
+                let cached = self
+                    .inner
+                    .inventory
+                    .find_children_by_name(scope, parent_id, seg)
+                    .await?;
+                if let Some(dir) = cached
+                    .into_iter()
+                    .find(|n| n.kind == EntryKind::Directory && !stale_ids.contains(&n.file_id))
+                {
+                    self.insert_dir_cache(parent_id, seg, &dir.file_id);
+                    return Ok(Some(dir.file_id));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolve or create every segment of `dir_path`, automatically healing stale cached
+    /// ancestors (both in-memory `dir_id_cache` and persistent `gdrive_nodes`) on `NotFound`
+    /// or trashed-parent creation.
+    pub(in crate::gdrive::backend) async fn ensure_dir_chain(
+        &self,
+        dir_path: &RelPath,
+    ) -> Result<EnsuredDir> {
+        let empty = HashSet::new();
+        let mut stale_ancestors = None;
+        match self
+            .ensure_dir_chain_once(dir_path, &empty, &mut stale_ancestors)
+            .await
+        {
+            Ok(ensured) => Ok(ensured),
+            Err(err) => {
+                let Some(ancestors) = stale_ancestors else {
+                    return Err(err);
+                };
+                self.heal_stale_dir_cache(&ancestors).await;
+                let stale_ids: HashSet<String> = ancestors.into_iter().collect();
+                self.ensure_dir_chain_bypassing(dir_path, &stale_ids).await
+            }
+        }
+    }
+
+    /// Resolve or create `dir_path` while ignoring any cached directory IDs in `stale_ids`.
+    pub(in crate::gdrive::backend) async fn ensure_dir_chain_bypassing(
+        &self,
+        dir_path: &RelPath,
+        stale_ids: &HashSet<String>,
+    ) -> Result<EnsuredDir> {
+        let mut ignored = None;
+        self.ensure_dir_chain_once(dir_path, stale_ids, &mut ignored)
+            .await
+    }
+
+    async fn ensure_dir_chain_once(
+        &self,
+        dir_path: &RelPath,
+        stale_ids: &HashSet<String>,
+        stale_on_err: &mut Option<Vec<String>>,
+    ) -> Result<EnsuredDir> {
         let mut parent_id = self.inner.cfg.effective_root_id().to_string();
         if dir_path.is_root() {
-            return Ok(parent_id);
+            return Ok(EnsuredDir {
+                id: parent_id,
+                cached_ancestors: Vec::new(),
+            });
         }
 
         let scope = self.scope();
-        let use_changes_feed = self.inner.cfg.use_changes_feed;
+        // Inside `l1_validation_ttl` (or when no L1 snapshot has been observed), L0 hits run
+        // with zero SQLite actor IPCs; only validate upfront if a previously observed L1
+        // snapshot's TTL has expired so external renames are still picked up every 60s.
+        let mut use_l1_cached: Option<bool> = if self.is_observed_l1_ttl_expired() {
+            Some(self.ensure_l1_ready_for_point_op(&scope).await?)
+        } else {
+            None
+        };
         let mut prefix = String::new();
+        let mut cached_ancestors: Vec<String> = Vec::new();
 
         for seg in dir_path.segments() {
             if !prefix.is_empty() {
@@ -680,53 +782,69 @@ impl GdriveBackend {
             }
             prefix.push_str(seg);
 
-            // Level 0 fast path: bounded in-memory `(parent_id, name) -> folder_id` cache.
-            if let Some(dir_id) = self.lookup_dir_cache(&parent_id, seg) {
+            // Level 0 fast path first, then lazily-validated Level 1 on L0 miss.
+            if let Some(dir_id) = self
+                .lookup_cached_dir_segment(
+                    &scope,
+                    true,
+                    &mut use_l1_cached,
+                    &parent_id,
+                    seg,
+                    stale_ids,
+                )
+                .await?
+            {
+                cached_ancestors.push(dir_id.clone());
                 parent_id = dir_id;
                 continue;
             }
 
-            // Level 1 fast path: check persistent inventory cache ONLY when `use_changes_feed` is active.
-            if use_changes_feed {
-                let cached = self
-                    .inner
-                    .inventory
-                    .find_children_by_name(&scope.remote_name, &scope.corpus_id, &parent_id, seg)
-                    .await?;
-                if let Some(dir) = cached.into_iter().find(|n| n.kind == EntryKind::Directory) {
-                    self.insert_dir_cache(&parent_id, seg, &dir.file_id);
-                    parent_id = dir.file_id;
-                    continue;
-                }
-            }
-
-            // Acquire segmented lock for this exact path prefix before checking/creating remotely.
-            let lock = self.mkdir_lock_for(&prefix);
-            let _guard = lock.lock().await;
-
-            // Double-check caches after winning the lock.
-            if let Some(dir_id) = self.lookup_dir_cache(&parent_id, seg) {
+            // Acquire the in-process per-prefix mutex FIRST and re-check L0 BEFORE taking the
+            // OS cross-process `FileScopeLocker`, so N-1 intra-process workers racing on a cold
+            // folder do not serially acquire and release OS file locks just to hit L0.
+            let _local_guard = self.mkdir_lock_for(&prefix).lock_owned().await;
+            if let Some(dir_id) = self.lookup_dir_cache(&parent_id, seg)
+                && !stale_ids.contains(&dir_id)
+            {
+                cached_ancestors.push(dir_id.clone());
                 parent_id = dir_id;
                 continue;
             }
-            if use_changes_feed {
-                let cached2 = self
-                    .inner
-                    .inventory
-                    .find_children_by_name(&scope.remote_name, &scope.corpus_id, &parent_id, seg)
-                    .await?;
-                if let Some(dir) = cached2.into_iter().find(|n| n.kind == EntryKind::Directory) {
-                    self.insert_dir_cache(&parent_id, seg, &dir.file_id);
-                    parent_id = dir.file_id;
-                    continue;
-                }
+            // `_cross_guard` is declared after `_local_guard` so Rust drops the OS lock first,
+            // letting woken intra-process waiters immediately observe the OS lock as free.
+            let _cross_guard = self.acquire_mkdir_cross_lock(&scope, &prefix).await?;
+
+            // Double-check L0 + L1 after winning both locks.
+            if let Some(dir_id) = self
+                .lookup_cached_dir_segment(
+                    &scope,
+                    true,
+                    &mut use_l1_cached,
+                    &parent_id,
+                    seg,
+                    stale_ids,
+                )
+                .await?
+            {
+                cached_ancestors.push(dir_id.clone());
+                parent_id = dir_id;
+                continue;
             }
 
             // Check remote before creating (also traversing folder shortcuts).
-            if let Some(existing) = self
+            let existing = match self
                 .find_child_in_parent(&parent_id, seg, ChildFilter::DirOrFolderShortcut)
-                .await?
+                .await
             {
+                Ok(found) => found,
+                Err(err) => {
+                    if err.is_not_found() && !cached_ancestors.is_empty() {
+                        *stale_on_err = Some(cached_ancestors);
+                    }
+                    return Err(err);
+                }
+            };
+            if let Some(existing) = existing {
                 if existing.mime_type == SHORTCUT_MIME {
                     if let Some(target) = self.resolve_shortcut_target(existing).await?
                         && target.mime_type == FOLDER_MIME
@@ -754,7 +872,7 @@ impl GdriveBackend {
                 "mimeType": FOLDER_MIME,
                 "parents": [parent_id],
             });
-            let created = self
+            let created = match self
                 .control_create_with_id(
                     "files.create(folder)",
                     url,
@@ -765,12 +883,39 @@ impl GdriveBackend {
                     false,
                     None,
                 )
-                .await?;
+                .await
+            {
+                Ok(dir) => dir,
+                Err(err) => {
+                    if err.is_not_found() && !cached_ancestors.is_empty() {
+                        *stale_on_err = Some(cached_ancestors);
+                    }
+                    return Err(err);
+                }
+            };
+
+            // Creating a folder inside an externally-trashed cached parent succeeds on Drive
+            // with `trashed: true`; clean up the stray folder and heal the cached parent!
+            if !self.inner.cfg.trashed_only && created.trashed && !cached_ancestors.is_empty() {
+                let _ = self.delete_node_by_id(&created.id, true).await;
+                *stale_on_err = Some(cached_ancestors);
+                return Err(Error::not_found(format!(
+                    "gdrive cached parent folder `{parent_id}` is trashed"
+                )));
+            }
+
             self.insert_dir_cache(&parent_id, seg, &created.id);
+            // Write newly created folder through to L1 when a change_token is active so a
+            // mid-transfer `l1_validation_ttl` (60s) catch-up recognizes it as already known
+            // instead of evicting it from L0 and re-crawling its subtree over HTTP.
+            self.cache_node(&created, Some(&parent_id)).await;
             parent_id = created.id;
         }
 
-        Ok(parent_id)
+        Ok(EnsuredDir {
+            id: parent_id,
+            cached_ancestors,
+        })
     }
 
     /// Resolve a [`BackendPath`] using its raw (possibly NFD) segments first, falling
@@ -808,6 +953,16 @@ impl GdriveBackend {
         rel: &RelPath,
         resolve_terminal_target: bool,
     ) -> Result<Option<ResolvedDriveNode>> {
+        self.resolve_rel_path_raw_opts(rel, resolve_terminal_target, true)
+            .await
+    }
+
+    pub(super) async fn resolve_rel_path_raw_opts(
+        &self,
+        rel: &RelPath,
+        resolve_terminal_target: bool,
+        allow_l1: bool,
+    ) -> Result<Option<ResolvedDriveNode>> {
         let root_id = self.inner.cfg.effective_root_id().to_string();
         if rel.is_root() {
             return Ok(Some(ResolvedDriveNode {
@@ -831,7 +986,7 @@ impl GdriveBackend {
         }
 
         let segments: Vec<&str> = rel.segments().collect();
-        self.resolve_rel_path_from_id(&root_id, &segments, resolve_terminal_target)
+        self.resolve_rel_path_from_id_opts(&root_id, &segments, resolve_terminal_target, allow_l1)
             .await
     }
 
@@ -840,6 +995,17 @@ impl GdriveBackend {
         start_id: &str,
         segments: &[&str],
         resolve_terminal_target: bool,
+    ) -> Result<Option<ResolvedDriveNode>> {
+        self.resolve_rel_path_from_id_opts(start_id, segments, resolve_terminal_target, true)
+            .await
+    }
+
+    async fn resolve_rel_path_from_id_opts(
+        &self,
+        start_id: &str,
+        segments: &[&str],
+        resolve_terminal_target: bool,
+        allow_l1: bool,
     ) -> Result<Option<ResolvedDriveNode>> {
         if segments.is_empty() {
             return match self.get_file_by_id(start_id).await? {
@@ -851,143 +1017,189 @@ impl GdriveBackend {
             };
         }
 
-        let scope = self.scope();
-        let use_changes_feed = self.inner.cfg.use_changes_feed;
+        let mut cached_ancestors = Vec::new();
+        let mut ignored_live = Vec::new();
+        let first_res = self
+            .resolve_rel_path_once(
+                start_id,
+                segments,
+                resolve_terminal_target,
+                true,
+                allow_l1,
+                &mut cached_ancestors,
+                &mut ignored_live,
+            )
+            .await;
+        let needs_fresh_retry = !cached_ancestors.is_empty()
+            && match &first_res {
+                Ok(None) => true,
+                Err(e) => e.is_not_found(),
+                Ok(Some(_)) => false,
+            };
+        if !needs_fresh_retry {
+            return first_res;
+        }
 
-        for attempt in 0..2 {
-            let mut parent_id = start_id.to_string();
-            let mut visited = HashSet::new();
-            visited.insert(parent_id.clone());
-            let mut cached_ancestors: Vec<String> = Vec::new();
-            let mut stale_cache_hit = false;
-
-            for (idx, seg) in segments.iter().enumerate() {
-                let is_last = idx + 1 == segments.len();
-                if !is_last {
-                    if let Some(cached_id) = self.lookup_dir_cache(&parent_id, seg) {
-                        if !visited.insert(cached_id.clone()) {
-                            warn!(dir_id = %cached_id, seg = %seg, "directory shortcut cycle detected");
-                            return Ok(None);
-                        }
-                        cached_ancestors.push(cached_id.clone());
-                        parent_id = cached_id;
-                        continue;
-                    }
-                    if use_changes_feed
-                        && let Ok(cached_nodes) = self
-                            .inner
-                            .inventory
-                            .find_children_by_name(
-                                &scope.remote_name,
-                                &scope.corpus_id,
-                                &parent_id,
-                                seg,
-                            )
-                            .await
-                        && let Some(dir) = cached_nodes
-                            .into_iter()
-                            .find(|n| n.kind == EntryKind::Directory)
-                    {
-                        self.insert_dir_cache(&parent_id, seg, &dir.file_id);
-                        if !visited.insert(dir.file_id.clone()) {
-                            warn!(dir_id = %dir.file_id, seg = %seg, "directory shortcut cycle detected");
-                            return Ok(None);
-                        }
-                        cached_ancestors.push(dir.file_id.clone());
-                        parent_id = dir.file_id;
-                        continue;
-                    }
+        // Retry bypassing both L0 and L1 caches, then heal only ancestors that actually
+        // vanished or changed ID remotely (avoiding false eviction on missing leaf files).
+        let mut ignored_cached = Vec::new();
+        let mut live_ancestors = Vec::new();
+        let fresh_res = self
+            .resolve_rel_path_once(
+                start_id,
+                segments,
+                resolve_terminal_target,
+                false,
+                false,
+                &mut ignored_cached,
+                &mut live_ancestors,
+            )
+            .await;
+        let fresh_authoritative = match &fresh_res {
+            Ok(_) => true,
+            Err(e) => e.is_not_found(),
+        };
+        if fresh_authoritative {
+            let stale_ids: Vec<String> = cached_ancestors
+                .iter()
+                .filter(|(idx, old_id)| {
+                    !live_ancestors
+                        .iter()
+                        .any(|(live_idx, _, _, live_id)| live_idx == idx && live_id == old_id)
+                })
+                .map(|(_, old_id)| old_id.clone())
+                .collect();
+            if !stale_ids.is_empty() {
+                self.heal_stale_dir_cache(&stale_ids).await;
+                for (_, parent_id, seg, live_id) in &live_ancestors {
+                    self.insert_dir_cache(parent_id, seg, live_id);
                 }
+                if let Ok(Some(ref resolved)) = fresh_res
+                    && resolved.target.is_none()
+                    && resolved.node.mime_type == FOLDER_MIME
+                    && let Some(last_seg) = segments.last()
+                {
+                    let leaf_parent = live_ancestors
+                        .last()
+                        .map_or(start_id, |(_, _, _, id)| id.as_str());
+                    self.insert_dir_cache(leaf_parent, last_seg, &resolved.node.id);
+                }
+            }
+        }
+        fresh_res
+    }
 
-                let filter = if !is_last {
-                    ChildFilter::DirOrFolderShortcut
-                } else {
-                    ChildFilter::Any
-                };
-                let found = match self.find_child_in_parent(&parent_id, seg, filter).await {
-                    Ok(Some(f)) => f,
-                    Ok(None) => {
-                        if attempt == 0 && !cached_ancestors.is_empty() {
-                            for cid in &cached_ancestors {
-                                self.evict_cached_dir(cid).await;
-                            }
-                            stale_cache_hit = true;
-                            break;
-                        }
-                        return Ok(None);
-                    }
-                    Err(e) if attempt == 0 && !cached_ancestors.is_empty() && e.is_not_found() => {
-                        for cid in &cached_ancestors {
-                            self.evict_cached_dir(cid).await;
-                        }
-                        stale_cache_hit = true;
-                        break;
-                    }
-                    Err(e) => return Err(e),
-                };
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_rel_path_once(
+        &self,
+        start_id: &str,
+        segments: &[&str],
+        resolve_terminal_target: bool,
+        use_cache: bool,
+        allow_l1: bool,
+        cached_ancestors: &mut Vec<(usize, String)>,
+        live_ancestors: &mut Vec<(usize, String, String, String)>,
+    ) -> Result<Option<ResolvedDriveNode>> {
+        let scope = self.scope();
+        let mut use_l1_cached: Option<bool> =
+            if use_cache && allow_l1 && segments.len() > 1 && self.is_observed_l1_ttl_expired() {
+                Some(self.ensure_l1_ready_for_point_op(&scope).await?)
+            } else {
+                None
+            };
+        let empty_stale = HashSet::new();
+        let mut parent_id = start_id.to_string();
+        let mut visited = HashSet::new();
+        visited.insert(parent_id.clone());
 
-                if is_last {
-                    if found.mime_type == SHORTCUT_MIME {
-                        if let Some(sd) = &found.shortcut_details {
-                            self.record_shortcut_target(
-                                &found.id,
-                                &sd.target_id,
-                                &sd.target_mime_type,
-                            );
-                        }
-                        if !resolve_terminal_target {
-                            return Ok(Some(ResolvedDriveNode {
-                                node: found,
-                                target: None,
-                            }));
-                        }
-                        let Some(target) = self.resolve_shortcut_target(found.clone()).await?
-                        else {
-                            return Ok(None);
-                        };
-                        if visited.contains(&target.id) {
-                            warn!(target_id = %target.id, seg = %seg, "shortcut loop detected during stat");
-                            return Ok(None);
-                        }
+        for (idx, seg) in segments.iter().enumerate() {
+            let is_last = idx + 1 == segments.len();
+            if !is_last
+                && use_cache
+                && let Ok(Some(cached_id)) = self
+                    .lookup_cached_dir_segment(
+                        &scope,
+                        allow_l1,
+                        &mut use_l1_cached,
+                        &parent_id,
+                        seg,
+                        &empty_stale,
+                    )
+                    .await
+            {
+                if !visited.insert(cached_id.clone()) {
+                    warn!(dir_id = %cached_id, seg = %seg, "directory shortcut cycle detected");
+                    return Ok(None);
+                }
+                cached_ancestors.push((idx, cached_id.clone()));
+                parent_id = cached_id;
+                continue;
+            }
+
+            let filter = if !is_last {
+                ChildFilter::DirOrFolderShortcut
+            } else {
+                ChildFilter::Any
+            };
+            let Some(found) = self.find_child_in_parent(&parent_id, seg, filter).await? else {
+                return Ok(None);
+            };
+
+            if is_last {
+                if found.mime_type == SHORTCUT_MIME {
+                    if let Some(sd) = &found.shortcut_details {
+                        self.record_shortcut_target(&found.id, &sd.target_id, &sd.target_mime_type);
+                    }
+                    if !resolve_terminal_target {
                         return Ok(Some(ResolvedDriveNode {
                             node: found,
-                            target: Some(target),
+                            target: None,
                         }));
                     }
-                    if found.mime_type == FOLDER_MIME {
-                        self.insert_dir_cache(&parent_id, seg, &found.id);
+                    let Some(target) = self.resolve_shortcut_target(found.clone()).await? else {
+                        return Ok(None);
+                    };
+                    if visited.contains(&target.id) {
+                        warn!(target_id = %target.id, seg = %seg, "shortcut loop detected during stat");
+                        return Ok(None);
                     }
                     return Ok(Some(ResolvedDriveNode {
                         node: found,
-                        target: None,
+                        target: Some(target),
                     }));
                 }
-
-                let next_dir_id = if found.mime_type == SHORTCUT_MIME {
-                    let Some(target) = self.resolve_shortcut_target(found).await? else {
-                        return Ok(None);
-                    };
-                    if target.mime_type != FOLDER_MIME {
-                        return Ok(None);
-                    }
-                    target.id
-                } else if found.mime_type == FOLDER_MIME {
+                if found.mime_type == FOLDER_MIME {
                     self.insert_dir_cache(&parent_id, seg, &found.id);
-                    found.id
-                } else {
+                } else if !is_exportable_workspace_doc(&found.mime_type) {
+                    self.record_regular_file(&found.id);
+                }
+                return Ok(Some(ResolvedDriveNode {
+                    node: found,
+                    target: None,
+                }));
+            }
+
+            let next_dir_id = if found.mime_type == SHORTCUT_MIME {
+                let Some(target) = self.resolve_shortcut_target(found).await? else {
                     return Ok(None);
                 };
-
-                if !visited.insert(next_dir_id.clone()) {
-                    warn!(dir_id = %next_dir_id, seg = %seg, "directory shortcut cycle detected");
+                if target.mime_type != FOLDER_MIME {
                     return Ok(None);
                 }
-                parent_id = next_dir_id;
-            }
+                target.id
+            } else if found.mime_type == FOLDER_MIME {
+                self.insert_dir_cache(&parent_id, seg, &found.id);
+                live_ancestors.push((idx, parent_id.clone(), (*seg).to_string(), found.id.clone()));
+                found.id
+            } else {
+                return Ok(None);
+            };
 
-            if !stale_cache_hit {
-                break;
+            if !visited.insert(next_dir_id.clone()) {
+                warn!(dir_id = %next_dir_id, seg = %seg, "directory shortcut cycle detected");
+                return Ok(None);
             }
+            parent_id = next_dir_id;
         }
 
         Ok(None)
@@ -1009,17 +1221,31 @@ impl GdriveBackend {
                 )));
             }
             let mut is_shortcut = self.lookup_shortcut_target(&existing.0).is_some();
-            if !is_shortcut {
+            if !is_shortcut && !self.is_known_regular_file(&existing.0) {
                 let scope = self.scope();
-                if let Ok(Some(rec)) = self
-                    .inner
-                    .inventory
-                    .get_node(&scope.remote_name, &scope.corpus_id, &existing.0)
-                    .await
-                {
+                let cached_rec = if self.ensure_l1_ready_for_point_op(&scope).await? {
+                    self.inner
+                        .inventory
+                        .get_node(&scope, &existing.0)
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+                if let Some(rec) = cached_rec {
                     is_shortcut = rec.kind == EntryKind::Symlink;
+                    if !is_shortcut && rec.kind == EntryKind::File {
+                        self.record_regular_file(&existing.0);
+                    }
                 } else if let Ok(Some(f)) = self.get_file_by_id(&existing.0).await {
                     is_shortcut = f.mime_type == SHORTCUT_MIME;
+                    if !is_shortcut
+                        && f.mime_type != FOLDER_MIME
+                        && !is_exportable_workspace_doc(&f.mime_type)
+                    {
+                        self.record_regular_file(&existing.0);
+                    }
                 }
             }
             if !is_shortcut {
@@ -1136,23 +1362,34 @@ impl GdriveBackend {
                 .await?;
         }
 
-        // Evict deleted file/folder subtree from in-memory caches & local node inventory.
+        // Evict deleted file/folder subtree from in-memory caches & active delta inventory.
         self.invalidate_dir_cache_for_id(file_id);
         let scope = self.scope();
-        let batch = if is_folder {
-            DeltaChangeBatch {
-                evict_subtree_root_ids: vec![file_id.to_string()],
-                updated_at: self.inner.clock.now_unix_secs(),
-                ..Default::default()
-            }
-        } else {
-            DeltaChangeBatch {
-                remove_file_ids: vec![file_id.to_string()],
-                updated_at: self.inner.clock.now_unix_secs(),
-                ..Default::default()
-            }
-        };
-        let _ = self.inner.inventory.apply_change_batch(&scope, batch).await;
+        if self.inner.cfg.effective_use_changes_feed()
+            && self
+                .inner
+                .inventory
+                .get_change_token(&scope)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            let batch = if is_folder {
+                DeltaChangeBatch {
+                    evict_subtree_root_ids: vec![file_id.to_string()],
+                    updated_at: self.inner.clock.now_unix_secs(),
+                    ..Default::default()
+                }
+            } else {
+                DeltaChangeBatch {
+                    remove_file_ids: vec![file_id.to_string()],
+                    updated_at: self.inner.clock.now_unix_secs(),
+                    ..Default::default()
+                }
+            };
+            let _ = self.inner.inventory.apply_change_batch(&scope, batch).await;
+        }
         Ok(())
     }
 

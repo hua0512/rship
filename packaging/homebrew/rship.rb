@@ -1,7 +1,7 @@
 class Rship < Formula
   desc "Cross-platform, low-memory, crash-resumable multi-cloud transfer and sync engine"
   homepage "https://hua0512.github.io/rship/"
-  version "0.1.0"
+  version "0.1.1"
   license any_of: ["MIT", "Apache-2.0"]
 
   on_macos do

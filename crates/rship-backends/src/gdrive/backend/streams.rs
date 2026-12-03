@@ -206,7 +206,13 @@ impl RemoteRangeReadable for GdriveRangeReader {
 
             let err = classify_gdrive_error("gdrive open_range", status, &headers, &body, false);
             if err.retry == RetryClass::Throttled {
-                self.backend.inner.data_limiter.record_throttle();
+                self.backend
+                    .inner
+                    .data_limiter
+                    .record_throttle_with_cooldown(
+                        err.retry_after,
+                        rship_transport::DEFAULT_DATA_THROTTLE_COOLDOWN,
+                    );
             }
             return Err(err);
         };

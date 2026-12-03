@@ -1128,3 +1128,64 @@ fn cli_interactive_auth_wizards_config_manager_and_non_interactive_fail_fast() {
         "config new must abort when user declines overwriting existing remote"
     );
 }
+
+/// Re-running the S3 / WebDAV / Azure Blob wizards non-interactively must keep the
+/// coordination keys they never prompt for (`quota_group`, `max_concurrent_processes`).
+#[test]
+fn cli_auth_rerun_preserves_quota_group_and_max_concurrent_processes() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let state_dir = tmp.path().join("state");
+    std::fs::write(
+        &cfg_path,
+        "[remotes.keep-s3]\ntype = \"s3\"\nprovider = \"aws\"\nregion = \"us-east-1\"\nbucket = \"orig\"\naccess_key_id = \"ak\"\nsecret_access_key = \"sk\"\nquota_group = \"acct-s3\"\nmax_concurrent_processes = 2\n\n\
+         [remotes.keep-dav]\ntype = \"webdav\"\nurl = \"https://dav.example.com\"\nusername = \"alice\"\npassword = \"pw\"\nquota_group = \"acct-dav\"\nmax_concurrent_processes = 3\n\n\
+         [remotes.keep-az]\ntype = \"azureblob\"\naccount = \"myacct\"\nkey = \"c2VjcmV0a2V5\"\ncontainer = \"c1\"\nquota_group = \"acct-az\"\nmax_concurrent_processes = 4\n",
+    )
+    .unwrap();
+
+    let rerun = |args: &[&str]| {
+        let out = Command::new(rship_bin())
+            .args([
+                "--non-interactive",
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "`{args:?}` failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::read_to_string(&cfg_path).unwrap()
+    };
+
+    let cfg = rerun(&["auth", "s3", "keep-s3", "--bucket", "other"]);
+    assert!(cfg.contains("bucket = \"other\""), "{cfg}");
+    assert!(cfg.contains("quota_group = \"acct-s3\""), "{cfg}");
+    assert!(cfg.contains("max_concurrent_processes = 2"), "{cfg}");
+
+    let cfg = rerun(&[
+        "auth",
+        "webdav",
+        "keep-dav",
+        "--url",
+        "https://dav.example.com",
+        "--username",
+        "bob",
+        "--password",
+        "pw2",
+    ]);
+    assert!(cfg.contains("username = \"bob\""), "{cfg}");
+    assert!(cfg.contains("quota_group = \"acct-dav\""), "{cfg}");
+    assert!(cfg.contains("max_concurrent_processes = 3"), "{cfg}");
+
+    let cfg = rerun(&["auth", "azureblob", "keep-az", "--container", "c2"]);
+    assert!(cfg.contains("container = \"c2\""), "{cfg}");
+    assert!(cfg.contains("quota_group = \"acct-az\""), "{cfg}");
+    assert!(cfg.contains("max_concurrent_processes = 4"), "{cfg}");
+}

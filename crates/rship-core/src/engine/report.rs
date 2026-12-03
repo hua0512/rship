@@ -331,6 +331,9 @@ impl CancelFlag {
 
     /// Resolves immediately if already cancelled, or as soon as [`Self::cancel`] is called.
     pub async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
         let notified = self.0.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();

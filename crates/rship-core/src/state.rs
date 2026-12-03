@@ -8,7 +8,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 /// Lazily-materialized per-job ephemeral scratch directory provider (implemented by
 /// `rship_state::LazyRunDir`) so engine subsystems (`--strict-source`, `DeleteSpillLog`)
@@ -24,6 +26,7 @@ pub trait RunScratchDir: fmt::Debug + Send + Sync {
 }
 
 use crate::backend::CompletedPart;
+use crate::clock::Clock;
 use crate::error::{Error, Result};
 use crate::path::RelPath;
 use crate::types::{Entry, EntryKind, HashKind, NodeId};
@@ -267,6 +270,92 @@ impl FromStr for BaselineMode {
 
     fn from_str(s: &str) -> Result<Self> {
         Self::parse(s).ok_or_else(|| Error::invalid_path(format!("unknown baseline mode `{s}`")))
+    }
+}
+
+/// Controls how delta-capable cloud backends (e.g. Google Drive) manage local
+/// directory and node metadata caches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum MetadataCacheMode {
+    /// Use in-process LRU directory caching for point operations and narrow listings;
+    /// use/materialize persistent delta inventory when a change token already exists
+    /// or when [`crate::backend::ListOptions::prefer_full_sync`] is `true`
+    /// (e.g. `sync`, `bisync`, `check`, `dedupe`).
+    #[default]
+    Auto,
+    /// Use in-process LRU directory caching only; never bootstrap or read a full
+    /// persistent delta inventory mirror (recommended for giant shared drives).
+    Sparse,
+    /// Always use and materialize the persistent delta inventory mirror on listings,
+    /// bootstrapping on cold start regardless of [`crate::backend::ListOptions::prefer_full_sync`].
+    Full,
+    /// Disable both persistent delta inventory and in-memory directory ID caching
+    /// (pure stateless remote lookups).
+    Off,
+}
+
+impl<'de> Deserialize<'de> for MetadataCacheMode {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "invalid metadata cache mode `{raw}` (supported: auto, sparse, full, off, none)"
+            ))
+        })
+    }
+}
+
+impl MetadataCacheMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Sparse => "sparse",
+            Self::Full => "full",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "sparse" => Some(Self::Sparse),
+            "full" => Some(Self::Full),
+            "off" | "none" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if this policy may read or materialize a persistent delta inventory.
+    pub fn uses_persistent_inventory(self) -> bool {
+        matches!(self, Self::Auto | Self::Full)
+    }
+
+    /// Returns `true` if this policy enables in-process L0 directory ID caching.
+    pub fn uses_in_memory_cache(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+impl fmt::Display for MetadataCacheMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for MetadataCacheMode {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse(s).ok_or_else(|| {
+            Error::config(format!(
+                "invalid metadata cache mode `{s}` (supported: auto, sparse, full, off)"
+            ))
+        })
     }
 }
 
@@ -597,7 +686,7 @@ pub trait SyncDiffIndex: Send + Sync {
 }
 
 /// Scope key isolating incremental delta change tokens and ID-keyed node graphs by
-/// `(remote_name, principal, corpus_id, root_id)` (e.g. Google Drive `changes.list`,
+/// `(remote_name, principal, corpus_id, root_id, view_flags)` (e.g. Google Drive `changes.list`,
 /// OneDrive `/delta`, etc.).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DeltaScope {
@@ -605,6 +694,34 @@ pub struct DeltaScope {
     pub principal: String,
     pub corpus_id: String,
     pub root_id: String,
+    /// View-mode fingerprint isolating incompatible node projections on the same remote/corpus
+    /// (e.g. Google Drive `shared_with_me` / `trashed_only` flags).
+    #[serde(default)]
+    pub view_flags: String,
+}
+
+impl DeltaScope {
+    /// Construct a [`DeltaScope`] with empty `view_flags`.
+    pub fn new(
+        remote_name: impl Into<String>,
+        principal: impl Into<String>,
+        corpus_id: impl Into<String>,
+        root_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            remote_name: remote_name.into(),
+            principal: principal.into(),
+            corpus_id: corpus_id.into(),
+            root_id: root_id.into(),
+            view_flags: String::new(),
+        }
+    }
+
+    /// Attach a canonical view-mode fingerprint (e.g. `"shared_with_me|trashed_only"`).
+    pub fn with_view_flags(mut self, view_flags: impl Into<String>) -> Self {
+        self.view_flags = view_flags.into();
+        self
+    }
 }
 
 /// Durable ID-keyed cloud node record persisted in the local delta inventory cache.
@@ -623,6 +740,16 @@ pub struct DeltaNodeRecord {
     pub updated_at: i64,
 }
 
+/// Lease TTL (seconds) for an in-flight Shadow Generation inventory bootstrap.
+///
+/// A bootstrap lease whose `lease_heartbeat_at` is strictly older than
+/// `now_unix_secs - BOOTSTRAP_LEASE_TTL_SECS` is considered expired and may be
+/// taken over by a new bootstrap or reclaimed by inactive-generation pruning.
+pub const BOOTSTRAP_LEASE_TTL_SECS: i64 = 120;
+
+/// Target interval (seconds) between bootstrap lease heartbeats during a crawl.
+pub const BOOTSTRAP_HEARTBEAT_INTERVAL_SECS: i64 = 30;
+
 /// Atomic mutation batch applied to the delta node graph and change token in a
 /// single durable SQLite transaction.
 #[derive(Debug, Clone, Default)]
@@ -632,9 +759,274 @@ pub struct DeltaChangeBatch {
     pub remove_file_ids: Vec<String>,
     /// Root `file_id`s whose entire descendant subtrees (and themselves) must be evicted.
     pub evict_subtree_root_ids: Vec<String>,
+    /// If `Some`, CAS precondition requiring the currently stored change token to match
+    /// before committing (otherwise the transaction rolls back with [`DeltaCommitOutcome::StaleToken`]).
+    pub expected_token: Option<String>,
     /// If `Some`, atomically publishes `new_start_page_token`.
     pub new_start_page_token: Option<String>,
+    /// If `Some` and the CAS precondition succeeds, atomically writes `scope_meta.validated_at`
+    /// in the same transaction, even when the batch contains zero node mutations.
+    pub validated_at: Option<i64>,
     pub updated_at: i64,
+}
+
+/// Outcome of a CAS-guarded [`DeltaInventoryStore`] commit or bootstrap activation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeltaCommitOutcome {
+    /// Mutation batch or staging generation was committed atomically.
+    Applied,
+    /// A concurrent writer already advanced the scope's change token or active generation;
+    /// this commit was rolled back without regressing state.
+    StaleToken { current_token: Option<String> },
+}
+
+/// Allocated Shadow Generation staging session returned by [`DeltaInventoryStore::begin_bootstrap`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootstrapSession {
+    /// Monotonically allocated staging generation number (unique per bootstrap attempt).
+    pub generation: i64,
+    /// Active generation observed when this bootstrap started (CAS guard on commit).
+    pub expected_active_generation: i64,
+    /// Change token observed when this bootstrap started (CAS guard on commit).
+    pub expected_token: Option<String>,
+}
+
+/// Outcome of attempting to acquire a Shadow Generation bootstrap lease via
+/// [`DeltaInventoryStore::begin_bootstrap`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootstrapBegin {
+    /// Lease acquired and a fresh monotonic staging generation was allocated.
+    Started(BootstrapSession),
+    /// Another task or process currently holds a live bootstrap lease for this scope.
+    Busy {
+        lease_generation: i64,
+        lease_owner: Option<String>,
+        heartbeat_at: i64,
+    },
+}
+
+/// Persisted cursor, overflow, and validation timestamp metadata for a [`DeltaScope`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidationState {
+    pub token: Option<String>,
+    pub validated_at: Option<i64>,
+    pub active_generation: Option<i64>,
+    pub overflowed_at: Option<i64>,
+}
+
+impl ValidationState {
+    /// Returns `true` when this scope holds both a committed delta cursor and an active MVCC generation.
+    pub fn has_active_snapshot(&self) -> bool {
+        self.token.is_some() && self.active_generation.is_some()
+    }
+
+    /// Returns `true` when `validated_at` is present and within `ttl` of `now_secs` (inclusive),
+    /// rejecting future timestamps (clock skew).
+    pub fn is_fresh(&self, now_secs: i64, ttl: Duration) -> bool {
+        if ttl.is_zero() {
+            return false;
+        }
+        let ttl_secs = i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX);
+        self.validated_at
+            .is_some_and(|va| now_secs >= va && now_secs.saturating_sub(va) <= ttl_secs)
+    }
+
+    /// Returns `true` when `overflowed_at` is present and still inside `cooldown_secs`.
+    pub fn is_overflow_in_cooldown(&self, now_secs: i64, cooldown_secs: i64) -> bool {
+        let Some(overflowed_at) = self.overflowed_at else {
+            return false;
+        };
+        let cooldown = cooldown_secs.max(0);
+        now_secs >= overflowed_at && now_secs.saturating_sub(overflowed_at) < cooldown
+    }
+}
+
+/// Lock-free, provider-agnostic per-backend tracker for L1 delta-cache validation TTLs and
+/// point-operation negative backoff.
+///
+/// Delta-capable backends (Google Drive, and future OneDrive `/delta` or Dropbox
+/// `list_folder/continue` caches) share this tracker so L0 in-memory hits execute with
+/// **zero SQLite actor IPCs** while inside `l1_validation_ttl`, while still triggering a
+/// single bounded L1 refresh once the observed TTL expires (unless suppressed by an active
+/// lock-busy or failure backoff window).
+#[derive(Debug)]
+pub struct L1ValidationTracker {
+    validated_at_unix_secs: AtomicI64,
+    retry_after_unix_ms: AtomicI64,
+    warn_after_unix_ms: AtomicI64,
+}
+
+impl Default for L1ValidationTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl L1ValidationTracker {
+    /// Construct a fresh tracker with no observed L1 snapshot and no active backoff.
+    pub const fn new() -> Self {
+        Self {
+            validated_at_unix_secs: AtomicI64::new(i64::MIN),
+            retry_after_unix_ms: AtomicI64::new(i64::MIN),
+            warn_after_unix_ms: AtomicI64::new(i64::MIN),
+        }
+    }
+
+    /// Record an observed or freshly committed L1 `validated_at` timestamp (Unix seconds).
+    pub fn note_validated_at(&self, validated_at: Option<i64>) {
+        if let Some(ts) = validated_at {
+            self.validated_at_unix_secs.store(ts, Ordering::Release);
+        }
+    }
+
+    /// Returns `true` while an active point-op backoff window suppresses L1 refresh attempts.
+    pub fn is_in_backoff(&self, now_ms: i64) -> bool {
+        now_ms < self.retry_after_unix_ms.load(Ordering::Acquire)
+    }
+
+    /// Suppress point-op L1 refresh attempts until at least `now_ms + backoff_ms`.
+    pub fn backoff_for_ms(&self, now_ms: i64, backoff_ms: i64) {
+        self.retry_after_unix_ms
+            .fetch_max(now_ms.saturating_add(backoff_ms), Ordering::AcqRel);
+    }
+
+    /// Record a point-op L1 validation failure backoff window and return `true` at most once
+    /// per backoff window so callers emit a single rate-limited `warn!`.
+    pub fn record_failure_backoff(&self, now_ms: i64, backoff_ms: i64) -> bool {
+        let deadline = now_ms.saturating_add(backoff_ms);
+        self.retry_after_unix_ms
+            .fetch_max(deadline, Ordering::AcqRel);
+        let prev_warn = self
+            .warn_after_unix_ms
+            .fetch_max(deadline, Ordering::AcqRel);
+        prev_warn <= now_ms
+    }
+
+    /// Returns `true` when this backend instance previously observed an active L1 snapshot
+    /// whose `ttl` has now expired (and no backoff window is currently active), signalling
+    /// that an L0 cache hit should run one bounded L1 validation before trusting L0.
+    pub fn is_observed_ttl_expired(
+        &self,
+        mode: MetadataCacheMode,
+        ttl: Duration,
+        clock: &dyn Clock,
+    ) -> bool {
+        if !matches!(mode, MetadataCacheMode::Auto | MetadataCacheMode::Full) || ttl.is_zero() {
+            return false;
+        }
+        let prev = self.validated_at_unix_secs.load(Ordering::Acquire);
+        if prev == i64::MIN {
+            return false;
+        }
+        let now_ns = clock.now_unix_nanos();
+        let now_secs = now_ns.div_euclid(1_000_000_000);
+        let now_ms = now_ns.div_euclid(1_000_000);
+        if self.is_in_backoff(now_ms) {
+            return false;
+        }
+        let ttl_secs = i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX);
+        !(now_secs >= prev && now_secs.saturating_sub(prev) <= ttl_secs)
+    }
+}
+
+/// Outcome of streaming one batch of nodes into a staging bootstrap generation via
+/// `INSERT OR IGNORE` (deduplicating multi-parent nodes inside SQLite with bounded RAM).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BootstrapChunkResult {
+    /// Number of newly inserted nodes in this staging generation.
+    pub inserted: usize,
+    /// `file_id`s of newly inserted directories that have not been visited yet in this generation.
+    pub new_dir_ids: Vec<String>,
+    /// Whether `generation` still holds the scope's bootstrap lease after writing this chunk.
+    /// Callers MUST abort the crawl when `false`.
+    pub lease_held: bool,
+}
+
+/// Opaque RAII guard returned by [`ScopeLocker::acquire`] / [`ScopeLocker::try_acquire`]
+/// (and [`DeltaInventoryStore::acquire_scope_lock`]) keeping an exclusive intra-process and
+/// (when backed by disk) cross-process lock alive until dropped.
+pub type InventoryLockGuard = Box<dyn Send + Sync>;
+
+/// Compute the canonical logical lock key for `(scope, purpose)`.
+///
+/// The format (`inventory::<remote>::<principal>::<corpus>::<root>::<view_flags>::<purpose>`)
+/// is fixed so lock file paths stay byte-identical across versions and between
+/// `StateActor` and `FileScopeLocker`.
+pub fn delta_scope_lock_key(scope: &DeltaScope, purpose: &str) -> String {
+    format!(
+        "inventory::{}::{}::{}::{}::{}::{}",
+        scope.remote_name,
+        scope.principal,
+        scope.corpus_id,
+        scope.root_id,
+        scope.view_flags,
+        purpose
+    )
+}
+
+/// Lock-only advisory exclusion abstraction, independent of any persistent SQLite inventory.
+///
+/// Disk-backed implementations (such as `rship_state::FileScopeLocker` and
+/// `rship_state::StateActor`) serialize both intra-process tasks and concurrent OS processes
+/// on the same logical key, regardless of metadata cache mode (`auto`, `sparse`, `full`, `off`).
+#[async_trait]
+pub trait ScopeLocker: Send + Sync {
+    /// Acquire the exclusive lock for `key`, waiting asynchronously with bounded jittered
+    /// polling (driven by the locker's [`crate::clock::Clock`], cancellable on future drop)
+    /// up to the configured timeout (default: `300s`).
+    async fn acquire(&self, key: &str) -> Result<InventoryLockGuard>;
+
+    /// Perform a single non-blocking attempt to acquire the exclusive lock for `key`,
+    /// covering both in-process and (when disk-backed) cross-process tiers.
+    /// Returns `Ok(None)` immediately when the lock is currently held.
+    async fn try_acquire(&self, key: &str) -> Result<Option<InventoryLockGuard>>;
+}
+
+const MAX_IN_PROCESS_SCOPE_LOCKS_SOFT_CAP: usize = 1024;
+
+/// In-process-only [`ScopeLocker`] backed by per-key async mutexes (`Weak` map).
+///
+/// Used only when no state directory is available (for example, ephemeral SDK clients or
+/// in-memory tests). **Provides no cross-process exclusion**: concurrent OS processes do
+/// not serialize against one another.
+#[derive(Debug, Default, Clone)]
+pub struct InProcessScopeLocker {
+    locks: Arc<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
+}
+
+impl InProcessScopeLocker {
+    /// Construct a new in-process-only [`ScopeLocker`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock_for(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        if map.len() >= MAX_IN_PROCESS_SCOPE_LOCKS_SOFT_CAP {
+            map.retain(|_, weak| weak.strong_count() > 0);
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        map.insert(key.to_string(), Arc::downgrade(&lock));
+        lock
+    }
+}
+
+#[async_trait]
+impl ScopeLocker for InProcessScopeLocker {
+    async fn acquire(&self, key: &str) -> Result<InventoryLockGuard> {
+        let guard = self.lock_for(key).lock_owned().await;
+        Ok(Box::new(guard))
+    }
+
+    async fn try_acquire(&self, key: &str) -> Result<Option<InventoryLockGuard>> {
+        match self.lock_for(key).try_lock_owned() {
+            Ok(guard) => Ok(Some(Box::new(guard))),
+            Err(_) => Ok(None),
+        }
+    }
 }
 
 /// Provider-agnostic durable ID-keyed delta inventory & change-feed token persistence contract.
@@ -643,26 +1035,31 @@ pub trait DeltaInventoryStore: Send + Sync {
     async fn get_change_token(&self, scope: &DeltaScope) -> Result<Option<String>>;
 
     /// Atomically apply node upserts, removals, recursive subtree evictions, and
-    /// optional change-token update in ONE durable transaction.
-    async fn apply_change_batch(&self, scope: &DeltaScope, batch: DeltaChangeBatch) -> Result<()>;
-
-    async fn get_node(
+    /// optional change-token update in ONE durable transaction (honoring optional
+    /// [`DeltaChangeBatch::expected_token`] CAS precondition).
+    async fn apply_change_batch_cas(
         &self,
-        remote_name: &str,
-        corpus_id: &str,
-        file_id: &str,
-    ) -> Result<Option<DeltaNodeRecord>>;
+        scope: &DeltaScope,
+        batch: DeltaChangeBatch,
+    ) -> Result<DeltaCommitOutcome>;
+
+    /// Convenience wrapper around [`Self::apply_change_batch_cas`] discarding the outcome.
+    async fn apply_change_batch(&self, scope: &DeltaScope, batch: DeltaChangeBatch) -> Result<()> {
+        let _ = self.apply_change_batch_cas(scope, batch).await?;
+        Ok(())
+    }
+
+    async fn get_node(&self, scope: &DeltaScope, file_id: &str) -> Result<Option<DeltaNodeRecord>>;
 
     /// Fetch multiple live delta node records by `file_id` in a single round-trip.
     async fn get_nodes_batch(
         &self,
-        remote_name: &str,
-        corpus_id: &str,
+        scope: &DeltaScope,
         file_ids: &[String],
     ) -> Result<HashMap<String, DeltaNodeRecord>> {
         let mut out = HashMap::with_capacity(file_ids.len());
         for fid in file_ids {
-            if let Some(node) = self.get_node(remote_name, corpus_id, fid).await?
+            if let Some(node) = self.get_node(scope, fid).await?
                 && !node.trashed
             {
                 out.insert(fid.clone(), node);
@@ -673,26 +1070,208 @@ pub trait DeltaInventoryStore: Send + Sync {
 
     async fn list_children(
         &self,
-        remote_name: &str,
-        corpus_id: &str,
+        scope: &DeltaScope,
         parent_id: &str,
     ) -> Result<Vec<DeltaNodeRecord>>;
 
+    /// Return the currently active MVCC generation (`> 0`) for `scope`, if an active
+    /// snapshot exists.
+    async fn get_active_generation(&self, scope: &DeltaScope) -> Result<Option<i64>> {
+        let _ = scope;
+        Ok(None)
+    }
+
+    /// List children of `parent_id` pinned to a specific `generation`.
+    ///
+    /// Returns `Ok(None)` if `scope`'s active generation has changed or been cleared/overflowed
+    /// since the listing started, allowing streaming readers to fail closed instead of emitting
+    /// a torn/truncated tree.
+    async fn list_children_at_generation(
+        &self,
+        scope: &DeltaScope,
+        generation: i64,
+        parent_id: &str,
+    ) -> Result<Option<Vec<DeltaNodeRecord>>> {
+        let _ = generation;
+        Ok(Some(self.list_children(scope, parent_id).await?))
+    }
+
     async fn find_children_by_name(
         &self,
-        remote_name: &str,
-        corpus_id: &str,
+        scope: &DeltaScope,
         parent_id: &str,
         name: &str,
     ) -> Result<Vec<DeltaNodeRecord>>;
 
-    async fn list_all_nodes(
+    /// Find non-trashed children of `parent_id` matching `name` (raw or NFC), pinned to
+    /// `generation`.
+    ///
+    /// Returns `Ok(None)` if `scope`'s active generation has changed or been cleared/overflowed
+    /// since the caller pinned `generation`, allowing prefix walks to fail closed instead of
+    /// returning an empty stream.
+    async fn find_children_by_name_at_generation(
         &self,
-        remote_name: &str,
-        corpus_id: &str,
-    ) -> Result<Vec<DeltaNodeRecord>>;
+        scope: &DeltaScope,
+        generation: i64,
+        parent_id: &str,
+        name: &str,
+    ) -> Result<Option<Vec<DeltaNodeRecord>>> {
+        if generation <= 0 || self.get_active_generation(scope).await? != Some(generation) {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.find_children_by_name(scope, parent_id, name).await?,
+        ))
+    }
 
+    /// Fetch a single node by `file_id`, pinned to `generation`.
+    ///
+    /// Returns `Ok(None)` if `scope`'s active generation has changed or been cleared/overflowed;
+    /// returns `Ok(Some(None))` when `generation` is still active and `file_id` is absent;
+    /// returns `Ok(Some(Some(record)))` when present.
+    async fn get_node_at_generation(
+        &self,
+        scope: &DeltaScope,
+        generation: i64,
+        file_id: &str,
+    ) -> Result<Option<Option<DeltaNodeRecord>>> {
+        if generation <= 0 || self.get_active_generation(scope).await? != Some(generation) {
+            return Ok(None);
+        }
+        Ok(Some(self.get_node(scope, file_id).await?))
+    }
+
+    /// Fetch multiple live (non-trashed) nodes by `file_id`, pinned to `generation`.
+    ///
+    /// Returns `Ok(None)` if `scope`'s active generation has changed or been cleared/overflowed.
+    async fn get_nodes_batch_at_generation(
+        &self,
+        scope: &DeltaScope,
+        generation: i64,
+        file_ids: &[String],
+    ) -> Result<Option<HashMap<String, DeltaNodeRecord>>> {
+        if generation <= 0 || self.get_active_generation(scope).await? != Some(generation) {
+            return Ok(None);
+        }
+        Ok(Some(self.get_nodes_batch(scope, file_ids).await?))
+    }
+
+    async fn list_all_nodes(&self, scope: &DeltaScope) -> Result<Vec<DeltaNodeRecord>>;
+
+    /// Deactivate the active snapshot and clear stored rows for `scope` while preserving
+    /// monotonic generation allocation and never deleting a live leased generation's rows.
     async fn clear_inventory(&self, scope: &DeltaScope) -> Result<()>;
+
+    /// Atomically acquire the scope's bootstrap lease and allocate a monotonically
+    /// increasing Shadow Generation for streaming a full inventory bootstrap without
+    /// clearing or blocking readers of the active snapshot.
+    ///
+    /// Returns [`BootstrapBegin::Busy`] if another writer holds a live lease
+    /// (`lease_heartbeat_at >= now_unix_secs - BOOTSTRAP_LEASE_TTL_SECS`). An expired
+    /// lease is replaced atomically in the same transaction.
+    async fn begin_bootstrap(
+        &self,
+        scope: &DeltaScope,
+        now_unix_secs: i64,
+        owner: &str,
+    ) -> Result<BootstrapBegin>;
+
+    /// Refresh the bootstrap lease heartbeat for `generation` at `now_unix_secs` if and
+    /// only if `lease_generation == generation` and the lease is still live
+    /// (`lease_heartbeat_at >= now_unix_secs - BOOTSTRAP_LEASE_TTL_SECS`). Returns `false`
+    /// if the lease has expired, was taken over, or was already released; an expired lease
+    /// can never be revived.
+    async fn heartbeat_bootstrap(
+        &self,
+        scope: &DeltaScope,
+        generation: i64,
+        now_unix_secs: i64,
+    ) -> Result<bool>;
+
+    /// Stream a batch of discovered nodes into staging `generation` using `INSERT OR IGNORE`,
+    /// refreshing the bootstrap lease heartbeat in the same transaction only when `generation`
+    /// still holds a live lease (`lease_heartbeat_at >= now_unix_secs - BOOTSTRAP_LEASE_TTL_SECS`).
+    /// If the lease has expired or been lost, inserts nothing and reports
+    /// [`BootstrapChunkResult::lease_held`] as `false`; callers MUST abort the crawl.
+    async fn write_bootstrap_chunk(
+        &self,
+        scope: &DeltaScope,
+        generation: i64,
+        nodes: Vec<DeltaNodeRecord>,
+        now_unix_secs: i64,
+    ) -> Result<BootstrapChunkResult>;
+
+    /// Atomically activate `session.generation`, publish `start_page_token`, set
+    /// `validated_at = now_unix_secs`, and release the bootstrap lease via CAS on
+    /// `(active_generation, token, lease_generation)` while the lease is still live
+    /// (`lease_heartbeat_at >= now_unix_secs - BOOTSTRAP_LEASE_TTL_SECS`). If the CAS fails,
+    /// clears our lease if still owned, deletes `session.generation` rows in chunks, and
+    /// returns [`DeltaCommitOutcome::StaleToken`].
+    async fn commit_bootstrap(
+        &self,
+        scope: &DeltaScope,
+        session: &BootstrapSession,
+        start_page_token: Option<String>,
+        now_unix_secs: i64,
+    ) -> Result<DeltaCommitOutcome>;
+
+    /// Release the bootstrap lease if owned by `generation` and discard its staging rows
+    /// (chunked) without touching the active generation.
+    async fn abort_bootstrap(&self, scope: &DeltaScope, generation: i64) -> Result<()>;
+
+    /// Delete rows belonging to inactive generations (`generation != active_generation`
+    /// and not protected by a live bootstrap lease at `now_unix_secs`) in bounded chunks.
+    /// Safe to invoke without holding any external cross-process lock.
+    async fn prune_inactive_generations(
+        &self,
+        scope: &DeltaScope,
+        now_unix_secs: i64,
+    ) -> Result<usize>;
+
+    /// Read the persisted cursor token, last validation timestamp (`validated_at`), and
+    /// active generation for `scope`, if a `scope_meta` record exists.
+    async fn get_validation_state(&self, scope: &DeltaScope) -> Result<Option<ValidationState>>;
+
+    /// Return the Unix timestamp when `scope` last hit the `max_inventory_nodes` circuit
+    /// breaker, if set.
+    async fn get_overflowed_at(&self, scope: &DeltaScope) -> Result<Option<i64>> {
+        let _ = scope;
+        Ok(None)
+    }
+
+    /// Record that `scope` exceeded `max_inventory_nodes` at `now_unix_secs` so subsequent
+    /// runs skip repeated cold bootstrap thrashing during the cooldown window.
+    async fn mark_overflowed(&self, scope: &DeltaScope, now_unix_secs: i64) -> Result<()> {
+        let _ = (scope, now_unix_secs);
+        Ok(())
+    }
+
+    /// Acquire an exclusive advisory lock for `(scope, purpose)` (e.g. `"sync"` for
+    /// change-feed sync coalescing or `"mkdir:<prefix>"` for remote folder creation).
+    ///
+    /// Disk-backed stores (such as `StateActor`) serialize callers across both in-process
+    /// tasks and concurrent CLI processes; ephemeral/mock stores default to a no-op.
+    async fn acquire_scope_lock(
+        &self,
+        _scope: &DeltaScope,
+        _purpose: &str,
+    ) -> Result<Option<InventoryLockGuard>> {
+        Ok(None)
+    }
+
+    /// Perform a single non-blocking attempt to acquire the exclusive advisory lock for
+    /// `(scope, purpose)`, covering both in-process and (when disk-backed) cross-process
+    /// tiers. Returns `Ok(None)` when the lock is currently held by another task or process.
+    ///
+    /// Ephemeral/mock stores without disk locking default to an unlocked no-op guard; stores
+    /// with in-process or OS file locking override this to perform a single `try_lock`.
+    async fn try_acquire_scope_lock(
+        &self,
+        _scope: &DeltaScope,
+        _purpose: &str,
+    ) -> Result<Option<InventoryLockGuard>> {
+        Ok(Some(Box::new(())))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1075,5 +1654,54 @@ impl SyncDiffIndex for MemorySyncIndex {
                 dst: Some(dst.clone()),
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::VirtualClock;
+
+    #[test]
+    fn validation_state_and_l1_tracker_enforce_ttl_and_backoff() {
+        let vs = ValidationState {
+            token: Some("tok-1".into()),
+            validated_at: Some(1_000),
+            active_generation: Some(1),
+            overflowed_at: Some(900),
+        };
+        assert!(vs.has_active_snapshot());
+        assert!(vs.is_fresh(1_060, Duration::from_secs(60)));
+        assert!(!vs.is_fresh(1_061, Duration::from_secs(60)));
+        assert!(!vs.is_fresh(999, Duration::from_secs(60)));
+        assert!(!vs.is_fresh(1_000, Duration::ZERO));
+        assert!(vs.is_overflow_in_cooldown(950, 100));
+        assert!(!vs.is_overflow_in_cooldown(1_000, 100));
+
+        let clock = VirtualClock::new(1_000);
+        let tracker = L1ValidationTracker::new();
+        let ttl = Duration::from_secs(60);
+
+        // Cold process (no observed L1 snapshot) never forces L1 refresh on L0 hits.
+        assert!(!tracker.is_observed_ttl_expired(MetadataCacheMode::Auto, ttl, &clock));
+
+        tracker.note_validated_at(Some(1_000));
+        assert!(!tracker.is_observed_ttl_expired(MetadataCacheMode::Auto, ttl, &clock));
+
+        clock.advance(Duration::from_secs(61));
+        assert!(tracker.is_observed_ttl_expired(MetadataCacheMode::Auto, ttl, &clock));
+        assert!(!tracker.is_observed_ttl_expired(MetadataCacheMode::Sparse, ttl, &clock));
+
+        // Failure backoff suppresses TTL refresh and emits at most one warning per window.
+        let now_ms = clock.now_unix_nanos().div_euclid(1_000_000);
+        assert!(tracker.record_failure_backoff(now_ms, 30_000));
+        // Second failure 1s later extends backoff to now_ms + 31s without emitting a second warn.
+        assert!(!tracker.record_failure_backoff(now_ms + 1_000, 30_000));
+        assert!(!tracker.is_observed_ttl_expired(MetadataCacheMode::Auto, ttl, &clock));
+
+        clock.advance(Duration::from_secs(30));
+        assert!(!tracker.is_observed_ttl_expired(MetadataCacheMode::Auto, ttl, &clock));
+        clock.advance(Duration::from_secs(1));
+        assert!(tracker.is_observed_ttl_expired(MetadataCacheMode::Auto, ttl, &clock));
     }
 }

@@ -182,6 +182,14 @@ fn is_isolated_subprocess() -> bool {
 /// Re-execute a single test inside a clean, isolated child process so parallel tests
 /// cannot pollute Peak RSS measurements (`VmHWM` / `ru_maxrss` / `PeakWorkingSetSize`).
 fn run_in_isolated_subprocess(test_name: &str, ignored: bool) {
+    run_in_isolated_subprocess_with_env(test_name, ignored, &[]);
+}
+
+fn run_in_isolated_subprocess_with_env(
+    test_name: &str,
+    ignored: bool,
+    extra_envs: &[(&str, &str)],
+) {
     let exe = std::env::current_exe().expect("locate current test executable");
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--exact")
@@ -192,6 +200,9 @@ fn run_in_isolated_subprocess(test_name: &str, ignored: bool) {
         cmd.arg("--ignored");
     }
     cmd.env(SUBPROCESS_ENV, "1");
+    for &(k, v) in extra_envs {
+        cmd.env(k, v);
+    }
 
     let out = cmd.output().expect("spawn isolated peak-RSS subprocess");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1169,4 +1180,248 @@ async fn run_sqlite_scale_check(rows_per_side: usize) {
         rows_per_side * 2,
         (peak_rss as f64) / (MIB as f64)
     );
+}
+
+#[cfg(feature = "backend-gdrive")]
+const GDRIVE_RSS_URL_ENV: &str = "RSHIP_GDRIVE_RSS_URL";
+#[cfg(feature = "backend-gdrive")]
+const GDRIVE_RSS_STATE_DIR_ENV: &str = "RSHIP_GDRIVE_RSS_STATE_DIR";
+
+/// Phase 5 (5.5 / R15): Measure isolated-subprocess Peak RSS of `GdriveBackend::sync_changes`
+/// processing `GDRIVE_DEFAULT_SYNC_CHANGES_MEM_CAP` incremental changes (worst-case update of
+/// pre-existing nodes so both `existing_nodes` and `upserts` are populated) against a
+/// parent-process mock HTTP/1.1 Drive v3 server.
+///
+/// Run explicitly in release mode with:
+/// `cargo test --release -p rship-cli --test acceptance_benchmarks acceptance_gdrive_sync_changes_mem_cap_rss_under_64mib -- --ignored --nocapture`
+#[cfg(feature = "backend-gdrive")]
+#[test]
+#[ignore]
+fn acceptance_gdrive_sync_changes_mem_cap_rss_under_64mib() {
+    use rship_backends::gdrive::{GdriveBackend, GdriveConfig};
+    use rship_core::state::{
+        BootstrapBegin, DeltaInventoryStore, DeltaNodeRecord, DeltaScope, MetadataCacheMode,
+    };
+    use rship_transport::oauth::StaticBearerAuth;
+    use rship_transport::{HttpTransport, TransportConfig};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    const PAGE_SIZE: usize = 1_000;
+    const PRINCIPAL: &str = "rss-bench@example.com";
+    const REMOTE_NAME: &str = "gd-rss";
+    let cap = GdriveConfig::new(REMOTE_NAME).sync_changes_mem_cap;
+
+    if !is_isolated_subprocess() {
+        let rt = build_lean_runtime();
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().to_path_buf();
+
+        // 1. Pre-seed the inventory shard with `cap` existing nodes in the parent process
+        //    so seeding does not pollute the child subprocess's `VmHWM` peak RSS.
+        rt.block_on(async {
+            let actor = StateActor::open(&state_dir).unwrap();
+            let scope = DeltaScope::new(REMOTE_NAME, PRINCIPAL, "root", "root");
+            let session = match actor
+                .begin_bootstrap(&scope, 1_700_000_000, "rss-seed")
+                .await
+                .unwrap()
+            {
+                BootstrapBegin::Started(s) => s,
+                BootstrapBegin::Busy { .. } => {
+                    panic!("unexpected busy bootstrap in fresh state dir")
+                }
+            };
+            const SEED_BATCH: usize = 2_000;
+            for start in (0..cap).step_by(SEED_BATCH) {
+                let end = (start + SEED_BATCH).min(cap);
+                let mut nodes = Vec::with_capacity(end - start);
+                for i in start..end {
+                    let fid = format!("1aBcDeFgHiJkLmNoPqRsTuVwXy{i:07}");
+                    let name = format!("recording_2026_12_03_part_{i:07}.mp4");
+                    nodes.push(DeltaNodeRecord {
+                        file_id: fid,
+                        parent_id: Some("root".to_string()),
+                        raw_name: name.clone(),
+                        nfc_name: name,
+                        kind: EntryKind::File,
+                        size: 1_048_576,
+                        mtime_ns: GEN_MTIME_NS,
+                        md5: Some("0123456789abcdef0123456789abcdef".to_string()),
+                        trashed: false,
+                        generation: session.generation,
+                        updated_at: 1_700_000_000,
+                    });
+                }
+                let res = actor
+                    .write_bootstrap_chunk(&scope, session.generation, nodes, 1_700_000_000)
+                    .await
+                    .unwrap();
+                assert!(res.lease_held);
+            }
+            let outcome = actor
+                .commit_bootstrap(&scope, &session, Some("tok-0".to_string()), 1_700_000_000)
+                .await
+                .unwrap();
+            assert!(matches!(
+                outcome,
+                rship_core::state::DeltaCommitOutcome::Applied
+            ));
+            actor.shutdown().await.unwrap();
+        });
+
+        // 2. Serve `cap` realistic `DriveChange` JSON items on the fly from the parent process
+        //    so mock server memory never contaminates the child subprocess's RSS measurement.
+        let (addr, server_handle) = rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                let total_pages = cap.div_ceil(PAGE_SIZE);
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let (reader, mut writer) = stream.into_split();
+                        let mut reader = BufReader::new(reader);
+                        loop {
+                            let mut req_line = String::new();
+                            match reader.read_line(&mut req_line).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {}
+                            }
+                            loop {
+                                let mut hdr = String::new();
+                                match reader.read_line(&mut hdr).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(_) => {
+                                        if hdr == "\r\n" || hdr == "\n" {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let target = req_line.split_whitespace().nth(1).unwrap_or("/");
+                            let body = if target.contains("/files/root") {
+                                r#"{"id":"root","name":"My Drive","mimeType":"application/vnd.google-apps.folder"}"#.to_string()
+                            } else {
+                                let page_idx: usize = target
+                                    .split('?')
+                                    .nth(1)
+                                    .and_then(|q| {
+                                        q.split('&').find_map(|kv| {
+                                            kv.strip_prefix("pageToken=")
+                                                .and_then(|v| v.strip_prefix("tok-"))
+                                                .and_then(|n| n.parse::<usize>().ok())
+                                        })
+                                    })
+                                    .unwrap_or(0);
+                                let start = page_idx.saturating_mul(PAGE_SIZE);
+                                let end = (start + PAGE_SIZE).min(cap);
+                                let mut json = String::with_capacity((end - start) * 280 + 128);
+                                json.push_str(r#"{"changes":["#);
+                                for i in start..end {
+                                    if i > start {
+                                        json.push(',');
+                                    }
+                                    use std::fmt::Write as _;
+                                    let _ = write!(
+                                        json,
+                                        concat!(
+                                            r#"{{"fileId":"1aBcDeFgHiJkLmNoPqRsTuVwXy{i:07}","removed":false,"file":{{"#,
+                                            r#""id":"1aBcDeFgHiJkLmNoPqRsTuVwXy{i:07}","#,
+                                            r#""name":"recording_2026_12_03_part_{i:07}.mp4","#,
+                                            r#""mimeType":"application/octet-stream","#,
+                                            r#""size":"2097152","#,
+                                            r#""modifiedTime":"2026-12-03T02:03:04.567890Z","#,
+                                            r#""md5Checksum":"fedcba9876543210fedcba9876543210","#,
+                                            r#""parents":["root"],"trashed":false}}}}"#,
+                                        ),
+                                        i = i
+                                    );
+                                }
+                                if page_idx + 1 < total_pages {
+                                    use std::fmt::Write as _;
+                                    let _ = write!(
+                                        json,
+                                        r#"],"nextPageToken":"tok-{}"}}"#,
+                                        page_idx + 1
+                                    );
+                                } else {
+                                    json.push_str(r#"],"newStartPageToken":"tok-final"}"#);
+                                }
+                                json
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            if writer.write_all(resp.as_bytes()).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            (addr, handle)
+        });
+
+        let api_url = format!("http://{addr}/drive/v3");
+        let state_str = state_dir.to_string_lossy().into_owned();
+        run_in_isolated_subprocess_with_env(
+            "acceptance_gdrive_sync_changes_mem_cap_rss_under_64mib",
+            true,
+            &[
+                (GDRIVE_RSS_URL_ENV, &api_url),
+                (GDRIVE_RSS_STATE_DIR_ENV, &state_str),
+            ],
+        );
+        server_handle.abort();
+        return;
+    }
+
+    let api_url = std::env::var(GDRIVE_RSS_URL_ENV).expect("missing mock url env");
+    let state_dir = std::path::PathBuf::from(
+        std::env::var(GDRIVE_RSS_STATE_DIR_ENV).expect("missing state dir env"),
+    );
+
+    let rt = build_lean_runtime();
+    rt.block_on(async move {
+        let actor = Arc::new(StateActor::open(&state_dir).unwrap());
+        let inv: Arc<dyn DeltaInventoryStore> = actor.clone();
+        let cfg = GdriveConfig::new(REMOTE_NAME)
+            .with_api_base_url(api_url)
+            .with_metadata_cache(MetadataCacheMode::Auto);
+        assert_eq!(cfg.sync_changes_mem_cap, cap);
+
+        let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+        let auth = Arc::new(StaticBearerAuth::new(PRINCIPAL, "tok-rss"));
+        let backend = GdriveBackend::new(cfg, transport, auth, Some(inv), None, None);
+
+        let report = backend.sync_changes().await.unwrap();
+        assert!(!report.bootstrapped, "expected incremental sync_changes, not bootstrap");
+        assert!(!report.overflowed);
+        assert!(!report.bootstrap_busy);
+        assert_eq!(report.upserted_nodes, cap);
+        assert_eq!(report.new_start_page_token.as_deref(), Some("tok-final"));
+
+        let peak_rss = peak_process_rss_bytes()
+            .expect("peak RSS measurement must be supported on Linux, macOS, and Windows");
+        let ceiling_bytes: u64 = 64 * MIB;
+        eprintln!(
+            "[benchmark] gdrive_sync_changes_mem_cap changes={} alloc={} peak_rss={:.2} MiB ceiling={:.1} MiB",
+            cap,
+            allocator_label(),
+            (peak_rss as f64) / (MIB as f64),
+            (ceiling_bytes as f64) / (MIB as f64),
+        );
+        actor.shutdown().await.unwrap();
+        assert!(
+            peak_rss <= ceiling_bytes,
+            "GDrive sync_changes ({cap} changes) Peak RSS {:.2} MiB exceeded 64 MiB ceiling",
+            (peak_rss as f64) / (MIB as f64),
+        );
+        eprintln!("{SUBPROCESS_MARKER}");
+    });
 }

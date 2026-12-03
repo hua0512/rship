@@ -117,7 +117,8 @@ impl DropboxBackend {
         auth: Arc<dyn DropboxAuthProvider>,
         transport: HttpTransport,
     ) -> Result<Self> {
-        let scope = LimiterScope::new(&cfg.remote_name, auth.principal().to_string());
+        let scope = LimiterScope::new(&cfg.remote_name, auth.principal().to_string())
+            .with_opt_quota_group(cfg.quota_group.clone());
         let rate_cfg = transport.config().default_rate_limit.clone();
         let control_limiter =
             transport.control_limiter_for_with_config(scope.clone(), rate_cfg.clone());

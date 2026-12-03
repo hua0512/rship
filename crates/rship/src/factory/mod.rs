@@ -8,7 +8,7 @@ pub use rclone_import::{RcloneImportSummary, import_rclone_conf};
 
 use rship_core::backend::StorageBackend;
 use rship_core::path::{RelPath, TargetPath};
-use rship_core::state::DeltaInventoryStore;
+use rship_core::state::{DeltaInventoryStore, MetadataCacheMode, ScopeLocker};
 use rship_core::{Error, Result};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -53,6 +53,8 @@ pub struct ResolveContext<'a> {
     #[allow(dead_code)]
     inventory: Option<Arc<dyn DeltaInventoryStore>>,
     #[allow(dead_code)]
+    scope_locker: Option<Arc<dyn ScopeLocker>>,
+    #[allow(dead_code)]
     allow_changes_feed: bool,
     custom_backends: Option<&'a BTreeMap<String, Arc<dyn StorageBackend>>>,
     #[allow(dead_code)]
@@ -86,6 +88,7 @@ impl<'a> ResolveContext<'a> {
             #[cfg(feature = "http")]
             transport: None,
             inventory: None,
+            scope_locker: None,
             allow_changes_feed: true,
             custom_backends: None,
             clock: None,
@@ -106,6 +109,13 @@ impl<'a> ResolveContext<'a> {
     /// Attach an optional durable delta inventory store (used by Google Drive `changes.list`).
     pub fn with_inventory(mut self, inventory: Option<Arc<dyn DeltaInventoryStore>>) -> Self {
         self.inventory = inventory;
+        self
+    }
+
+    /// Attach an independent [`ScopeLocker`] used to serialize cross-process folder creation
+    /// and sync coalescing regardless of metadata cache mode (`auto`, `sparse`, `full`, `off`).
+    pub fn with_scope_locker(mut self, scope_locker: Option<Arc<dyn ScopeLocker>>) -> Self {
+        self.scope_locker = scope_locker;
         self
     }
 
@@ -155,6 +165,7 @@ impl<'a> ResolveContext<'a> {
             #[cfg(feature = "http")]
             transport: self.transport,
             inventory: self.inventory.clone(),
+            scope_locker: self.scope_locker.clone(),
             allow_changes_feed: self.allow_changes_feed,
             custom_backends: self.custom_backends,
             clock: self.clock.clone(),
@@ -266,6 +277,57 @@ pub fn target_needs_inventory(
     cfg: &AppConfig,
     allow_changes_feed: bool,
 ) -> bool {
+    target_needs_inventory_with_override(target, cfg, allow_changes_feed, None)
+}
+
+/// Resolve the effective [`MetadataCacheMode`] for a Google Drive remote following
+/// Phase 2.2 precedence:
+/// - `--no-changes-feed` (`!allow_changes_feed`) forces `Sparse`.
+/// - Otherwise: process override (`--metadata-cache` / `RSHIP_METADATA_CACHE`), then
+///   remote `metadata_cache`, then legacy `use_changes_feed` (`true` -> `Auto`, `false` -> `Sparse`),
+///   then default (`Auto` when a state store is available, else `Sparse`).
+/// - Modes requiring persistent inventory downgrade to `Sparse` when no inventory store is available.
+pub(crate) fn resolve_gdrive_metadata_cache(
+    allow_changes_feed: bool,
+    override_mode: Option<MetadataCacheMode>,
+    remote_mode: Option<MetadataCacheMode>,
+    legacy_use_changes_feed: Option<bool>,
+    has_inventory: bool,
+) -> MetadataCacheMode {
+    if !allow_changes_feed {
+        return MetadataCacheMode::Sparse;
+    }
+    let requested = override_mode
+        .or(remote_mode)
+        .or_else(|| {
+            legacy_use_changes_feed.map(|enabled| {
+                if enabled {
+                    MetadataCacheMode::Auto
+                } else {
+                    MetadataCacheMode::Sparse
+                }
+            })
+        })
+        .unwrap_or(if has_inventory {
+            MetadataCacheMode::Auto
+        } else {
+            MetadataCacheMode::Sparse
+        });
+    if !has_inventory && requested.uses_persistent_inventory() {
+        MetadataCacheMode::Sparse
+    } else {
+        requested
+    }
+}
+
+/// Same as [`target_needs_inventory`], taking an optional process-level
+/// [`MetadataCacheMode`] override (e.g. `--metadata-cache=sparse|off|auto|full`).
+pub fn target_needs_inventory_with_override(
+    target: &TargetPath,
+    cfg: &AppConfig,
+    allow_changes_feed: bool,
+    metadata_cache_override: Option<MetadataCacheMode>,
+) -> bool {
     if !allow_changes_feed {
         return false;
     }
@@ -285,7 +347,16 @@ pub fn target_needs_inventory(
         match parsed {
             TargetPath::Local(_) => return false,
             TargetPath::Remote { remote, .. } => match cfg.remotes.get(&remote) {
-                Some(RemoteConfig::Gdrive(g)) => return g.use_changes_feed.unwrap_or(true),
+                Some(RemoteConfig::Gdrive(g)) => {
+                    return resolve_gdrive_metadata_cache(
+                        allow_changes_feed,
+                        metadata_cache_override,
+                        g.metadata_cache,
+                        g.use_changes_feed,
+                        true,
+                    )
+                    .uses_persistent_inventory();
+                }
                 Some(RemoteConfig::Crypt(c)) => current = Some(c.remote.as_str()),
                 _ => return false,
             },
@@ -439,6 +510,72 @@ pub(crate) fn extract_remote_unit(
     }
 }
 
+/// Collect any opt-in cross-process slot requirements (`(remote_name, quota_group, max_slots)`)
+/// along the remote chain starting at `remote_name` (following `Crypt` overlays).
+///
+/// Validates `quota_group` and `max_concurrent_processes` even when unset/zero, returning
+/// `ErrorKind::Config` for `max_concurrent_processes = 0` or empty `quota_group`.
+/// Returns an empty `Vec` when `max_concurrent_processes` is unset (zero FS activity).
+#[cfg(feature = "http")]
+pub(crate) fn collect_process_slot_requirements(
+    app_cfg: &AppConfig,
+    remote_name: &str,
+) -> Result<Vec<(String, String, usize)>> {
+    let mut out = Vec::new();
+    let mut current_remote = remote_name.to_string();
+    for _ in 0..=4 {
+        let Some(rcfg) = app_cfg.remotes.get(&current_remote) else {
+            break;
+        };
+        rcfg.validate_coordination(&current_remote)?;
+        match rcfg {
+            RemoteConfig::Crypt(c) => match TargetPath::parse(&c.remote) {
+                Ok(TargetPath::Remote { remote, .. }) => current_remote = remote,
+                _ => break,
+            },
+            other => {
+                if let Some(max_slots) = other.max_concurrent_processes() {
+                    let qg = other.effective_quota_group(&current_remote).to_string();
+                    check_quota_group_slot_agreement(app_cfg, &current_remote, &qg, max_slots)?;
+                    out.push((current_remote, qg, max_slots));
+                }
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Every remote sharing a `quota_group` must agree on `max_concurrent_processes`: an alias
+/// without the key (unlimited) or with a different `N` would bypass or split the group's cap.
+#[cfg(feature = "http")]
+fn check_quota_group_slot_agreement(
+    app_cfg: &AppConfig,
+    remote_name: &str,
+    quota_group: &str,
+    max_slots: usize,
+) -> Result<()> {
+    for (name, rcfg) in &app_cfg.remotes {
+        if name == remote_name
+            || matches!(
+                rcfg,
+                RemoteConfig::Local(_) | RemoteConfig::Sftp(_) | RemoteConfig::Crypt(_)
+            )
+            || rcfg.effective_quota_group(name) != quota_group
+        {
+            continue;
+        }
+        let other = rcfg.max_concurrent_processes();
+        if other != Some(max_slots) {
+            let other = other.map_or_else(|| "unset".to_string(), |n| n.to_string());
+            return Err(Error::config(format!(
+                "remotes `{remote_name}` and `{name}` share quota group `{quota_group}` but set different `max_concurrent_processes` ({max_slots} vs {other}); set the same value on every remote in the group"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Build a concrete [`StorageBackend`] from a declarative [`RemoteConfig`].
 #[allow(unused_variables)]
 pub fn build_remote_backend(
@@ -447,6 +584,7 @@ pub fn build_remote_backend(
     sub_path: RelPath,
     ctx: &ResolveContext<'_>,
 ) -> Result<(Arc<dyn StorageBackend>, RelPath)> {
+    cfg.validate_coordination(remote_name)?;
     match cfg {
         RemoteConfig::Local(lcfg) => {
             #[cfg(feature = "local")]
@@ -710,8 +848,27 @@ fn build_gdrive(
     cfg.use_trash_on_delete = rcfg.use_trash.unwrap_or(true);
     cfg.shared_with_me = rcfg.shared_with_me.unwrap_or(false);
     cfg.trashed_only = rcfg.trashed_only.unwrap_or(false);
-    cfg.use_changes_feed =
-        ctx.allow_changes_feed && rcfg.use_changes_feed.unwrap_or(ctx.inventory.is_some());
+    let resolved_cache = resolve_gdrive_metadata_cache(
+        ctx.allow_changes_feed,
+        ctx.runtime_options.metadata_cache,
+        rcfg.metadata_cache,
+        rcfg.use_changes_feed,
+        ctx.inventory.is_some(),
+    );
+    cfg = cfg.with_metadata_cache(resolved_cache);
+    rcfg.validate(remote)?;
+    if let Some(max_nodes) = rcfg.max_inventory_nodes {
+        cfg = cfg.with_max_inventory_nodes(max_nodes);
+    }
+    if let Some(cooldown_secs) = rcfg.parse_overflow_cooldown_secs(remote)? {
+        cfg = cfg.with_overflow_cooldown_secs(cooldown_secs);
+    }
+    if let Some(mem_cap) = rcfg.sync_changes_mem_cap {
+        cfg = cfg.with_sync_changes_mem_cap(mem_cap);
+    }
+    if let Some(ttl) = rcfg.parse_l1_validation_ttl(remote)? {
+        cfg = cfg.with_l1_validation_ttl(ttl);
+    }
     if let Some(v) = rcfg.write_qps {
         cfg.write_qps = Some(v);
     }
@@ -724,6 +881,12 @@ fn build_gdrive(
     {
         cfg.max_retries = retries;
     }
+    cfg.quota_group = rcfg
+        .quota_group
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     let clock = ctx.clock_arc();
     let auth: Arc<dyn AuthProvider> = if let Some(sa_json) = ctx.in_memory_sa_json(remote) {
@@ -769,11 +932,27 @@ fn build_gdrive(
         )?)
     };
 
+    let scope_locker: Arc<dyn ScopeLocker> = if let Some(locker) = ctx.scope_locker.clone() {
+        locker
+    } else {
+        #[cfg(feature = "sqlite")]
+        {
+            Arc::new(
+                rship_state::FileScopeLocker::new(&ctx.paths.state_dir).with_clock(clock.clone()),
+            )
+        }
+        #[cfg(not(feature = "sqlite"))]
+        {
+            Arc::new(rship_core::state::InProcessScopeLocker::new())
+        }
+    };
+
     Ok(GdriveBackend::new(
         cfg,
         transport.clone(),
         auth,
         ctx.inventory.clone(),
+        Some(scope_locker),
         Some(clock),
     ))
 }
@@ -789,6 +968,7 @@ pub async fn probe_bucketless_remote(
     cfg: &RemoteConfig,
     ctx: &ResolveContext<'_>,
 ) -> Result<Option<String>> {
+    cfg.validate_coordination(remote_name)?;
     match cfg {
         #[cfg(feature = "s3")]
         RemoteConfig::S3(scfg) if scfg.bucket.as_deref().is_none_or(|b| b.trim().is_empty()) => {
@@ -901,6 +1081,12 @@ fn build_s3_config(
     if let Some(conc) = rcfg.list_prefix_concurrency {
         cfg.list_prefix_concurrency = conc.max(1);
     }
+    cfg.quota_group = rcfg
+        .quota_group
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     Ok(cfg)
 }
 
@@ -974,6 +1160,12 @@ fn build_onedrive(
     if let Some(v) = &rcfg.scope {
         cfg.scope = v.clone();
     }
+    cfg.quota_group = rcfg
+        .quota_group
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     let auth: Arc<dyn OnedriveAuthProvider> = if let Some(tok_raw) = &rcfg.access_token
         && rcfg.client_id.is_none()
@@ -1019,6 +1211,12 @@ fn build_webdav(
         })?;
     }
     cfg.chunked_upload_root = rcfg.chunked_upload_root.clone();
+    cfg.quota_group = rcfg
+        .quota_group
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     if !rcfg.headers.is_empty() {
         let mut resolved_headers = Vec::with_capacity(rcfg.headers.len());
         for (name, val) in &rcfg.headers {
@@ -1136,6 +1334,12 @@ fn build_dropbox(
     if let Some(v) = &rcfg.token_url {
         cfg.token_url = v.clone();
     }
+    cfg.quota_group = rcfg
+        .quota_group
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     let auth: Arc<dyn DropboxAuthProvider> = if let Some(tok_raw) = &rcfg.access_token
         && rcfg.client_id.is_none()
@@ -1209,6 +1413,12 @@ fn build_gcs(
         cfg.scope = rship_backends::gcs::resolve_gcs_scope(v);
     }
     cfg.anonymous = rcfg.anonymous.unwrap_or(false);
+    cfg.quota_group = rcfg
+        .quota_group
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     let auth: Option<Arc<dyn GcsAuthProvider>> = if cfg.anonymous {
         None
@@ -1336,6 +1546,12 @@ fn build_azureblob(
         .filter(|s| !s.trim().is_empty())
         .or_else(|| sas_meta.and_then(|m| m.endpoint.clone()));
     cfg.access_tier = rcfg.access_tier.clone();
+    cfg.quota_group = rcfg
+        .quota_group
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     let auth = if rcfg.anonymous.unwrap_or(false) {
         AzureAuth::Anonymous
@@ -2212,5 +2428,258 @@ mod tests {
             .expect("missing sftp auth must fail");
         assert_eq!(err.kind, ErrorKind::PermissionDenied);
         assert!(err.to_string().contains("key_pem"));
+    }
+
+    #[cfg(feature = "gdrive")]
+    #[test]
+    fn phase2_gdrive_metadata_cache_precedence_and_legacy_mapping() {
+        use crate::config::GdriveRemoteConfig;
+        use rship_backends::gdrive::InMemoryGdriveStore;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(tmp.path().join("c.toml"), tmp.path().join("s"));
+        let transport = rship_transport::HttpTransport::new(Default::default()).unwrap();
+        let inv: Arc<dyn DeltaInventoryStore> = Arc::new(InMemoryGdriveStore::new());
+
+        let build_mode = |rcfg: &GdriveRemoteConfig,
+                          allow_changes_feed: bool,
+                          cli_override: Option<MetadataCacheMode>,
+                          with_inv: bool| {
+            let app_cfg = AppConfig::new();
+            let ctx = ResolveContext::new(&app_cfg, &paths)
+                .with_transport(&transport)
+                .with_inventory(with_inv.then(|| inv.clone()))
+                .with_allow_changes_feed(allow_changes_feed)
+                .with_runtime_options(RuntimeOptions::new().with_metadata_cache(cli_override));
+            build_gdrive(&ctx, "gd", rcfg)
+                .unwrap()
+                .config()
+                .effective_metadata_cache()
+        };
+
+        let base = GdriveRemoteConfig::new().with_access_token("tok");
+
+        // Legacy `use_changes_feed = true` -> Auto (NOT Full!); `false` -> Sparse.
+        assert_eq!(
+            build_mode(&base.clone().with_use_changes_feed(true), true, None, true),
+            MetadataCacheMode::Auto
+        );
+        assert_eq!(
+            build_mode(&base.clone().with_use_changes_feed(false), true, None, true),
+            MetadataCacheMode::Sparse
+        );
+
+        // Default: Auto when state store/inventory available, else Sparse.
+        assert_eq!(build_mode(&base, true, None, true), MetadataCacheMode::Auto);
+        assert_eq!(
+            build_mode(&base, true, None, false),
+            MetadataCacheMode::Sparse
+        );
+
+        // Remote `metadata_cache` overrides legacy `use_changes_feed`.
+        let full_over_legacy_false = base
+            .clone()
+            .with_use_changes_feed(false)
+            .with_metadata_cache(MetadataCacheMode::Full);
+        assert_eq!(
+            build_mode(&full_over_legacy_false, true, None, true),
+            MetadataCacheMode::Full
+        );
+
+        // Process override (`--metadata-cache` / `RSHIP_METADATA_CACHE`) overrides remote `metadata_cache`.
+        assert_eq!(
+            build_mode(
+                &full_over_legacy_false,
+                true,
+                Some(MetadataCacheMode::Off),
+                true
+            ),
+            MetadataCacheMode::Off
+        );
+        assert_eq!(
+            build_mode(
+                &base.clone().with_metadata_cache(MetadataCacheMode::Off),
+                true,
+                None,
+                false
+            ),
+            MetadataCacheMode::Off
+        );
+
+        // `--no-changes-feed` (`allow_changes_feed = false`) ALWAYS forces `Sparse`.
+        assert_eq!(
+            build_mode(
+                &full_over_legacy_false,
+                false,
+                Some(MetadataCacheMode::Full),
+                true
+            ),
+            MetadataCacheMode::Sparse
+        );
+        assert_eq!(
+            build_mode(
+                &base.clone().with_metadata_cache(MetadataCacheMode::Off),
+                false,
+                None,
+                true
+            ),
+            MetadataCacheMode::Sparse
+        );
+
+        // `target_needs_inventory_with_override` matches the same precedence.
+        let app = AppConfig::new().with_remote("gd", full_over_legacy_false);
+        let tp = TargetPath::parse("gd:sub").unwrap();
+        assert!(target_needs_inventory_with_override(&tp, &app, true, None));
+        assert!(!target_needs_inventory_with_override(
+            &tp,
+            &app,
+            true,
+            Some(MetadataCacheMode::Sparse)
+        ));
+        assert!(!target_needs_inventory_with_override(
+            &tp,
+            &app,
+            false,
+            Some(MetadataCacheMode::Full)
+        ));
+    }
+
+    #[cfg(all(feature = "gdrive", feature = "crypt", feature = "sqlite"))]
+    #[tokio::test]
+    async fn phase2_crypt_wrapped_gdrive_settings_and_sparse_file_scope_locker() {
+        use rship_backends::gdrive::GdriveBackend;
+        use rship_core::state::{DeltaScope, delta_scope_lock_key};
+        use rship_crypto::CryptoBackend;
+        use std::time::Duration;
+
+        let toml_src = r#"
+[remotes.gd_raw]
+type = "gdrive"
+metadata_cache = "AUTO"
+max_inventory_nodes = 12345
+overflow_cooldown = "12h"
+sync_changes_mem_cap = 2500
+l1_validation_ttl = "0s"
+access_token = "tok-crypt"
+
+[remotes.vault]
+type = "crypt"
+remote = "gd_raw:encrypted"
+password = "test-passphrase"
+
+[remotes.gd_sparse]
+type = "gdrive"
+metadata_cache = "sparse"
+access_token = "tok-sparse"
+
+[remotes.gd_bad]
+type = "gdrive"
+max_inventory_nodes = 0
+access_token = "tok-bad"
+"#;
+        let app_cfg: AppConfig = toml::from_str(toml_src).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+
+        // 1. Crypt-wrapped Drive remote's settings reach the inner `GdriveConfig`.
+        let client = crate::RshipClient::builder()
+            .config(app_cfg.clone())
+            .state_dir(&state_dir)
+            .build()
+            .unwrap();
+        let (backend, _) = client.resolve("vault:").unwrap();
+        let crypto = backend
+            .as_any()
+            .expect("CryptoBackend must support as_any")
+            .downcast_ref::<CryptoBackend>()
+            .expect("expected CryptoBackend");
+        let inner_gd = crypto
+            .inner_backend()
+            .as_any()
+            .expect("GdriveBackend must support as_any")
+            .downcast_ref::<GdriveBackend>()
+            .expect("expected inner GdriveBackend");
+        let gd_cfg = inner_gd.config();
+        assert_eq!(gd_cfg.effective_metadata_cache(), MetadataCacheMode::Auto);
+        assert_eq!(gd_cfg.max_inventory_nodes, 12_345);
+        assert_eq!(gd_cfg.overflow_cooldown_secs, 12 * 3600);
+        assert_eq!(gd_cfg.sync_changes_mem_cap, 2_500);
+        assert_eq!(gd_cfg.l1_validation_ttl, Duration::ZERO);
+
+        // 2. Process-level `--metadata-cache=full` override reaches through `crypt` -> `gdrive`.
+        let client_full = crate::RshipClient::builder()
+            .config(app_cfg.clone())
+            .state_dir(&state_dir)
+            .runtime_options(
+                RuntimeOptions::new().with_metadata_cache(Some(MetadataCacheMode::Full)),
+            )
+            .build()
+            .unwrap();
+        let (backend_full, _) = client_full.resolve("vault:").unwrap();
+        let crypto_full = backend_full
+            .as_any()
+            .unwrap()
+            .downcast_ref::<CryptoBackend>()
+            .unwrap();
+        let inner_full = crypto_full
+            .inner_backend()
+            .as_any()
+            .unwrap()
+            .downcast_ref::<GdriveBackend>()
+            .unwrap();
+        assert_eq!(
+            inner_full.config().effective_metadata_cache(),
+            MetadataCacheMode::Full
+        );
+
+        // 3. Invalid config fails with ErrorKind::Config when building the remote.
+        let err = client
+            .resolve("gd_bad:")
+            .err()
+            .expect("max_inventory_nodes = 0 must fail resolve");
+        assert_eq!(err.kind, ErrorKind::Config);
+
+        // 4. Persistent `sparse` remote uses `FileScopeLocker` (cross-process OS lock, ZERO SQLite!).
+        let sparse_state_dir = tmp.path().join("sparse-state");
+        let sparse_client = crate::RshipClient::builder()
+            .config(app_cfg)
+            .state_dir(&sparse_state_dir)
+            .build()
+            .unwrap();
+        let (sparse_backend, _) = sparse_client.resolve("gd_sparse:").unwrap();
+        let sparse_gd = sparse_backend
+            .as_any()
+            .unwrap()
+            .downcast_ref::<GdriveBackend>()
+            .unwrap();
+        assert_eq!(
+            sparse_gd.config().effective_metadata_cache(),
+            MetadataCacheMode::Sparse
+        );
+        assert!(!sparse_state_dir.join("journal.db").exists());
+        assert!(!sparse_state_dir.join("locks").exists());
+
+        let scope = DeltaScope::new("gd_sparse", "gd_sparse", "root", "root");
+        let key = delta_scope_lock_key(&scope, "mkdir:records/2026");
+        let guard = sparse_gd
+            .scope_locker()
+            .try_acquire(&key)
+            .await
+            .unwrap()
+            .expect("sparse client FileScopeLocker must acquire lock");
+        assert!(sparse_state_dir.join("locks").is_dir());
+        assert!(!sparse_state_dir.join("journal.db").exists());
+
+        // An independent FileScopeLocker on the same state_dir sees the lock as busy!
+        let peer_locker = rship_state::FileScopeLocker::new(&sparse_state_dir);
+        assert!(
+            peer_locker.try_acquire(&key).await.unwrap().is_none(),
+            "sparse RshipClient must hold a real cross-process FileScopeLocker lock"
+        );
+        drop(guard);
+
+        client.shutdown().await.unwrap();
+        client_full.shutdown().await.unwrap();
+        sparse_client.shutdown().await.unwrap();
     }
 }
