@@ -829,21 +829,37 @@ mod tests {
         let b_long = Arc::clone(&barrier);
         let sc_long = scope.clone();
         let t_long = std::thread::spawn(move || {
+            // Never assert inside the loop: a panic here would leave the other thread blocked
+            // on the barrier forever (a hang under `cargo test`, which has no test timeout).
+            let mut written = 0usize;
+            let mut violations = Vec::new();
             for i in 0..iterations {
                 let iter_now = base_ms + i * 60_000;
                 b_long.wait();
-                s_long.record_backoff_until_ms(&sc_long, iter_now + 30_000, iter_now);
+                // `false`: skipped after the 50ms lock budget, which a busy machine can hit
+                // while the other writer holds the lock. Only a written window must survive.
+                let persisted =
+                    s_long.record_backoff_until_ms(&sc_long, iter_now + 30_000, iter_now);
                 b_long.wait();
-                assert_eq!(
-                    s_long.read_backoff_until_ms(&sc_long, iter_now),
-                    Some(iter_now + 30_000),
-                    "iteration {i}: shorter 2s window must never overwrite concurrent 30s window"
-                );
+                if persisted {
+                    written += 1;
+                    let seen = s_long.read_backoff_until_ms(&sc_long, iter_now);
+                    if seen != Some(iter_now + 30_000) {
+                        violations.push((i, seen));
+                    }
+                }
             }
+            (written, violations)
         });
 
         t_short.join().unwrap();
-        t_long.join().unwrap();
+        let (written, violations) = t_long.join().unwrap();
+        assert!(
+            violations.is_empty(),
+            "a shorter 2s window overwrote a concurrent 30s window (iteration, seen): \
+             {violations:?}"
+        );
+        assert!(written > 0, "no 30s window was ever written");
     }
 
     #[test]
