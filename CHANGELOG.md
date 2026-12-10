@@ -106,6 +106,7 @@ This release fixes the findings of the December 2026 code review. Most changes m
 - `sync --delete-during` no longer deletes anything once every transfer worker has stopped; the run ends with the worker error, as with `--delete-after`. Before, the deletes still ran, and folders holding files not yet handed to the workers were not protected.
 - Downloads into a local folder no longer grow in memory with `--part-concurrency`: each file writer reuses four 256 KiB buffers, so its writer thread no longer frees, and then keeps, memory the network side allocated. A 2.5 GiB download at 8 parts peaked at about 150 MiB before.
 - Reading a large file out of a vault into a local folder stays under 64 MiB on a busy or small machine (it reached 120 MiB on one core), for the same reason.
+- Windows: the `rship` executable is linked with an 8 MiB main-thread stack, as Linux and macOS provide. With Windows' default of 1 MiB, unoptimized builds overflowed the stack on every command.
 
 ### Security
 
