@@ -49,7 +49,7 @@ const COPY: Record<Locale, TranslatorCopy> = {
       crypt: {
         label: 'Encrypted Vault',
         upgrade:
-          'Client-side STREAM OAE2 (64 KiB XChaCha20-Poly1305): 1,214 MiB/s local throughput at 52.9 MiB RSS in the rship 0.1.0 benchmark, with byte-range reads that skip the rest of the archive. The provider still sees sizes and tree shape.',
+          'Client-side STREAM OAE2 (64 KiB XChaCha20-Poly1305) with byte-range reads that skip the rest of the archive. In the rship 0.1.2 local benchmark a 1 GiB vault write took 1.27 s at 47 MiB RSS (rclone crypt: 5.44 s); reading it back took 1.40 s (rclone: 0.56 s). The provider still sees sizes and tree shape.',
       },
     },
   },
@@ -83,7 +83,7 @@ const COPY: Record<Locale, TranslatorCopy> = {
       crypt: {
         label: '加密库',
         upgrade:
-          '客户端 STREAM OAE2 加密（64 KiB XChaCha20-Poly1305）：在 rship 0.1.0 基准中本地写入 1,214 MiB/s、峰值内存 52.9 MiB，并支持按字节区间读取，无需下载整包。服务商仍能看到文件大小和目录结构。',
+          '客户端 STREAM OAE2 加密（64 KiB XChaCha20-Poly1305），支持按字节区间读取，无需下载整包。rship 0.1.2 本地基准中，写入 1 GiB 加密库用时 1.27 秒、峰值内存 47 MiB（rclone crypt 为 5.44 秒）；读取解密用时 1.40 秒（rclone 为 0.56 秒）。服务商仍能看到文件大小和目录结构。',
       },
     },
   },

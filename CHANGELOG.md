@@ -83,7 +83,7 @@ This release fixes the findings of the December 2026 code review. Most changes m
 - **S3, GCS and Azure Blob:** keys that cannot be represented as paths are skipped with one warning and a count per listing, instead of silently.
 - **Rust SDK:** `TransferBuilder` and `BisyncBuilder` apply every `[defaults]` setting they have an option for, with the profile chosen by `profile(name)` over it, to the options the caller leaves unset, as the `DefaultsConfig` docs said they did; before, they read only `transfers`, `part_concurrency`, a few switches and `include` / `exclude`. The client-wide settings (`max_buffer_mem`, `proxy`, `ca_cert`, the timeouts, `max_control_response`, `tpslimit`, `low_level_retries`) are now documented as CLI-only.
 - `rship purge` deletes the directories of one depth eight at a time (deepest first), not one after another. Each directory delete still fails if anything remains inside. On Google Drive this shortens a purge of a deep tree several times over.
-- Benchmarks: the Google Drive comparison was re-measured with rship 0.1.2 against rclone v1.76.1 (same OAuth client and account); the benchmark page has the new table next to the 0.1.0 figures.
+- Benchmarks: re-measured with rship 0.1.2 against rclone v1.76.1, on live Google Drive (same OAuth client and account) and on local Linux. These figures replace the rship 0.1.0 comparisons on the benchmark page, in the README and in the guides.
 
 ### Fixed
 

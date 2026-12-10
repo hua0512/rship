@@ -42,7 +42,7 @@ rship auth keyring-migrate
 
 | 对比维度 | `rclone` 默认行为 | `rship` 默认行为与保障 |
 | :--- | :--- | :--- |
-| **峰值内存** | 随 `--transfers` 和分片大小上涨（rclone v1.60.1-DEV 以 `--drive-chunk-size 64M` 并行上传 4×64 MiB 到 Google Drive 时为 `374.5 MiB`） | 传输缓冲池 `BufferPool` 有上限（默认 `16 MiB`）；在[有测试设限的场景](/benchmarks/#where-the-64-mib-figure-holds)中峰值 RSS 低于 64 MiB，但有已知例外，例如超大目录对的首次 `bisync` |
+| **峰值内存** | 随 `--transfers` 和分片大小上涨（rclone v1.76.1 向 Drive 上传 4 × 64 MiB：默认 8M 分片时为 `172 MiB`，`--drive-chunk-size 64M` 时为 `333 MiB`） | 传输缓冲池 `BufferPool` 有上限（默认 `16 MiB`）；同样的上传 rship 0.1.2 为 `39 MiB`。在[有测试设限的场景](/benchmarks/#where-the-64-mib-figure-holds)中峰值 RSS 低于 64 MiB，但有已知例外 |
 | **崩溃恢复** | 遇到 `SIGKILL` 后，未提交的文件或分片需要重传 | SQLite WAL 记录操作意图；提交结果不确定时，先与目标端核对再决定是否重试 |
 | **同步误删保护** | 默认在传输完成后删除；列举出错时的处理方式请参考其文档 | 源路径不存在时任务直接失败；列举失败或不完整时不做任何删除；目录永远不会被递归删除；其余情况可用 `--max-delete` 限制 |
 | **双向同步冲突** | 需按命令自行指定冲突处理方式 | 三树 `bisync` 默认使用 `keep-both`；同一路径对的首次运行只合并、不删除 |

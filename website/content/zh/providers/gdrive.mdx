@@ -161,7 +161,7 @@ stop_on_upload_limit = true
 | `metadata_cache` | `"auto"` | 缓存模式（`auto`、`sparse`、`full`、`off`），可透传给 `crypt` 包装的内层远程。 |
 | `max_inventory_nodes` | `500000` | `auto` 模式冷启动节点上限；超限时中止暂存代、记录 `overflowed_at` 并回退为实时流式遍历。 |
 | `overflow_cooldown` | `"7d"` | 触发 `max_inventory_nodes` 后跳过重复 `auto` 冷启动的冷却时长（`>= 1s` 或 `"0s"`）。 |
-| `sync_changes_mem_cap` | `20000` | 增量 `changes.list` 追平允许在内存中缓冲的最大变更/移入节点数，超出后切换有界流式重建（取 `20000` 时，最坏情况测试检查峰值 RSS 是否不超过 64 MiB，该测试需手动运行，结果取决于机器：最初在一台较小的机器上为 57.75 MiB，在 16 核机器上 v0.1.1 及之后的版本为 67–69 MiB；取 `50000` 时该测试超过 100 MiB）。 |
+| `sync_changes_mem_cap` | `20000` | 增量 `changes.list` 追平允许在内存中缓冲的最大变更/移入节点数，超出后切换有界流式重建（取 `20000` 时，最坏情况测试检查峰值 RSS 是否不超过 64 MiB，该测试需手动运行，结果取决于机器：在 16 核机器上用 0.1.2 实测 64–66 MiB；取 `50000` 时该测试超过 100 MiB）。 |
 | `l1_validation_ttl` | `"60s"` | 点操作在无需重查 `changes.list` 前信任 `scope_meta.validated_at` 的时长。 |
 | `quota_group` | 远端别名 | 逻辑配额组名，让指向同一账号的多个别名共享 `<state_dir>/cooldowns/*.json` 与进程槽位（全部 7 个 HTTP 后端均支持）。 |
 | `max_concurrent_processes` | 未设置 | 可选的同 `quota_group` 最大并发 `rship` 进程数，基于 `<state_dir>/locks/slots/` 实现；同一 `quota_group` 内所有远程须取相同值；未设置时零文件系统活动。 |

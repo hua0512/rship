@@ -159,7 +159,7 @@ stop_on_upload_limit = true
 | `metadata_cache` | `"auto"` | Cache mode (`auto`, `sparse`, `full`, `off`). Propagates through `crypt` wrappers. |
 | `max_inventory_nodes` | `500000` | Node cap for cold `auto` bootstrap; exceeding it aborts staging, records `overflowed_at`, and falls back to streaming. |
 | `overflow_cooldown` | `"7d"` | Duration (`>= 1s` or `"0s"`) to skip repeat `auto` bootstraps after hitting `max_inventory_nodes`. |
-| `sync_changes_mem_cap` | `20000` | Max in-RAM changes / moved-in nodes during incremental catch-up before switching to a bounded streaming rebuild (a worst-case test at `20000` checks 64 MiB peak RSS and is run by hand; its result depends on the machine: 57.75 MiB on the smaller machine where it was first recorded, 67–68 MiB on a 16-core machine with v0.1.1 and 64–66 MiB with 0.1.2. At `50000` that test exceeded 100 MiB). |
+| `sync_changes_mem_cap` | `20000` | Max in-RAM changes / moved-in nodes during incremental catch-up before switching to a bounded streaming rebuild (a worst-case test at `20000` checks 64 MiB peak RSS and is run by hand; its result depends on the machine: on a 16-core machine it measured 64–66 MiB with 0.1.2. At `50000` that test exceeded 100 MiB). |
 | `l1_validation_ttl` | `"60s"` | How long `scope_meta.validated_at` is trusted by point operations without re-checking `changes.list`. |
 | `quota_group` | remote name | Logical account group shared across remote aliases for `<state_dir>/cooldowns/*.json` and process slots (supported on all 7 HTTP backends). |
 | `max_concurrent_processes` | unset | Opt-in limit on concurrent `rship` processes per `quota_group` using `<state_dir>/locks/slots/`. Every remote in a `quota_group` must use the same value. Zero filesystem activity when unset. |

@@ -42,7 +42,7 @@ If you are embedding the [Rust SDK](/sdk/embedding) or migrating an existing con
 
 | Area | `rclone` Default | `rship` Default & Safeguard |
 | :--- | :--- | :--- |
-| **Peak Memory** | Scales with `--transfers` and chunk size (`374.5 MiB` on 4×64 MiB parallel Drive uploads with `--drive-chunk-size 64M`, rclone v1.60.1-DEV) | Bounded transfer `BufferPool` (default `16 MiB`); peak RSS stays under 64 MiB in the [gated workloads](/benchmarks/#where-the-64-mib-figure-holds), with known exceptions such as the first `bisync` of a very large pair |
+| **Peak Memory** | Scales with `--transfers` and chunk size (rclone v1.76.1 uploading 4 × 64 MiB to Drive: `172 MiB` with the default 8M chunks, `333 MiB` with `--drive-chunk-size 64M`) | Bounded transfer `BufferPool` (default `16 MiB`); `39 MiB` on the same upload with rship 0.1.2. Peak RSS stays under 64 MiB in the [gated workloads](/benchmarks/#where-the-64-mib-figure-holds), with known exceptions |
 | **Crash Recovery** | Restarts interrupted parts/uploads on `SIGKILL` | SQLite WAL `Intent` journal; ambiguous commits are reconciled against the destination before retrying |
 | **Sync Deletion Guard** | Deletes after transfers by default; check its docs for how listing errors are handled | A missing source path fails the run; a failed or incomplete listing turns deletes off; directories are never deleted recursively; `--max-delete` caps the rest |
 | **Two-Way Conflicts** | Configurable per command | Three-Tree `bisync` defaults to `keep-both`; the first run of a pair merges without deleting |

@@ -43,10 +43,10 @@ $ rship copy ./photos gdrive:backups/photos --adaptive --bwlimit 20M
 
 ## Why `rship`?
 
-- **Low memory** — CI tests fail if peak RSS goes over 64 MiB in the gated workloads: a 1 GiB streamed copy, 16 concurrent transfers, 100,000- and 1,000,000-row sync diffs, and a warm local sync of 100,000 files. Lists that grow with the tree are capped and move to disk. Known exceptions: the first `bisync` of a 100,000-file pair measured up to 66 MiB, the hand-run Google Drive change catch-up test measured 64–66 MiB on a 16-core machine, `purge` holds its whole listing in memory, and a vault created with `--kdf-memory 64M` or more goes above 64 MiB when opened ([details](https://hua0512.github.io/rship/benchmarks/#where-the-64-mib-figure-holds)). On 4×64 MiB parallel Drive uploads, rship 0.1.0 used **6.8× less** memory than a 2022 build of `rclone` (`54.8 MiB` vs `374.5 MiB`).
+- **Low memory** — CI tests fail if peak RSS goes over 64 MiB in the gated workloads: a 1 GiB streamed copy, 16 concurrent transfers, 100,000- and 1,000,000-row sync diffs, and a warm local sync of 100,000 files (on Linux). Lists that grow with the tree are capped and move to disk. Known exceptions: the same warm sync measured 74–76 MiB on macOS (Apple silicon), the first `bisync` of a 100,000-file pair measured 63–64 MiB with no test holding it, the hand-run Google Drive change catch-up test measured 64–66 MiB on a 16-core machine, `purge` holds its whole listing in memory, and a vault created with `--kdf-memory 64M` or more goes above 64 MiB when opened ([details](https://hua0512.github.io/rship/benchmarks/#where-the-64-mib-figure-holds)). Uploading 1.3 GiB to Google Drive with 128M chunks and 4 transfers, rship 0.1.2 peaked at `34 MiB` and rclone v1.76.1 at `623 MiB`, at the same speed.
 - **Resumable after a crash** — After `Ctrl+C`, a dropped connection or `SIGKILL`, `rship resume` continues from the last checkpoint instead of starting over.
 - **`rclone.conf` import** — Import remotes for all 8 cloud providers in one command, including obscured passwords.
-- **Client-side encryption** — Wrap any backend in a seekable encrypted vault (`1,214 MiB/s` local throughput at `52.9 MiB` RSS in our benchmark) and read byte ranges without downloading the whole file. Contents and names are encrypted on your machine; the provider still sees sizes, folder structure and timestamps ([details](https://hua0512.github.io/rship/guide/encryption#what-the-storage-provider-can-see-and-do)).
+- **Client-side encryption** — Wrap any backend in a seekable encrypted vault and read byte ranges without downloading the whole file (in the local benchmark below, a 1 GiB file was written to a vault in 1.27 s and read back in 1.40 s, at 47 MiB peak RSS). Contents and names are encrypted on your machine; the provider still sees sizes, folder structure and timestamps ([details](https://hua0512.github.io/rship/guide/encryption#what-the-storage-provider-can-see-and-do)).
 - **Careful `sync` and two-way `bisync`** — A source path that does not exist (a typo, an unmounted disk) fails the run before anything changes, and a listing that fails or is incomplete turns off deletes for that run. An existing but empty source still means "delete everything" (with a warning), so set `--max-delete` in scheduled jobs. `bisync` keeps both copies on conflict by default.
 - **Single binary** — Bundled SQLite, hardware-accelerated crypto and a terminal dashboard, plus a **Rust SDK** (`rship`) to embed transfers in your own application.
 
@@ -54,21 +54,25 @@ $ rship copy ./photos gdrive:backups/photos --adaptive --bwlimit 20M
 
 ## Performance Highlights
 
-Measured with **rship 0.1.0** (default `mimalloc` build, MD5-verified output). **The Google Drive comparisons are against `rclone v1.60.1-DEV`, a 2022 build**; the Windows 11 NVMe comparisons are against `rclone v1.76.0`. Current rclone releases may perform differently on Drive, and these figures have not been re-measured for later rship versions. Linux peaks are `wait4` `ru_maxrss`, Windows peaks `PeakWorkingSetSize`. See the [full benchmarks](https://hua0512.github.io/rship/benchmarks/) for setup and method.
+Measured on 2026-12-10 with **rship 0.1.2** and **rclone v1.76.1**: live Google Drive from a Debian 13 VPS (4 vCPU, 1 Gbps link), and local copies on ext4 on an NVMe SSD (16-core Linux, warm page cache). Each cell gives speed or time, then peak RSS. The Drive runs are done by hand, one to five per workload on one day; the local figures are medians of three runs. rship's peak RSS was lower in every row, and rclone was faster in three of the local rows. See the [full benchmarks](https://hua0512.github.io/rship/benchmarks/) for every workload, the rclone flags and the method.
 
-| Workload | `rship 0.1.0` | `rclone` (GDrive rows: v1.60.1-DEV, 2022 · local rows: v1.76.0) | Highlight |
+| Workload | `rship 0.1.2` | `rclone v1.76.1` | Faster |
 | :--- | :--- | :--- | :--- |
-| **GDrive 128 MiB 4-Stream Download (1G)** | **Up to 77.1 MiB/s** · **31.6 MiB RAM** | 21.1 MiB/s · 55.6–59.6 MiB RAM | **Up to 3.66× faster · 1.8× less RAM** |
-| **GDrive 4×64 MiB Parallel Upload (1G)** | **Up to 32.1 MiB/s** · **54.8 MiB RAM** | 28.9 MiB/s (`64M`) · 374.5 MiB RAM | **6.8× less RAM** |
-| **GDrive 128 MiB Single Upload (1G)** | **Up to 27.6 MiB/s** · **29.4 MiB RAM** | 17.9–23.2 MiB/s · 75.8–132.5 MiB RAM | **Up to 1.54× faster · 2.6–4.5× less RAM** |
-| **GDrive 64 MiB Crypt Up / Down (1G)** | **11.2–12.1 / 13.0–26.2 MiB/s** · **47.1 / 45.5 MiB** | 7.6–8.3 / 9.5–13.4 MiB/s · 147.9 / 70.8 MiB | **1.35–1.95× faster · up to 3.1× less RAM** |
-| **GDrive Warm Sync (`changes.list`, 1G)** | **285–304 ms** · **31.1 MiB RAM** | 1,239–1,305 ms · 52.7 MiB RAM | **4.1–4.6× faster · 1.7× less RAM** |
-| **1 GiB Local Copy (NVMe)** | **905 ms** (`1,131 MiB/s`) · **17.5 MiB RAM** | 1,323 ms (`774 MiB/s`) · 64.7 MiB RAM | **1.46× faster · 3.7× less RAM** |
-| **1 GiB Local Crypt Write (OAE2)** | **844 ms** (`1,214 MiB/s`) · **52.9 MiB RAM** | 3,436 ms (`298 MiB/s`) · 79.7 MiB RAM | **4.07× faster · 1.5× less RAM** |
-| **5,000-File Warm Sync** | **27.6 ms** · **26.3 MiB RAM** | 132.0 ms · 65.8 MiB RAM | **4.78× faster · 2.5× less RAM** |
-| **5,000-File Warm Bisync (`--transfers 16`)** | **42.5 ms** · **25.3 MiB RAM** | 206.9 ms · 58.9 MiB RAM | **4.87× faster · 2.3× less RAM** |
-| **5,000-File Read-Only `ls -r` (Lazy Zero-DB)** | **23.7 ms** · **15.5 MiB RAM** | 103.4 ms · 51.1 MiB RAM | **4.36× faster · 3.3× less RAM** |
-| **1,000,000-Row Sync Diff (Release)** | **1.55 s** · **25.2 MiB RAM** | — | **`~39%` of 64 MiB (`16.6 MiB` with the system allocator)** |
+| Drive: 128 MiB upload | 17.6 MiB/s · 28 MiB | 13.3 MiB/s · 95 MiB (8M chunks) | rship, 1.3× |
+| Drive: 128 MiB download | 44.2 MiB/s · 32 MiB | 20.8 MiB/s · 72 MiB (4 streams) | rship, 2.1× |
+| Drive: 4 × 64 MiB upload, 4 transfers | 42.6 MiB/s · 39 MiB | 29.6 MiB/s · 172 MiB (8M chunks) | rship, 1.4× |
+| Drive: 1.3 GiB upload, 128M chunks, 4 transfers | 51.0 MiB/s · 34 MiB | 51.1 MiB/s · 623 MiB | about even |
+| Drive: 1.3 GiB download | 128.5 MiB/s · 47 MiB | 126.0 MiB/s · 72 MiB (4 streams) | about even |
+| Drive: 64 MiB vault upload | 10.3 MiB/s · 56 MiB | 8.9 MiB/s · 139 MiB (64M chunks) | rship, 1.2× |
+| Drive: warm sync, 300 files | 1.48 s · 25 MiB | 1.84 s · 72 MiB | rship, 1.2× |
+| Local: 1 GiB copy | 1.31 s · 19 MiB | 1.88 s · 83 MiB | rship, 1.4× |
+| Local: 1 GiB MD5 | 2.22 s · 14 MiB | 1.75 s · 68 MiB | **rclone, 1.3×** |
+| Local: 1 GiB vault write | 1.27 s · 47 MiB | 5.44 s · 100 MiB | rship, 4.3× |
+| Local: 1 GiB vault read | 1.40 s · 47 MiB | 0.56 s · 85 MiB | **rclone, 2.5×** |
+| Local: 5,000 × 2 KiB copy, 16 transfers | 0.59 s · 31 MiB | 0.32 s · 80 MiB | **rclone, 1.8×** |
+| Local: 5,000-file warm sync | 0.02 s · 23 MiB | 0.12 s · 80 MiB | rship |
+
+rship flushes every copied file to disk by default (`--fsync batch`) and rclone does not; with `--fsync never`, rship copied the 5,000 small files in 0.21 s. Times under 0.1 s are too coarse for a ratio.
 
 <sub>`rship-cli` tunes `mimalloc` v3 at startup (`no_thp`, lazy arena commit, immediate cross-thread page reclaim, 20 ms arena purge) and bounds Tokio async workers (`2..=8`) to keep peak RSS low. Build with `--no-default-features --features all-backends` to use the platform system allocator instead.</sub>
 
