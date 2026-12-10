@@ -30,12 +30,14 @@
 //! fit here: applied to Drive it would rename every Drive item containing `:` or `?`
 //! and turn any `^` in a local name into an error.
 
-// Each backend uses one codec; a build without the Drive backend, or without the local
-// (non-Windows) and SFTP backends, leaves the other one unused.
+// Each backend uses one codec and its own path helper (Drive: single names; SFTP:
+// segments to names; local: names to segments), so any build without all three leaves
+// something here unused.
 #![cfg_attr(
     not(all(
         feature = "gdrive",
-        any(feature = "sftp", all(feature = "local", not(windows)))
+        feature = "sftp",
+        all(feature = "local", not(windows))
     )),
     allow(dead_code)
 )]
