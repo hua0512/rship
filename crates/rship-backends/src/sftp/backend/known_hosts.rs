@@ -1,5 +1,5 @@
 //! Strict OpenSSH `known_hosts` parser, certificate/CA & HMAC-SHA1 hashed-host
-//! verifier, cross-algorithm MITM guard, and atomic TOFU persistence.
+//! verifier, cross-algorithm MITM guard, and locked, append-only TOFU persistence.
 
 use aws_lc_rs::hmac;
 use russh::keys::PublicKeyOrCertificate;
@@ -9,14 +9,13 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::common::lock_unpoisoned;
 use crate::sftp::config::HostKeyPolicy;
 
-/// Process-wide lock serializing TOFU `AcceptNew` read-check-write updates to `known_hosts`.
+/// Process-wide lock serializing TOFU `AcceptNew` read-check-append updates to `known_hosts`
+/// (the file lock in [`open_locked_for_append`] serializes processes).
 static KNOWN_HOSTS_WRITE_LOCK: StdMutex<()> = StdMutex::new(());
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 pub(super) enum KnownHostsError {
@@ -39,28 +38,6 @@ struct KnownHostsEntry {
     marker: EntryMarker,
     host_patterns: String,
     pubkey: PublicKey,
-}
-
-struct TempFileGuard {
-    path: Option<PathBuf>,
-}
-
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
-    }
-
-    fn disarm(&mut self) {
-        self.path = None;
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if let Some(p) = self.path.take() {
-            let _ = fs::remove_file(p);
-        }
-    }
 }
 
 fn resolve_known_hosts_path(explicit: Option<&Path>) -> Result<PathBuf, KnownHostsError> {
@@ -493,7 +470,72 @@ fn verify_host_certificate(
     }
 }
 
-fn persist_known_host_atomic(
+/// Open `path` for appending (creating it `0600`) and take the cross-process lock that
+/// serializes `rship` processes learning hosts into it. The returned guard holds the lock.
+///
+/// Unix locks the file itself with an advisory `flock`, which never blocks readers (OpenSSH
+/// included), and retries when the path was replaced between `open` and `lock` (e.g. by
+/// `ssh-keygen -R`, which rewrites the file). Windows byte-range locks are mandatory and
+/// would make concurrent readers fail, so Windows locks a sidecar `<file>.lock` instead.
+fn open_locked_for_append(path: &Path) -> Result<(fs::File, Option<fs::File>), KnownHostsError> {
+    let invalid = |what: &str, e: io::Error| {
+        KnownHostsError::Invalid(format!("{what} known_hosts `{}`: {e}", path.display()))
+    };
+    let open = || {
+        let mut opts = OpenOptions::new();
+        opts.read(true).append(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(path).map_err(|e| invalid("open", e))
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        for _ in 0..8 {
+            let file = open()?;
+            file.lock().map_err(|e| invalid("lock", e))?;
+            let held = file.metadata().map_err(|e| invalid("stat", e))?;
+            match fs::metadata(path) {
+                Ok(now) if now.dev() == held.dev() && now.ino() == held.ino() => {
+                    return Ok((file, None));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(invalid("stat", e)),
+            }
+        }
+        Err(KnownHostsError::Invalid(format!(
+            "known_hosts `{}` kept being replaced while rship tried to lock it",
+            path.display()
+        )))
+    }
+    #[cfg(not(unix))]
+    {
+        let file = open()?;
+        let mut lock_name = path.as_os_str().to_os_string();
+        lock_name.push(".lock");
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(PathBuf::from(lock_name))
+            .map_err(|e| invalid("open the lock file of", e))?;
+        lock.lock().map_err(|e| invalid("lock", e))?;
+        Ok((file, Some(lock)))
+    }
+}
+
+/// Learn `new_key` for `host:port` by appending one line to `path` in place.
+///
+/// The append runs under [`open_locked_for_append`]'s cross-process lock (and an in-process
+/// mutex), after re-reading the file, so two `rship` processes never both learn a host, and
+/// nothing another process (or OpenSSH) appended is lost. Appending in place, rather than
+/// replacing the file, keeps a symlinked `known_hosts` a symlink and keeps its permissions.
+fn persist_known_host(
     path: &Path,
     host: &str,
     port: u16,
@@ -502,17 +544,6 @@ fn persist_known_host_atomic(
     new_key: &PublicKey,
 ) -> Result<(), KnownHostsError> {
     let _guard = lock_unpoisoned(&KNOWN_HOSTS_WRITE_LOCK);
-
-    // Re-read & re-check under lock to close concurrent TOFU race conditions.
-    let existing_raw = match read_known_hosts_file(path)? {
-        Some((raw, entries)) => {
-            match evaluate_entries(path, host, port, policy, server_key, &entries)? {
-                EvalOutcome::Trusted => return Ok(()),
-                EvalOutcome::NeedsLearn(_) => raw,
-            }
-        }
-        None => String::new(),
-    };
 
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -533,84 +564,39 @@ fn persist_known_host_atomic(
         let _ = parent_existed;
     }
 
+    let (mut file, _lock) = open_locked_for_append(path)?;
+    // Re-read & re-check under the lock: another process may have learned the host already.
+    let existing_raw = match read_known_hosts_file(path)? {
+        Some((raw, entries)) => {
+            match evaluate_entries(path, host, port, policy, server_key, &entries)? {
+                EvalOutcome::Trusted => return Ok(()),
+                EvalOutcome::NeedsLearn(_) => raw,
+            }
+        }
+        None => String::new(),
+    };
+
     let clean_key = PublicKey::new(new_key.key_data().clone(), "");
     let openssh_key = clean_key.to_openssh().map_err(|e| {
         KnownHostsError::Invalid(format!("encode SSH host public key for known_hosts: {e}"))
     })?;
-    let entry_line = format!("{} {}\n", host_port_token(host, port), openssh_key.trim());
-
-    let mut content = existing_raw;
-    if !content.is_empty() && !content.ends_with('\n') {
-        content.push('\n');
+    let mut entry_line = String::new();
+    if !existing_raw.is_empty() && !existing_raw.ends_with('\n') {
+        entry_line.push('\n');
     }
-    content.push_str(&entry_line);
+    entry_line.push_str(&format!(
+        "{} {}\n",
+        host_port_token(host, port),
+        openssh_key.trim()
+    ));
 
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("known_hosts");
-    let tmp_name = format!(".{file_name}.tmp.{pid}.{seq}");
-    let tmp_path = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
-        _ => PathBuf::from(tmp_name),
-    };
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(&tmp_path).map_err(|e| {
-        KnownHostsError::Invalid(format!(
-            "create temporary known_hosts `{}`: {e}",
-            tmp_path.display()
-        ))
+    // One write, so a concurrent appender that takes no lock (OpenSSH) cannot interleave.
+    file.write_all(entry_line.as_bytes()).map_err(|e| {
+        KnownHostsError::Invalid(format!("append to known_hosts `{}`: {e}", path.display()))
     })?;
-    let mut guard = TempFileGuard::new(tmp_path.clone());
-
-    f.write_all(content.as_bytes()).map_err(|e| {
-        KnownHostsError::Invalid(format!(
-            "write temporary known_hosts `{}`: {e}",
-            tmp_path.display()
-        ))
+    file.sync_all().map_err(|e| {
+        KnownHostsError::Invalid(format!("sync known_hosts `{}`: {e}", path.display()))
     })?;
-    f.flush().map_err(|e| {
-        KnownHostsError::Invalid(format!(
-            "flush temporary known_hosts `{}`: {e}",
-            tmp_path.display()
-        ))
-    })?;
-    f.sync_all().map_err(|e| {
-        KnownHostsError::Invalid(format!(
-            "sync temporary known_hosts `{}`: {e}",
-            tmp_path.display()
-        ))
-    })?;
-    drop(f);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
-            KnownHostsError::Invalid(format!(
-                "chmod 0600 temporary known_hosts `{}`: {e}",
-                tmp_path.display()
-            ))
-        })?;
-    }
-
-    fs::rename(&tmp_path, path).map_err(|e| {
-        KnownHostsError::Invalid(format!(
-            "persist known_hosts `{}` -> `{}`: {e}",
-            tmp_path.display(),
-            path.display()
-        ))
-    })?;
-    guard.disarm();
     Ok(())
 }
 
@@ -633,7 +619,7 @@ pub(super) fn verify_and_maybe_learn(
     match evaluate_entries(&path, host, port, policy, server_key, &entries)? {
         EvalOutcome::Trusted => Ok(()),
         EvalOutcome::NeedsLearn(new_key) => {
-            persist_known_host_atomic(&path, host, port, policy, server_key, &new_key)
+            persist_known_host(&path, host, port, policy, server_key, &new_key)
         }
     }
 }
@@ -765,6 +751,62 @@ mod tests {
         let raw_kh = fs::read_to_string(&*kh).unwrap();
         let lines: Vec<_> = raw_kh.lines().filter(|l| !l.trim().is_empty()).collect();
         assert_eq!(lines.len(), 1, "expected exactly 1 line, got: {lines:?}");
+    }
+
+    /// Learning a host appends one line in place, under a lock other `rship` processes
+    /// honour: it neither replaces the file (a symlinked `known_hosts` stays a symlink) nor
+    /// drops a line another process appended meanwhile.
+    #[cfg(unix)]
+    #[test]
+    fn accept_new_appends_in_place_under_a_cross_process_lock() {
+        let tmp = TempDir::new().unwrap();
+        let real = tmp.path().join("dotfiles_known_hosts");
+        let kh = tmp.path().join("known_hosts");
+        let first = format!(
+            "first.example {}\n",
+            ed25519_pub(8).to_openssh().unwrap().trim()
+        );
+        fs::write(&real, &first).unwrap();
+        std::os::unix::fs::symlink(&real, &kh).unwrap();
+
+        // Another process holds the lock while it appends its own entry.
+        let other = OpenOptions::new().append(true).open(&kh).unwrap();
+        other.lock().unwrap();
+        let learner = {
+            let kh = kh.clone();
+            std::thread::spawn(move || {
+                verify_and_maybe_learn(
+                    "new.example",
+                    22,
+                    HostKeyPolicy::AcceptNew,
+                    Some(&kh),
+                    &as_pk(&ed25519_pub(10)),
+                )
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            !learner.is_finished(),
+            "learning a host must wait for another process's known_hosts lock"
+        );
+        let concurrent = format!(
+            "concurrent.example {}\n",
+            ed25519_pub(9).to_openssh().unwrap().trim()
+        );
+        (&other).write_all(concurrent.as_bytes()).unwrap();
+        other.unlock().unwrap();
+        learner.join().unwrap().unwrap();
+
+        assert!(
+            fs::symlink_metadata(&kh).unwrap().file_type().is_symlink(),
+            "a symlinked known_hosts must stay a symlink"
+        );
+        let saved = fs::read_to_string(&real).unwrap();
+        let lines: Vec<&str> = saved.lines().collect();
+        assert_eq!(lines.len(), 3, "{saved}");
+        assert_eq!(lines[0], first.trim_end());
+        assert_eq!(lines[1], concurrent.trim_end());
+        assert!(lines[2].starts_with("new.example ssh-ed25519 "), "{saved}");
     }
 
     #[test]

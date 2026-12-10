@@ -10,8 +10,20 @@
 //!   overwritten; under `ConflictStrategy::KeepBoth` (default), both versions are
 //!   preserved via an explicit `<stem>.conflict-<ts>.<ext>` sibling copy!
 //! - File↔Directory type flips are ALWAYS surfaced as conflicts without destroying trees.
-//! - **Observation Completeness Gate**: any scan error on EITHER side disables ALL
-//!   deletions on BOTH sides.
+//! - **Unknown is not absent**: a path whose state on a side is not known is never treated
+//!   as missing there. Concretely:
+//!   - a side whose listing failed or is incomplete (including a root that does not exist)
+//!     aborts the run before anything is changed after the failure: no copy, no conflict
+//!     resolution, no directory, no baseline write;
+//!   - a path whose entry on either side fails an attribute filter (`--min/max-size`,
+//!     `--min/max-age`), or that collides with a same-side twin, is *held*: left alone on
+//!     both sides, its parent directories kept, its baseline untouched;
+//!   - a create on a side that cannot refuse to overwrite natively re-checks the target
+//!     first, and every Phase-3 delete re-checks the version it saw in the listing.
+//! - **Merge base**: baseline rows are a three-way merge base only for a pair with a
+//!   recorded, completed bisync. Otherwise (first bisync of a pair, one-way `copy`/`sync`
+//!   history, interrupted resync) the run is a union merge like `--resync`: no deletes, and
+//!   a baseline row is only used to recognise a file unchanged on both sides.
 
 mod engine;
 mod ops;
@@ -27,11 +39,13 @@ use std::sync::Arc;
 
 use crate::bandwidth::BandwidthSchedule;
 use crate::clock::Clock;
-use crate::engine::{MAX_REPORT_CONFLICTS, MAX_REPORT_ERRORS, RetryQuota, TransferErrorInfo};
+use crate::engine::{
+    MAX_REPORT_CONFLICTS, MAX_REPORT_ERRORS, MAX_REPORT_FILE_RESULTS, RetryQuota, TransferErrorInfo,
+};
 use crate::error::{Error, ErrorCategory, Result};
 use crate::filter::FilterSet;
 use crate::path::RelPath;
-use crate::state::{BaselineRecord, ConflictKind, RunScratchDir, SyncConflict};
+use crate::state::{BaselineRecord, ConflictKind, RunScratchDir, SourceVersion, SyncConflict};
 use crate::types::{Capabilities, Entry, EntryKind};
 
 /// Policy applied when BOTH sides diverged since the last synchronized baseline.
@@ -97,7 +111,10 @@ pub struct BisyncConfig {
     pub b_prefix: RelPath,
     pub transfers: usize,
     pub conflict_strategy: ConflictStrategy,
-    /// Allow merging two non-empty trees that have no prior baseline.
+    /// Merge both sides as a union (no deletions) and rebuild the pair's baseline. A run
+    /// does this on its own when no completed bisync is recorded for the pair
+    /// ([`BisyncReport::implicit_resync`]); passing it also skips the empty-side guard and
+    /// the filter-change check.
     pub resync: bool,
     /// Allow proceeding when one previously non-empty side suddenly observes 0 files
     /// (bypassing the unmounted-drive / empty-side disaster guard).
@@ -294,6 +311,83 @@ pub struct BisyncReport {
     pub a_observation_complete: bool,
     pub b_observation_complete: bool,
     pub cancelled: bool,
+    /// No completed bisync is recorded for this pair (first bisync, one-way `copy`/`sync`
+    /// history only, or an interrupted earlier resync), so this run merged both sides like
+    /// `--resync`: nothing was deleted, and existing baseline rows were only used to
+    /// recognise files unchanged on both sides.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub implicit_resync: bool,
+    /// What the run did, or would do in a dry run, path by path: copies in each direction,
+    /// deletions on each side and conflict resolutions, at most
+    /// [`MAX_REPORT_FILE_RESULTS`] (see [`Self::actions_truncated`]).
+    #[serde(default)]
+    pub actions: Vec<BisyncActionRecord>,
+    /// More actions happened than [`Self::actions`] holds.
+    #[serde(default)]
+    pub actions_truncated: bool,
+    /// How many actions the run recorded, including any beyond the cap.
+    #[serde(default)]
+    pub actions_total: u64,
+}
+
+/// What a [`BisyncActionRecord`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum BisyncActionKind {
+    CopyAToB,
+    CopyBToA,
+    DeleteOnA,
+    DeleteOnB,
+    ConflictResolved,
+}
+
+impl BisyncActionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CopyAToB => "copy_a_to_b",
+            Self::CopyBToA => "copy_b_to_a",
+            Self::DeleteOnA => "delete_on_a",
+            Self::DeleteOnB => "delete_on_b",
+            Self::ConflictResolved => "conflict_resolved",
+        }
+    }
+}
+
+/// One path-level action of a bisync run (see [`BisyncReport::actions`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct BisyncActionRecord {
+    pub action: BisyncActionKind,
+    /// Path relative to the pair's roots.
+    pub path: String,
+    /// Entry kind, for deletions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<EntryKind>,
+    /// How a conflict was resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl BisyncActionRecord {
+    pub fn new(action: BisyncActionKind, path: impl Into<String>) -> Self {
+        Self {
+            action,
+            path: path.into(),
+            kind: None,
+            detail: None,
+        }
+    }
+
+    pub fn with_kind(mut self, kind: EntryKind) -> Self {
+        self.kind = Some(kind);
+        self
+    }
+
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
 }
 
 fn is_zero_u64(v: &u64) -> bool {
@@ -315,6 +409,16 @@ impl BisyncReport {
             self.conflicts.push(conflict);
         } else {
             self.conflicts_truncated = self.conflicts_truncated.saturating_add(1);
+        }
+    }
+
+    /// Keep `record` while [`Self::actions`] has room.
+    pub fn push_action(&mut self, record: BisyncActionRecord) {
+        self.actions_total += 1;
+        if self.actions.len() < MAX_REPORT_FILE_RESULTS {
+            self.actions.push(record);
+        } else {
+            self.actions_truncated = true;
         }
     }
 
@@ -345,6 +449,12 @@ impl BisyncReport {
         }
         None
     }
+}
+
+/// Scope key of the per-pair process lock every bisync entry point (CLI and SDK) takes
+/// before running, so two processes never bisync the same endpoint pair at once.
+pub fn pair_lock_scope(a_endpoint: &str, b_endpoint: &str) -> String {
+    format!("bisync::{a_endpoint}::{b_endpoint}")
 }
 
 /// Pure deterministic Three-Tree Planner over `(A, B, Baseline O)`.
@@ -388,26 +498,31 @@ pub fn plan_three_tree(
                 ),
             }
         }
-        (Some(ae), None, None) if ae.kind == EntryKind::Directory => {
-            BisyncAction::MkdirOnB(ae.nfc_path.clone())
-        }
-        (None, Some(be), None) if be.kind == EntryKind::Directory => {
-            BisyncAction::MkdirOnA(be.nfc_path.clone())
-        }
-        (Some(ae), None, Some(_)) if ae.kind == EntryKind::Directory => {
-            if allow_deletes {
-                BisyncAction::DeleteOnA(ae.clone())
-            } else {
-                BisyncAction::Noop
+        // A directory on one side only. Baseline rows record files (bisync and one-way
+        // runs write nothing else), and a row for a file says nothing about a directory at
+        // the same path: the directory was created on that side, possibly replacing the
+        // file. Only a directory row could vouch that it was in sync and then deleted on
+        // the other side, and even then the delete is non-recursive and survivor-aware.
+        (Some(ae), None, base) if ae.kind == EntryKind::Directory => match base {
+            Some(o) if o.kind == EntryKind::Directory => {
+                if allow_deletes {
+                    BisyncAction::DeleteOnA(ae.clone())
+                } else {
+                    BisyncAction::Noop
+                }
             }
-        }
-        (None, Some(be), Some(_)) if be.kind == EntryKind::Directory => {
-            if allow_deletes {
-                BisyncAction::DeleteOnB(be.clone())
-            } else {
-                BisyncAction::Noop
+            _ => BisyncAction::MkdirOnB(ae.nfc_path.clone()),
+        },
+        (None, Some(be), base) if be.kind == EntryKind::Directory => match base {
+            Some(o) if o.kind == EntryKind::Directory => {
+                if allow_deletes {
+                    BisyncAction::DeleteOnB(be.clone())
+                } else {
+                    BisyncAction::Noop
+                }
             }
-        }
+            _ => BisyncAction::MkdirOnA(be.nfc_path.clone()),
+        },
 
         // File created on A only (no prior baseline)
         (Some(ae), None, None) => BisyncAction::CopyAToB {
@@ -568,6 +683,55 @@ fn entries_equivalent(a: &Entry, b: &Entry, tol_ns: i64) -> bool {
     a.mtime_ns.abs_diff(b.mtime_ns) <= u64::try_from(tol_ns).unwrap_or(0)
 }
 
+/// Whether `live` (from `stat`) is still the version `expected` recorded from a listing.
+///
+/// Listings and `stat` do not always report a version identically: S3 listings carry a
+/// fractional-second `LastModified` while `HEAD` returns whole seconds. Size and every
+/// identity both sides carry (node id, ETag, ctime) must match exactly; the mtime may
+/// differ by less than `mtime_granularity`, the precision the backend reports and the
+/// coarsest a `stat` can return. A backend whose listing and `stat` agree exactly keeps an
+/// exact comparison (its granularity is finer than any real change).
+pub(super) fn live_version_matches(
+    expected: &SourceVersion,
+    live: &Entry,
+    mtime_granularity: std::time::Duration,
+) -> bool {
+    if live.size != expected.size {
+        return false;
+    }
+    let differs = |a: Option<&str>, b: Option<&str>| matches!((a, b), (Some(x), Some(y)) if x != y);
+    if differs(
+        expected.node_id.as_ref().map(|n| n.0.as_str()),
+        live.node_id.as_ref().map(|n| n.0.as_str()),
+    ) || differs(expected.etag.as_deref(), live.etag.as_deref())
+        || matches!((expected.ctime_ns, live.ctime_ns), (Some(x), Some(y)) if x != y)
+    {
+        return false;
+    }
+    let tolerance_ns = u64::try_from(mtime_granularity.as_nanos()).unwrap_or(u64::MAX);
+    let diff_ns = expected.mtime_ns.abs_diff(live.mtime_ns);
+    diff_ns == 0 || diff_ns < tolerance_ns
+}
+
+/// Prefix of a `bisync_state.filter_hash` written while a resync (explicit or implicit) of
+/// the pair has not completed cleanly: baseline rows of the pair may still predate it, so
+/// the next run resyncs again instead of trusting them.
+const RESYNC_PENDING_PREFIX: &str = "resync-pending:";
+
+/// `filter_hash` to persist for the pair: marked pending until a resync completes cleanly.
+pub(super) fn pair_state_filter_hash(filter_hash: &str, resync_pending: bool) -> String {
+    if resync_pending {
+        format!("{RESYNC_PENDING_PREFIX}{filter_hash}")
+    } else {
+        filter_hash.to_string()
+    }
+}
+
+/// Whether a persisted `filter_hash` marks a resync that has not completed cleanly.
+pub(super) fn is_resync_pending(filter_hash: &str) -> bool {
+    filter_hash.starts_with(RESYNC_PENDING_PREFIX)
+}
+
 /// Construct a deterministic, collision-free conflict sibling path
 /// (`dir/report.pdf` -> `dir/report.conflict-<ts>.pdf`).
 pub fn make_conflict_path(orig: &RelPath, unix_secs: i64) -> Result<RelPath> {
@@ -597,7 +761,11 @@ pub(super) struct BisyncWorkOutcome {
     pub(super) errors: Vec<TransferErrorInfo>,
     pub(super) extra_delete_a: Option<Entry>,
     pub(super) extra_delete_b: Option<Entry>,
+    /// A keep-both conflict copy this action wrote (with its baseline) on both sides.
+    pub(super) conflict_copy: Option<RelPath>,
     pub(super) cancelled: bool,
+    /// Path-level records for [`BisyncReport::actions`].
+    pub(super) records: Vec<BisyncActionRecord>,
 }
 
 pub(super) fn make_bisync_baseline(

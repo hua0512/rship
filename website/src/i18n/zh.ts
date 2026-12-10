@@ -20,7 +20,7 @@ export const zh: Dictionary = {
     overline: 'Rust · 单二进制 · 零遥测',
     titlePrimary: '云端文件同步，',
     titleMuted: 'Rust 原生打造。',
-    lead: '面向 10 种主流云存储与协议的高效传输引擎。支持崩溃断点续传、零知识流式加密，内存占用低至任意入门级 VPS 都能轻松运行。',
+    lead: '在 8 个云存储服务与本地磁盘之间复制、同步文件：支持断点续传与客户端加密，内存占用适合入门级 VPS。',
     ctaGetStarted: '快速上手',
     ctaCopied: '已复制',
     ctaCopy: '复制',
@@ -43,7 +43,7 @@ export const zh: Dictionary = {
       {
         index: '01',
         title: '极致低内存',
-        desc: '1G 网络下并行上传 Google Drive 仅占 54.8 MiB（仅为 rclone 374.5 MiB 的 1/6.8），全场景稳控在 64 MiB RSS 以内。',
+        desc: '1G 网络下并行上传 Google Drive 仅占 54.8 MiB，rclone v1.60.1（2022 年构建）为 374.5 MiB；数据来自 rship 0.1.0。这些与 rclone 对比的场景峰值 RSS 均低于 64 MiB。',
         to: '/benchmarks/',
       },
       {

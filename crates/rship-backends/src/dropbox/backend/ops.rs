@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
+use futures::StreamExt;
 use http::StatusCode;
 use rship_core::backend::{BackendPath, EntryStream, StorageBackend, UploadInit};
 use rship_core::path::RelPath;
@@ -35,6 +36,8 @@ struct ListFolderResp {
 struct SharingListFoldersResp {
     #[serde(default)]
     entries: Vec<SharedFolderMeta>,
+    #[serde(default)]
+    cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -177,9 +180,25 @@ impl DropboxBackend {
         prefix: &RelPath,
         recursive: bool,
     ) -> Result<EntryStream> {
+        let api_path = self.inner.cfg.api_path(prefix.as_str());
+        // The first page is fetched before returning, so a missing prefix (or a missing
+        // configured `root_path`) is `NotFound` from the call itself.
+        let first = self
+            .list_folder_first(&api_path, recursive, false, None)
+            .await?
+            .ok_or_else(|| {
+                if prefix.is_root() {
+                    Error::not_found(format!(
+                        "Dropbox root `{}` does not exist",
+                        self.inner.cfg.root_path
+                    ))
+                } else {
+                    Error::not_found(format!("Dropbox path `{prefix}` does not exist"))
+                }
+            })?;
+
         let (tx, rx) = mpsc::channel::<Result<Entry>>(256);
         let backend = self.clone();
-        let api_path = self.inner.cfg.api_path(prefix.as_str());
         let prefix_owned = prefix.clone();
         let prefix_folded = prefix_owned.fold_key();
         let query_shared_folders = backend.inner.cfg.shared_folders
@@ -187,145 +206,207 @@ impl DropboxBackend {
             && backend.inner.cfg.root_path.trim_matches('/').is_empty();
 
         tokio::spawn(async move {
-            let mut seen_folded: HashSet<String> = HashSet::new();
-            let (status, headers, body) = match backend
-                .rpc_post(
-                    "Dropbox list_folder",
-                    "files/list_folder",
-                    serde_json::json!({
-                        "path": api_path,
-                        "recursive": recursive,
-                        "include_deleted": false,
-                        "include_non_downloadable_files": false,
-                    }),
-                )
-                .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = tx.send(Err(e)).await;
-                    return;
-                }
-            };
-            if status == StatusCode::CONFLICT {
-                if DropboxApiError::parse(&body).is_not_found() {
-                    return;
-                }
-                let _ = tx
-                    .send(Err(classify_dropbox_error(
-                        "Dropbox list_folder",
-                        status,
-                        &headers,
-                        &body,
-                    )))
-                    .await;
-                return;
-            }
-            let mut page: ListFolderResp = match serde_json::from_slice(&body) {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = tx
-                        .send(Err(Error::protocol(format!("parse list_folder: {e}"))))
-                        .await;
-                    return;
-                }
-            };
-
+            // Only top-level names are compared with unmounted shared folders, so only
+            // those are remembered (not every path of a recursive listing).
+            let mut seen_top_level: HashSet<String> = HashSet::new();
+            let mut page = first;
             loop {
                 for m in page.entries {
-                    if let Some(entry) = backend.entry_from_meta(m)
-                        && entry.nfc_path.fold_key_cow() != prefix_folded
-                    {
-                        if query_shared_folders {
-                            seen_folded.insert(entry.nfc_path.fold_key());
-                        }
-                        if tx.send(Ok(entry)).await.is_err() {
+                    let entry = match backend.entry_from_meta_checked(m) {
+                        Ok(Some(entry)) => entry,
+                        Ok(None) => continue,
+                        Err(e) => {
+                            let _ = tx.send(Err(e)).await;
                             return;
                         }
+                    };
+                    if entry.nfc_path.fold_key_cow() == prefix_folded {
+                        continue;
+                    }
+                    if query_shared_folders && entry.nfc_path.segments().count() == 1 {
+                        seen_top_level.insert(entry.nfc_path.fold_key());
+                    }
+                    if tx.send(Ok(entry)).await.is_err() {
+                        return;
                     }
                 }
                 if !page.has_more || page.cursor.is_empty() {
                     break;
                 }
-                let (st, hdr, b) = match backend
-                    .rpc_post(
-                        "Dropbox list_folder/continue",
-                        "files/list_folder/continue",
-                        serde_json::json!({ "cursor": page.cursor }),
-                    )
-                    .await
-                {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let _ = tx.send(Err(e)).await;
-                        return;
-                    }
-                };
-                if st == StatusCode::CONFLICT {
-                    let _ = tx
-                        .send(Err(classify_dropbox_error(
-                            "Dropbox list_folder/continue",
-                            st,
-                            &hdr,
-                            &b,
-                        )))
-                        .await;
-                    return;
-                }
-                page = match serde_json::from_slice(&b) {
+                page = match backend.list_folder_continue(&page.cursor).await {
                     Ok(p) => p,
                     Err(e) => {
-                        let _ = tx
-                            .send(Err(Error::protocol(format!(
-                                "parse list_folder/continue: {e}"
-                            ))))
-                            .await;
+                        let _ = tx.send(Err(e)).await;
                         return;
                     }
                 };
             }
 
             if query_shared_folders
-                && let Ok((st, _, b)) = backend
-                    .rpc_post(
-                        "Dropbox sharing/list_folders",
-                        "sharing/list_folders",
-                        serde_json::json!({ "limit": 1000 }),
-                    )
+                && let Err(e) = backend
+                    .emit_unmounted_shared_folders(&mut seen_top_level, &tx)
                     .await
-                && st.is_success()
-                && let Ok(shared) = serde_json::from_slice::<SharingListFoldersResp>(&b)
             {
-                for sf in shared.entries {
-                    if sf.path_lower.is_some() || sf.name.is_empty() {
-                        continue;
-                    }
-                    let Ok(nfc_path) = RelPath::parse(&sf.name) else {
-                        continue;
-                    };
-                    if !seen_folded.insert(nfc_path.fold_key()) {
-                        continue;
-                    }
-                    let entry = Entry {
-                        node_id: sf.shared_folder_id.map(NodeId),
-                        parent_id: None,
-                        raw_path: rship_core::types::raw_path_override(&nfc_path, &sf.name),
-                        nfc_path,
-                        kind: EntryKind::Directory,
-                        size: 0,
-                        mtime_ns: 0,
-                        ctime_ns: None,
-                        etag: None,
-                        checksum: None,
-                    };
-                    if tx.send(Ok(entry)).await.is_err() {
-                        return;
-                    }
-                }
+                let _ = tx.send(Err(e)).await;
             }
         });
 
         Ok(crate::common::rx_to_entry_stream(rx))
+    }
+
+    /// First `list_folder` page of `api_path`, or `None` when it does not exist.
+    async fn list_folder_first(
+        &self,
+        api_path: &str,
+        recursive: bool,
+        include_non_downloadable: bool,
+        limit: Option<u32>,
+    ) -> Result<Option<ListFolderResp>> {
+        let mut arg = serde_json::json!({
+            "path": api_path,
+            "recursive": recursive,
+            "include_deleted": false,
+            "include_non_downloadable_files": include_non_downloadable,
+        });
+        if let Some(limit) = limit {
+            arg["limit"] = serde_json::json!(limit);
+        }
+        let (status, headers, body) = self
+            .rpc_post("Dropbox list_folder", "files/list_folder", arg)
+            .await?;
+        if status == StatusCode::CONFLICT {
+            if DropboxApiError::parse(&body).is_not_found() {
+                return Ok(None);
+            }
+            return Err(classify_dropbox_error(
+                "Dropbox list_folder",
+                status,
+                &headers,
+                &body,
+            ));
+        }
+        serde_json::from_slice(&body)
+            .map(Some)
+            .map_err(|e| Error::protocol(format!("parse list_folder: {e}")))
+    }
+
+    async fn list_folder_continue(&self, cursor: &str) -> Result<ListFolderResp> {
+        let (st, hdr, b) = self
+            .rpc_post(
+                "Dropbox list_folder/continue",
+                "files/list_folder/continue",
+                serde_json::json!({ "cursor": cursor }),
+            )
+            .await?;
+        if st == StatusCode::CONFLICT {
+            return Err(classify_dropbox_error(
+                "Dropbox list_folder/continue",
+                st,
+                &hdr,
+                &b,
+            ));
+        }
+        serde_json::from_slice(&b)
+            .map_err(|e| Error::protocol(format!("parse list_folder/continue: {e}")))
+    }
+
+    /// Emit shared folders the user can access but has not mounted (`path_lower` unset)
+    /// as top-level directories. A failed or unparsable `sharing/list_folders` call is an
+    /// error item: the listing cannot show those folders, so it must not look complete.
+    async fn emit_unmounted_shared_folders(
+        &self,
+        seen_top_level: &mut HashSet<String>,
+        tx: &mpsc::Sender<Result<Entry>>,
+    ) -> Result<()> {
+        let mut resp = self
+            .sharing_list_folders("sharing/list_folders", serde_json::json!({ "limit": 1000 }))
+            .await?;
+        loop {
+            for sf in resp.entries {
+                if sf.path_lower.is_some() {
+                    continue;
+                }
+                let nfc_path = match RelPath::parse(&sf.name) {
+                    Ok(p) if p.segments().count() == 1 => p,
+                    _ => {
+                        return Err(Error::invalid_path(format!(
+                            "Dropbox shared folder name `{}` cannot be represented as a path",
+                            sf.name
+                        )));
+                    }
+                };
+                if !seen_top_level.insert(nfc_path.fold_key()) {
+                    continue;
+                }
+                let entry = Entry {
+                    node_id: sf.shared_folder_id.map(NodeId),
+                    parent_id: None,
+                    raw_path: rship_core::types::raw_path_override(&nfc_path, &sf.name),
+                    nfc_path,
+                    kind: EntryKind::Directory,
+                    size: 0,
+                    mtime_ns: 0,
+                    ctime_ns: None,
+                    etag: None,
+                    checksum: None,
+                };
+                if tx.send(Ok(entry)).await.is_err() {
+                    return Ok(());
+                }
+            }
+            match resp.cursor.filter(|c| !c.is_empty()) {
+                Some(cursor) => {
+                    resp = self
+                        .sharing_list_folders(
+                            "sharing/list_folders/continue",
+                            serde_json::json!({ "cursor": cursor }),
+                        )
+                        .await?;
+                }
+                None => return Ok(()),
+            }
+        }
+    }
+
+    async fn sharing_list_folders(
+        &self,
+        endpoint: &str,
+        arg: serde_json::Value,
+    ) -> Result<SharingListFoldersResp> {
+        let context = format!("Dropbox {endpoint}");
+        let (st, hdr, b) = self.rpc_post(&context, endpoint, arg).await?;
+        if !st.is_success() {
+            return Err(classify_dropbox_error(&context, st, &hdr, &b));
+        }
+        serde_json::from_slice(&b).map_err(|e| Error::protocol(format!("parse {context}: {e}")))
+    }
+
+    /// Fail with `DirectoryNotEmpty` if the folder at `api_path` has any child, including
+    /// non-downloadable files (Google Docs, Paper) that listings omit.
+    async fn ensure_folder_has_no_children(
+        &self,
+        api_path: &str,
+        path: &BackendPath,
+    ) -> Result<()> {
+        let Some(mut page) = self
+            .list_folder_first(api_path, false, true, Some(1))
+            .await?
+        else {
+            return Ok(());
+        };
+        loop {
+            if let Some(child) = page.entries.first() {
+                return Err(Error::directory_not_empty(format!(
+                    "Dropbox folder `{}` is not empty (contains `{}`); refusing a recursive delete",
+                    path.nfc_path,
+                    child.name.as_deref().unwrap_or(child.path_lower.as_str())
+                )));
+            }
+            if !page.has_more || page.cursor.is_empty() {
+                return Ok(());
+            }
+            page = self.list_folder_continue(&page.cursor).await?;
+        }
     }
 
     pub(super) async fn mkdir_impl(&self, path: &RelPath) -> Result<()> {
@@ -358,12 +439,26 @@ impl DropboxBackend {
         Ok(())
     }
 
+    /// Delete one file or empty folder. `delete_v2` removes a folder with everything in
+    /// it, so a folder is only deleted after [`Self::ensure_folder_has_no_children`]
+    /// found nothing. A child created between that check and the delete is still removed;
+    /// Dropbox has no conditional folder delete.
     pub(super) async fn delete_impl(&self, path: &BackendPath) -> Result<()> {
         if path.nfc_path.is_root() {
             return Ok(());
         }
         let raw_rel = path.raw_path();
         let api_path = self.inner.cfg.api_path(raw_rel);
+        let Some(meta) = self.get_meta(&api_path).await? else {
+            return Ok(());
+        };
+        if meta.tag == "folder" {
+            self.ensure_folder_has_no_children(&api_path, path).await?;
+        }
+        self.delete_v2_unchecked(&api_path).await
+    }
+
+    async fn delete_v2_unchecked(&self, api_path: &str) -> Result<()> {
         let (status, headers, body) = self
             .rpc_post(
                 "Dropbox delete_v2",
@@ -382,6 +477,9 @@ impl DropboxBackend {
         Ok(())
     }
 
+    /// Batch delete. Every path is looked up first (16 at a time): folders go through
+    /// [`Self::delete_impl`] one by one so they keep the non-recursive contract, missing
+    /// paths are already deleted, and only files are sent to `delete_batch`.
     pub(super) async fn delete_batch_impl(
         &self,
         paths: &[BackendPath],
@@ -401,7 +499,41 @@ impl DropboxBackend {
                 non_root.push(bp);
             }
         }
-        for chunk in non_root.chunks(1000) {
+        enum Kind {
+            File,
+            Folder,
+            Missing,
+        }
+        let owned: Vec<BackendPath> = non_root.into_iter().cloned().collect();
+        let classified: Vec<(BackendPath, Result<Kind>)> = futures::stream::iter(owned)
+            .map(|bp: BackendPath| {
+                let api_path = self.inner.cfg.api_path(bp.raw_path());
+                async move {
+                    let kind = self.get_meta(&api_path).await.map(|m| match m {
+                        None => Kind::Missing,
+                        Some(m) if m.tag == "folder" => Kind::Folder,
+                        Some(_) => Kind::File,
+                    });
+                    (bp, kind)
+                }
+            })
+            .buffered(16)
+            .collect()
+            .await;
+        let mut files: Vec<BackendPath> = Vec::new();
+        for (bp, kind) in classified {
+            match kind {
+                Ok(Kind::File) => files.push(bp),
+                Ok(Kind::Missing) => {}
+                Ok(Kind::Folder) => {
+                    if let Err(e) = self.delete_impl(&bp).await {
+                        failures.push((bp, e));
+                    }
+                }
+                Err(e) => failures.push((bp, e)),
+            }
+        }
+        for chunk in files.chunks(1000) {
             let entries: Vec<serde_json::Value> = chunk
                 .iter()
                 .map(|bp| {
@@ -419,7 +551,7 @@ impl DropboxBackend {
             if status == StatusCode::CONFLICT {
                 for bp in chunk {
                     failures.push((
-                        (*bp).clone(),
+                        bp.clone(),
                         classify_dropbox_error("Dropbox delete_batch", status, &headers, &body),
                     ));
                 }
@@ -456,12 +588,12 @@ impl DropboxBackend {
                                     other.summary()
                                 )),
                             };
-                            failures.push(((*bp).clone(), err));
+                            failures.push((bp.clone(), err));
                         }
                     }
                     Some(DeleteBatchItemStatus::Unknown) | None => {
                         failures.push((
-                            (*bp).clone(),
+                            bp.clone(),
                             Error::protocol("Dropbox delete_batch returned incomplete item status"),
                         ));
                     }

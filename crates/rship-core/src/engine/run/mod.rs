@@ -1,34 +1,51 @@
 //! Full directory Observation -> Planning -> Transfer -> (`--delete-after`) engine loop.
+//!
+//! [`TransferEngine::run`] validates the request, starts the job, picks a planning
+//! strategy and closes the job. Each strategy lists both sides, pairs entries, applies the
+//! admission rules of [`super::safety`] and feeds the admitted source entries to the shared
+//! consumer ([`consumer::SourcePass`]), which decides and dispatches them. Destination-only
+//! entries become a [`delete::DeletePlan`], run after the transfers (or, on the indexed
+//! path, before or during them):
+//!
+//! - [`streaming`]: ordered two-pointer merge of two sorted listings (S3, GCS, Azure).
+//! - [`pipelined`]: unordered source listing against a bounded destination snapshot, so
+//!   transfers start while the source is still being listed.
+//! - [`indexed`]: both sides observed into the run's `SyncDiffIndex` first (every other
+//!   case, including the pipelined path once its destination snapshot overflows).
+//!
+//! `--files-from` without `--delete` and single-file transfers take the direct-stat paths
+//! in `super::single_file` instead.
 
+mod consumer;
 mod delete;
+mod indexed;
 mod pipelined;
 mod streaming;
 
 use futures::StreamExt;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tracing::warn;
 
 use crate::backend::BackendPath;
-use crate::error::Result;
+use crate::error::{Result, RetryClass};
 use crate::path::RelPath;
-use crate::planner::{PlanOptions, PlannedAction, plan_source_item};
 use crate::progress::{JobEventEmitter, JobEventGuard, TransferPhase};
-use crate::state::{BaselineMode, JobMode, JobRecord, JobStatus, SourceVersion, SyncDiffIndex};
-use crate::types::EntryKind;
+use crate::state::{BaselineMode, JobMode, JobRecord, JobStatus, SyncDiffIndex};
+use crate::types::{Capabilities, EntryKind};
 
 use super::diff::SafeWatermarkTracker;
-use super::move_skips::{MoveSkipRunner, submit_move_skips};
 use super::pool::TransferWorkerPool;
-use super::task::{TransferTask, archive_dst_file_to_backup};
+use super::task::archive_dst_file_to_backup;
 use super::{
-    DIFF_PAGE_SIZE, DeleteMode, EngineConfig, FileTransferResult, MAX_OBSERVED_SRC_DIRS,
-    PlannedMoveSkip, ProtectedDirs, RunReport, TransferEngine, TransferErrorInfo,
-    check_overlapping_roots, join_prefix, make_prefixed_pair_key, needs_baseline_lookup,
-    push_file_result, validate_backup_dir_overlap, validate_max_delete_percent,
+    DeleteMode, EngineConfig, RunReport, TransferEngine, TransferErrorInfo,
+    check_overlapping_roots, make_prefixed_pair_key, validate_backup_dir_overlap,
+    validate_max_delete_percent,
 };
+pub(in crate::engine) use consumer::{ActiveOps, PlanCtx, SourceSkip};
+use consumer::{ObservedSrcDirs, mkdir_concurrency};
+pub(in crate::engine) use indexed::IndexObservation;
 
 pub(super) const STREAM_MERGE_BATCH_SIZE: usize = 1000;
 pub(super) const DELETE_FILE_CHUNK: usize = 1000;
@@ -47,6 +64,73 @@ pub(super) fn resolve_final_status(report: &RunReport) -> JobStatus {
     }
 }
 
+/// What every planning strategy of one [`TransferEngine::run`] shares.
+pub(super) struct RunCtx<'a> {
+    pub(super) cfg: &'a EngineConfig,
+    pub(super) pair_key: &'a str,
+    pub(super) emitter: &'a JobEventEmitter,
+    pub(super) scan_started_ns: i64,
+    /// `sync` with `--delete`: destination-only entries are planned for deletion.
+    pub(super) will_delete: bool,
+    pub(super) src_caps: Capabilities,
+    pub(super) dst_caps: Capabilities,
+    /// Progress of the earlier attempts of a resumed job; this run's counters add to it.
+    pub(super) base_files_done: u64,
+    pub(super) base_bytes_done: u64,
+}
+
+impl RunCtx<'_> {
+    /// Zero-disk streaming merge-join fast path for ordered UTF-8 case-sensitive object
+    /// stores (S3, GCS, Azure):
+    /// - Small buckets (<= 1,000 objects/side): Gear 1 executes 1 RPC/side, knows exact
+    ///   totals immediately, creates 0 disk files, and starts transferring on Page 1.
+    /// - Massive buckets (40M+ objects): Gear 2 dynamic midpoint work-stealing bisection
+    ///   streams in O(1) RAM with zero SQLite index and zero local disk amplification.
+    fn can_stream_merge(&self) -> bool {
+        self.src_caps.supports_ordered_utf8_list
+            && self.dst_caps.supports_ordered_utf8_list
+            && self.src_caps.case_sensitive
+            && self.dst_caps.case_sensitive
+            && self.cfg.filter.files_from_paths().is_none()
+            && !self.cfg.no_traverse
+            && self.deletes_only_after_transfers()
+    }
+
+    /// Pipelined unordered streaming: no duplicate names on the source and a
+    /// case-sensitive destination, so no collision can surface mid-stream (not in dry
+    /// runs).
+    fn can_pipeline_unordered(&self) -> bool {
+        !self.cfg.dry_run
+            && !self.src_caps.allows_duplicate_names
+            && self.dst_caps.case_sensitive
+            && self.cfg.filter.files_from_paths().is_none()
+            && !self.cfg.no_traverse
+            && self.deletes_only_after_transfers()
+    }
+
+    /// No deletes, or `--delete-after`: the only delete mode the streaming strategies
+    /// support (they learn the destination-only entries while transferring).
+    fn deletes_only_after_transfers(&self) -> bool {
+        !(self.will_delete && self.cfg.delete_mode != DeleteMode::After)
+    }
+
+    /// Set the job's done counters from `report` (plus the earlier attempts').
+    fn sync_job_counters(&self, job: &mut JobRecord, report: &RunReport) {
+        job.files_done = self
+            .base_files_done
+            .saturating_add(report.files_transferred);
+        job.bytes_done = self
+            .base_bytes_done
+            .saturating_add(report.bytes_transferred);
+    }
+}
+
+/// Whether planned destination deletes may run: both sides were completely observed and
+/// nothing failed so far. A failed or partial listing is unknown state, never absence.
+fn deletes_allowed(report: &RunReport) -> bool {
+    report.src_observation_complete && report.dst_observation_complete && report.errors.is_empty()
+}
+
 impl TransferEngine {
     /// Execute a full Observation -> Planning -> Transfer -> (--delete-after) run.
     pub async fn run(
@@ -56,28 +140,11 @@ impl TransferEngine {
     ) -> Result<RunReport> {
         let mut run_cfg = cfg.clone();
         run_cfg.pin_run_retry_quota(self.dst.as_ref());
+        run_cfg.ensure_run_scratch_dir();
         let cfg = &run_cfg;
         validate_max_delete_percent(cfg.max_delete_percent)?;
         let will_delete = cfg.delete && matches!(cfg.mode, JobMode::Sync);
-        // Rclone `TestSyncOverlap` / `TestSyncOverlapWithFilter` safety guard:
-        // reject overlapping src/dst trees BEFORE scanning or mutating anything!
-        check_overlapping_roots(
-            &self.src.endpoint_identity(),
-            &cfg.src_prefix,
-            &self.dst.endpoint_identity(),
-            &cfg.dst_prefix,
-            &cfg.filter,
-        )?;
-        // Rclone `TestSyncBackupDir` safety guard: `--backup-dir` MUST NOT overlap `src` or `dst`!
-        if let Some(ref bk) = cfg.backup_dir {
-            validate_backup_dir_overlap(
-                &self.src.endpoint_identity(),
-                &cfg.src_prefix,
-                &self.dst.endpoint_identity(),
-                &cfg.dst_prefix,
-                bk,
-            )?;
-        }
+        self.validate_roots(cfg)?;
 
         // Streaming direct-stat fast path for `--files-from` without `--delete`:
         // bypasses `SyncDiffIndex` completely so 500k-line manifests stream in 512-file
@@ -94,7 +161,59 @@ impl TransferEngine {
             &self.dst.endpoint_identity(),
             &cfg.dst_prefix,
         );
+        let mut job = self.start_job(cfg, now_s).await?;
+        let mut report = RunReport {
+            job_id: cfg.job_id.clone(),
+            ..Default::default()
+        };
+        let (event_guard, emitter) =
+            JobEventGuard::start(&cfg.job_id, cfg.mode, self.events.clone());
+        let ctx = RunCtx {
+            cfg,
+            pair_key: &pair_key,
+            emitter: &emitter,
+            scan_started_ns,
+            will_delete,
+            src_caps: self.src.capabilities(),
+            dst_caps: self.dst.capabilities(),
+            base_files_done: job.files_done,
+            base_bytes_done: job.bytes_done,
+        };
+        let res = self
+            .run_strategy(&ctx, index, &mut job, &mut report)
+            .await
+            .map(|()| report);
+        self.close_job(&event_guard, res, Some(&mut job), cfg.dry_run)
+            .await
+    }
 
+    /// Refuse overlapping source and destination trees, and a `--backup-dir` overlapping
+    /// either, before scanning or mutating anything (rclone `TestSyncOverlap`,
+    /// `TestSyncOverlapWithFilter`, `TestSyncBackupDir`).
+    pub(super) fn validate_roots(&self, cfg: &EngineConfig) -> Result<()> {
+        check_overlapping_roots(
+            &self.src.endpoint_identity(),
+            &cfg.src_prefix,
+            &self.dst.endpoint_identity(),
+            &cfg.dst_prefix,
+            &cfg.filter,
+        )?;
+        if let Some(ref bk) = cfg.backup_dir {
+            validate_backup_dir_overlap(
+                &self.src.endpoint_identity(),
+                &cfg.src_prefix,
+                &self.dst.endpoint_identity(),
+                &cfg.dst_prefix,
+                bk,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Write the job row of a directory run before it starts (not in dry runs). A resumed
+    /// job keeps its creation time, and its done counters carry the earlier attempts'
+    /// progress, which this run adds to.
+    async fn start_job(&self, cfg: &EngineConfig, now_s: i64) -> Result<JobRecord> {
         let prev_job = if !cfg.dry_run {
             self.journal.get_job(&cfg.job_id).await?
         } else {
@@ -103,8 +222,7 @@ impl TransferEngine {
         let base_files_done = prev_job.as_ref().map_or(0, |j| j.files_done);
         let base_bytes_done = prev_job.as_ref().map_or(0, |j| j.bytes_done);
         let created_at = prev_job.as_ref().map_or(now_s, |j| j.created_at);
-
-        let mut job = JobRecord {
+        let job = JobRecord {
             job_id: cfg.job_id.clone(),
             mode: cfg.mode,
             src_spec: cfg.src_spec.clone(),
@@ -122,692 +240,62 @@ impl TransferEngine {
         if !cfg.dry_run {
             self.journal.upsert_job(&job).await?;
         }
+        Ok(job)
+    }
 
-        let mut report = RunReport {
-            job_id: cfg.job_id.clone(),
-            ..Default::default()
-        };
-
-        let (event_guard, emitter) =
-            JobEventGuard::start(&cfg.job_id, cfg.mode, self.events.clone());
-
-        let run_res: Result<RunReport> = async {
-            let src_caps = self.src.capabilities();
-            let dst_caps = self.dst.capabilities();
-
-            // Zero-disk streaming merge-join fast path for ordered UTF-8 case-sensitive object
-            // stores (S3, GCS, Azure):
-            // - Small buckets (<= 1,000 objects/side): Gear 1 executes 1 RPC/side, knows exact
-            //   totals immediately, creates 0 disk files, and starts transferring on Page 1.
-            // - Massive buckets (40M+ objects): Gear 2 dynamic midpoint work-stealing bisection
-            //   streams in O(1) RAM with zero SQLite index and zero local disk amplification.
-            let can_stream_merge = src_caps.supports_ordered_utf8_list
-                && dst_caps.supports_ordered_utf8_list
-                && src_caps.case_sensitive
-                && dst_caps.case_sensitive
-                && cfg.filter.files_from_paths().is_none()
-                && !cfg.no_traverse
-                && !(will_delete && cfg.delete_mode != DeleteMode::After);
-            if can_stream_merge {
-                return self
-                    .run_streaming_merge(
-                        cfg,
-                        &pair_key,
-                        scan_started_ns,
-                        will_delete,
-                        base_files_done,
-                        base_bytes_done,
-                        &src_caps,
-                        &dst_caps,
-                        &emitter,
-                        &mut job,
-                        &mut report,
-                    )
-                    .await;
-            }
-
-            // Phase 1: Observation — either pipelined unordered streaming (`!allows_duplicate_names`
-            // on `src` + case-sensitive `dst`), direct-stat (`--no-traverse` / `--files-from` without
-            // `--delete`), or concurrent full-tree observation into adaptive hybrid SyncIndex.
-            self.set_phase(&emitter, TransferPhase::Observing);
-            let can_pipeline_unordered = !cfg.dry_run
-                && !src_caps.allows_duplicate_names
-                && dst_caps.case_sensitive
-                && cfg.filter.files_from_paths().is_none()
-                && !cfg.no_traverse
-                && !(will_delete && cfg.delete_mode != DeleteMode::After);
-
-            let ((src_ok, src_errs), (dst_ok, dst_errs), observed_dst_files, protected_dst_dirs) =
-                if can_pipeline_unordered {
-                    match self
-                        .observe_dst_for_pipeline(cfg, scan_started_ns, &index)
-                        .await
-                    {
-                        pipelined::DstPipelineLoad::InMemory {
-                            dst_map,
-                            dst_conflicts,
-                            dst_ok,
-                            dst_errs,
-                            observed_dst_files,
-                            protected_dst_dirs,
-                        } => {
-                            return self
-                                .run_pipelined_unordered(
-                                    cfg,
-                                    &pair_key,
-                                    scan_started_ns,
-                                    will_delete,
-                                    base_files_done,
-                                    base_bytes_done,
-                                    &src_caps,
-                                    &dst_caps,
-                                    dst_map,
-                                    dst_conflicts,
-                                    dst_ok,
-                                    dst_errs,
-                                    observed_dst_files,
-                                    protected_dst_dirs,
-                                    &index,
-                                    &emitter,
-                                    &mut job,
-                                    &mut report,
-                                )
-                                .await;
-                        }
-                        pipelined::DstPipelineLoad::SpilledToIndex {
-                            src_ok,
-                            src_errs,
-                            dst_ok,
-                            dst_errs,
-                            observed_dst_files,
-                            protected_dst_dirs,
-                        } => (
-                            (src_ok, src_errs),
-                            (dst_ok, dst_errs),
-                            observed_dst_files,
-                            protected_dst_dirs,
-                        ),
-                    }
-                } else if let Some(listed) = cfg.filter.files_from_paths()
-                    && (cfg.no_traverse || !will_delete)
-                {
-                    let (s, d, dst_files) = self
-                        .observe_files_from(
-                            listed,
-                            &cfg.src_prefix,
-                            &cfg.dst_prefix,
-                            &cfg.filter,
-                            scan_started_ns,
-                            cfg.transfers,
-                            &index,
-                        )
-                        .await;
-                    (s, d, dst_files, ProtectedDirs::default())
-                } else {
-                    let ((so, _, se, _), (do_, dst_files, de, prot_dst)) = tokio::join!(
-                        self.observe_side(
-                            &self.src,
-                            &cfg.src_prefix,
-                            cfg,
-                            scan_started_ns,
-                            true,
-                            &index
-                        ),
-                        self.observe_side(
-                            &self.dst,
-                            &cfg.dst_prefix,
-                            cfg,
-                            scan_started_ns,
-                            false,
-                            &index
-                        ),
-                    );
-                    ((so, se), (do_, de), dst_files, prot_dst)
-                };
-            report.src_observation_complete = src_ok;
-            report.dst_observation_complete = dst_ok;
-            for info in src_errs.into_iter().chain(dst_errs) {
-                if let Some(path) = info.path.clone() {
-                    if let Some(p) = &self.progress {
-                        p.add_planned_error();
-                    }
-                    let result = FileTransferResult::from_error_info(path, &info);
-                    report.push_error(info);
-                    push_file_result(
-                        &mut report.file_results,
-                        &mut report.file_results_truncated,
-                        Some(&emitter),
-                        result,
-                    );
-                } else {
-                    if let Some(p) = &self.progress {
-                        p.inc_errors();
-                    }
-                    emitter.emit_error(info.clone());
-                    report.push_error(info);
-                }
-            }
-
-            if self.cancel.is_cancelled() {
-                report.cancelled = true;
-                self.finish_job(&mut job, JobStatus::Paused, cfg.dry_run)
-                    .await?;
-                return Ok(report);
-            }
-
-            let conflicts = index
-                .finalize_and_detect_conflicts(dst_caps.case_sensitive)
-                .await?;
-            let conflict_paths: HashSet<RelPath> =
-                conflicts.iter().map(|c| c.nfc_path.clone()).collect();
-            for c in conflicts {
-                emitter.emit_conflict(c.clone());
-                report.push_conflict(c);
-            }
-
-            let plan_opts = PlanOptions {
-                delete: cfg.delete && matches!(cfg.mode, JobMode::Sync),
-                max_delete: cfg.max_delete,
-                checksum_mode: cfg.checksum,
-                force_type_replace: cfg.force_type_replace,
-                scan_started_unix_ns: scan_started_ns,
-                src_observation_complete: src_ok,
-                dst_observation_complete: dst_ok,
-            };
-
-            let bwlimit = cfg.build_bwlimit(&self.clock)?;
-
-            // `--delete-before`: remove extraneous destination items BEFORE starting Phase 2 transfers
-            // (strictly gated on Observation Completeness Gate + `--max-delete` circuit breaker!).
-            let mut deletes_executed = false;
-            if plan_opts.delete && cfg.delete_mode == DeleteMode::Before {
-                deletes_executed = true;
-                if plan_opts.src_observation_complete
-                    && plan_opts.dst_observation_complete
-                    && report.errors.is_empty()
-                {
-                    self.execute_indexed_delete_pass(
-                        cfg,
-                        &pair_key,
-                        scan_started_ns,
-                        &index,
-                        &conflict_paths,
-                        &protected_dst_dirs,
-                        &plan_opts,
-                        observed_dst_files,
-                        bwlimit.as_ref(),
-                        &emitter,
-                        &mut report,
-                    )
-                    .await?;
-                } else {
-                    warn!("skipping --delete-before deletions because observation had errors");
-                }
-                if report.cancelled {
-                    self.finish_job(&mut job, JobStatus::Paused, cfg.dry_run)
-                        .await?;
-                    return Ok(report);
-                }
-                if !report.errors.is_empty() {
-                    self.finish_job(&mut job, JobStatus::Failed, cfg.dry_run)
-                        .await?;
-                    self.set_phase(&emitter, TransferPhase::Completed);
-                    return Ok(report);
-                }
-            }
-
-            // Phase 2: Pull-driven bounded worker pool for source pass (Mkdir + Transfers).
-            let mut worker_pool = if !cfg.dry_run {
-                Some(TransferWorkerPool::spawn(
-                    self,
-                    cfg,
-                    &pair_key,
-                    &src_caps,
-                    &dst_caps,
-                    &emitter,
-                    bwlimit.clone(),
-                    None,
-                    None,
-                )?)
-            } else {
-                None
-            };
-
-            // 2-second debounced progress heartbeat for `journal.db`:
-            // - Runs < 2s pay 0 extra SQLite writes.
-            // - Hour-long jobs (even with zero-WAL single-shot + `--baseline=auto`) flush live
-            //   `(files_total, files_done, bytes_total, bytes_done)` every 2s so `rship status`
-            //   reflects real progress and hard crashes preserve recent counters.
-            let planned_files_total = Arc::new(AtomicU64::new(base_files_done));
-            let planned_bytes_total = Arc::new(AtomicU64::new(base_bytes_done));
-            let mut heartbeat_handle = worker_pool.as_ref().map(|pool| {
-                self.spawn_job_heartbeat(
-                    &job,
-                    pool,
-                    planned_files_total.clone(),
-                    planned_bytes_total.clone(),
-                    base_files_done,
-                    base_bytes_done,
-                    None,
-                )
-            });
-
-            // Track observed source directories by depth for optional `--delete-empty-src-dirs` in `move`.
-            let mut observed_src_dirs: BTreeMap<usize, Vec<BackendPath>> = BTreeMap::new();
-            let mut observed_src_dirs_count = 0usize;
-
-            // Producer: stream keyset-paginated source diff rows into bounded channel(s).
-            // Wrapped in an inner async block so ANY early `?` deterministically aborts and joins
-            // both the worker pool and heartbeat task before returning!
-            let mtime_tolerance_ns =
-                i64::try_from(src_caps.effective_mtime_tolerance(&dst_caps).as_nanos())
-                    .unwrap_or(i64::MAX);
-            let mkdir_conc = cfg.transfers.clamp(1, 8);
-            let mut active_ops = self.load_active_ops_for_pair(cfg).await?;
-            let mut move_skips = MoveSkipRunner::spawn_for(self, cfg, None, &emitter);
-            let producer_res: Result<()> = async {
-                let mut after_id = 0i64;
-                let mut producer_closed = false;
-                loop {
-                    if self.cancel.is_cancelled() || producer_closed {
-                        break;
-                    }
-                    let page = index.next_src_page(after_id, DIFF_PAGE_SIZE).await?;
-                    if page.is_empty() {
-                        break;
-                    }
-                    let mut page_mkdirs: BTreeMap<usize, Vec<PageMkdirItem>> = BTreeMap::new();
-                    let mut page_transfers: Vec<TransferTask> = Vec::new();
-                    let mut page_move_skips: Vec<PlannedMoveSkip> = Vec::new();
-
-                    // Batch-fetch durable `sync_baseline` rows only for ambiguous same-size files
-                    // that cannot be decided directly from live checksums or destination mtimes.
-                    let baseline_paths: Vec<RelPath> = page
-                        .iter()
-                        .filter_map(|row| {
-                            let src_entry = row.src.as_ref()?;
-                            if conflict_paths.contains(&src_entry.nfc_path) {
-                                return None;
-                            }
-                            let d = row.dst.as_ref()?;
-                            needs_baseline_lookup(
-                                cfg,
-                                src_entry,
-                                d,
-                                &dst_caps,
-                                mtime_tolerance_ns,
-                                scan_started_ns,
-                            )
-                            .then(|| src_entry.nfc_path.clone())
-                        })
-                        .collect();
-                    let mut page_baselines = if baseline_paths.is_empty() {
-                        HashMap::new()
-                    } else {
-                        self.journal
-                            .get_baselines_batch(&pair_key, &baseline_paths)
-                            .await?
-                    };
-
-                    for row in page {
-                        after_id = row.row_id;
-                        let Some(src_entry) = row.src else { continue };
-                        if conflict_paths.contains(&src_entry.nfc_path) {
-                            continue;
-                        }
-                        if src_entry.kind == EntryKind::Directory
-                            && cfg.delete_empty_src_dirs
-                            && observed_src_dirs_count < MAX_OBSERVED_SRC_DIRS
-                        {
-                            let bp = BackendPath::join_prefixed(
-                                &cfg.src_prefix,
-                                src_entry.raw_path(),
-                                &src_entry.nfc_path,
-                                src_entry.node_id.clone(),
-                                Some(EntryKind::Directory),
-                            )?;
-                            let depth = src_entry.nfc_path.segments().count();
-                            observed_src_dirs.entry(depth).or_default().push(bp);
-                            observed_src_dirs_count += 1;
-                        }
-                        let baseline = page_baselines.remove(&src_entry.nfc_path);
-                        let action = plan_source_item(
-                            &src_entry,
-                            row.dst.as_ref(),
-                            baseline.as_ref(),
-                            &src_caps,
-                            &dst_caps,
-                            &plan_opts,
-                        );
-                        let action = self.force_transfer_if_integrity_marked(
-                            cfg,
-                            &active_ops,
-                            &src_entry,
-                            row.dst.as_ref(),
-                            &src_entry.nfc_path,
-                            action,
-                        )?;
-                        let action = self
-                            .distrust_unflushed_skip(
-                                cfg,
-                                &src_caps,
-                                &dst_caps,
-                                &mut active_ops,
-                                &src_entry,
-                                &src_entry.nfc_path,
-                                row.dst.as_ref(),
-                                action,
-                            )
-                            .await?;
-                        match action {
-                            PlannedAction::Skip => {
-                                if src_entry.kind == EntryKind::File {
-                                    let src_bp = BackendPath::join_prefixed(
-                                        &cfg.src_prefix,
-                                        src_entry.raw_path(),
-                                        &src_entry.nfc_path,
-                                        src_entry.node_id.clone(),
-                                        Some(EntryKind::File),
-                                    )?;
-                                    let dst_full_rel =
-                                        join_prefix(&cfg.dst_prefix, &src_entry.nfc_path)?;
-                                    self.retire_skipped_operation(
-                                        cfg,
-                                        &pair_key,
-                                        &src_caps,
-                                        &dst_caps,
-                                        &mut active_ops,
-                                        &src_entry,
-                                        src_bp.raw_path(),
-                                        &src_entry.nfc_path,
-                                        &dst_full_rel,
-                                        row.dst.as_ref(),
-                                    )
-                                    .await?;
-                                    if cfg.delete_source_after_transfer && !cfg.dry_run {
-                                        page_move_skips.push(PlannedMoveSkip {
-                                            src_bp,
-                                            result_path: src_entry.nfc_path.as_str().to_string(),
-                                            expected_ver: SourceVersion::from_entry(&src_entry),
-                                            wire_key: None,
-                                        });
-                                    } else {
-                                        self.handle_planned_file_skip(
-                                            cfg,
-                                            &src_entry,
-                                            &src_bp,
-                                            src_entry.nfc_path.as_str(),
-                                            &emitter,
-                                            &mut report,
-                                        )
-                                        .await;
-                                    }
-                                } else if src_entry.kind != EntryKind::Directory {
-                                    report.files_skipped += 1;
-                                    if let Some(p) = &self.progress {
-                                        p.add_planned_skip();
-                                    }
-                                }
-                            }
-                            PlannedAction::Mkdir { path } => {
-                                let target = join_prefix(&cfg.dst_prefix, &path)?;
-                                if cfg.dry_run {
-                                    report.dirs_created += 1;
-                                    if let Some(p) = &self.progress {
-                                        p.inc_dirs_created();
-                                    }
-                                } else {
-                                    let depth = target.segments().count();
-                                    page_mkdirs
-                                        .entry(depth)
-                                        .or_default()
-                                        .push((target, None, None));
-                                }
-                            }
-                            PlannedAction::ReplaceWithDir {
-                                path,
-                                dst_to_delete,
-                            } => {
-                                let target = join_prefix(&cfg.dst_prefix, &path)?;
-                                if cfg.dry_run {
-                                    report.items_deleted += 1;
-                                    report.dirs_created += 1;
-                                    if let Some(p) = &self.progress {
-                                        p.inc_dirs_created();
-                                    }
-                                } else {
-                                    let full_del = BackendPath::join_prefixed(
-                                        &cfg.dst_prefix,
-                                        dst_to_delete.raw_path(),
-                                        &dst_to_delete.nfc_path,
-                                        dst_to_delete.node_id.clone(),
-                                        Some(EntryKind::File),
-                                    )?;
-                                    let depth = target.segments().count();
-                                    page_mkdirs.entry(depth).or_default().push((
-                                        target,
-                                        Some((path, full_del)),
-                                        None,
-                                    ));
-                                }
-                            }
-                            PlannedAction::Transfer(pt) => {
-                                let crate::planner::PlannedTransfer {
-                                    src,
-                                    dst_path,
-                                    existing_dst_node_id,
-                                    precondition,
-                                    needs_checksum_verify,
-                                    replace_dst_dir,
-                                } = *pt;
-                                let size = src.size;
-                                job.files_total += 1;
-                                job.bytes_total = job.bytes_total.saturating_add(size);
-                                planned_files_total.store(job.files_total, Ordering::Relaxed);
-                                planned_bytes_total.store(job.bytes_total, Ordering::Relaxed);
-                                if let Some(p) = &self.progress {
-                                    p.add_planned_file(size);
-                                }
-                                if cfg.dry_run {
-                                    report.files_transferred += 1;
-                                    report.bytes_transferred =
-                                        report.bytes_transferred.saturating_add(size);
-                                    if cfg.delete_source_after_transfer {
-                                        report.sources_deleted += 1;
-                                    }
-                                    if let Some(p) = &self.progress {
-                                        p.inc_files_done();
-                                        p.add_bytes_done(size);
-                                        if cfg.delete_source_after_transfer {
-                                            p.inc_sources_deleted();
-                                        }
-                                    }
-                                    push_file_result(
-                                        &mut report.file_results,
-                                        &mut report.file_results_truncated,
-                                        Some(&emitter),
-                                        FileTransferResult::transferred(
-                                            dst_path.as_str(),
-                                            size,
-                                            cfg.delete_source_after_transfer,
-                                        ),
-                                    );
-                                    continue;
-                                }
-                                page_transfers.push(TransferTask {
-                                    src,
-                                    dst_rel: dst_path,
-                                    existing_dst_node_id,
-                                    precondition,
-                                    needs_checksum_verify,
-                                    dst_existing: row.dst,
-                                    wire_key: None,
-                                    replace_dst_dir,
-                                    defer_op_commit: false,
-                                });
-                            }
-                            PlannedAction::Conflict(c) => {
-                                emitter.emit_conflict(c.clone());
-                                report.push_conflict(c);
-                            }
-                            PlannedAction::Delete { .. } => {}
-                        }
-                    }
-
-                    // Create missing directories depth-by-depth concurrently so parent folders
-                    // exist before children and remote APIs aren't serialized 1-by-1.
-                    self.execute_page_mkdirs(
-                        cfg,
-                        &pair_key,
-                        page_mkdirs,
-                        mkdir_conc,
-                        bwlimit.as_ref(),
-                        None,
-                        &emitter,
-                        &mut report,
-                    )
-                    .await;
-
-                    if !page_transfers.is_empty() {
-                        self.set_phase(&emitter, TransferPhase::Transferring);
-                    }
-                    if let Some(ref pool) = worker_pool {
-                        for task in page_transfers {
-                            if self.cancel.is_cancelled() {
-                                break;
-                            }
-                            if !pool.send(task).await {
-                                producer_closed = true;
-                                break;
-                            }
-                        }
-                    }
-                    submit_move_skips(move_skips.as_ref(), page_move_skips).await;
-                }
-
-                // `--delete-during`: execute destination deletions while transfer workers are actively running
-                // (still strictly gated on complete Phase 1 observation + `--max-delete`!).
-                if plan_opts.delete && cfg.delete_mode == DeleteMode::During && !deletes_executed {
-                    deletes_executed = true;
-                    if plan_opts.src_observation_complete
-                        && plan_opts.dst_observation_complete
-                        && report.errors.is_empty()
-                    {
-                        self.execute_indexed_delete_pass(
-                            cfg,
-                            &pair_key,
-                            scan_started_ns,
-                            &index,
-                            &conflict_paths,
-                            &protected_dst_dirs,
-                            &plan_opts,
-                            observed_dst_files,
-                            bwlimit.as_ref(),
-                            &emitter,
-                            &mut report,
-                        )
-                        .await?;
-                    } else {
-                        warn!("skipping --delete-during deletions because observation had errors");
-                    }
-                }
-                Ok(())
-            }
-            .await;
-
-            if let Err(err) = producer_res {
-                if let Some(runner) = move_skips.take() {
-                    runner.abort().await;
-                }
-                if let Some(hb) = heartbeat_handle.take() {
-                    hb.abort_and_await().await;
-                }
-                if let Some(pool) = worker_pool.take() {
-                    let (done_files, done_bytes) = pool.progress_counters();
-                    pool.abort_and_join().await;
-                    job.files_done =
-                        base_files_done.saturating_add(done_files.load(Ordering::Relaxed));
-                    job.bytes_done =
-                        base_bytes_done.saturating_add(done_bytes.load(Ordering::Relaxed));
-                }
-                return Err(err);
-            }
-
-            if let Some(pool) = worker_pool.take() {
-                pool.finish(&mut report).await;
-            }
-            if let Some(runner) = move_skips.take() {
-                runner.finish(&mut report).await;
-            }
-            if let Some(hb) = heartbeat_handle.take() {
-                hb.abort_and_await().await;
-            }
-            // Always sync `job` progress counters from `report` immediately after workers finish
-            // so even an early `Paused` (Ctrl+C) `finish_job` never overwrites progress back to 0.
-            job.files_done = base_files_done.saturating_add(report.files_transferred);
-            job.bytes_done = base_bytes_done.saturating_add(report.bytes_transferred);
-            self.set_phase(&emitter, TransferPhase::Finalizing);
-
-            if !cfg.dry_run {
-                self.fence.drain().await?;
-            }
-
-            // Optional empty source directory cleanup after `move` (strictly gated on zero errors),
-            // executed deepest-depth-first with bounded sibling concurrency.
-            self.cleanup_empty_src_dirs(cfg, observed_src_dirs, mkdir_conc, &report)
-                .await;
-
-            if self.cancel.is_cancelled() {
-                report.cancelled = true;
-                self.finish_job(&mut job, JobStatus::Paused, cfg.dry_run)
-                    .await?;
-                return Ok(report);
-            }
-
-            // Phase 3: `--delete-after` destination-only pass (STRICTLY gated on observation
-            // completeness + zero transfer errors + `--max-delete` circuit breaker).
-            if plan_opts.delete
-                && !deletes_executed
-                && plan_opts.src_observation_complete
-                && plan_opts.dst_observation_complete
-                && report.errors.is_empty()
-            {
-                self.execute_indexed_delete_pass(
-                    cfg,
-                    &pair_key,
-                    scan_started_ns,
-                    &index,
-                    &conflict_paths,
-                    &protected_dst_dirs,
-                    &plan_opts,
-                    observed_dst_files,
-                    bwlimit.as_ref(),
-                    &emitter,
-                    &mut report,
-                )
-                .await?;
-            } else if cfg.delete
-                && !deletes_executed
-                && matches!(cfg.mode, JobMode::Sync)
-                && (!plan_opts.src_observation_complete || !report.errors.is_empty())
-            {
-                warn!("skipping destination deletions because source scan or transfers had errors");
-            }
-
-            let final_status = resolve_final_status(&report);
-            if !matches!(final_status, JobStatus::Paused | JobStatus::Failed) {
-                job.resume_cursor = None;
-            }
-            job.files_done = base_files_done.saturating_add(report.files_transferred);
-            job.bytes_done = base_bytes_done.saturating_add(report.bytes_transferred);
-            self.finish_job(&mut job, final_status, cfg.dry_run).await?;
-            self.set_phase(&emitter, TransferPhase::Completed);
-
-            Ok(report)
+    /// Pick the planning strategy and run it.
+    async fn run_strategy(
+        &self,
+        ctx: &RunCtx<'_>,
+        index: Arc<dyn SyncDiffIndex>,
+        job: &mut JobRecord,
+        report: &mut RunReport,
+    ) -> Result<()> {
+        let cfg = ctx.cfg;
+        if ctx.can_stream_merge() {
+            return self.run_streaming_merge(ctx, job, report).await;
         }
-        .await;
 
-        match run_res {
+        // Phase 1: Observation — either pipelined unordered streaming (`!allows_duplicate_names`
+        // on `src` + case-sensitive `dst`), direct-stat (`--no-traverse` / `--files-from` without
+        // `--delete`), or concurrent full-tree observation into adaptive hybrid SyncIndex.
+        self.set_phase(ctx.emitter, TransferPhase::Observing);
+        let observed = if ctx.can_pipeline_unordered() {
+            match self
+                .observe_dst_for_pipeline(cfg, ctx.scan_started_ns, &index)
+                .await
+            {
+                pipelined::DstPipelineLoad::InMemory(snapshot) => {
+                    return self
+                        .run_pipelined_unordered(ctx, snapshot, &index, job, report)
+                        .await;
+                }
+                pipelined::DstPipelineLoad::SpilledToIndex(observed) => observed,
+            }
+        } else if let Some(listed) = cfg.filter.files_from_paths()
+            && (cfg.no_traverse || !ctx.will_delete)
+        {
+            self.observe_files_from(cfg, listed, ctx.scan_started_ns, &index)
+                .await
+        } else {
+            self.observe_both_sides(cfg, ctx.scan_started_ns, &index)
+                .await
+        };
+        self.run_indexed(ctx, &index, observed, job, report).await
+    }
+
+    /// End a run's job and event stream. On success: `JobFinished` with the report's
+    /// totals (the job row was already finished by the run). On an error: a job row still
+    /// `Running` is marked `Paused` (cancelled) or `Failed`, and `JobFinished` carries the
+    /// error.
+    pub(in crate::engine) async fn close_job(
+        &self,
+        event_guard: &JobEventGuard,
+        res: Result<RunReport>,
+        job: Option<&mut JobRecord>,
+        dry_run: bool,
+    ) -> Result<RunReport> {
+        match res {
             Ok(report) => {
                 event_guard.finish(
                     report.files_transferred,
@@ -820,20 +308,108 @@ impl TransferEngine {
                 Ok(report)
             }
             Err(err) => {
-                if job.status == JobStatus::Running {
-                    let fail_status = if err.retry == crate::error::RetryClass::Cancelled
-                        || self.cancel.is_cancelled()
-                    {
-                        JobStatus::Paused
-                    } else {
-                        JobStatus::Failed
-                    };
-                    let _ = self.finish_job(&mut job, fail_status, cfg.dry_run).await;
+                if let Some(job) = job
+                    && job.status == JobStatus::Running
+                {
+                    let fail_status =
+                        if err.retry == RetryClass::Cancelled || self.cancel.is_cancelled() {
+                            JobStatus::Paused
+                        } else {
+                            JobStatus::Failed
+                        };
+                    let _ = self.finish_job(job, fail_status, dry_run).await;
                 }
                 event_guard.finish_err(&err);
                 Err(err)
             }
         }
+    }
+
+    /// Count, announce and record one run error.
+    pub(in crate::engine) fn report_error(
+        &self,
+        emitter: &JobEventEmitter,
+        report: &mut RunReport,
+        info: TransferErrorInfo,
+    ) {
+        if let Some(p) = &self.progress {
+            p.inc_errors();
+        }
+        emitter.emit_error(info.clone());
+        report.push_error(info);
+    }
+
+    /// The end of the transfers, common to every directory strategy once its
+    /// [`consumer::SourcePass`] finished: make the transferred data durable and remove the
+    /// source directories a `move --delete-empty-src-dirs` emptied. Returns `false` when
+    /// the run was cancelled; the job is then paused ([`Self::pause_job`]).
+    async fn end_transfers(
+        &self,
+        ctx: &RunCtx<'_>,
+        observed_src_dirs: ObservedSrcDirs,
+        watermark: Option<&SafeWatermarkTracker>,
+        job: &mut JobRecord,
+        report: &mut RunReport,
+    ) -> Result<bool> {
+        self.set_phase(ctx.emitter, TransferPhase::Finalizing);
+        if !ctx.cfg.dry_run {
+            self.fence.drain().await?;
+        }
+        // Optional empty source directory cleanup after `move` (strictly gated on zero errors),
+        // executed deepest-depth-first with bounded sibling concurrency.
+        self.cleanup_empty_src_dirs(
+            ctx.cfg,
+            observed_src_dirs.into_by_depth(),
+            mkdir_concurrency(ctx.cfg),
+            report,
+        )
+        .await;
+        if self.cancel.is_cancelled() {
+            self.pause_job(ctx, watermark, job, report).await?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Mark the run cancelled and the job `Paused`, keeping the resume cursor of what
+    /// completed (streaming merge).
+    async fn pause_job(
+        &self,
+        ctx: &RunCtx<'_>,
+        watermark: Option<&SafeWatermarkTracker>,
+        job: &mut JobRecord,
+        report: &mut RunReport,
+    ) -> Result<()> {
+        report.cancelled = true;
+        if let Some(cur) = watermark.and_then(SafeWatermarkTracker::current_watermark) {
+            job.resume_cursor = Some(cur);
+        }
+        self.finish_job(job, JobStatus::Paused, ctx.cfg.dry_run)
+            .await
+    }
+
+    /// Finish the job with the status the report calls for. A paused or failed job keeps a
+    /// resume cursor (the watermark of what completed, on the streaming merge); any other
+    /// clears it.
+    async fn complete_job(
+        &self,
+        ctx: &RunCtx<'_>,
+        watermark: Option<&SafeWatermarkTracker>,
+        job: &mut JobRecord,
+        report: &RunReport,
+    ) -> Result<()> {
+        let final_status = resolve_final_status(report);
+        if matches!(final_status, JobStatus::Paused | JobStatus::Failed) {
+            if let Some(cur) = watermark.and_then(SafeWatermarkTracker::current_watermark) {
+                job.resume_cursor = Some(cur);
+            }
+        } else {
+            job.resume_cursor = None;
+        }
+        ctx.sync_job_counters(job, report);
+        self.finish_job(job, final_status, ctx.cfg.dry_run).await?;
+        self.set_phase(ctx.emitter, TransferPhase::Completed);
+        Ok(())
     }
 
     /// Spawn a 2-second debounced progress heartbeat task flushing live counters (and
@@ -902,18 +478,16 @@ impl TransferEngine {
 
     /// Create missing destination directories depth-by-depth concurrently (handling
     /// optional `--force-type-replace` file backup + deletion before `mkdir`).
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn execute_page_mkdirs(
         &self,
-        cfg: &EngineConfig,
-        pair_key: &str,
+        plan: &PlanCtx<'_>,
         page_mkdirs: BTreeMap<usize, Vec<PageMkdirItem>>,
         mkdir_conc: usize,
         bwlimit: Option<&Arc<crate::bandwidth::BandwidthLimiter>>,
         watermark: Option<&SafeWatermarkTracker>,
-        emitter: &JobEventEmitter,
         report: &mut RunReport,
     ) {
+        let (cfg, emitter) = (plan.cfg, plan.emitter);
         if !page_mkdirs.is_empty() {
             self.set_phase(emitter, TransferPhase::CreatingDirs);
         }
@@ -922,59 +496,17 @@ impl TransferEngine {
             if self.cancel.is_cancelled() {
                 break;
             }
-            let dst = self.dst.clone();
-            let journal = self.journal.clone();
-            let pool = self.pool.clone();
-            let clock = self.clock.clone();
-            let cancel = self.cancel.clone();
             let mut results = futures::stream::iter(dirs)
-                .map(move |(target, replace_file, wk)| {
-                    let dst = dst.clone();
-                    let journal = journal.clone();
-                    let pool = pool.clone();
-                    let clock = clock.clone();
-                    let cancel = cancel.clone();
-                    async move {
-                        let mut replaced_nfc = None;
-                        if let Some((nfc, full_del)) = replace_file {
-                            if let Some(ref bk) = cfg.backup_dir
-                                && !cfg.dry_run
-                                && let Err(e) = archive_dst_file_to_backup(
-                                    &dst,
-                                    &cfg.dst_prefix,
-                                    bk,
-                                    &nfc,
-                                    full_del.raw_path.as_deref(),
-                                    None,
-                                    &full_del,
-                                    &journal,
-                                    &pool,
-                                    &clock,
-                                    &cancel,
-                                    bwlimit,
-                                    cfg,
-                                )
-                                .await
-                            {
-                                return (target, None, wk, Err(e));
-                            }
-                            if let Err(e) = dst.delete(&full_del).await {
-                                return (target, None, wk, Err(e));
-                            }
-                            replaced_nfc = Some(nfc);
-                        }
-                        let res = tokio::select! {
-                            biased;
-                            () = cancel.cancelled() => Err(crate::Error::cancelled("transfer cancelled during mkdir")),
-                            r = dst.mkdir(&target) => r,
-                        };
-                        (target, replaced_nfc, wk, res)
-                    }
+                .map(|(target, replace_file, wk)| async move {
+                    let (replaced_nfc, res) = self
+                        .create_dst_dir(cfg, &target, replace_file, bwlimit)
+                        .await;
+                    (target, replaced_nfc, wk, res)
                 })
                 .buffer_unordered(mkdir_conc);
             while let Some((target, replaced_nfc, wk, res)) = results.next().await {
                 if let Some(nfc) = replaced_nfc {
-                    report.items_deleted += 1;
+                    report.record_deleted(Some(emitter), nfc.as_str(), EntryKind::File, false);
                     if cfg.baseline_mode != BaselineMode::None {
                         replaced_file_baselines.push(nfc);
                     }
@@ -986,17 +518,13 @@ impl TransferEngine {
                     if e.kind == crate::ErrorKind::Cancelled || self.cancel.is_cancelled() {
                         break;
                     }
-                    if let Some(p) = &self.progress {
-                        p.inc_errors();
-                    }
                     let msg = format!("mkdir `{target}`: {e}");
                     let info = TransferErrorInfo::from_error_with_message(
                         Some(target.as_str().to_string()),
                         &e,
                         msg,
                     );
-                    emitter.emit_error(info.clone());
-                    report.push_error(info);
+                    self.report_error(emitter, report, info);
                 } else {
                     if let (Some(wm), Some(wk)) = (watermark, wk.as_deref()) {
                         wm.mark_completed(wk, true);
@@ -1011,9 +539,54 @@ impl TransferEngine {
         if !replaced_file_baselines.is_empty() {
             let _ = self
                 .journal
-                .delete_baselines_batch(pair_key, &replaced_file_baselines)
+                .delete_baselines_batch(plan.pair_key, &replaced_file_baselines)
                 .await;
         }
+    }
+
+    /// Create one destination directory. Under `--force-type-replace` the file it replaces
+    /// is archived first (`--backup-dir`) and deleted; its path is returned once deleted.
+    async fn create_dst_dir(
+        &self,
+        cfg: &EngineConfig,
+        target: &RelPath,
+        replace_file: Option<(RelPath, BackendPath)>,
+        bwlimit: Option<&Arc<crate::bandwidth::BandwidthLimiter>>,
+    ) -> (Option<RelPath>, Result<()>) {
+        let mut replaced_nfc = None;
+        if let Some((nfc, full_del)) = replace_file {
+            if let Some(ref bk) = cfg.backup_dir
+                && !cfg.dry_run
+                && let Err(e) = archive_dst_file_to_backup(
+                    &self.dst,
+                    &cfg.dst_prefix,
+                    bk,
+                    &nfc,
+                    full_del.raw_path.as_deref(),
+                    None,
+                    &full_del,
+                    &self.journal,
+                    &self.pool,
+                    &self.clock,
+                    &self.cancel,
+                    bwlimit,
+                    cfg,
+                )
+                .await
+            {
+                return (None, Err(e));
+            }
+            if let Err(e) = self.dst.delete(&full_del).await {
+                return (None, Err(e));
+            }
+            replaced_nfc = Some(nfc);
+        }
+        let res = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Err(crate::Error::cancelled("transfer cancelled during mkdir")),
+            r = self.dst.mkdir(target) => r,
+        };
+        (replaced_nfc, res)
     }
 
     pub(super) async fn cleanup_empty_src_dirs(

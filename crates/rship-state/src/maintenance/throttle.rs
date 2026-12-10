@@ -8,11 +8,9 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::actor::{StateActor, checkpoint_wal};
-use crate::lock::{ProcessLock, sweep_stale_locks};
+use crate::lock::{ProcessLock, sweep_stale_lock_tree};
 use crate::schema::is_sqlite_busy;
-use crate::sync_index::{
-    ensure_sqlite_tmpdir_exists, sweep_stale_runs_with_min_age_async, sweep_stale_sqlite_tmp_async,
-};
+use crate::sync_index::{ensure_sqlite_tmpdir_exists, sweep_state_dir_runs_async};
 
 use super::inventory::prune_inventory_dir_standalone;
 use super::{MaintenancePolicy, MaintenanceReport};
@@ -137,10 +135,13 @@ pub async fn run_throttled_maintenance(
 ///   when a pass ran within `policy.min_interval` (backward clock jumps self-heal).
 /// - Coordination: acquires a non-blocking exclusive lock on `.maintenance.lock`; if another
 ///   process is already running maintenance, skips immediately without waiting.
-/// - Safe scope: never creates `state_dir`, never deletes `IntegrityFailed`/`Completing`/
-///   `NeedsReconciliation`/non-expiring `Active` operations, never deletes `baselines/`,
-///   and never deletes non-empty v2/v3 `inventory/` shards (only empty leftover shards and
+/// - Safe scope: never creates `state_dir`, never touches rows of a running job (its
+///   liveness lock is held), never deletes `IntegrityFailed`/`Completing`/
+///   `NeedsReconciliation`/non-expiring `Active` operations or a resumable session that is
+///   not abandoned (see [`super::OperationPrunePolicy`]), never deletes `baselines/`, and
+///   never deletes non-empty v2/v3 `inventory/` shards (only empty leftover shards and
 ///   obsolete legacy v1 shards lacking `scope_meta`).
+/// - Only sweeps `<state_dir>/runs`, never any other directory.
 pub async fn run_throttled_maintenance_with_clock(
     state_dir: &Path,
     actor: Option<&StateActor>,
@@ -190,16 +191,15 @@ pub async fn run_throttled_maintenance_with_clock(
         return Ok(MaintenanceReport::default());
     };
 
-    let runs_dir = state_dir.join("runs");
     let locks_dir = state_dir.join("locks");
     let lock_max_age = policy.lock_max_age;
 
-    let swept_runs =
-        sweep_stale_runs_with_min_age_async(runs_dir.clone(), policy.run_min_age).await;
     let sqlite_tmp_age = policy.run_min_age.max(SQLITE_TMP_MIN_AGE);
-    let swept_sqlite_tmp = sweep_stale_sqlite_tmp_async(runs_dir, sqlite_tmp_age).await;
+    let (swept_runs, swept_sqlite_tmp) =
+        sweep_state_dir_runs_async(state_dir.to_path_buf(), policy.run_min_age, sqlite_tmp_age)
+            .await;
     let swept_locks =
-        tokio::task::spawn_blocking(move || sweep_stale_locks(&locks_dir, lock_max_age))
+        tokio::task::spawn_blocking(move || sweep_stale_lock_tree(&locks_dir, lock_max_age))
             .await
             .unwrap_or(0);
 

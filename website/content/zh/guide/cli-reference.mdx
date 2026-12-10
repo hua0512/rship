@@ -20,14 +20,23 @@ section: core
 | `--ca-cert <PATH>` | `RSHIP_CA_CERT` | 指定自定义 PEM 根证书（用于企业内网或代理自签 CA） |
 | `--proxy <URL>` | `RSHIP_PROXY` | 为控制面和数据面设置代理（支持 `http://`、`https://`、`socks5://`、`socks5h://`） |
 | `--connect-timeout <DUR>` | — | TCP/TLS 建连超时时间（如 `15s`、`30s`） |
-| `--stall-timeout <DUR>` | — | 数据面无进度超时检测阈值（如 `30s`、`2m`） |
+| `--stall-timeout <DUR>` | — | 数据面无进度超时检测阈值（如 `30s`、`2m`）。`--bwlimit` 限速造成的等待不计为停滞 |
 | `--control-timeout <DUR>` | — | 控制面元数据与 RPC 请求超时时间（如 `60s`、`2m`） |
+| `--long-control-timeout <DUR>` | — | 慢速控制面操作（服务端拷贝、分片合并、分块组装）的超时时间（默认 `5m`，不会低于 `--control-timeout`） |
+| `--finalize-timeout <DUR>` | — | 上传发送完最后一个字节后，等待服务端提交的最长时间（默认 `5m`，不会低于 `--stall-timeout`） |
+| `--data-total-timeout <DUR>` | — | 可选：在停滞超时之外，再给单个上传或下载请求加一个总时长上限（默认 `off`，如 `12h`） |
+| `--max-control-response <SIZE>` | — | 控制面响应在内存中的最大缓冲大小（默认 `16M`）。WebDAV 目录列举为流式解析，不受此限制 |
 | `--tpslimit <N>` | `RSHIP_TPSLIMIT` | 读写共享的全局每秒 API 请求数上限 |
 | `--drive-stop-on-upload-limit` | `RSHIP_DRIVE_STOP_ON_UPLOAD_LIMIT` | 触发 Google Drive 每日 750 GiB 配额（`403 userRateLimitExceeded`）时立即返回 `QuotaExceeded` |
 | `--low-level-retries <N>` | `RSHIP_LOW_LEVEL_RETRIES` | 覆盖单个云端 HTTP 请求的底层重试次数 |
 | `--metadata-cache <MODE>` | `RSHIP_METADATA_CACHE` | 为支持增量游标的云端后端设置元数据缓存策略（`auto`、`sparse`、`full`、`off`） |
 | `--no-changes-feed` | — | 本次运行在 Google Drive 上强制使用 `sparse` 模式（优先级高于 `--metadata-cache` 与远程配置） |
+| `--non-interactive` | `RSHIP_NON_INTERACTIVE` | 不弹出任何交互提示；缺少必需参数时直接报错 |
+| `--log-file <PATH>` | `RSHIP_LOG_FILE` | 将诊断日志追加写入文件，而不是输出到 `stderr` |
+| `--dump headers` | `RSHIP_DUMP` | 记录已脱敏的 HTTP 请求与响应头，便于排查云端问题 |
 | `-v` / `-vv` / `-vvv` | — | 逐级提高日志级别（`info` / `debug` / `trace`） |
+
+超时与大小相关的设置也可以写在 `config.toml` 的 `[defaults]` 或 `[profiles.<name>]` 中，键名为 `connect_timeout`、`stall_timeout`、`control_timeout`、`long_control_timeout`、`finalize_timeout`、`data_total_timeout` 和 `max_control_response`；命令行参数优先于配置文件。
 
 ## 传输与同步命令
 
@@ -35,10 +44,12 @@ section: core
 | :--- | :--- |
 | `rship copy <SRC> <DST>` | 从源端拷贝文件或目录到目标端，不删除目标端多余文件 |
 | `rship copyto <SRC> <DST>` | 将单个文件拷贝到指定目标路径（支持重命名和同云服务端拷贝） |
-| `rship sync <SRC> <DST>` | 将目标端镜像同步至与源端一致；只有通过目录完整遍历保护才会删除目标多余文件 |
-| `rship move <SRC> <DST>` | 移动文件；**确认远端校验落盘后**才会删除源文件（可加 `--delete-empty-src-dirs` 清理空目录） |
+| `rship sync <SRC> <DST>` | 将目标端镜像同步至与源端一致；只有两端都完整列举成功时，才会删除目标端多余文件 |
+| `rship move <SRC> <DST>` | 移动文件；**确认远端校验落盘后**才会删除源文件（加 `--delete-empty-src-dirs` 可清理最终变空的源目录） |
 | `rship moveto <SRC> <DST>` | 将单个文件移动到指定目标路径 |
-| `rship bisync <A> <B>` | [三树双向同步](/guide/bisync)（支持 `--conflict-strategy keep-both|abort|prefer-a|prefer-b` 与 `--resync`） |
+| `rship bisync <A> <B>` | [三树双向同步](/guide/bisync)（支持 `--conflict-strategy keep-both|abort|prefer-a|prefer-b`、`--resync` 与 `--force-empty-side`） |
+
+源路径不存在会报错（退出码 `3`），且不会改动任何东西；目标路径不存在则会自动创建。只要有任何一次列举失败或不完整，本次运行就不会删除任何文件。目录永远不会被递归删除：目标端目录里如果还有内容（被排除的子目录、列举时看不到的文件、删除失败的文件），该目录会被保留。
 
 <span id="key-transfer-flags" className="block scroll-mt-24" aria-hidden="true" />
 
@@ -48,19 +59,68 @@ section: core
 - `--adaptive` / `--no-adaptive` — 启用或关闭 Falcon 双通道自适应并发控制器（`<= 1 MiB` 小文件与 `> 1 MiB` 大文件分通道独立调度）。
 - `--part-concurrency <N>` *（默认读取 `[defaults]` 或 `4`）* — 单个大文件的分片上传并发数（适用于 S3、Azure Blob、Local 等支持并行分片的后端）。
 - `--chunk-size <SIZE>` — 覆盖协议分片大小（如 `64M`、`128M`、`256K`）。
-- `--max-buffer-mem <SIZE>` — `BufferPool` 缓冲池内存硬上限（如 `8M`、`16M`）。
+- `--max-buffer-mem <SIZE>` — 传输缓冲池的上限，已缓存与正在使用的缓冲合计计算（如 `8M`、`16M`）。其他内存（HTTP 客户端、SQLite 缓存、密钥派生）不计入其中。
 - `--bwlimit <RATE>` — 带宽上限或分时段限速表（如 `10M`、`500K`、`"08:00,10M 23:00,off"`、`off`）。
-- `-n, --dry-run` — 试运行，仅输出变更计划，不改动目标端和状态库。
+- `-n, --dry-run` — 试运行，不改动目标端和状态库，并列出这次运行将要执行的操作（见[下文](#dry-runs-and-run-output)）。
 - `--checksum` — 按双方共同支持的哈希比对文件内容，替代默认的“大小 + 修改时间”。
 - `--delete-mode <after|during|before>` — 指定 `sync` 删除目标多余文件的时机（默认 `after`；同时兼容 `--delete-before`、`--delete-during`、`--delete-after`）。
+- `--backup-dir <TARGET>` — 把被覆盖或被删除的目标文件移到这个位置保存，而不是直接丢弃。
+- `--fsync <always|batch|never>` — 本地落盘模式。默认的 `batch` 会推迟逐个文件的刷盘，在目标目录下所有写过的文件系统都刷盘之前，不会把任何结果记为完成；`move` 和 `bisync` 在删除源文件或记录基线之前，总会先把该文件刷盘。
+- `--force-type-replace` — 允许用目录替换文件（或反过来）；会再次检查源端，并先显式删除被替换目录中的内容。
 - `--strict-source` — 上传仍在被写入的源文件前，先冻结一份私有快照（上限由 `--strict-source-max-size` 控制，默认 `256M`）。
 - `--no-server-side-copy` — 禁用云端服务端拷贝，改走本地流式中转。
-- `--max-delete <LIMIT>` — 误删保护上限：支持具体数量（`100`）、比例（`50%`）或 `off`。
+- `--max-delete <LIMIT>` — 计划删除的数量超过上限时中止删除：支持具体数量（`100`）、比例（`50%`）或 `off`。不设置时，`sync` 即将删除超过目标端一半的文件时，只会在第一次删除之前打印警告，源目录存在但为空时也是如此。
 - `--retries <N>` *（默认 `5`）* — 单文件或上传会话的最大重试次数。
 - `--no-traverse` — 搭配 `--files-from` 使用，只对清单里的路径直接 `stat`，跳过全目录遍历。
 - `--no-lock` — 关闭目标端互斥文件锁 `ProcessLock`（仅在外部调度器能严格保证串行访问时使用）。
 - `--tui` / `--progress` — 实时多任务终端看板（交互式 TTY 下默认启用，指定 `--json` 时自动关闭）。
 - `--json` / `--json-progress --stats 1s` — 任务结束时向 `stdout` 输出结构化 JSON 摘要，并向 `stderr` 持续输出 JSONL 格式的进度事件。
+
+<span id="dry-runs-and-run-output" className="block scroll-mt-24" aria-hidden="true" />
+
+### 试运行与运行输出
+
+`--dry-run` 会列出这次运行将要执行的操作，每类最多 50 条，之后用一行汇总，例如 `… and 10 more to delete`：
+
+```text
+▲ sync would delete 2 of 2 observed destination files (100.0% > 50%)
+▲ sync (dry-run)  3 transferred · 1 symlink not followed · 2 files deleted · 1 dir deleted · …
+  dry run: nothing was transferred or deleted; this run would:
+    transfer  f1.txt
+    transfer  f2.txt
+    transfer  f3.txt
+    delete    gone.txt
+    delete    old/x.txt
+    delete    old/
+▲ 1 symlink skipped: links are not followed; pass -L/--copy-links to copy what they point to
+```
+
+- 摘要会分别统计删除的文件数和目录数，并把未跟随的符号链接与未变化的文件（`skipped`）分开计数。如需复制本地符号链接指向的内容，请加 `-L` / `--copy-links`。
+- 当 `sync` 即将删除超过所观察到的目标端文件的一半时，会在第一次删除之前打印警告：正式运行时为 `sync will delete …`，试运行时为 `sync would delete …`。它仍会继续执行；如需阻止，请设置 `--max-delete`。
+- `bisync --dry-run` 会列出两个方向的复制、两侧的删除，以及每个冲突将如何解决（见[双向同步](/guide/bisync#preview-with---dry-run)）。
+- `rship delete --dry-run` 和 `rship purge --dry-run` 会列出将要删除的路径（`▲ would purge 3 item(s)`）。`purge` 会把整个列表保存在内存中，因此删除超大目录时占用的内存会多于 `sync`。
+
+使用 `--json` 时，`stdout` 上的摘要还会列出删除了哪些条目，正式运行和试运行都是如此：
+
+| 命令 | 字段 |
+| :--- | :--- |
+| `sync`、`copy`、`move` | `dry_run`、`files_deleted`、`dirs_deleted`、`deleted_items`（每项为 `{"path", "kind"}`，`kind` 为 `file` 或 `directory`）、`deleted_items_truncated`、`deletes_already_gone`、`symlinks_skipped`、`high_delete_warning` |
+| `bisync` | `dry_run`、`actions`（每项包含 `action`、`path`，并视情况包含 `kind` 或 `detail`）、`actions_truncated`、`implicit_resync` |
+| `delete`、`purge` | `dry_run`、`deleted_items`、`deleted_items_truncated` |
+
+`deleted_items` 最多保留 10,000 条；超过后计数仍然准确，并把 `deleted_items_truncated` 设为 `true`。`files_skipped` 只统计未变化的文件。
+
+如果某个计划删除的目标在列举之后已被他人删除，这不算错误，也不会计入本次删除：摘要显示 `1 already gone`，`--json` 中有 `deletes_already_gone`。只有使用 `--backup-dir`，或目标端能报告这种情况（本地，以及基于本地的 `crypt`）时，rship 才能识别；在其他目标端且未使用 `--backup-dir` 时，这样的文件仍计为已删除。
+
+使用 `--json-progress` 时，`stderr` 上每删除一项就输出一条 `delete` 事件（试运行时为计划删除的条目），并在第一条之前输出一条 `high_delete` 通知：
+
+```json
+{"dry_run":false,"event":"notice","job_id":"job-…","kind":"high_delete","message":"sync will delete 2 of 2 observed destination files (100.0% > 50%)","observed_files":2,"planned_file_deletes":2,"ts_unix_ms":…}
+{"dry_run":false,"event":"delete","job_id":"job-…","kind":"file","mode":"sync","path":"gone.txt","ts_unix_ms":…}
+{"dry_run":false,"event":"delete","job_id":"job-…","kind":"directory","mode":"sync","path":"old","ts_unix_ms":…}
+```
+
+`--force-type-replace` 会在替换时删除被替换目标目录的整个子树，在任何 `--delete-mode` 下都是如此，并且每个被删除的条目只报告一次。搭配 `--backup-dir` 使用时，会先把其中的每个文件归档；如果某个文件无法归档，这次传输失败，目录保持不变。
 
 ## 查询、校验与流式读写命令
 
@@ -77,11 +137,11 @@ section: core
 | `rship rcat <TARGET>` | 从 `stdin` 流式读取并写入本地、云端或加密库（`--max-spool 256M`） |
 | `rship mkdir <TARGET>` | 幂等创建目录（自动补建缺失的父目录） |
 | `rship delete <TARGET>` | 按过滤规则删除文件，保留目录结构（支持 `--max-delete`、`--dry-run`） |
-| `rship purge <TARGET>` | 递归删除指定路径下的所有文件与子目录（支持 `--max-delete`、`--dry-run`） |
+| `rship purge <TARGET>` | 递归删除指定路径下的所有文件与子目录（支持 `--max-delete`、`--dry-run`）；会把整个列表保存在内存中 |
 
 ## 统一过滤规则
 
-以下过滤参数在 `copy`、`sync`、`move`、`bisync`、`check`、`hashsum`、`size`、`tree` 和 `delete` 中行为完全一致：
+以下过滤参数在 `copy`、`sync`、`move`、`bisync`、`check`、`hashsum`、`size`、`tree` 和 `delete` 中行为完全一致。大小与时间规则（`--min-size`、`--max-size`、`--min-age`、`--max-age`）在源端与目标端配对之后才生效：源端存在、但不满足这些规则的文件，在两端都保持不动，它在目标端的副本不会被删除。
 
 ```bash
 rship sync ./project r2:project \
@@ -107,13 +167,66 @@ rship sync ./project r2:project \
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `rship status [--limit 20] [--json]` | 查看 SQLite 中最近的作业记录和未完成的活动会话 |
-| `rship resume <JOB_ID>` | 沿用原作业的全部参数，从断点继续执行已中断或失败的任务 |
-| `rship gc [--all]` | 清理残留的本地临时分片以及 S3 / GDrive 未完成的分片上传会话 |
-| `rship auth <provider> <remote> ...` | 配置或授权 `gdrive`、`s3`、`dropbox`、`gcs`、`azureblob`、`onedrive`、`webdav`、`sftp`、`crypt` |
-| `rship auth export <remote>` / `import` | 导出或导入用于跨主机迁移的 `rship-remote-v1:` / `rship-auth-v1:` 凭据包 |
+| `rship status [--limit 20] [--json]` | 查看最近的作业、未完成的可续传会话，以及基线分片的数量和大小。进程已退出的作业显示为 `interrupted`（JSON：`"status": "interrupted"`、`"running": false`）。只读：不会创建状态目录，也不会写入日志库 |
+| `rship resume <JOB_ID>` | 沿用原作业的全部参数，继续执行已暂停、失败或中断的任务 |
+| `rship gc` | 清理已闲置 30 天的可续传上传会话（并在服务商一侧中止）、旧作业记录、过期锁文件和运行目录。其他进程正在运行的作业会被跳过 |
+| `rship gc --older-than <DUR>` | 替换 30 天的闲置判定时间（同时调整作业与锁的保留时间） |
+| `rship gc --all` | 删除所有已保存的活动操作（并中止对应的远端会话），完整性标记除外；仍会跳过正在运行的作业 |
+| `rship gc --prune-baselines --older-than <DUR>` | 删除这段时间内未使用的基线分片；被删除的路径对下次 `bisync` 时会合并两端，不删除任何文件 |
+| `rship gc --prune-inventory` / `--vacuum` | 清理孤立、为空或闲置的元数据缓存分片；压缩 `journal.db` |
+| `rship gc --remote-multipart <REMOTE:BUCKET>` | 中止对象存储上过期的未完成分片上传（默认 `--older-than 7d`） |
+| `rship gc --dry-run` | 只显示将要清理的内容，不创建、修改或删除任何文件 |
+| `rship auth <provider> <remote> ...` | 配置或授权 `gdrive`、`s3`、`dropbox`、`gcs`、`azureblob`、`onedrive`、`webdav`、`sftp`、`crypt`（密钥的传入方式见下文[密钥](#secrets-in-rship-auth)） |
+| `rship auth export <remote>` / `import` | 导出或导入用于跨主机迁移的 `rship-remote-v1:` / `rship-auth-v1:` 凭据包（`import` 也会读取 `RSHIP_AUTH_BUNDLE`） |
 | `rship auth keyring-migrate` | 将 `config.toml` 中的明文密钥迁入系统密钥环（`keyring://rship/...`） |
-| `rship config path|show|profiles|test|rm|import-rclone` | 管理配置与预设（`config profiles` 查看 `[defaults]` 与 `[profiles.*]`；`config show` 默认脱敏密钥） |
+| `rship config path|list|show|profiles|test|rm|import-rclone` | 管理配置与预设（`config profiles` 查看 `[defaults]` 与 `[profiles.*]`；`config show` 和 `config list` 默认隐藏密钥，包括 URL 中内嵌的账号密码，传入 `--show-secrets` 才显示） |
 | `rship completions <shell>` | 为 `bash`、`zsh`、`fish`、`powershell` 或 `elvish` 生成补全脚本 |
+
+<span id="secrets-in-rship-auth" className="block scroll-mt-24" aria-hidden="true" />
+
+## `rship auth` 中的密钥
+
+请在终端里运行 `rship auth`，并且不在命令行中写密钥：缺少的密钥会以不回显的方式提示输入。作为参数值传入的密钥会保存在 shell 历史里，本机其他用户也能通过 `ps` 看到。在脚本中，每个密钥参数都还有另外两种传入方式：
+
+| 参数 | 环境变量 | 文件参数 |
+| :--- | :--- | :--- |
+| `auth gdrive --client-secret` | `RSHIP_AUTH_GDRIVE_CLIENT_SECRET` | `--client-secret-file` |
+| `auth s3 --secret-access-key` / `--session-token` | `RSHIP_AUTH_S3_SECRET_ACCESS_KEY` / `RSHIP_AUTH_S3_SESSION_TOKEN` | `--secret-access-key-file` / `--session-token-file` |
+| `auth dropbox --client-secret` / `--access-token` | `RSHIP_AUTH_DROPBOX_CLIENT_SECRET` / `RSHIP_AUTH_DROPBOX_ACCESS_TOKEN` | `--client-secret-file` / `--access-token-file` |
+| `auth gcs --client-secret` / `--access-token` | `RSHIP_AUTH_GCS_CLIENT_SECRET` / `RSHIP_AUTH_GCS_ACCESS_TOKEN` | `--client-secret-file` / `--access-token-file` |
+| `auth azureblob --key` / `--sas-url` | `RSHIP_AUTH_AZUREBLOB_KEY` / `RSHIP_AUTH_AZUREBLOB_SAS_URL` | `--key-file` / `--sas-url-file` |
+| `auth onedrive --client-secret` / `--access-token` | `RSHIP_AUTH_ONEDRIVE_CLIENT_SECRET` / `RSHIP_AUTH_ONEDRIVE_ACCESS_TOKEN` | `--client-secret-file` / `--access-token-file` |
+| `auth webdav --password` / `--bearer-token` | `RSHIP_AUTH_WEBDAV_PASSWORD` / `RSHIP_AUTH_WEBDAV_BEARER_TOKEN` | `--password-file` / `--bearer-token-file` |
+| `auth sftp --password` / `--key-passphrase` | `RSHIP_AUTH_SFTP_PASSWORD` / `RSHIP_AUTH_SFTP_KEY_PASSPHRASE` | `--password-file` / `--key-passphrase-file` |
+| `auth crypt --password` / `--key-hex` | `RSHIP_AUTH_CRYPT_PASSWORD` / `RSHIP_AUTH_CRYPT_KEY_HEX` | `--password-file` / `--key-hex-file` |
+
+文件参数会读取整个文件（去掉末尾的一个换行符）；`-` 表示从标准输入读取，每条命令只能用一次。同一个密钥的参数与对应的文件参数不能同时使用。
+
+```bash
+export RSHIP_AUTH_WEBDAV_PASSWORD="$(pass show nas/webdav)"
+rship auth webdav nas --vendor nextcloud --url https://cloud.example.com/remote.php/dav/files/alice --username alice
+
+pass show rship/vault | rship auth crypt vault --target r2:encrypted-vault --password-file -
+```
+
+`rship auth crypt` 还支持为新加密库指定 `--kdf-memory <SIZE>` 和 `--kdf-iterations <N>`，以及用 `--legacy-kdf` 重新接入 rship 0.1 创建的加密库，详见[客户端加密](/guide/encryption)。
+
+<span id="exit-codes" className="block scroll-mt-24" aria-hidden="true" />
+
+## 退出码
+
+| 退出码 | 含义 |
+| :--- | :--- |
+| `0` | 成功 |
+| `1` | 其他错误（I/O 或意外错误） |
+| `2` | 冲突（冲突、前置条件不满足、目标已存在，或目录非空） |
+| `3` | 未找到（源路径、存储桶或容器不存在） |
+| `4` | 认证失败或权限不足 |
+| `5` | 重试后仍失败的临时错误（网络、超时、会话过期、传输期间源文件被修改、校验和不匹配） |
+| `6` | 被限流 |
+| `7` | 配置错误、路径无效或不支持的操作 |
+| `8` | 超出配额 |
+| `9` | 锁被占用（另一个 rship 进程持有该锁） |
+| `130` / `143` | 被 `SIGINT` / `SIGTERM` 取消 |
 
 关于 `config.toml` 完整字段、`state/` 目录结构、文件锁冲突及常见排障方法，请查看[配置与故障排查](/guide/troubleshooting)。

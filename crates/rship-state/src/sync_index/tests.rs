@@ -243,9 +243,19 @@ fn lazy_run_dir_cleans_up_on_drop_and_sweeper_skips_active_locks_only() {
     std::fs::write(orphan_dir.join("sorted.db"), b"dead").unwrap();
     let legacy_db = tmp.path().join("sync-legacy.db");
     std::fs::write(&legacy_db, b"old").unwrap();
+    // Loose legacy `sync-*.db` files are only swept once they are a day old.
+    let fresh_legacy_db = tmp.path().join("sync-fresh.db");
+    std::fs::write(&fresh_legacy_db, b"maybe in use by an old rship").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&legacy_db)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(48 * 3600))
+        .unwrap();
 
     let swept = sweep_stale_runs_with_min_age(tmp.path(), Duration::ZERO);
     assert_eq!(swept, 2);
+    assert!(fresh_legacy_db.exists());
     assert!(!orphan_dir.exists());
     assert!(!legacy_db.exists());
     assert!(
@@ -852,4 +862,83 @@ async fn p12_run_scratch_dir_trait_waits_for_gc_lock_without_blocking_current_th
     releaser.await.unwrap();
     assert!(sub.ends_with("strict-source"));
     assert!(sub.is_dir());
+}
+
+/// Review 2026-12 finding 1: the stale-run sweeper must never touch a directory rship has not
+/// established as its own (for example an embedder's `ephemeral_index_dir` set to the system
+/// temp dir): no `run-*` removal, no loose `sync-*.db` removal, and no lock files created.
+#[test]
+fn r12_sweeper_never_touches_a_directory_rship_does_not_own() {
+    let tmp = TempDir::new().unwrap();
+    let foreign_run = tmp.path().join("run-other-app");
+    std::fs::create_dir_all(&foreign_run).unwrap();
+    std::fs::write(foreign_run.join("data.bin"), b"not rship's").unwrap();
+    let foreign_db = tmp.path().join("sync-other-app.db");
+    std::fs::write(&foreign_db, b"not rship's either").unwrap();
+
+    assert_eq!(count_stale_runs(tmp.path(), Duration::ZERO), 0);
+    let swept = sweep_stale_runs_with_min_age(tmp.path(), Duration::ZERO);
+    assert_eq!(swept, 0);
+    assert!(foreign_run.join("data.bin").exists());
+    assert!(
+        !foreign_run.join(".run.lock").exists(),
+        "the sweeper must not create lock files in directories it does not own"
+    );
+    assert!(foreign_db.exists());
+    assert!(
+        !tmp.path().join(".gc.lock").exists(),
+        "the sweeper must not create `.gc.lock` in a directory it does not own"
+    );
+}
+
+/// Review 2026-12 finding 1: inside a directory rship owns, `run-*` dirs are swept without
+/// creating lock files, and `<state_dir>/runs` from v0.1.x (no marker yet) is adopted.
+#[tokio::test]
+async fn r12_owned_runs_dir_sweep_creates_no_run_locks_and_state_runs_dir_is_adopted() {
+    let state = TempDir::new().unwrap();
+    let runs = state.path().join("runs");
+    let unlocked = runs.join("run-crashed");
+    std::fs::create_dir_all(&unlocked).unwrap();
+    std::fs::write(unlocked.join("sorted.db"), b"dead").unwrap();
+    assert!(
+        !runs.join(RUNS_DIR_MARKER).exists(),
+        "v0.1.x layout has no marker"
+    );
+
+    // The generic sweeper refuses an unmarked directory...
+    assert_eq!(sweep_stale_runs_with_min_age(&runs, Duration::ZERO), 0);
+    assert!(unlocked.exists());
+    // ...the state-dir sweeper adopts `<state_dir>/runs`, and never creates `.run.lock`.
+    assert_eq!(
+        count_state_dir_runs_async(state.path().to_path_buf(), Duration::ZERO, Duration::ZERO)
+            .await,
+        (1, 0)
+    );
+    assert!(
+        !runs.join(RUNS_DIR_MARKER).exists(),
+        "counting writes nothing"
+    );
+    let (swept, _) =
+        sweep_state_dir_runs_async(state.path().to_path_buf(), Duration::ZERO, Duration::ZERO)
+            .await;
+    assert_eq!(swept, 1);
+    assert!(!unlocked.exists());
+    assert!(runs.join(RUNS_DIR_MARKER).is_file());
+
+    // A run dir created through `LazyRunDir` in a caller's dedicated subdirectory is owned.
+    let shared = TempDir::new().unwrap();
+    let dedicated = shared.path().join(DEDICATED_RUNS_SUBDIR);
+    let live = LazyRunDir::new(dedicated.clone(), "live");
+    let live_dir = live.ensure_dir().unwrap();
+    assert!(dedicated.join(RUNS_DIR_MARKER).is_file());
+    let leftover = dedicated.join("run-leftover");
+    std::fs::create_dir_all(&leftover).unwrap();
+    std::fs::write(leftover.join(".run.lock"), b"").unwrap();
+    assert_eq!(sweep_stale_runs_with_min_age(&dedicated, Duration::ZERO), 1);
+    assert!(!leftover.exists());
+    assert!(live_dir.exists(), "a locked run dir is never swept");
+    assert!(
+        !shared.path().join(".gc.lock").exists(),
+        "nothing is created in the caller's own directory"
+    );
 }

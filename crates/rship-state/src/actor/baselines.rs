@@ -11,10 +11,16 @@ use crate::schema::{decode_entry_meta, encode_entry_meta};
 
 use super::ActorState;
 
+/// Upsert `rows` into the pair's shard in one transaction.
+///
+/// With `durable`, the commit runs under `PRAGMA synchronous = FULL` (shards normally run
+/// `NORMAL`, which in WAL mode does not fsync on commit), so the rows survive power loss once
+/// this returns; the shard is switched back to `NORMAL` afterwards.
 pub(super) fn flush_pending_baselines_for_pair(
     state: &mut ActorState,
     pair_key: &str,
     mut rows: Vec<(usize, Box<BaselineRecord>)>,
+    durable: bool,
     results: &mut [Result<()>],
 ) {
     if rows.is_empty() {
@@ -28,25 +34,60 @@ pub(super) fn flush_pending_baselines_for_pair(
         Ok(c) => c,
         Err(e) => {
             let msg = e.to_string();
-            for (idx, _) in rows {
-                if results[idx].is_ok() {
-                    results[idx] = Err(Error::state_store(msg.clone()));
-                }
-            }
+            fail_rows(&rows, results, &msg);
             return;
         }
     };
 
+    if durable && let Err(e) = conn.pragma_update(None, "synchronous", "FULL") {
+        fail_rows(
+            &rows,
+            results,
+            &format!("enable durable baseline commit: {e}"),
+        );
+        return;
+    }
+    let committed = write_baseline_rows(conn, &mut rows, results);
+    #[cfg(test)]
+    let observed_sync: Option<i64> = durable
+        .then(|| {
+            conn.query_row("PRAGMA synchronous;", [], |r| r.get::<_, i64>(0))
+                .ok()
+        })
+        .flatten();
+    if durable {
+        // The rows are already committed; a failure here only affects later commits.
+        let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+    }
+    #[cfg(test)]
+    if committed && let Some(sync) = observed_sync {
+        state
+            .durable_baseline_commits
+            .push((super::shard_stem(pair_key), sync));
+    }
+    #[cfg(not(test))]
+    let _ = committed;
+}
+
+fn fail_rows(rows: &[(usize, Box<BaselineRecord>)], results: &mut [Result<()>], msg: &str) {
+    for (idx, _) in rows {
+        if results[*idx].is_ok() {
+            results[*idx] = Err(Error::state_store(msg.to_string()));
+        }
+    }
+}
+
+/// Run the upsert transaction for `rows`; `true` when it committed.
+fn write_baseline_rows(
+    conn: &mut Connection,
+    rows: &mut [(usize, Box<BaselineRecord>)],
+    results: &mut [Result<()>],
+) -> bool {
     let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
         Ok(tx) => tx,
         Err(e) => {
-            let msg = format!("begin baseline tx: {e}");
-            for (idx, _) in rows {
-                if results[idx].is_ok() {
-                    results[idx] = Err(Error::state_store(msg.clone()));
-                }
-            }
-            return;
+            fail_rows(rows, results, &format!("begin baseline tx: {e}"));
+            return false;
         }
     };
 
@@ -69,17 +110,12 @@ pub(super) fn flush_pending_baselines_for_pair(
         ) {
             Ok(s) => s,
             Err(e) => {
-                let msg = format!("prepare upsert baseline: {e}");
-                for (idx, _) in rows {
-                    if results[idx].is_ok() {
-                        results[idx] = Err(Error::state_store(msg.clone()));
-                    }
-                }
-                return;
+                fail_rows(rows, results, &format!("prepare upsert baseline: {e}"));
+                return false;
             }
         };
 
-        for (idx, b) in &rows {
+        for (idx, b) in rows.iter() {
             let (flags, stored_etag, hash_blob) = encode_entry_meta(
                 b.kind,
                 b.dst_etag.as_deref(),
@@ -97,21 +133,30 @@ pub(super) fn flush_pending_baselines_for_pair(
                 stored_etag,
                 hash_blob.as_deref(),
                 b.updated_at,
-            ]) && results[*idx].is_ok()
-            {
-                results[*idx] = Err(Error::state_store(format!("commit baseline: {e}")));
+            ]) {
+                if results[*idx].is_ok() {
+                    results[*idx] = Err(Error::state_store(format!("commit baseline: {e}")));
+                }
+                // SQLite may have rolled the whole transaction back (`SQLITE_FULL`,
+                // `SQLITE_IOERR`): nothing before this row persisted, and later rows would
+                // run in autocommit mode.
+                if tx.is_autocommit() {
+                    fail_rows(
+                        rows,
+                        results,
+                        &format!("baseline batch rolled back by SQLite: {e}"),
+                    );
+                    return false;
+                }
             }
         }
     }
 
     if let Err(e) = tx.commit() {
-        let msg = format!("commit baseline batch tx: {e}");
-        for (idx, _) in rows {
-            if results[idx].is_ok() {
-                results[idx] = Err(Error::state_store(msg.clone()));
-            }
-        }
+        fail_rows(rows, results, &format!("commit baseline batch tx: {e}"));
+        return false;
     }
+    true
 }
 
 pub(super) fn flush_pending_baseline_deletes_for_pair(
@@ -167,10 +212,19 @@ pub(super) fn flush_pending_baseline_deletes_for_pair(
             }
         };
         for (idx, nfc_path) in &items {
-            if let Err(e) = stmt.execute([nfc_path.as_str()])
-                && results[*idx].is_ok()
-            {
-                results[*idx] = Err(Error::state_store(format!("delete baseline: {e}")));
+            if let Err(e) = stmt.execute([nfc_path.as_str()]) {
+                if results[*idx].is_ok() {
+                    results[*idx] = Err(Error::state_store(format!("delete baseline: {e}")));
+                }
+                if tx.is_autocommit() {
+                    let msg = format!("baseline delete batch rolled back by SQLite: {e}");
+                    for (i, _) in &items {
+                        if results[*i].is_ok() {
+                            results[*i] = Err(Error::state_store(msg.clone()));
+                        }
+                    }
+                    return;
+                }
             }
         }
     }

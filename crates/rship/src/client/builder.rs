@@ -31,6 +31,10 @@ pub struct ClientBuilder {
     allow_changes_feed: bool,
     max_buffer_mem: Option<u64>,
     runtime_options: RuntimeOptions,
+    /// Whether `copy_links` / `fsync_mode` were set on this builder, so the config's
+    /// `copy_links` / `fsync` never override them in a transfer.
+    copy_links_set: bool,
+    fsync_mode_set: bool,
     clock: Option<Arc<dyn Clock>>,
     #[cfg(feature = "http")]
     transport_config: rship_transport::TransportConfig,
@@ -64,6 +68,8 @@ impl fmt::Debug for ClientBuilder {
             .field("allow_changes_feed", &self.allow_changes_feed)
             .field("max_buffer_mem", &self.max_buffer_mem)
             .field("runtime_options", &self.runtime_options)
+            .field("copy_links_set", &self.copy_links_set)
+            .field("fsync_mode_set", &self.fsync_mode_set)
             .finish()
     }
 }
@@ -85,6 +91,8 @@ impl ClientBuilder {
             allow_changes_feed: true,
             max_buffer_mem: None,
             runtime_options: RuntimeOptions::default(),
+            copy_links_set: false,
+            fsync_mode_set: false,
             clock: None,
             #[cfg(feature = "http")]
             transport_config: rship_transport::TransportConfig::default(),
@@ -150,6 +158,12 @@ impl ClientBuilder {
     /// Spill ephemeral per-run sync diff indexes to temporary SQLite files under `dir`
     /// (deleted automatically on drop) to keep peak RSS bounded on huge trees without
     /// creating a persistent `state.db`.
+    ///
+    /// rship works only inside a dedicated subdirectory it creates, `<dir>/rship-runs/`
+    /// ([`rship_state::DEDICATED_RUNS_SUBDIR`]), so `dir` may be shared with other software
+    /// (for example [`std::env::temp_dir`]): maintenance never sweeps or creates files in `dir`
+    /// itself. On Unix `rship-runs/` and everything rship creates below it are owner-only
+    /// (`0700`); `dir` keeps its permissions (if missing, it is created with the defaults).
     #[cfg(feature = "sqlite")]
     pub fn ephemeral_index_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.ephemeral_index_dir = Some(dir.into());
@@ -195,8 +209,13 @@ impl ClientBuilder {
     }
 
     /// Supply process-level [`RuntimeOptions`] without mutating [`AppConfig`].
+    ///
+    /// Its `copy_links` and `fsync_mode` count as set explicitly, like
+    /// [`Self::copy_links`] and [`Self::fsync_mode`].
     pub fn runtime_options(mut self, options: RuntimeOptions) -> Self {
         self.runtime_options = options;
+        self.copy_links_set = true;
+        self.fsync_mode_set = true;
         self
     }
 
@@ -213,14 +232,22 @@ impl ClientBuilder {
     }
 
     /// Follow local filesystem symlinks when reading/listing (`--copy-links` / `-L`).
+    ///
+    /// Once set here, transfers use it instead of the config's `copy_links` unless their
+    /// own builder sets [`TransferBuilder::copy_links`](super::TransferBuilder::copy_links).
     pub fn copy_links(mut self, enabled: bool) -> Self {
         self.runtime_options.copy_links = enabled;
+        self.copy_links_set = true;
         self
     }
 
     /// Configure the default local filesystem durability policy (`--fsync=always|batch|never`).
+    ///
+    /// Once set here, transfers use it instead of the config's `fsync` unless their own
+    /// builder sets [`TransferBuilder::fsync_mode`](super::TransferBuilder::fsync_mode).
     pub fn fsync_mode(mut self, mode: FsyncMode) -> Self {
         self.runtime_options.fsync_mode = mode;
+        self.fsync_mode_set = true;
         self
     }
 
@@ -355,6 +382,8 @@ impl ClientBuilder {
         Ok(RshipClient::from_parts(ClientParts {
             app_cfg,
             paths,
+            explicit_copy_links: self.copy_links_set.then_some(runtime_options.copy_links),
+            explicit_fsync_mode: self.fsync_mode_set.then_some(runtime_options.fsync_mode),
             runtime_options,
             memory_creds,
             ephemeral: self.ephemeral,

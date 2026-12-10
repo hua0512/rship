@@ -30,7 +30,9 @@ use crate::azureblob::config::{
     AZURE_MAX_BLOCK_BYTES, AZURE_MAX_BLOCKS, AZURE_MAX_OBJECT_BYTES, AZURE_MIN_BLOCK_BYTES,
     AzureBlobConfig, append_rfc3986_query,
 };
-use crate::azureblob::xml::{normalize_azure_etag, parse_azure_error_xml, parse_list_blobs};
+use crate::azureblob::xml::{
+    ListBlobsPage, normalize_azure_etag, parse_azure_error_xml, parse_list_blobs,
+};
 use crate::common::BoundedSessionMap;
 use crate::common::http::{
     Idempotency, PolicyDecision, ReconcileAction, classify_common_http_status,
@@ -48,6 +50,14 @@ const HDR_META_OP_ID: &str = "x-ms-meta-rship_op_id";
 const BLOCK_MD5_UNIT_BYTES: u64 = 256 * 1024;
 const BLOCK_MD5_BUDGET_UNITS: usize = 256;
 const MAX_BLOCK_MD5_BYTES: u64 = 16 * 1024 * 1024;
+
+/// One Azure control-plane request, signed again for every attempt.
+struct ControlRequest<'a> {
+    method: Method,
+    raw_url: &'a str,
+    base_headers: HeaderMap,
+    body: Option<Bytes>,
+}
 
 struct ControlRequestOpts {
     request_timeout: Option<Duration>,
@@ -166,10 +176,12 @@ impl AzureBlobBackend {
     ) -> Result<ControlResponse> {
         self.execute_control_request_with(
             context,
-            method,
-            raw_url,
-            base_headers,
-            body,
+            ControlRequest {
+                method,
+                raw_url,
+                base_headers,
+                body,
+            },
             opts,
             Idempotency::Idempotent,
             |err| async move { Ok(ReconcileAction::Fail(err)) },
@@ -196,10 +208,12 @@ impl AzureBlobBackend {
     {
         self.execute_control_request_with(
             context,
-            Method::PUT,
-            raw_url,
-            base_headers,
-            Some(body),
+            ControlRequest {
+                method: Method::PUT,
+                raw_url,
+                base_headers,
+                body: Some(body),
+            },
             ControlRequestOpts {
                 request_timeout: Some(self.inner.transport.config().long_control_timeout),
                 allow_not_found,
@@ -271,14 +285,10 @@ impl AzureBlobBackend {
         Ok(ReconcileAction::Retry(err))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn execute_control_request_with<RecFn, RecFut>(
         &self,
         context: &str,
-        method: Method,
-        raw_url: &str,
-        base_headers: HeaderMap,
-        body: Option<Bytes>,
+        request: ControlRequest<'_>,
         opts: ControlRequestOpts,
         idempotency: Idempotency,
         reconcile: RecFn,
@@ -287,13 +297,74 @@ impl AzureBlobBackend {
         RecFn: FnMut(Error) -> RecFut,
         RecFut: Future<Output = Result<ReconcileAction<ControlResponse>>>,
     {
+        let allow_not_found = opts.allow_not_found;
+        self.execute_control_request_classified(
+            context,
+            request,
+            opts.request_timeout,
+            idempotency,
+            |resp| {
+                if resp.status.is_success()
+                    || (allow_not_found && resp.status == StatusCode::NOT_FOUND)
+                {
+                    return PolicyDecision::Ok((resp.status, resp.headers, resp.body));
+                }
+                let err = map_azure_http_error_with_headers(
+                    context,
+                    resp.status,
+                    Some(&resp.headers),
+                    &resp.body,
+                );
+                if idempotency == Idempotency::NonIdempotent
+                    && matches!(
+                        resp.status,
+                        StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED
+                    )
+                    && matches!(
+                        err.kind,
+                        ErrorKind::Conflict | ErrorKind::PreconditionFailed
+                    )
+                {
+                    // A replay after a lost response sees our own blob: reconcile.
+                    return PolicyDecision::Reconcile(err);
+                }
+                PolicyDecision::from_error(err)
+            },
+            reconcile,
+        )
+        .await
+    }
+
+    /// Signed control request whose reply is classified (and, for listings, parsed) by
+    /// `classify` inside the retry loop, so a malformed body is retried like a transport
+    /// failure instead of being accepted.
+    async fn execute_control_request_classified<T, ClassifyFn, RecFn, RecFut>(
+        &self,
+        context: &str,
+        request: ControlRequest<'_>,
+        request_timeout: Option<Duration>,
+        idempotency: Idempotency,
+        classify: ClassifyFn,
+        reconcile: RecFn,
+    ) -> Result<T>
+    where
+        ClassifyFn: FnMut(crate::common::http::HttpResponse) -> PolicyDecision<T>,
+        RecFn: FnMut(Error) -> RecFut,
+        RecFut: Future<Output = Result<ReconcileAction<T>>>,
+    {
+        let ControlRequest {
+            method,
+            raw_url,
+            base_headers,
+            body,
+        } = request;
         let final_url = self.inner.auth.apply_url(raw_url);
         let mut policy_cfg = self
             .inner
             .cfg
             .retry_policy()
             .with_skip_response_body(method == Method::HEAD);
-        if let Some(timeout) = opts.request_timeout {
+        if let Some(timeout) = request_timeout {
             policy_cfg = policy_cfg.with_request_timeout(timeout);
         }
 
@@ -328,34 +399,61 @@ impl AzureBlobBackend {
                 })();
                 async move { built }
             },
-            |resp| {
-                if resp.status.is_success()
-                    || (opts.allow_not_found && resp.status == StatusCode::NOT_FOUND)
-                {
-                    return PolicyDecision::Ok((resp.status, resp.headers, resp.body));
-                }
-                let err = map_azure_http_error_with_headers(
-                    context,
-                    resp.status,
-                    Some(&resp.headers),
-                    &resp.body,
-                );
-                if idempotency == Idempotency::NonIdempotent
-                    && matches!(
-                        resp.status,
-                        StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED
-                    )
-                    && matches!(
-                        err.kind,
-                        ErrorKind::Conflict | ErrorKind::PreconditionFailed
-                    )
-                {
-                    // A replay after a lost response sees our own blob: reconcile.
-                    return PolicyDecision::Reconcile(err);
-                }
-                PolicyDecision::from_error(err)
-            },
+            classify,
             reconcile,
+        )
+        .await
+    }
+
+    /// One `List Blobs` page. A missing container (`404`) is `NotFound`; any reply that is
+    /// not a well-formed `<EnumerationResults>` document (an `<Error>` document inside a
+    /// `200`, an HTML page, a truncated body) is an error, never an empty final page.
+    pub(super) async fn list_blobs_page(&self, url: &str) -> Result<ListBlobsPage> {
+        const CONTEXT: &str = "Azure ListBlobs";
+        self.execute_control_request_classified(
+            CONTEXT,
+            ControlRequest {
+                method: Method::GET,
+                raw_url: url,
+                base_headers: HeaderMap::new(),
+                body: None,
+            },
+            None,
+            Idempotency::Idempotent,
+            |resp| {
+                if resp.status == StatusCode::NOT_FOUND {
+                    let mut err = map_azure_http_error_with_headers(
+                        CONTEXT,
+                        resp.status,
+                        Some(&resp.headers),
+                        &resp.body,
+                    );
+                    err.message = format!(
+                        "Azure container `{}` does not exist or is not visible to these credentials ({})",
+                        self.inner.cfg.container, err.message
+                    );
+                    return PolicyDecision::Fail(err);
+                }
+                if !resp.status.is_success() {
+                    return PolicyDecision::from_error(map_azure_http_error_with_headers(
+                        CONTEXT,
+                        resp.status,
+                        Some(&resp.headers),
+                        &resp.body,
+                    ));
+                }
+                if let Some((code, msg)) = parse_azure_error_xml(&resp.body) {
+                    return PolicyDecision::from_error(Error::network(format!(
+                        "{CONTEXT} returned an <Error> document with HTTP {}: {code}: {msg}",
+                        resp.status.as_u16()
+                    )));
+                }
+                match parse_list_blobs(&resp.body) {
+                    Ok(page) => PolicyDecision::Ok(page),
+                    Err(e) => PolicyDecision::from_error(e),
+                }
+            },
+            |err| async move { Ok(ReconcileAction::Fail(err)) },
         )
         .await
     }
@@ -388,21 +486,12 @@ impl AzureBlobBackend {
                 ("maxresults", "1"),
             ],
         );
-        let (status, _, body) = self
-            .control_request(
-                "Azure stat prefix",
-                Method::GET,
-                &url,
-                HeaderMap::new(),
-                None,
-                true,
-            )
-            .await?;
-        if status == StatusCode::NOT_FOUND {
-            return Ok(false);
+        match self.list_blobs_page(&url).await {
+            Ok(page) => Ok(!page.blobs.is_empty() || !page.prefixes.is_empty()),
+            // A missing container holds no directory.
+            Err(e) if e.kind == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
         }
-        let page = parse_list_blobs(&body)?;
-        Ok(!page.blobs.is_empty() || !page.prefixes.is_empty())
     }
 
     fn insert_access_tier_header(&self, headers: &mut HeaderMap) -> Result<()> {
@@ -741,6 +830,7 @@ impl StorageBackend for AzureBlobBackend {
             supports_change_feed: false,
             supports_server_side_copy: true,
             default_write_qps: None,
+            io_profile: rship_core::types::IoProfile::NETWORK,
         }
     }
 

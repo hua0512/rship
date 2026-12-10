@@ -563,15 +563,22 @@ async fn dst_seeded_multithread_move_and_bisync_converge() {
                 .with_transfers(4)
                 .with_conflict_strategy(ConflictStrategy::KeepBoth)
                 .with_max_delete_percent(None);
-            let rep = bs
-                .run(&cfg, Arc::new(InMemorySyncIndex::default()))
-                .await
-                .unwrap_or_else(|e| panic!("{tag} bisync attempt={attempt}: error: {e}"));
+            let res = bs.run(&cfg, Arc::new(InMemorySyncIndex::default())).await;
             assert_eq!(
                 pool.available_bytes(),
                 pool.max_bytes(),
                 "{tag} bisync attempt={attempt}: leaked buffer permits"
             );
+            let rep = match res {
+                Ok(rep) => rep,
+                // An injected listing error aborts the run before any change (a side that
+                // was not listed completely is never acted on); the next attempt retries.
+                Err(e) if e.message.contains("could not be listed completely") => {
+                    last_bs_errs = vec![e.to_string()];
+                    continue;
+                }
+                Err(e) => panic!("{tag} bisync attempt={attempt}: error: {e}"),
+            };
             if rep.is_success() {
                 bs_ok = true;
                 break;

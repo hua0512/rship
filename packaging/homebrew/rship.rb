@@ -1,7 +1,10 @@
+# Template in hua0512/rship (packaging/homebrew/rship.rb). The release workflow fills in the
+# version and SHA-256 placeholders with packaging/render-manifests.sh and attaches the result
+# to each GitHub Release as rship.rb.
 class Rship < Formula
   desc "Cross-platform, low-memory, crash-resumable multi-cloud transfer and sync engine"
   homepage "https://hua0512.github.io/rship/"
-  version "0.1.1"
+  version "REPLACE_WITH_VERSION"
   license any_of: ["MIT", "Apache-2.0"]
 
   on_macos do

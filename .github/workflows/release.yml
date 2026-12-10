@@ -6,25 +6,35 @@ on:
       - "v*.*.*"
   workflow_dispatch:
 
+# Read-only by default. Only `attest` (signs provenance) and `publish` (creates the
+# GitHub Release) get more, each on its own job. A reusable workflow cannot be granted
+# more than its caller, so this also bounds the `ci` gate.
 permissions:
-  contents: write
+  contents: read
 
 env:
   # Build releases with the stable toolchain the matrix installs (including
   # cross targets), not the MSRV pinned in rust-toolchain.toml.
   RUSTUP_TOOLCHAIN: stable
 
+# Every third-party action is pinned to a full commit SHA with its release in a trailing
+# comment; Dependabot (`github-actions` ecosystem) keeps both in step. Release builds do
+# not restore a Cargo cache, so nothing written by an earlier run can reach a release binary.
 jobs:
   # Each job's `timeout-minutes` is several times its slowest successful run, leaving room
   # for cold caches, so a hang fails fast instead of holding a runner for the 6-hour default.
   ci:
     name: CI Gate
+    permissions:
+      contents: read
     uses: ./.github/workflows/ci.yml
 
   build:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -56,7 +66,9 @@ jobs:
             musl: false
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install musl tools and kernel UAPI headers (Linux static build)
         if: matrix.musl == true
@@ -77,14 +89,10 @@ jobs:
           echo "CC_${TARGET_ENV}=musl-gcc" >> "$GITHUB_ENV"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
-
-      - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: release-${{ matrix.target }}
 
       - name: Build release binary
         run: cargo build --release --locked -p rship-cli --target ${{ matrix.target }}
@@ -130,48 +138,68 @@ jobs:
           Remove-Item -Recurse -Force "dist/$stage"
 
       - name: Upload release artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rship-${{ matrix.target }}
           path: dist/*.${{ matrix.ext }}
+          if-no-files-found: error
 
   build-linux-gnu:
     name: Build ${{ matrix.target }} (glibc <= 2.28)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    permissions:
+      contents: read
     container:
       image: ${{ matrix.container }}
     strategy:
       fail-fast: false
       matrix:
+        # Images are pinned by digest (Dependabot does not track workflow container images).
+        # To refresh: `docker buildx imagetools inspect quay.io/pypa/<image>:<new-date-tag>`
+        # and update tag, digest and `rustup_sha256` together.
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            container: quay.io/pypa/manylinux_2_28_x86_64
+            container: quay.io/pypa/manylinux_2_28_x86_64:2026.12.09-1@sha256:0f9ea13290d1f6b5c77cffbade29e127b0b1905a240afa4d79a18f5276c1a08d
+            # https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-unknown-linux-gnu/rustup-init.sha256
+            rustup_sha256: b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            container: quay.io/pypa/manylinux_2_28_aarch64
+            container: quay.io/pypa/manylinux_2_28_aarch64:2026.12.09-1@sha256:dfe4867a17a887bb249f5a293a001e063c4a2a28b063b1a3a6d72f479cada460
+            # https://static.rust-lang.org/rustup/archive/1.29.3/aarch64-unknown-linux-gnu/rustup-init.sha256
+            rustup_sha256: 9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
+      # A pinned rustup-init checked against a SHA-256 recorded here, instead of running
+      # whatever https://sh.rustup.rs serves at build time.
       - name: Install rustup (container)
         shell: bash
+        env:
+          RUSTUP_VERSION: "1.29.3"
+          RUSTUP_HOST: ${{ matrix.target }}
+          RUSTUP_SHA256: ${{ matrix.rustup_sha256 }}
         run: |
+          set -euo pipefail
           if ! command -v rustup >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            curl --proto '=https' --tlsv1.2 --retry 5 -sSfL -o /tmp/rustup-init \
+              "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${RUSTUP_HOST}/rustup-init"
+            echo "${RUSTUP_SHA256}  /tmp/rustup-init" | sha256sum -c -
+            chmod +x /tmp/rustup-init
+            /tmp/rustup-init -y --profile minimal --default-toolchain none --no-modify-path
+            rm -f /tmp/rustup-init
           fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
-
-      - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: release-${{ matrix.target }}
 
       - name: Build release binary (glibc <= 2.28)
         run: cargo build --release --locked -p rship-cli --target ${{ matrix.target }}
@@ -207,30 +235,86 @@ jobs:
           rm -rf "dist/${STAGE}"
 
       - name: Upload release artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rship-${{ matrix.target }}
           path: dist/*.tar.gz
+          if-no-files-found: error
 
-  publish:
-    name: Publish GitHub Release
+  # Signs SLSA build provenance for every release file. This is the only job that can mint
+  # an OIDC token, and it runs no third-party code. Installers check the result with
+  # `gh attestation verify <archive> --repo hua0512/rship
+  #   --signer-workflow hua0512/rship/.github/workflows/release.yml --source-ref refs/tags/<tag>`.
+  attest:
+    name: Checksums, manifests & build provenance
     needs: [ci, build, build-linux-gnu]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      id-token: write # Sigstore signing certificate for the attestation
+      attestations: write # store the attestation in this repository
     steps:
-      - name: Download all artifacts
-        uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
+          pattern: rship-*
           merge-multiple: true
 
       - name: Generate SHA256SUMS.txt
         working-directory: artifacts
-        run: sha256sum * > SHA256SUMS.txt
+        run: |
+          set -eu
+          sha256sum -- *.tar.gz *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Render Homebrew formula and Scoop manifest
+        run: sh packaging/render-manifests.sh "$GITHUB_REF_NAME" artifacts/SHA256SUMS.txt artifacts
+
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            artifacts/*.tar.gz
+            artifacts/*.zip
+            artifacts/SHA256SUMS.txt
+            artifacts/rship.rb
+            artifacts/rship.json
+
+      - name: Upload attested release files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: artifacts/
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [attest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write # create the release and upload its assets
+    steps:
+      - name: Download attested release files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: artifacts
+
+      - name: Re-check archives against SHA256SUMS.txt
+        working-directory: artifacts
+        run: sha256sum -c SHA256SUMS.txt
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           generate_release_notes: true
           files: artifacts/*

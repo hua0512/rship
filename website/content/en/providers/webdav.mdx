@@ -12,12 +12,12 @@ The `webdav` backend (`backend-webdav`) adapts HTTP/WebDAV semantics automatical
 <CodeTab label="Nextcloud / OwnCloud">
 
 ```bash
-# Auto-derives /remote.php/dav/uploads/<user> for Chunked Upload v2
+# Auto-derives /remote.php/dav/uploads/<user> for Chunked Upload v2.
+# Prompts for the (app) password without echoing it.
 rship auth webdav nc \
   --vendor nextcloud \
   --url https://cloud.example.com/remote.php/dav/files/alice \
-  --username alice \
-  --password "<APP_PASSWORD>"
+  --username alice
 
 rship about nc:
 ```
@@ -32,15 +32,22 @@ rship auth webdav syno \
   --url https://nas.example.com:5006/backups \
   --username backup-bot
 
-# Alist / OpenList or generic bearer-token WebDAV
+# Alist / OpenList or generic bearer-token WebDAV: token from a file
+# (`-` reads stdin) or from RSHIP_AUTH_WEBDAV_BEARER_TOKEN
 rship auth webdav alist \
   --vendor alist \
   --url https://alist.example.com/dav \
-  --bearer-token "<TOKEN>"
+  --bearer-token-file ~/.config/rship/alist.token
 ```
 
 </CodeTab>
 </CodeTabs>
+
+In scripts, pass the password through `RSHIP_AUTH_WEBDAV_PASSWORD` or `--password-file`. Avoid `--password <VALUE>` and `--bearer-token <VALUE>` on the command line: the values end up in your shell history and are visible to other users in `ps`.
+
+<Callout type="warning" title="Use https:// for remotes with credentials">
+Over a plain `http://` URL, Basic and Bearer credentials travel in clear text on every request. rship prints a notice once per remote when it opens such a remote (loopback hosts such as `127.0.0.1` are exempt).
+</Callout>
 
 ## Supported Vendor Profiles (`--vendor`)
 
@@ -61,12 +68,21 @@ rship auth webdav alist \
 | `--url` | Required | Base WebDAV URL |
 | `--vendor` | `generic` | One of `nextcloud`, `owncloud`, `alist`, `synology`, `infinicloud`, `generic` |
 | `--username` | None | Basic auth username |
-| `--password` | None | Basic auth password |
-| `--bearer-token` | None | HTTP Bearer auth token (alternative to username/password) |
+| `--password` / `--password-file` | Prompt | Basic auth password, or a file to read it from (`-` reads stdin). Prompted without echo when `--username` is given in a terminal; also read from `RSHIP_AUTH_WEBDAV_PASSWORD` |
+| `--bearer-token` / `--bearer-token-file` | None | HTTP Bearer auth token (alternative to username/password), or a file to read it from; also read from `RSHIP_AUTH_WEBDAV_BEARER_TOKEN` |
 | `--chunked-upload-root` | Auto-derived | Explicit Nextcloud/OwnCloud `/remote.php/dav/uploads/<user>` URL |
 
 ## Protocol Internals
 
-- **Nextcloud / OwnCloud Chunked Upload v2**: Files above `10 MiB` upload to `/remote.php/dav/uploads/<user>/<op_id>` in `10 MiB` default parts (up to `100 MiB` cap) and atomically `MOVE` to the destination path — preventing partial corrupt files on interrupted transfers.
+- **Nextcloud / OwnCloud Chunked Upload v2**: Files above `10 MiB` upload to `/remote.php/dav/uploads/<user>/<op_id>` in `10 MiB` default parts (up to `100 MiB` cap) and atomically `MOVE` to the destination path, so an interrupted transfer never leaves a partial file at the destination.
+- **Nextcloud's 10,000-chunk limit**: Nextcloud numbers chunks 1 to 10,000. rship keeps the `10 MiB` default when a file fits and otherwise grows the chunk size (up to `100 MiB`) until it does. A file larger than 10,000 × 100 MiB (about 976 GiB) is refused before anything is uploaded, as is an explicit `--chunk-size` too small to fit (the error names the minimum).
 - **Auto URL resolution**: Providing `https://host/remote.php/dav/files/alice[/subpath]` automatically resolves the matching `/remote.php/dav/uploads/alice` chunked upload root unless `--chunked-upload-root` is set.
 - **Corporate proxies & self-signed NAS certs**: Combine with global `--ca-cert ./nas-ca.pem` and `--proxy` flags cleanly.
+- **Large directories**: each directory's `PROPFIND` reply is parsed as it streams in, so memory does not grow with the directory and the 16 MiB control-response cap does not limit directory size.
+- **Encrypted vaults**: most WebDAV servers limit a name to 255 characters, so with filename encryption a `crypt` vault on WebDAV accepts names of at most 127 bytes and refuses longer ones up front (see [Client-Side Encryption](/guide/encryption)).
+
+## Listing & Delete Safety
+
+- **A missing path is an error**: before walking, rship checks the start collection with a `Depth: 0` `PROPFIND`. A missing root or path fails with `NotFound` (exit code `3`) before anything is changed. If the server's answer does not describe the requested collection (for example a reverse proxy that rewrites the path prefix, or a base URL whose case or Unicode spelling differs from the server's), the run fails with a configuration error naming the `href` and the expected base path.
+- **Incomplete listings disable deletes**: a collection that answers `404` after its parent listed it, a reply without the collection's own entry, an `href` that does not map under the base path or lies outside the listed collection, and a child whose properties were refused (`403`, `423`, ...) are reported as listing errors, so `sync` deletes nothing on that run.
+- **Collection deletes are never recursive**: a WebDAV `DELETE` on a collection removes everything inside it. Before any delete, rship sends a `Depth: 1` `PROPFIND` of the target and keeps it if it has children. The `DELETE` then carries `If-Match` with the collection's ETag, so on servers whose collection ETag changes when a member is added (Nextcloud, Apache `mod_dav_fs`) a child added in between makes the delete fail and re-check. On servers without usable collection ETags, a child created in the one round trip between the check and the `DELETE` is removed with the collection.

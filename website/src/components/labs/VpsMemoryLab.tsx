@@ -32,8 +32,8 @@ const COPY: Record<Locale, VpsLabCopy> = {
     legendRss: 'Lower bar = less RAM · Dashed line marks VPS OOM threshold',
     legendSpeed: 'Higher bar = faster completion · MD5 bit-exact verified',
     oomBadge: 'OOM @',
-    footSyncDiff: '1,000,000-row SQLite SyncIndex diff (release): 1.55 s · 25.2 MiB RSS (~39% of 64 MiB cap; 16.6 MiB w/ system allocator)',
-    footCrashResume: 'Default build uses tuned mimalloc v3 (no_thp + bounded 2..=8 Tokio workers) — every workload stays under 64 MiB RSS.',
+    footSyncDiff: '1,000,000-row SQLite SyncIndex diff (release): 1.55 s · 25.2 MiB RSS (~39% of 64 MiB; 16.6 MiB w/ system allocator)',
+    footCrashResume: 'rship 0.1.0 default build (tuned mimalloc v3, no_thp, 2..=8 Tokio workers); Drive figures compare against rclone v1.60.1, a 2022 build. Every workload shown peaked under 64 MiB RSS.',
   },
   zh: {
     rship: 'rship 0.1.0',
@@ -48,8 +48,8 @@ const COPY: Record<Locale, VpsLabCopy> = {
     legendRss: '柱条越短越省内存 · 红色竖线表示 VPS 内存上限',
     legendSpeed: '柱条越长越快 · 全程 MD5 逐字节校验',
     oomBadge: '超出上限 @',
-    footSyncDiff: '百万行（1,000,000）SQLite SyncIndex 差异对比（Release）：1.55 秒 · 25.2 MiB RSS（仅占 64 MiB 上限的 39%，系统分配器为 16.6 MiB）',
-    footCrashResume: '默认采用调优后的 mimalloc v3（关闭透明大页 + 2..=8 个受控 Tokio 工作线程），所有云端与本地场景均稳控在 64 MiB RSS 以内。',
+    footSyncDiff: '百万行（1,000,000）SQLite SyncIndex 差异对比（Release）：1.55 秒 · 25.2 MiB RSS（约为 64 MiB 的 39%，系统分配器为 16.6 MiB）',
+    footCrashResume: 'rship 0.1.0 默认构建（调优后的 mimalloc v3、关闭透明大页、2..=8 个 Tokio 工作线程）；Drive 数据的对比对象是 rclone v1.60.1（2022 年构建）。图中所有场景的峰值 RSS 均低于 64 MiB。',
   },
 }
 

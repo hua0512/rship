@@ -18,12 +18,12 @@ updates:
           - "minor"
           - "patch"
 
+  # Workflows pin every action to a commit SHA with the release in a trailing comment
+  # (`uses: owner/repo@<sha> # vX.Y.Z`); Dependabot updates the SHA and the comment together.
+  # `dtolnay/rust-toolchain` is safe to bump: the toolchain comes from its `toolchain:` input,
+  # not from the ref.
   - package-ecosystem: "github-actions"
     directory: "/"
-    ignore:
-      # `dtolnay/rust-toolchain@<ver>` refs select a Rust toolchain, not an action
-      # release. Bumping `@1.100` would silently move the MSRV job off the MSRV.
-      - dependency-name: "dtolnay/rust-toolchain"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -39,3 +39,17 @@ updates:
         update-types:
           - "minor"
           - "patch"
+
+  # Dockerfile base images are pinned by digest; this keeps the tag and digest current.
+  # Workflow `container:` images (manylinux in release.yml) are not covered and are bumped by hand.
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "docker"

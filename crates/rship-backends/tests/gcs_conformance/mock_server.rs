@@ -83,6 +83,9 @@ pub(crate) struct MockGcsState {
     pub(crate) drop_next_resumable_chunk: bool,
     /// `(Content-Range, x-goog-hash)` of every resumable chunk `PUT`, in order.
     pub(crate) resumable_puts: Vec<(String, Option<String>)>,
+    /// Answer the next ranged download with the bytes one offset later (and a matching
+    /// `Content-Range`), like a misbehaving cache or gateway.
+    pub(crate) shift_next_range_reply: bool,
 }
 
 impl MockGcsState {
@@ -114,6 +117,7 @@ impl MockGcsState {
             corrupt_resumable_final_crc32c_once: false,
             drop_next_resumable_chunk: false,
             resumable_puts: Vec::new(),
+            shift_next_range_reply: false,
         }
     }
 
@@ -258,6 +262,22 @@ fn check_upload_integrity(
         }
     }
     None
+}
+
+/// `Content-Range` a real server would send for the request's `Range: bytes=s-e`.
+fn content_range_for(headers: &HeaderMap, total: usize) -> Option<String> {
+    let spec = headers
+        .get(http::header::RANGE)?
+        .to_str()
+        .ok()?
+        .strip_prefix("bytes=")?;
+    let (s, e) = spec.split_once('-')?;
+    let start: usize = s.parse().ok()?;
+    let end = e
+        .parse::<usize>()
+        .unwrap_or(total.saturating_sub(1))
+        .min(total.saturating_sub(1));
+    Some(format!("bytes {start}-{end}/{total}"))
 }
 
 fn pct_decode(s: &str) -> String {
@@ -441,10 +461,17 @@ async fn handle_gcs(
             InjectedFault::MidBodyReset { prefix }
                 if op_name == "DownloadObject" && headers.contains_key(http::header::RANGE) =>
             {
-                return build_mid_body_reset_response_with_status(
-                    StatusCode::PARTIAL_CONTENT,
-                    prefix,
-                );
+                let total = path
+                    .strip_prefix("/storage/v1/b/test-bucket/o/")
+                    .map(pct_decode)
+                    .and_then(|name| st.lock().unwrap().objects.get(&name).map(|o| o.data.len()));
+                let mut resp =
+                    build_mid_body_reset_response_with_status(StatusCode::PARTIAL_CONTENT, prefix);
+                if let Some(cr) = total.and_then(|t| content_range_for(&headers, t)) {
+                    resp.headers_mut()
+                        .insert("content-range", cr.parse().unwrap());
+                }
+                return resp;
             }
             other => match other.into_pre_commit_response() {
                 Ok(resp) => return resp,
@@ -885,6 +912,7 @@ fn execute_gcs_request(
         };
         let next_tok = (end < all_items.len()).then(|| end.to_string());
         let mut resp = serde_json::json!({
+            "kind": "storage#objects",
             "items": page_items,
             "prefixes": if start_idx == 0 { prefixes_set.into_iter().collect::<Vec<_>>() } else { vec![] },
         });
@@ -949,13 +977,29 @@ fn execute_gcs_request(
                     && let Some((s, e)) = spec.split_once('-')
                 {
                     let start: usize = s.parse().unwrap_or(0);
-                    let end: usize = e.parse().unwrap_or(obj.data.len().saturating_sub(1));
-                    let mut slice = obj.data[start..=end.min(obj.data.len() - 1)].to_vec();
+                    let end: usize = e
+                        .parse::<usize>()
+                        .unwrap_or(obj.data.len().saturating_sub(1))
+                        .min(obj.data.len() - 1);
+                    let (start, end) = if std::mem::take(&mut g.shift_next_range_reply)
+                        && end + 1 < obj.data.len()
+                    {
+                        (start + 1, end + 1)
+                    } else {
+                        (start, end)
+                    };
+                    let mut slice = obj.data[start..=end].to_vec();
                     if corrupt_body && let Some(last) = slice.last_mut() {
                         *last ^= 0xFF;
                     }
                     let mut resp_hdrs = HeaderMap::new();
                     resp_hdrs.insert("x-goog-hash", goog_hash.parse().unwrap());
+                    resp_hdrs.insert(
+                        "content-range",
+                        format!("bytes {start}-{end}/{}", obj.data.len())
+                            .parse()
+                            .unwrap(),
+                    );
                     if let Some(ce) = &obj.content_encoding {
                         resp_hdrs.insert("content-encoding", ce.parse().unwrap());
                     }
@@ -976,7 +1020,13 @@ fn execute_gcs_request(
         }
     }
 
-    StatusCode::NOT_FOUND.into_response()
+    // Like GCS: any other bucket does not exist.
+    json_resp(
+        StatusCode::NOT_FOUND,
+        serde_json::json!({
+            "error": {"code": 404, "message": "The specified bucket does not exist."}
+        }),
+    )
 }
 
 pub(crate) async fn spawn_mock_gcs() -> (String, Arc<Mutex<MockGcsState>>) {

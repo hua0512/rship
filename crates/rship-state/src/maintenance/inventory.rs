@@ -86,7 +86,7 @@ pub(super) fn sqlite_companion_path(db_path: &Path, suffix: &str) -> PathBuf {
     }
 }
 
-fn sqlite_file_group_bytes(db_path: &Path) -> u64 {
+pub(super) fn sqlite_file_group_bytes(db_path: &Path) -> u64 {
     ["", "-wal", "-shm"]
         .into_iter()
         .map(|s| {
@@ -103,7 +103,7 @@ fn system_time_to_unix_secs(t: SystemTime) -> Option<i64> {
         .and_then(|d| i64::try_from(d.as_secs()).ok())
 }
 
-fn sqlite_file_group_mtime_secs(db_path: &Path) -> Option<i64> {
+pub(super) fn sqlite_file_group_mtime_secs(db_path: &Path) -> Option<i64> {
     let mut best: Option<i64> = None;
     for suffix in ["", "-wal"] {
         if let Ok(meta) = std::fs::metadata(sqlite_companion_path(db_path, suffix))
@@ -169,7 +169,7 @@ pub(super) fn path_to_immutable_sqlite_uri(path: &Path) -> Option<String> {
 ///   cannot recover/checkpoint a crashed WAL or bump `.db`'s `mtime` on disk.
 /// - When no `-wal` or `-shm` companion exists, uses `?immutable=1` so SQLite does not
 ///   even create `-shm` sidecar files.
-fn open_inventory_for_inspect(path: &Path, dry_run: bool) -> Option<Connection> {
+pub(crate) fn open_inventory_for_inspect(path: &Path, dry_run: bool) -> Option<Connection> {
     let has_wal = sqlite_companion_path(path, "-wal").exists();
     let has_shm = sqlite_companion_path(path, "-shm").exists();
 

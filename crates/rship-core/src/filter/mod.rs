@@ -473,41 +473,53 @@ impl FilterSet {
     }
 
     /// Full entry predicate combining path filtering with `--min-size`, `--max-size`,
-    /// `--min-age`, and `--max-age` relative to `now_unix_ns`.
+    /// `--min-age`, and `--max-age` relative to `now_unix_ns`
+    /// ([`Self::matches_entry_path`] and [`Self::matches_entry_attributes`]).
     pub fn matches_entry(&self, entry: &Entry, now_unix_ns: i64) -> bool {
+        self.matches_entry_path(entry) && self.matches_entry_attributes(entry, now_unix_ns)
+    }
+
+    /// Path-based part of [`Self::matches_entry`]: allowlist, include/exclude and ordered
+    /// rules for files and symlinks, directory pruning for directories. Depends only on the
+    /// path and kind, so a path gets the same answer on both sides of a sync.
+    pub fn matches_entry_path(&self, entry: &Entry) -> bool {
         match entry.kind {
             EntryKind::Directory => !self.should_prune_dir(&entry.nfc_path),
-            EntryKind::Symlink => self.matches_file(&entry.nfc_path),
-            EntryKind::File => {
-                if !self.matches_file(&entry.nfc_path) {
-                    return false;
-                }
-                if let Some(min_sz) = self.min_size
-                    && entry.size < min_sz
-                {
-                    return false;
-                }
-                if let Some(max_sz) = self.max_size
-                    && entry.size > max_sz
-                {
-                    return false;
-                }
-                if self.min_age_ns.is_some() || self.max_age_ns.is_some() {
-                    let age_ns = now_unix_ns.saturating_sub(entry.mtime_ns);
-                    if let Some(min_age) = self.min_age_ns
-                        && age_ns < min_age
-                    {
-                        return false;
-                    }
-                    if let Some(max_age) = self.max_age_ns
-                        && age_ns > max_age
-                    {
-                        return false;
-                    }
-                }
-                true
+            EntryKind::Symlink | EntryKind::File => self.matches_file(&entry.nfc_path),
+        }
+    }
+
+    /// Entry-attribute part of [`Self::matches_entry`]: `--min-size`, `--max-size`,
+    /// `--min-age` and `--max-age` (regular files only; always `true` otherwise). The same
+    /// path can pass on one side of a sync and fail on the other.
+    pub fn matches_entry_attributes(&self, entry: &Entry, now_unix_ns: i64) -> bool {
+        if entry.kind != EntryKind::File {
+            return true;
+        }
+        if let Some(min_sz) = self.min_size
+            && entry.size < min_sz
+        {
+            return false;
+        }
+        if let Some(max_sz) = self.max_size
+            && entry.size > max_sz
+        {
+            return false;
+        }
+        if self.min_age_ns.is_some() || self.max_age_ns.is_some() {
+            let age_ns = now_unix_ns.saturating_sub(entry.mtime_ns);
+            if let Some(min_age) = self.min_age_ns
+                && age_ns < min_age
+            {
+                return false;
+            }
+            if let Some(max_age) = self.max_age_ns
+                && age_ns > max_age
+            {
+                return false;
             }
         }
+        true
     }
 }
 

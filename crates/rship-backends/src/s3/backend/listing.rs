@@ -8,7 +8,7 @@ use md5::Md5;
 use rship_core::backend::{BackendPath, EntryStream, OrderedListPage};
 use rship_core::path::RelPath;
 use rship_core::types::{Checksum, Entry, EntryKind, HashKind};
-use rship_core::{Error, Result};
+use rship_core::{Error, ErrorKind, Result};
 use sha2::Digest;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -16,14 +16,15 @@ use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::common::http::{Idempotency, PolicyDecision, ReconcileAction};
+use crate::common::objstore::SkippedListingKeys;
 use crate::s3::error::{classify_s3_error, classify_s3_xml_error};
 use crate::s3::xml::{
-    DeleteObjectsBody, ListedObject, S3ErrorXml, build_delete_objects_xml, is_xml10_safe,
-    parse_delete_objects_response, parse_list_multipart_uploads,
+    DeleteObjectsBody, ListObjectsV2Page, ListedObject, S3ErrorXml, build_delete_objects_xml,
+    is_xml10_safe, parse_delete_objects_response, parse_list_multipart_uploads,
 };
 
 use super::streams::{extract_checksum_of_kind_from_headers, parse_single_part_md5_from_etag};
-use super::{MultipartUploadInfo, S3Backend};
+use super::{MultipartUploadInfo, S3Backend, SignedRequest};
 
 impl S3Backend {
     pub async fn list_multipart_uploads(&self) -> Result<Vec<MultipartUploadInfo>> {
@@ -64,11 +65,13 @@ impl S3Backend {
             let (_, _, body) = self
                 .control_signed_request(
                     "ListMultipartUploads",
-                    Method::GET,
-                    "",
-                    &query,
-                    HeaderMap::new(),
-                    Bytes::new(),
+                    SignedRequest {
+                        method: Method::GET,
+                        full_key: "",
+                        query_pairs: &query,
+                        extra_headers: HeaderMap::new(),
+                        body: Bytes::new(),
+                    },
                     false,
                     false,
                 )
@@ -100,11 +103,13 @@ impl S3Backend {
         let _ = self
             .control_signed_request(
                 "AbortMultipartUpload",
-                Method::DELETE,
-                full_key,
-                &query,
-                HeaderMap::new(),
-                Bytes::new(),
+                SignedRequest {
+                    method: Method::DELETE,
+                    full_key,
+                    query_pairs: &query,
+                    extra_headers: HeaderMap::new(),
+                    body: Bytes::new(),
+                },
                 true,
                 true,
             )
@@ -206,25 +211,51 @@ impl S3Backend {
         prefix: &RelPath,
         recursive: bool,
     ) -> Result<EntryStream> {
-        let (tx, rx) = mpsc::channel::<Result<Entry>>(256);
-        let backend = self.clone();
         let search_prefix = if prefix.is_root() {
             self.bucket_prefix_with_slash().to_string()
         } else {
             format!("{}/", self.full_key(prefix.as_str()))
         };
+        let split_conc = self.inner.cfg.list_prefix_concurrency;
+        let split = recursive && split_conc > 1;
+        // Fetch the first page before returning the stream so a missing bucket
+        // (`NoSuchBucket`) fails the call itself with `NotFound` (the missing-root contract).
+        // A key prefix with no objects in an existing bucket is a valid, empty page.
+        let delimiter = (!recursive || split).then_some("/");
+        let first_page = self
+            .list_v2_page(&search_prefix, delimiter, None, None, None)
+            .await?;
 
+        let (tx, rx) = mpsc::channel::<Result<Entry>>(256);
+        let backend = self.clone();
         tokio::spawn(async move {
-            let split_conc = backend.inner.cfg.list_prefix_concurrency;
-            if recursive && split_conc > 1 {
+            let skipped = Arc::new(SkippedListingKeys::default());
+            let res = if split {
                 // Parallel lexicographical prefix-split listing (`s5cmd` / `s3sync` style):
                 // probe 1st-level prefixes via `delimiter="/"` then fan out concurrently.
-                if let Err(e) = list_prefix_split(&backend, &search_prefix, split_conc, &tx).await {
-                    let _ = tx.send(Err(e)).await;
-                }
-            } else if let Err(e) =
-                list_single_prefix(&backend, &search_prefix, recursive, true, &tx).await
-            {
+                list_prefix_split(
+                    &backend,
+                    &search_prefix,
+                    split_conc,
+                    first_page,
+                    &tx,
+                    &skipped,
+                )
+                .await
+            } else {
+                list_single_prefix(
+                    &backend,
+                    &search_prefix,
+                    recursive,
+                    true,
+                    Some(first_page),
+                    &tx,
+                    &skipped,
+                )
+                .await
+            };
+            skipped.report("s3", &search_prefix);
+            if let Err(e) = res {
                 let _ = tx.send(Err(e)).await;
             }
         });
@@ -283,6 +314,10 @@ impl S3Backend {
         let mut last_wire_key: Option<String> = None;
         let mut last_dir: Option<String> = None;
         let mut dedupe = DirDedupe::Last(&mut last_dir);
+        let skipped = SkippedListingKeys::default();
+        let etag_is_md5 = self
+            .listing_etag_is_md5(md5_etag_candidate(&page.objects))
+            .await;
 
         for obj in page.objects {
             if obj.key == search_prefix {
@@ -301,10 +336,13 @@ impl S3Backend {
             }
             last_wire_key = Some(rel_raw.clone());
 
-            if let Some(entry) = listed_object_to_entry(self, obj, &rel_raw, &mut dedupe) {
+            if let Some(entry) =
+                listed_object_to_entry(obj, &rel_raw, &mut dedupe, &skipped, etag_is_md5)
+            {
                 entries.push(entry);
             }
         }
+        skipped.report("s3", &search_prefix);
 
         Ok(OrderedListPage {
             entries,
@@ -329,11 +367,13 @@ impl S3Backend {
         let _ = self
             .control_signed_request(
                 "PutObject(dir_marker)",
-                Method::PUT,
-                &dir_key,
-                &[],
-                headers,
-                Bytes::new(),
+                SignedRequest {
+                    method: Method::PUT,
+                    full_key: &dir_key,
+                    query_pairs: &[],
+                    extra_headers: headers,
+                    body: Bytes::new(),
+                },
                 false,
                 false,
             )
@@ -350,64 +390,62 @@ impl S3Backend {
         // Branch strictly on `path.kind` so deleting a directory marker (`"foo/"`) NEVER
         // deletes a live file named `"foo"`, and deleting a known file emits 1 RPC.
         match path.kind {
+            Some(EntryKind::File) => self.delete_object_key("DeleteObject", &key).await,
             Some(EntryKind::Directory) => {
                 let dir_key = format!("{}/", key.trim_end_matches('/'));
-                let _ = self
-                    .control_signed_request(
-                        "DeleteObject(dir_marker)",
-                        Method::DELETE,
-                        &dir_key,
-                        &[],
-                        HeaderMap::new(),
-                        Bytes::new(),
-                        true,
-                        false,
-                    )
-                    .await?;
-            }
-            Some(EntryKind::File) => {
-                let _ = self
-                    .control_signed_request(
-                        "DeleteObject",
-                        Method::DELETE,
-                        &key,
-                        &[],
-                        HeaderMap::new(),
-                        Bytes::new(),
-                        true,
-                        false,
-                    )
-                    .await?;
+                self.ensure_dir_empty(path, &dir_key).await?;
+                self.delete_object_key("DeleteObject(dir_marker)", &dir_key)
+                    .await
             }
             _ => {
-                let _ = self
-                    .control_signed_request(
-                        "DeleteObject",
-                        Method::DELETE,
-                        &key,
-                        &[],
-                        HeaderMap::new(),
-                        Bytes::new(),
-                        true,
-                        false,
-                    )
-                    .await?;
-                let dir_key = format!("{}/", key.trim_end_matches('/'));
-                if self.head_object_raw(&dir_key).await?.is_some() {
-                    let _ = self
-                        .control_signed_request(
-                            "DeleteObject(dir_marker)",
-                            Method::DELETE,
-                            &dir_key,
-                            &[],
-                            HeaderMap::new(),
-                            Bytes::new(),
-                            true,
-                            false,
-                        )
-                        .await?;
+                // Unknown kind: an existing object `key` is a file and is all that goes.
+                // Otherwise `key` names a directory: refuse while `"{key}/"` has children,
+                // then remove its marker (idempotent).
+                if self.head_object_raw(&key).await?.is_some() {
+                    return self.delete_object_key("DeleteObject", &key).await;
                 }
+                let dir_key = format!("{}/", key.trim_end_matches('/'));
+                self.ensure_dir_empty(path, &dir_key).await?;
+                self.delete_object_key("DeleteObject(dir_marker)", &dir_key)
+                    .await
             }
+        }
+    }
+
+    async fn delete_object_key(&self, context: &str, key: &str) -> Result<()> {
+        let _ = self
+            .control_signed_request(
+                context,
+                SignedRequest {
+                    method: Method::DELETE,
+                    full_key: key,
+                    query_pairs: &[],
+                    extra_headers: HeaderMap::new(),
+                    body: Bytes::new(),
+                },
+                true,
+                false,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Fail with `DirectoryNotEmpty` when any key other than the marker `dir_key`
+    /// (`"<dir>/"`) exists under it. Raw keys count, including ones the listing cannot
+    /// represent as paths, so `delete` is never recursive (contract C2).
+    async fn ensure_dir_empty(&self, path: &BackendPath, dir_key: &str) -> Result<()> {
+        // `max-keys=2`: the marker sorts first, so a second key is a child when it exists.
+        let page = match self.list_v2_page(dir_key, None, None, None, Some(2)).await {
+            Ok(page) => page,
+            // No bucket: there is nothing to delete.
+            Err(e) if e.kind == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if let Some(child) = page.objects.iter().find(|o| o.key != dir_key) {
+            return Err(Error::directory_not_empty(format!(
+                "S3 directory `{}` is not empty (contains `{}`)",
+                path.nfc_path, child.key
+            )));
         }
         Ok(())
     }
@@ -416,19 +454,34 @@ impl S3Backend {
         &self,
         paths: &[BackendPath],
     ) -> Result<Vec<(BackendPath, Error)>> {
-        let items: Vec<(String, BackendPath)> = paths
-            .iter()
-            .filter(|bp| !bp.nfc_path.is_root())
-            .map(|bp| {
-                let full = self.full_key(bp.raw_path());
-                let key = if bp.kind == Some(EntryKind::Directory) {
-                    format!("{}/", full.trim_end_matches('/'))
-                } else {
-                    full
-                };
-                (key, bp.clone())
-            })
-            .collect();
+        // Directories go through `delete` (which refuses non-empty ones) after every file
+        // in the batch is gone, deepest first, so a batch holding a directory and its
+        // contents still removes both.
+        let mut dirs: Vec<&BackendPath> = Vec::new();
+        let mut items: Vec<(String, BackendPath)> = Vec::with_capacity(paths.len());
+        for bp in paths.iter().filter(|bp| !bp.nfc_path.is_root()) {
+            if bp.kind == Some(EntryKind::Directory) {
+                dirs.push(bp);
+            } else {
+                items.push((self.full_key(bp.raw_path()), bp.clone()));
+            }
+        }
+
+        let mut failures = self.delete_file_keys(items).await?;
+        dirs.sort_by_key(|d| std::cmp::Reverse(d.nfc_path.segments().count()));
+        for dir in dirs {
+            if let Err(err) = self.delete_impl(dir).await {
+                failures.push((dir.clone(), err));
+            }
+        }
+        Ok(failures)
+    }
+
+    /// `DeleteObjects` in chunks of 1,000 keys, retrying per-key transient errors.
+    async fn delete_file_keys(
+        &self,
+        items: Vec<(String, BackendPath)>,
+    ) -> Result<Vec<(BackendPath, Error)>> {
         if items.is_empty() {
             return Ok(Vec::new());
         }
@@ -444,11 +497,13 @@ impl S3Backend {
             if let Err(err) = self
                 .control_signed_request(
                     "DeleteObject",
-                    Method::DELETE,
-                    &key,
-                    &[],
-                    HeaderMap::new(),
-                    Bytes::new(),
+                    SignedRequest {
+                        method: Method::DELETE,
+                        full_key: &key,
+                        query_pairs: &[],
+                        extra_headers: HeaderMap::new(),
+                        body: Bytes::new(),
+                    },
                     true,
                     false,
                 )
@@ -486,11 +541,13 @@ impl S3Backend {
                 let (resp_status, resp_headers, batch_errors) = self
                     .control_signed_request_with_policy(
                         "DeleteObjects",
-                        Method::POST,
-                        "",
-                        &query,
-                        headers,
-                        Bytes::from(xml),
+                        SignedRequest {
+                            method: Method::POST,
+                            full_key: "",
+                            query_pairs: &query,
+                            extra_headers: headers,
+                            body: Bytes::from(xml),
+                        },
                         false,
                         Idempotency::Idempotent,
                         |resp| {
@@ -673,7 +730,9 @@ async fn list_single_prefix(
     search_prefix: &str,
     recursive: bool,
     skip_exact_prefix: bool,
+    mut first_page: Option<ListObjectsV2Page>,
     tx: &mpsc::Sender<Result<Entry>>,
+    skipped: &SkippedListingKeys,
 ) -> Result<()> {
     let delimiter = if recursive { None } else { Some("/") };
     let mut cursor = ListCursor::Start;
@@ -686,11 +745,19 @@ async fn list_single_prefix(
         if tx.is_closed() {
             return Ok(());
         }
-        let (ct, v1_marker) = cursor.tokens();
-        let page = backend
-            .list_v2_page(search_prefix, delimiter, ct, v1_marker, None)
-            .await?;
+        let page = match first_page.take() {
+            Some(page) => page,
+            None => {
+                let (ct, v1_marker) = cursor.tokens();
+                backend
+                    .list_v2_page(search_prefix, delimiter, ct, v1_marker, None)
+                    .await?
+            }
+        };
         let next_cursor = advance_list_cursor(&cursor, &page)?;
+        let etag_is_md5 = backend
+            .listing_etag_is_md5(md5_etag_candidate(&page.objects))
+            .await;
 
         for cp in page.common_prefixes {
             if tx.is_closed() {
@@ -699,28 +766,34 @@ async fn list_single_prefix(
             if cp == search_prefix {
                 continue;
             }
-            if let Some(rel) = backend.strip_bucket_prefix(&cp) {
-                let trimmed = rel.trim_end_matches('/');
-                if !trimmed.is_empty()
-                    && shallow_emitted_dirs.insert(trimmed.to_string())
-                    && let Ok(nfc) = RelPath::parse(trimmed)
-                {
-                    let entry = Entry {
-                        node_id: None,
-                        parent_id: None,
-                        raw_path: rship_core::types::raw_path_override(&nfc, trimmed),
-                        nfc_path: nfc,
-                        kind: EntryKind::Directory,
-                        size: 0,
-                        mtime_ns: 0,
-                        ctime_ns: None,
-                        etag: None,
-                        checksum: None,
-                    };
-                    if tx.send(Ok(entry)).await.is_err() {
-                        return Ok(());
-                    }
+            let Some(rel) = backend.strip_bucket_prefix(&cp) else {
+                continue;
+            };
+            let trimmed = rel.trim_end_matches('/');
+            if trimmed.is_empty() || !shallow_emitted_dirs.insert(trimmed.to_string()) {
+                continue;
+            }
+            let nfc = match RelPath::parse(trimmed) {
+                Ok(nfc) => nfc,
+                Err(e) => {
+                    skipped.record(&cp, &e);
+                    continue;
                 }
+            };
+            let entry = Entry {
+                node_id: None,
+                parent_id: None,
+                raw_path: rship_core::types::raw_path_override(&nfc, trimmed),
+                nfc_path: nfc,
+                kind: EntryKind::Directory,
+                size: 0,
+                mtime_ns: 0,
+                ctime_ns: None,
+                etag: None,
+                checksum: None,
+            };
+            if tx.send(Ok(entry)).await.is_err() {
+                return Ok(());
             }
         }
 
@@ -742,7 +815,8 @@ async fn list_single_prefix(
             } else {
                 DirDedupe::Set(&mut shallow_emitted_dirs)
             };
-            if let Some(entry) = listed_object_to_entry(backend, obj, &rel_raw, &mut dedupe)
+            if let Some(entry) =
+                listed_object_to_entry(obj, &rel_raw, &mut dedupe, skipped, etag_is_md5)
                 && tx.send(Ok(entry)).await.is_err()
             {
                 return Ok(());
@@ -780,11 +854,42 @@ impl DirDedupe<'_> {
     }
 }
 
+/// S3 `LastModified` as `stat` reports it.
+///
+/// `HeadObject` returns `Last-Modified` as an HTTP date (whole seconds) while listings of
+/// MinIO, R2 or Ceph carry milliseconds, so listed times are truncated to the second: the
+/// same object then has one mtime however it was observed (AWS lists `.000` anyway).
+pub(super) fn s3_listed_mtime_ns(last_modified_ns: Option<i64>) -> i64 {
+    last_modified_ns.map_or(0, |ns| ns.div_euclid(1_000_000_000) * 1_000_000_000)
+}
+
+/// First listed object whose ETag could be read as an MD5 (single-part, 32 hex digits):
+/// the sample [`S3Backend::listing_etag_is_md5`] uses when it has to probe.
+fn md5_etag_candidate(objects: &[ListedObject]) -> Option<&str> {
+    objects
+        .iter()
+        .find(|o| {
+            o.size > 0
+                && o.etag
+                    .as_deref()
+                    .and_then(parse_single_part_md5_from_etag)
+                    .is_some()
+        })
+        .map(|o| o.key.as_str())
+}
+
+/// Build the entry for one listed object, or `None` when it is skipped (a duplicate
+/// directory marker, or a key that cannot be represented as a path, which `skipped`
+/// records).
+///
+/// A single-part ETag is reported as the MD5 checksum only when `etag_is_md5` (see
+/// [`S3Backend::listing_etag_is_md5`]): the listing itself cannot show SSE-KMS / SSE-C.
 fn listed_object_to_entry(
-    backend: &S3Backend,
     obj: ListedObject,
     rel_raw: &str,
     dedupe: &mut DirDedupe<'_>,
+    skipped: &SkippedListingKeys,
+    etag_is_md5: bool,
 ) -> Option<Entry> {
     // Only 0-byte objects ending with `/` are explicit S3 directory markers;
     // non-empty keys ending with `/` are genuine objects whose key ends in `/`.
@@ -793,7 +898,13 @@ fn listed_object_to_entry(
         if trimmed.is_empty() || !dedupe.should_emit_dir(trimmed) {
             return None;
         }
-        let nfc = RelPath::parse(trimmed).ok()?;
+        let nfc = match RelPath::parse(trimmed) {
+            Ok(nfc) => nfc,
+            Err(e) => {
+                skipped.record(&obj.key, &e);
+                return None;
+            }
+        };
         return Some(Entry {
             node_id: None,
             parent_id: None,
@@ -801,22 +912,25 @@ fn listed_object_to_entry(
             nfc_path: nfc,
             kind: EntryKind::Directory,
             size: 0,
-            mtime_ns: obj.last_modified_ns.unwrap_or(0),
+            mtime_ns: s3_listed_mtime_ns(obj.last_modified_ns),
             ctime_ns: None,
             etag: obj.etag,
             checksum: None,
         });
     }
 
-    let nfc = RelPath::parse(rel_raw).ok()?;
+    let nfc = match RelPath::parse(rel_raw) {
+        Ok(nfc) => nfc,
+        Err(e) => {
+            skipped.record(&obj.key, &e);
+            return None;
+        }
+    };
     if nfc.is_root() {
         return None;
     }
     let raw_path = rship_core::types::raw_path_override(&nfc, rel_raw);
-    let mtime_ns = obj.last_modified_ns.unwrap_or(0);
-    let checksum = if backend.is_non_md5_sse() {
-        None
-    } else {
+    let checksum = if etag_is_md5 {
         obj.etag
             .as_deref()
             .and_then(parse_single_part_md5_from_etag)
@@ -824,6 +938,8 @@ fn listed_object_to_entry(
                 kind: HashKind::Md5,
                 hex,
             })
+    } else {
+        None
     };
     Some(Entry {
         node_id: None,
@@ -832,7 +948,7 @@ fn listed_object_to_entry(
         nfc_path: nfc,
         kind: EntryKind::File,
         size: obj.size,
-        mtime_ns,
+        mtime_ns: s3_listed_mtime_ns(obj.last_modified_ns),
         ctime_ns: None,
         etag: obj.etag,
         checksum,
@@ -843,22 +959,33 @@ async fn list_prefix_split(
     backend: &S3Backend,
     search_prefix: &str,
     concurrency: usize,
+    first_page: ListObjectsV2Page,
     tx: &mpsc::Sender<Result<Entry>>,
+    skipped: &Arc<SkippedListingKeys>,
 ) -> Result<()> {
     // 1. Discover top-level `CommonPrefixes` + top-level objects using `delimiter="/"`.
     let mut sub_prefixes = Vec::new();
     let mut seen_prefixes = HashSet::new();
     let mut cursor = ListCursor::Start;
+    let mut first_page = Some(first_page);
 
     loop {
         if tx.is_closed() {
             return Ok(());
         }
-        let (ct, v1_marker) = cursor.tokens();
-        let page = backend
-            .list_v2_page(search_prefix, Some("/"), ct, v1_marker, None)
-            .await?;
+        let page = match first_page.take() {
+            Some(page) => page,
+            None => {
+                let (ct, v1_marker) = cursor.tokens();
+                backend
+                    .list_v2_page(search_prefix, Some("/"), ct, v1_marker, None)
+                    .await?
+            }
+        };
         let next_cursor = advance_list_cursor(&cursor, &page)?;
+        let etag_is_md5 = backend
+            .listing_etag_is_md5(md5_etag_candidate(&page.objects))
+            .await;
 
         for cp in page.common_prefixes {
             if cp != search_prefix && seen_prefixes.insert(cp.clone()) {
@@ -879,7 +1006,7 @@ async fn list_prefix_split(
                 continue;
             }
             if let Some(entry) =
-                listed_object_to_entry(backend, obj, &rel_raw, &mut DirDedupe::None)
+                listed_object_to_entry(obj, &rel_raw, &mut DirDedupe::None, skipped, etag_is_md5)
                 && tx.send(Ok(entry)).await.is_err()
             {
                 return Ok(());
@@ -896,7 +1023,7 @@ async fn list_prefix_split(
     //    Only real `"{dir}/"` marker objects inside `list_single_prefix` emit `EntryKind::Directory`
     //    (matching `list_single_prefix` and `list_ordered_page_impl` without synthesizing phantom dirs).
     let sem = Arc::new(Semaphore::new(concurrency.max(1)));
-    let mut handles = Vec::with_capacity(sub_prefixes.len());
+    let mut tasks = tokio::task::JoinSet::new();
     for sp in sub_prefixes {
         if tx.is_closed() {
             break;
@@ -908,14 +1035,23 @@ async fn list_prefix_split(
             .map_err(|_| Error::cancelled("prefix split semaphore closed"))?;
         let b = backend.clone();
         let tx_c = tx.clone();
-        handles.push(tokio::spawn(async move {
+        let skipped_c = skipped.clone();
+        tasks.spawn(async move {
             let _permit = permit;
-            list_single_prefix(&b, &sp, true, false, &tx_c).await
-        }));
+            list_single_prefix(&b, &sp, true, false, None, &tx_c, &skipped_c).await
+        });
     }
 
-    for h in handles {
-        if let Ok(Err(e)) = h.await {
+    // Every sub-prefix must finish: a task that failed or panicked leaves its whole
+    // sub-tree unlisted, so it is an error, never a shorter listing reported as complete.
+    while let Some(joined) = tasks.join_next().await {
+        let res = joined.unwrap_or_else(|join_err| {
+            Err(Error::protocol(format!(
+                "S3 sub-prefix listing task under `{search_prefix}` did not complete: {join_err}"
+            )))
+        });
+        if let Err(e) = res {
+            tasks.abort_all();
             return Err(e);
         }
     }

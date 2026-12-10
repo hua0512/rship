@@ -5,11 +5,20 @@
 //! Shared across all concurrent transfer workers without holding mutexes across
 //! sleeps and slices large `Bytes` buffers zero-copy (`Bytes::split_to`) so
 //! bandwidth shaping remains smooth and immediately responsive to `SIGINT`.
+//!
+//! # Pacing is not a stall
+//!
+//! One bucket paces every stream, so under a low limit with many streams each stream may
+//! wait far longer than the transport's stall timeout between pieces. When a paced stream
+//! returns `Pending` because it is waiting for tokens, it records the end of that wait for
+//! the current poll ([`take_poll_pacing_deadline`]). An upload stall watchdog wrapping the
+//! stream reads it right after polling and does not count the wait as a stall.
 
 use bytes::Bytes;
 use futures::Stream;
 use rship_core_local_imports::*;
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -26,6 +35,32 @@ mod rship_core_local_imports {
 
 const SLICE_STEP_BYTES: usize = 64 * 1024;
 const SCHEDULE_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+thread_local! {
+    /// End of the bandwidth-pacing wait that made a `poll_next` on this thread return
+    /// `Pending`. Set by [`ThrottledByteStream`], read by a stream wrapper right after it
+    /// polls its inner stream (polls are synchronous, so the value belongs to that poll).
+    static POLL_PACING_UNTIL: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Take and clear the bandwidth-pacing deadline recorded on this thread.
+///
+/// A wrapper that wants to know whether its inner stream returned `Pending` only because
+/// it is waiting for `--bwlimit` tokens calls this once before polling the inner stream
+/// (to discard anything stale) and once after: `Some(deadline)` means the inner stream is
+/// paced until `deadline`. It is `None` when the inner stream is not paced, or when the
+/// paced stream is polled on another task (through a channel, for example).
+pub fn take_poll_pacing_deadline() -> Option<Instant> {
+    POLL_PACING_UNTIL.with(Cell::take)
+}
+
+/// Record that the current poll is waiting for bandwidth tokens until `deadline`.
+pub fn note_poll_pacing_deadline(deadline: Instant) {
+    POLL_PACING_UNTIL.with(|cell| {
+        let latest = cell.get().map_or(deadline, |prev| prev.max(deadline));
+        cell.set(Some(latest));
+    });
+}
 
 /// One time-of-day rate slot (`HH:MM` -> optional bytes/sec; `None` = unlimited/`off`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -351,6 +386,7 @@ impl BandwidthLimiter {
             cancel_fut,
             pending: None,
             sleep: None,
+            sleep_until: None,
             done: false,
         })
     }
@@ -363,7 +399,16 @@ struct ThrottledByteStream {
     cancel_fut: Pin<Box<dyn Future<Output = ()> + Send>>,
     pending: Option<Bytes>,
     sleep: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    /// When the current pacing `sleep` ends (reported to stall watchdogs).
+    sleep_until: Option<Instant>,
     done: bool,
+}
+
+impl ThrottledByteStream {
+    fn start_pacing(&mut self, wait: Duration) {
+        self.sleep = Some(sleep_owned(self.limiter.clock.clone(), wait));
+        self.sleep_until = Some(Instant::now() + wait);
+    }
 }
 
 impl Stream for ThrottledByteStream {
@@ -385,9 +430,15 @@ impl Stream for ThrottledByteStream {
             // Wait out any active pacing sleep first.
             if let Some(sleep) = this.sleep.as_mut() {
                 match sleep.as_mut().poll(cx) {
-                    Poll::Pending => return Poll::Pending,
+                    Poll::Pending => {
+                        if let Some(until) = this.sleep_until {
+                            note_poll_pacing_deadline(until);
+                        }
+                        return Poll::Pending;
+                    }
                     Poll::Ready(()) => {
                         this.sleep = None;
+                        this.sleep_until = None;
                     }
                 }
             }
@@ -400,7 +451,7 @@ impl Stream for ThrottledByteStream {
                 let piece = buf.split_to(SLICE_STEP_BYTES);
                 let wait = this.limiter.reserve(buf.len().min(SLICE_STEP_BYTES));
                 if !wait.is_zero() {
-                    this.sleep = Some(sleep_owned(this.limiter.clock.clone(), wait));
+                    this.start_pacing(wait);
                 }
                 this.pending = Some(buf);
                 return Poll::Ready(Some(Ok(piece)));
@@ -415,7 +466,7 @@ impl Stream for ThrottledByteStream {
                     let wait = this.limiter.reserve(emit_len);
                     this.pending = Some(chunk);
                     if !wait.is_zero() {
-                        this.sleep = Some(sleep_owned(this.limiter.clock.clone(), wait));
+                        this.start_pacing(wait);
                     }
                     // Loop back so any newly created sleep is polled properly (never returning
                     // `Poll::Pending` if the timer already fired) and `pending` is emitted once ready.

@@ -37,6 +37,14 @@ const META_RCLONE_MTIME: &str = "mtime";
 const META_LEGACY_MTIME_NS: &str = "rship-mtime-ns";
 const META_OP_ID: &str = "rship-op-id";
 
+/// One GCS control-plane request, authorized again for every attempt.
+struct ControlRequest<'a> {
+    method: Method,
+    url: &'a str,
+    extra_headers: HeaderMap,
+    body: Option<Bytes>,
+}
+
 struct GcsInner {
     cfg: GcsConfig,
     auth: Option<Arc<dyn GcsAuthProvider>>,
@@ -176,14 +184,10 @@ impl GcsBackend {
     /// Execute an authenticated control-plane HTTP request through the shared policy engine
     /// with single-flight `401` refresh, retry-quota accounting, and plane-isolated CUBIC
     /// throttling (`429`/`503` only).
-    #[allow(clippy::too_many_arguments)]
     async fn control_request_with_policy<T, ClassifyFn>(
         &self,
         context: &str,
-        method: Method,
-        url: &str,
-        extra_headers: HeaderMap,
-        body: Option<Bytes>,
+        request: ControlRequest<'_>,
         long_timeout: bool,
         idempotency: Idempotency,
         classify: ClassifyFn,
@@ -193,10 +197,7 @@ impl GcsBackend {
     {
         self.control_request_with_reconcile(
             context,
-            method,
-            url,
-            extra_headers,
-            body,
+            request,
             long_timeout,
             idempotency,
             classify,
@@ -208,14 +209,10 @@ impl GcsBackend {
     /// [`Self::control_request_with_policy`] with a caller-supplied `reconcile` hook, run on
     /// ambiguous failures of a [`Idempotency::NonIdempotent`] request and on
     /// [`PolicyDecision::Reconcile`].
-    #[allow(clippy::too_many_arguments)]
     async fn control_request_with_reconcile<T, ClassifyFn, RecFn, RecFut>(
         &self,
         context: &str,
-        method: Method,
-        url: &str,
-        extra_headers: HeaderMap,
-        body: Option<Bytes>,
+        request: ControlRequest<'_>,
         long_timeout: bool,
         idempotency: Idempotency,
         mut classify: ClassifyFn,
@@ -226,6 +223,12 @@ impl GcsBackend {
         RecFn: FnMut(Error) -> RecFut,
         RecFut: std::future::Future<Output = Result<ReconcileAction<T>>>,
     {
+        let ControlRequest {
+            method,
+            url,
+            extra_headers,
+            body,
+        } = request;
         let policy_cfg = self.control_retry_config(long_timeout);
         let has_auth = self.inner.auth.is_some();
 
@@ -292,10 +295,12 @@ impl GcsBackend {
     ) -> Result<(StatusCode, HeaderMap, Bytes)> {
         self.control_request_with_policy(
             context,
-            method,
-            url,
-            extra_headers,
-            body,
+            ControlRequest {
+                method,
+                url,
+                extra_headers,
+                body,
+            },
             false,
             Idempotency::Idempotent,
             |resp| {
@@ -317,10 +322,12 @@ impl GcsBackend {
         let (status, _, body) = self
             .control_request_with_policy(
                 "GCS stat object",
-                Method::GET,
-                url.as_str(),
-                HeaderMap::new(),
-                None,
+                ControlRequest {
+                    method: Method::GET,
+                    url: url.as_str(),
+                    extra_headers: HeaderMap::new(),
+                    body: None,
+                },
                 false,
                 Idempotency::Idempotent,
                 |resp| {
@@ -352,29 +359,15 @@ impl GcsBackend {
     }
 
     async fn has_prefix(&self, dir_prefix: &str) -> Result<bool> {
-        let mut url = self.bucket_objects_api_url()?;
+        match self
+            .list_objects_page(dir_prefix, None, 1, None, None)
+            .await
         {
-            let mut qp = url.query_pairs_mut();
-            qp.append_pair("prefix", dir_prefix);
-            qp.append_pair("maxResults", "1");
-            self.append_user_project_pair(&mut qp);
+            Ok(page) => Ok(!page.items.is_empty() || !page.prefixes.is_empty()),
+            // No bucket, so no such directory.
+            Err(e) if e.kind == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
         }
-        let (status, _, body) = self
-            .control_request(
-                "GCS stat prefix",
-                Method::GET,
-                url.as_str(),
-                HeaderMap::new(),
-                None,
-                true,
-            )
-            .await?;
-        if status == StatusCode::NOT_FOUND {
-            return Ok(false);
-        }
-        let page: GcsListResponse = serde_json::from_slice(&body)
-            .map_err(|e| Error::protocol(format!("parse GCS list JSON: {e}")))?;
-        Ok(!page.items.is_empty() || !page.prefixes.is_empty())
     }
 
     fn object_to_entry_rel(&self, obj: &GcsObject, rel_raw: &str) -> Result<Option<Entry>> {
@@ -406,13 +399,23 @@ impl GcsBackend {
             }));
         }
         let nfc_path = RelPath::parse(rel_raw)?;
+        let size = obj
+            .size
+            .as_deref()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .ok_or_else(|| {
+                Error::network(format!(
+                    "GCS object `{}` has no valid size ({:?})",
+                    obj.name, obj.size
+                ))
+            })?;
         Ok(Some(Entry {
             node_id,
             parent_id: None,
             raw_path: rship_core::types::raw_path_override(&nfc_path, rel_raw),
             nfc_path,
             kind: EntryKind::File,
-            size: obj.parsed_size(),
+            size,
             mtime_ns,
             ctime_ns: None,
             etag: obj.etag.clone(),
@@ -756,11 +759,32 @@ impl GcsObject {
 #[serde(rename_all = "camelCase")]
 struct GcsListResponse {
     #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
     items: Vec<GcsObject>,
     #[serde(default)]
     prefixes: Vec<String>,
     #[serde(default)]
     next_page_token: Option<String>,
+}
+
+/// Parse an `objects.list` reply. It must be a JSON object with
+/// `"kind": "storage#objects"`: an empty body, `{}`, an HTML page from a proxy or captive
+/// portal, or any other JSON is an error (retryable, as a truncated body usually is), never
+/// an empty final page that would feed sync deletes.
+fn parse_gcs_list_response(body: &[u8]) -> Result<GcsListResponse> {
+    let page: GcsListResponse = serde_json::from_slice(body).map_err(|e| {
+        Error::network(format!(
+            "GCS objects.list returned an invalid listing body: {e}"
+        ))
+    })?;
+    if page.kind.as_deref() != Some("storage#objects") {
+        return Err(Error::network(format!(
+            "GCS objects.list returned a body that is not a listing (kind {:?})",
+            page.kind
+        )));
+    }
+    Ok(page)
 }
 
 fn map_gcs_http_error_with_headers(
@@ -857,6 +881,7 @@ impl StorageBackend for GcsBackend {
             supports_change_feed: false,
             supports_server_side_copy: true,
             default_write_qps: None,
+            io_profile: rship_core::types::IoProfile::NETWORK,
         }
     }
 

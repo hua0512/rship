@@ -724,3 +724,201 @@ async fn send_watched_sized_upload_with_capture_handles_zero_and_non_empty_slow_
     .unwrap_err();
     assert_eq!(mut_err.kind, ErrorKind::SourceMutated);
 }
+
+/// Finding 3: `execute_streaming_with_policy` hands a success body to the consumer as a
+/// stream (bigger than the buffered cap, longer than the control timeout), classifies
+/// other statuses from a buffered body, and retries a retryable consumer failure.
+#[tokio::test]
+async fn streaming_policy_consumes_large_listing_classifies_errors_and_retries_resets() {
+    let attempts = Arc::new(AtomicU32::new(0));
+    let attempts_c = attempts.clone();
+    let app = Router::new()
+        .route(
+            "/listing",
+            get(move || {
+                let attempts = attempts_c.clone();
+                async move {
+                    let n = attempts.fetch_add(1, Ordering::SeqCst);
+                    let chunks = futures::stream::iter(0..8).then(move |i| async move {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        if n == 0 && i == 3 {
+                            // First attempt: the body dies mid-way.
+                            return Err(std::io::Error::other("reset"));
+                        }
+                        Ok(bytes::Bytes::from(vec![b'e'; 1024]))
+                    });
+                    (
+                        StatusCode::MULTI_STATUS,
+                        axum::body::Body::from_stream(chunks),
+                    )
+                        .into_response()
+                }
+            }),
+        )
+        .route(
+            "/missing",
+            get(|| async { (StatusCode::NOT_FOUND, "no such dir").into_response() }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let transport = HttpTransport::new(
+        TransportConfig::new()
+            .with_control_timeout(Duration::from_millis(150))
+            .with_max_control_response_bytes(1024),
+    )
+    .expect("transport");
+    let limiter = transport.control_limiter_for(LimiterScope::new("stream-test", "u"));
+    let cfg =
+        RetryPolicyConfig::new().with_delays(Duration::from_millis(1), Duration::from_millis(5));
+
+    let total = execute_streaming_with_policy(
+        &transport,
+        &limiter,
+        "PROPFIND",
+        &cfg,
+        || {
+            let req = transport
+                .control_client()
+                .get(format!("http://{addr}/listing"));
+            async move { Ok(req) }
+        },
+        |status, _| status == StatusCode::MULTI_STATUS,
+        |resp| PolicyDecision::Fail(Error::protocol(format!("unexpected {}", resp.status))),
+        |streamed| async move {
+            assert_eq!(streamed.status, StatusCode::MULTI_STATUS);
+            let mut body = streamed.body;
+            let mut total = 0usize;
+            while let Some(chunk) = body.next().await {
+                total += chunk?.len();
+            }
+            Ok(total)
+        },
+    )
+    .await
+    .expect("streamed listing");
+    assert_eq!(total, 8 * 1024);
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        2,
+        "mid-body reset is retried"
+    );
+
+    let err = execute_streaming_with_policy(
+        &transport,
+        &limiter,
+        "PROPFIND",
+        &cfg,
+        || {
+            let req = transport
+                .control_client()
+                .get(format!("http://{addr}/missing"));
+            async move { Ok(req) }
+        },
+        |status, _| status == StatusCode::MULTI_STATUS,
+        |resp| {
+            assert_eq!(resp.body.as_ref(), b"no such dir");
+            PolicyDecision::<usize>::Fail(Error::not_found(format!("HTTP {}", resp.status)))
+        },
+        |_streamed| async move { panic!("404 must not be streamed") },
+    )
+    .await
+    .unwrap_err();
+    assert!(err.is_not_found(), "{err}");
+
+    // Buffered path: a per-request cap replaces the transport default, and the cap error
+    // carries the request context.
+    let err = execute_with_policy(
+        &transport,
+        &limiter,
+        "PROPFIND /listing",
+        &RetryPolicyConfig::new()
+            .with_max_retries(0)
+            .with_request_timeout(Duration::from_secs(5)),
+        Idempotency::Idempotent,
+        || {
+            let req = transport
+                .control_client()
+                .get(format!("http://{addr}/listing"));
+            async move { Ok(req) }
+        },
+        |resp| PolicyDecision::Ok(resp.body.len()),
+    )
+    .await;
+    // First attempt of this route already happened; the body is intact from now on.
+    let err = err.unwrap_err();
+    assert!(err.message.starts_with("PROPFIND /listing: "), "{err}");
+    assert!(err.message.contains("max_control_response"), "{err}");
+    let len = execute_with_policy(
+        &transport,
+        &limiter,
+        "PROPFIND /listing",
+        &RetryPolicyConfig::new()
+            .with_max_retries(0)
+            .with_request_timeout(Duration::from_secs(5))
+            .with_max_response_bytes(64 * 1024),
+        Idempotency::Idempotent,
+        || {
+            let req = transport
+                .control_client()
+                .get(format!("http://{addr}/listing"));
+            async move { Ok(req) }
+        },
+        |resp| PolicyDecision::Ok(resp.body.len()),
+    )
+    .await
+    .expect("raised per-request cap");
+    assert_eq!(len, 8 * 1024);
+}
+
+/// Finding 4 (end to end): several uploads sharing one low `--bwlimit` bucket each wait
+/// longer than the stall timeout between pieces. The body is polled inside hyper's
+/// connection task, and the pacing waits still must not count as stalls.
+#[tokio::test]
+async fn bwlimit_paced_uploads_through_hyper_do_not_trip_the_stall_watchdog() {
+    use rship_core::bandwidth::BandwidthLimiter;
+    use rship_core::engine::CancelFlag;
+
+    let app = Router::new().route(
+        "/upload",
+        put(|body: Bytes| async move { (StatusCode::OK, body.len().to_string()).into_response() }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 4 streams share 512 KiB/s, so each gets a 64 KiB piece about every 0.5 s: longer
+    // than the 200 ms stall timeout. The whole run takes about 2 s.
+    let transport = HttpTransport::new(
+        TransportConfig::new().with_data_stall_timeout(Duration::from_millis(200)),
+    )
+    .expect("transport");
+    let limiter = BandwidthLimiter::new(512 * 1024).expect("limiter");
+    let len = 256 * 1024u64;
+    let uploads = (0..4).map(|i| {
+        let transport = transport.clone();
+        let limiter = limiter.clone();
+        async move {
+            let raw: ByteStream = Box::pin(futures::stream::iter(vec![Ok(Bytes::from(
+                vec![i as u8; len as usize],
+            ))]));
+            let body = limiter.wrap_stream(raw, CancelFlag::new());
+            let req = transport
+                .data_client()
+                .put(format!("http://{addr}/upload"))
+                .header(http::header::CONTENT_LENGTH, len.to_string());
+            let resp =
+                send_strict_upload(&transport, "paced", "TestUpload", req, body, len).await?;
+            transport.read_data_body(resp).await
+        }
+    });
+    for res in futures::future::join_all(uploads).await {
+        let body = res.expect("paced upload must not be reported as stalled");
+        assert_eq!(body.as_ref(), len.to_string().as_bytes());
+    }
+}

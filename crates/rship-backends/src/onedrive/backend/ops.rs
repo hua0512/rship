@@ -9,7 +9,6 @@ use rship_core::types::{Checksum, Entry, HashKind, StorageQuota};
 use rship_core::{Error, ErrorKind, Result};
 use rship_transport::parse_retry_after;
 use serde::Deserialize;
-use std::collections::VecDeque;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -184,11 +183,8 @@ impl OnedriveBackend {
         options: &ListOptions,
     ) -> Result<EntryStream> {
         let effective_max_depth = options.effective_max_depth();
-        if effective_max_depth == Some(0) {
-            return Ok(Box::pin(futures::stream::empty()));
-        }
 
-        let start_task = if prefix.is_root() {
+        let start_dir = if prefix.is_root() {
             DirTask {
                 raw_rel: String::new(),
                 item_id: None,
@@ -199,8 +195,15 @@ impl OnedriveBackend {
                 .stat_graph_item_with_drive(&BackendPath::from_rel(prefix.clone()))
                 .await?
             else {
-                return Ok(Box::pin(futures::stream::empty()));
+                return Err(missing_prefix_error(prefix));
             };
+            if item.is_package() {
+                // OneNote packages are never listed; listing one as a directory would
+                // present its hidden contents as an empty folder.
+                return Err(Error::not_found(format!(
+                    "OneDrive path `{prefix}` is a OneNote package, not a folder"
+                )));
+            }
             if !item.is_folder() {
                 return Ok(Box::pin(futures::stream::empty()));
             }
@@ -219,135 +222,119 @@ impl OnedriveBackend {
             }
         };
 
-        let (tx, rx) = mpsc::channel::<Result<Entry>>(256);
+        if effective_max_depth == Some(0) {
+            return Ok(Box::pin(futures::stream::empty()));
+        }
+        // Fetch the first page before returning so a missing drive root or a folder that
+        // vanished since the `stat` is `NotFound` from the call itself.
+        let first_url = self.children_url(&start_dir);
+        let Some(first_page) = self.fetch_children_page(&first_url).await? else {
+            return Err(missing_prefix_error(prefix));
+        };
+
+        let (tx, rx) = mpsc::channel::<Result<Entry>>(LIST_CHANNEL_CAPACITY);
         let backend = self.clone();
         let base_depth = prefix.segments().count();
         let pruner = options.dir_pruner().cloned();
 
         tokio::spawn(async move {
-            const MAX_LIST_CONCURRENCY: usize = 8;
+            let ctx = ListCtx {
+                base_depth,
+                effective_max_depth,
+                pruner,
+            };
+            // Page-granular DFS: a pending item is one page of one directory. A page's
+            // continuation is pushed before its subdirectories, so the stack holds at
+            // most one page of subdirectories per level of depth instead of a queue that
+            // grows with the width of the whole tree.
+            let mut stack: Vec<PendingPage> = Vec::new();
+            match backend
+                .emit_children_page(start_dir, first_page, &ctx, &tx)
+                .await
+            {
+                Ok(Some(next)) => stack.extend(next),
+                Ok(None) => return,
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
+            }
 
-            let mut queue: VecDeque<DirTask> = VecDeque::new();
-            queue.push_back(start_task);
-
-            let mut in_flight: tokio::task::JoinSet<Result<Vec<DirTask>>> =
-                tokio::task::JoinSet::new();
-
+            let mut in_flight: tokio::task::JoinSet<(
+                PendingPage,
+                Result<Option<GraphChildrenPage>>,
+            )> = tokio::task::JoinSet::new();
             loop {
                 if tx.is_closed() {
                     in_flight.abort_all();
                     return;
                 }
-                while in_flight.len() < MAX_LIST_CONCURRENCY {
-                    let Some(dir) = queue.pop_front() else {
+                let target = if tx.capacity() < LIST_CHANNEL_CAPACITY / 2 {
+                    1
+                } else {
+                    MAX_LIST_CONCURRENCY
+                };
+                while in_flight.len() < target {
+                    let Some(page) = stack.pop() else {
                         break;
                     };
                     let b = backend.clone();
-                    let tx_page = tx.clone();
-                    let pruner = pruner.clone();
                     in_flight.spawn(async move {
-                        let mut subdirs = Vec::new();
-                        let mut next_url = Some(match &dir.item_id {
-                            Some(id) => format!(
-                                "{}?$top=999",
-                                b.drive_item_url(dir.drive_id.as_deref(), id, "children")
-                            ),
-                            None => format!("{}/root/children?$top=999", b.inner.drive_base),
-                        });
-                        while let Some(url) = next_url.take() {
-                            let (status, _, body) = b
-                                .graph_request("list(children)", Method::GET, &url, None, true)
-                                .await?;
-                            if status == StatusCode::NOT_FOUND {
-                                break;
-                            }
-                            let page: GraphChildrenPage =
-                                serde_json::from_slice(&body).map_err(|e| {
-                                    Error::protocol(format!("decode children page: {e}"))
-                                })?;
-                            next_url = page.next_link;
-                            for item in page.value {
-                                if item.is_package() {
-                                    continue;
-                                }
-                                let item_name = if !item.name.is_empty() {
-                                    item.name.as_str()
-                                } else {
-                                    item.effective().name.as_str()
-                                };
-                                if item_name.is_empty() {
-                                    continue;
-                                }
-                                let raw_rel = if dir.raw_rel.is_empty() {
-                                    item_name.to_string()
-                                } else {
-                                    format!("{}/{}", dir.raw_rel, item_name)
-                                };
-                                let Ok(nfc_rel) = RelPath::parse(&raw_rel) else {
-                                    continue;
-                                };
-                                let rel_depth =
-                                    nfc_rel.segments().count().saturating_sub(base_depth);
-                                if effective_max_depth.is_some_and(|limit| rel_depth > limit) {
-                                    continue;
-                                }
-                                let is_dir = item.is_folder();
-                                if is_dir && pruner.as_ref().is_some_and(|p| p(&nfc_rel)) {
-                                    continue;
-                                }
-                                let (child_drive_id, child_item_id) = item.remote_target();
-                                let entry = b.item_to_entry(
-                                    &item,
-                                    &raw_rel,
-                                    nfc_rel.clone(),
-                                    dir.drive_id.as_deref(),
-                                );
-                                if tx_page.send(Ok(entry)).await.is_err() {
-                                    return Ok(Vec::new());
-                                }
-                                if is_dir
-                                    && effective_max_depth.is_none_or(|limit| rel_depth < limit)
-                                {
-                                    let child_id = (!child_item_id.is_empty())
-                                        .then(|| child_item_id.to_string());
-                                    let next_drive_id = if item.remote_item.is_some() {
-                                        b.external_drive_id(child_drive_id)
-                                            .await?
-                                            .or_else(|| dir.drive_id.clone())
-                                    } else {
-                                        dir.drive_id.clone()
-                                    };
-                                    subdirs.push(DirTask {
-                                        raw_rel,
-                                        item_id: child_id,
-                                        drive_id: next_drive_id,
-                                    });
-                                }
-                            }
-                        }
-                        Ok(subdirs)
+                        let res = b.fetch_children_page(&page.url).await;
+                        (page, res)
                     });
                 }
-                let Some(joined) = in_flight.join_next().await else {
-                    break;
-                };
-                match joined {
-                    Ok(Ok(subdirs)) => {
-                        for sub in subdirs {
-                            queue.push_back(sub);
-                        }
-                    }
-                    Ok(Err(e)) => {
-                        let _ = tx.send(Err(e)).await;
+                let joined = tokio::select! {
+                    biased;
+                    _ = tx.closed() => {
                         in_flight.abort_all();
                         return;
                     }
+                    next = in_flight.join_next() => match next {
+                        Some(j) => j,
+                        None => break,
+                    }
+                };
+                let (page, res) = match joined {
+                    Ok(v) => v,
                     Err(e) => {
                         let _ = tx
                             .send(Err(Error::protocol(format!(
                                 "OneDrive list task failed: {e}"
                             ))))
                             .await;
+                        in_flight.abort_all();
+                        return;
+                    }
+                };
+                let body = match res {
+                    Ok(Some(body)) => body,
+                    // A folder that vanished after its parent listed it: the listing can
+                    // no longer show that subtree, so it reports itself incomplete.
+                    Ok(None) => {
+                        let _ = tx
+                            .send(Err(Error::not_found(format!(
+                                "OneDrive folder `{}` disappeared while listing it",
+                                page.dir.raw_rel
+                            ))))
+                            .await;
+                        in_flight.abort_all();
+                        return;
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e)).await;
+                        in_flight.abort_all();
+                        return;
+                    }
+                };
+                match backend.emit_children_page(page.dir, body, &ctx, &tx).await {
+                    Ok(Some(next)) => stack.extend(next),
+                    Ok(None) => {
+                        in_flight.abort_all();
+                        return;
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e)).await;
                         in_flight.abort_all();
                         return;
                     }
@@ -358,6 +345,118 @@ impl OnedriveBackend {
         Ok(crate::common::rx_to_entry_stream(rx))
     }
 
+    fn children_url(&self, dir: &DirTask) -> String {
+        match &dir.item_id {
+            Some(id) => format!(
+                "{}?$top=999",
+                self.drive_item_url(dir.drive_id.as_deref(), id, "children")
+            ),
+            None => format!("{}/root/children?$top=999", self.inner.drive_base),
+        }
+    }
+
+    /// One `children` page, or `None` when the folder does not exist (404).
+    async fn fetch_children_page(&self, url: &str) -> Result<Option<GraphChildrenPage>> {
+        let (status, _, body) = self
+            .graph_request("list(children)", Method::GET, url, None, true)
+            .await?;
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        serde_json::from_slice(&body)
+            .map(Some)
+            .map_err(|e| Error::protocol(format!("decode children page: {e}")))
+    }
+
+    /// Emit one page of `dir`'s children. Returns the pages to visit next, in stack order
+    /// (the continuation of `dir` first, then its subdirectories, last one on top), or
+    /// `None` when the consumer went away.
+    async fn emit_children_page(
+        &self,
+        dir: DirTask,
+        page: GraphChildrenPage,
+        ctx: &ListCtx,
+        tx: &mpsc::Sender<Result<Entry>>,
+    ) -> Result<Option<Vec<PendingPage>>> {
+        let mut subdirs: Vec<PendingPage> = Vec::new();
+        for item in page.value {
+            // OneNote notebooks (`package` facet) are not listed: they cannot be read or
+            // written as files. They still count as children for `delete`.
+            if item.is_package() {
+                continue;
+            }
+            let item_name = if !item.name.is_empty() {
+                item.name.as_str()
+            } else {
+                item.effective().name.as_str()
+            };
+            let raw_rel = if dir.raw_rel.is_empty() {
+                item_name.to_string()
+            } else {
+                format!("{}/{}", dir.raw_rel, item_name)
+            };
+            let parsed = if item_name.is_empty() {
+                Err(Error::invalid_path("empty name"))
+            } else {
+                RelPath::parse(&raw_rel)
+            };
+            let nfc_rel = match parsed {
+                Ok(p) if p.segments().count() == dir_depth(&dir.raw_rel) + 1 => p,
+                Ok(_) | Err(_) => {
+                    return Err(Error::invalid_path(format!(
+                        "OneDrive item `{raw_rel}` (id `{}`) has a name that cannot be represented as a path; refusing to present the listing as complete",
+                        item.id
+                    )));
+                }
+            };
+            let rel_depth = nfc_rel.segments().count().saturating_sub(ctx.base_depth);
+            if ctx
+                .effective_max_depth
+                .is_some_and(|limit| rel_depth > limit)
+            {
+                continue;
+            }
+            let is_dir = item.is_folder();
+            if is_dir && ctx.pruner.as_ref().is_some_and(|p| p(&nfc_rel)) {
+                continue;
+            }
+            let (child_drive_id, child_item_id) = item.remote_target();
+            let entry = self.item_to_entry(&item, &raw_rel, nfc_rel, dir.drive_id.as_deref());
+            if tx.send(Ok(entry)).await.is_err() {
+                return Ok(None);
+            }
+            if is_dir
+                && ctx
+                    .effective_max_depth
+                    .is_none_or(|limit| rel_depth < limit)
+            {
+                let child_id = (!child_item_id.is_empty()).then(|| child_item_id.to_string());
+                let next_drive_id = if item.remote_item.is_some() {
+                    self.external_drive_id(child_drive_id)
+                        .await?
+                        .or_else(|| dir.drive_id.clone())
+                } else {
+                    dir.drive_id.clone()
+                };
+                let child = DirTask {
+                    raw_rel,
+                    item_id: child_id,
+                    drive_id: next_drive_id,
+                };
+                subdirs.push(PendingPage {
+                    url: self.children_url(&child),
+                    dir: child,
+                });
+            }
+        }
+        let mut next = Vec::with_capacity(subdirs.len() + 1);
+        if let Some(link) = page.next_link {
+            next.push(PendingPage { url: link, dir });
+        }
+        next.extend(subdirs.into_iter().rev());
+        Ok(Some(next))
+    }
+
     pub(super) async fn mkdir_impl(&self, path: &RelPath) -> Result<()> {
         if path.is_root() {
             return Ok(());
@@ -366,32 +465,57 @@ impl OnedriveBackend {
         Ok(())
     }
 
+    /// Delete one file or empty folder.
+    ///
+    /// Graph's `DELETE` on a folder removes everything inside it, so folders (and OneNote
+    /// packages, which have children too) are only deleted after an unfiltered `children`
+    /// request found nothing. A child created between that check and the delete is still
+    /// removed; Graph has no conditional folder delete.
     pub(super) async fn delete_impl(&self, path: &BackendPath) -> Result<()> {
         if path.nfc_path.is_root() {
             return Ok(());
         }
-        if let Some(nid) = &path.node_id {
-            let (drive_id, item_id) = decode_node_id(nid.as_str());
-            let url = self.drive_item_url(drive_id, item_id, "");
-            let _ = self
-                .graph_request("delete", Method::DELETE, &url, None, true)
-                .await?;
+        let Some((item, remote_drive_id)) = self.stat_graph_item_with_drive(path).await? else {
+            // Idempotent delete.
             return Ok(());
+        };
+        let delete_url = match &path.node_id {
+            Some(nid) => {
+                let (drive_id, item_id) = decode_node_id(nid.as_str());
+                self.drive_item_url(drive_id, item_id, "")
+            }
+            None if remote_drive_id.is_none() => self.raw_item_path_url(path.raw_path(), ""),
+            // Found through a shared folder mounted in this drive.
+            None => self.drive_item_url(remote_drive_id.as_deref(), &item.id, ""),
+        };
+        if item.is_package() || item.effective().folder.is_some() {
+            let (target_drive_id, target_id) = if item.remote_item.is_some() {
+                let (did, tid) = item.remote_target();
+                (self.external_drive_id(did).await?.or(remote_drive_id), tid)
+            } else {
+                (remote_drive_id, item.id.as_str())
+            };
+            let probe = format!(
+                "{}?$top=1&$select=id,name",
+                self.drive_item_url(target_drive_id.as_deref(), target_id, "children")
+            );
+            if let Some(page) = self.fetch_children_page(&probe).await?
+                && let Some(child) = page.value.first()
+            {
+                return Err(Error::directory_not_empty(format!(
+                    "OneDrive folder `{}` is not empty (contains `{}`); refusing a recursive delete",
+                    path.nfc_path,
+                    if child.name.is_empty() {
+                        child.id.as_str()
+                    } else {
+                        child.name.as_str()
+                    }
+                )));
+            }
         }
-        let url = self.raw_item_path_url(path.raw_path(), "");
-        let (status, _, _) = self
-            .graph_request("delete", Method::DELETE, &url, None, true)
+        let _ = self
+            .graph_request("delete", Method::DELETE, &delete_url, None, true)
             .await?;
-        if status == StatusCode::NOT_FOUND
-            && path.raw_path().contains('/')
-            && let Some((item, remote_drive_id)) =
-                self.stat_through_remote_mount(path.raw_path()).await?
-        {
-            let remote_url = self.drive_item_url(remote_drive_id.as_deref(), &item.id, "");
-            let _ = self
-                .graph_request("delete", Method::DELETE, &remote_url, None, true)
-                .await?;
-        }
         Ok(())
     }
 
@@ -582,25 +706,8 @@ impl OnedriveBackend {
         ) {
             return Ok(None);
         }
-        let (src_drive_id, src_id) = match &src_path.node_id {
-            Some(id) => {
-                let (did, iid) = decode_node_id(id.as_str());
-                (did.map(str::to_string), iid.to_string())
-            }
-            None => match self.stat_graph_item_with_drive(src_path).await? {
-                Some((it, remote_did)) if !it.is_folder() && !it.is_package() => {
-                    if it.remote_item.is_some() {
-                        let (did, tid) = it.remote_target();
-                        (
-                            self.external_drive_id(did).await?.or(remote_did),
-                            tid.to_string(),
-                        )
-                    } else {
-                        (remote_did, it.id)
-                    }
-                }
-                _ => return Ok(None),
-            },
+        let Some((src_drive_id, src_id)) = self.copy_source_ids(src_path).await? else {
+            return Ok(None);
         };
         let dst_name = init
             .dst_path
@@ -671,34 +778,11 @@ impl OnedriveBackend {
             Err(e) => return Err(e),
         };
 
-        let finalize_copied = |item: GraphItem, item_drive_id: Option<String>| {
-            let this = self.clone();
-            let dst_path = init.dst_path.clone();
-            let dst_raw = dst_path.as_str().to_string();
-            let src_mtime_ns = init.src_mtime_ns;
-            let fallback_did = parent_drive_id.clone();
-            async move {
-                let effective_did = item_drive_id.or(fallback_did);
-                let item = this
-                    .patch_item_mtime(
-                        item,
-                        src_mtime_ns,
-                        "server_side_copy",
-                        effective_did.as_deref(),
-                    )
-                    .await?;
-                Ok(Some(this.item_to_entry(
-                    &item,
-                    dst_raw,
-                    dst_path,
-                    effective_did.as_deref(),
-                )))
-            }
-        };
-
         let (status, headers) = match outcome {
             GraphOutcome::Item(item) => {
-                return finalize_copied(*item, None).await;
+                return self
+                    .finish_server_side_copy(init, *item, None, parent_drive_id)
+                    .await;
             }
             GraphOutcome::Response(status, headers, _) => (status, headers),
         };
@@ -708,149 +792,28 @@ impl OnedriveBackend {
                 .get(http::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
         {
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct MonitorResp {
-                #[serde(default)]
-                status: Option<String>,
-                #[serde(default)]
-                resource_id: Option<String>,
-                #[serde(default)]
-                id: Option<String>,
-            }
-            enum MonitorStep {
-                Completed(Option<String>),
-                TerminalFail,
-                InProgress(Option<Duration>),
-                Redirect,
-                CheckDestination(Error),
-            }
-
-            let policy_cfg = self.retry_policy_config(None);
-            let deadline =
-                tokio::time::Instant::now() + self.inner.transport.config().long_control_timeout;
-            let mut poll_delay = Duration::from_millis(50);
-
-            loop {
-                let step: MonitorStep = execute_with_policy(
-                    &self.inner.transport,
-                    &self.inner.control_limiter,
-                    "GET(copy monitor)",
-                    &policy_cfg,
-                    Idempotency::Idempotent,
-                    || {
-                        let monitor_url = monitor_url.to_string();
-                        async move {
-                            // Pre-authenticated copy monitor URL (no Bearer header required).
-                            Ok(self.inner.transport.control_client().get(&monitor_url))
-                        }
-                    },
-                    |resp| {
-                        if resp.status == StatusCode::SEE_OTHER {
-                            return PolicyDecision::Ok(MonitorStep::Redirect);
-                        }
-                        if resp.status.is_success() {
-                            let header_ra = parse_retry_after(&resp.headers);
-                            return match serde_json::from_slice::<MonitorResp>(&resp.body) {
-                                Ok(m) => match m.status.as_deref() {
-                                    Some("completed") => PolicyDecision::Ok(
-                                        MonitorStep::Completed(m.resource_id.or(m.id)),
-                                    ),
-                                    Some("failed" | "deleteFailed" | "cancelled") => {
-                                        PolicyDecision::Ok(MonitorStep::TerminalFail)
-                                    }
-                                    None if m.id.is_some() => {
-                                        // reqwest auto-followed a 303 redirect to a DriveItem body.
-                                        PolicyDecision::Ok(MonitorStep::Completed(m.id))
-                                    }
-                                    _ => PolicyDecision::Ok(MonitorStep::InProgress(header_ra)),
-                                },
-                                Err(e) => PolicyDecision::Fail(Error::protocol(format!(
-                                    "decode copy monitor JSON: {e}"
-                                ))),
-                            };
-                        }
-                        if resp.status == StatusCode::UNAUTHORIZED {
-                            // If reqwest auto-followed a 303 redirect to an auth-protected Graph
-                            // item URL, check whether the destination item is already present.
-                            let err = super::classify_graph_status(
-                                "GET(copy monitor)",
-                                resp.status,
-                                &resp.headers,
-                                &resp.body,
-                                false,
-                            );
-                            return PolicyDecision::Ok(MonitorStep::CheckDestination(err));
-                        }
-                        graph_error_decision(
-                            "GET(copy monitor)",
-                            resp.status,
-                            &resp.headers,
-                            &resp.body,
-                            false,
-                        )
-                    },
+            match self
+                .monitor_copy(
+                    monitor_url,
+                    &init.dst_path,
+                    parent_drive_id.as_deref(),
+                    &dst_bp,
+                    dst_before.as_deref(),
                 )
-                .await?;
-
-                match step {
-                    MonitorStep::Completed(resource_id) => {
-                        let bp = BackendPath::new(
-                            init.dst_path.as_str(),
-                            init.dst_path.clone(),
-                            resource_id
-                                .as_deref()
-                                .and_then(|rid| encode_node_id(parent_drive_id.as_deref(), rid)),
-                        );
-                        if let Some((item, item_did)) = self.stat_graph_item_with_drive(&bp).await?
-                        {
-                            return finalize_copied(item, item_did).await;
-                        }
-                        if let Some((item, item_did)) =
-                            self.stat_graph_item_with_drive(&dst_bp).await?
-                        {
-                            return finalize_copied(item, item_did).await;
-                        }
-                        break;
-                    }
-                    MonitorStep::Redirect => {
-                        if let Some((item, item_did)) =
-                            self.stat_graph_item_with_drive(&dst_bp).await?
-                        {
-                            return finalize_copied(item, item_did).await;
-                        }
-                        break;
-                    }
-                    MonitorStep::CheckDestination(err) => {
-                        if let Some((item, item_did)) =
-                            self.stat_graph_item_with_drive(&dst_bp).await?
-                            && dst_before.as_deref() != Some(item.id.as_str())
-                        {
-                            return finalize_copied(item, item_did).await;
-                        }
-                        return Err(err);
-                    }
-                    MonitorStep::TerminalFail => return Ok(None),
-                    MonitorStep::InProgress(retry_after) => {
-                        let now = tokio::time::Instant::now();
-                        if now >= deadline {
-                            break;
-                        }
-                        let remaining = deadline.saturating_duration_since(now);
-                        let wait = retry_after
-                            .unwrap_or(poll_delay)
-                            .min(self.inner.cfg.max_retry_delay)
-                            .min(remaining);
-                        if !wait.is_zero() {
-                            self.inner.control_limiter.sleep(wait).await;
-                        }
-                        poll_delay = (poll_delay * 2).min(Duration::from_secs(2));
-                    }
+                .await?
+            {
+                CopyMonitorEnd::Copied(item, item_did) => {
+                    return self
+                        .finish_server_side_copy(init, *item, item_did, parent_drive_id)
+                        .await;
                 }
+                CopyMonitorEnd::Failed => return Ok(None),
+                CopyMonitorEnd::Unresolved => {}
             }
-
             if let Some((item, item_did)) = self.stat_graph_item_with_drive(&dst_bp).await? {
-                return finalize_copied(item, item_did).await;
+                return self
+                    .finish_server_side_copy(init, item, item_did, parent_drive_id)
+                    .await;
             }
             return Err(Error::timeout(
                 "OneDrive server-side copy monitor timed out",
@@ -858,9 +821,214 @@ impl OnedriveBackend {
         }
 
         if let Some((item, item_did)) = self.stat_graph_item_with_drive(&dst_bp).await? {
-            return finalize_copied(item, item_did).await;
+            return self
+                .finish_server_side_copy(init, item, item_did, parent_drive_id)
+                .await;
         }
         Ok(None)
+    }
+
+    /// Drive id and item id of a server-side copy's source: from its node id, or by
+    /// `stat`, following a shortcut to its target. `None` when the source cannot be copied
+    /// server-side (a folder, a package, or gone).
+    async fn copy_source_ids(
+        &self,
+        src_path: &BackendPath,
+    ) -> Result<Option<(Option<String>, String)>> {
+        if let Some(id) = &src_path.node_id {
+            let (did, iid) = decode_node_id(id.as_str());
+            return Ok(Some((did.map(str::to_string), iid.to_string())));
+        }
+        match self.stat_graph_item_with_drive(src_path).await? {
+            Some((it, remote_did)) if !it.is_folder() && !it.is_package() => {
+                if it.remote_item.is_some() {
+                    let (did, tid) = it.remote_target();
+                    Ok(Some((
+                        self.external_drive_id(did).await?.or(remote_did),
+                        tid.to_string(),
+                    )))
+                } else {
+                    Ok(Some((remote_did, it.id)))
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Poll the pre-authenticated monitor URL of an accepted `items.copy` until the copy
+    /// completes, fails, or the long control timeout passes, and locate the copied item
+    /// at `dst_path` (a destination item that was there before the copy, `dst_before`,
+    /// does not count when the monitor's answer is ambiguous).
+    async fn monitor_copy(
+        &self,
+        monitor_url: &str,
+        dst_path: &RelPath,
+        parent_drive_id: Option<&str>,
+        dst_bp: &BackendPath,
+        dst_before: Option<&str>,
+    ) -> Result<CopyMonitorEnd> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct MonitorResp {
+            #[serde(default)]
+            status: Option<String>,
+            #[serde(default)]
+            resource_id: Option<String>,
+            #[serde(default)]
+            id: Option<String>,
+        }
+        enum MonitorStep {
+            Completed(Option<String>),
+            TerminalFail,
+            InProgress(Option<Duration>),
+            Redirect,
+            CheckDestination(Error),
+        }
+
+        let policy_cfg = self.retry_policy_config(None);
+        let deadline =
+            tokio::time::Instant::now() + self.inner.transport.config().long_control_timeout;
+        let mut poll_delay = Duration::from_millis(50);
+
+        loop {
+            let step: MonitorStep = execute_with_policy(
+                &self.inner.transport,
+                &self.inner.control_limiter,
+                "GET(copy monitor)",
+                &policy_cfg,
+                Idempotency::Idempotent,
+                || {
+                    let monitor_url = monitor_url.to_string();
+                    async move {
+                        // Pre-authenticated copy monitor URL (no Bearer header required).
+                        Ok(self.inner.transport.control_client().get(&monitor_url))
+                    }
+                },
+                |resp| {
+                    if resp.status == StatusCode::SEE_OTHER {
+                        return PolicyDecision::Ok(MonitorStep::Redirect);
+                    }
+                    if resp.status.is_success() {
+                        let header_ra = parse_retry_after(&resp.headers);
+                        return match serde_json::from_slice::<MonitorResp>(&resp.body) {
+                            Ok(m) => match m.status.as_deref() {
+                                Some("completed") => PolicyDecision::Ok(MonitorStep::Completed(
+                                    m.resource_id.or(m.id),
+                                )),
+                                Some("failed" | "deleteFailed" | "cancelled") => {
+                                    PolicyDecision::Ok(MonitorStep::TerminalFail)
+                                }
+                                None if m.id.is_some() => {
+                                    // reqwest auto-followed a 303 redirect to a DriveItem body.
+                                    PolicyDecision::Ok(MonitorStep::Completed(m.id))
+                                }
+                                _ => PolicyDecision::Ok(MonitorStep::InProgress(header_ra)),
+                            },
+                            Err(e) => PolicyDecision::Fail(Error::protocol(format!(
+                                "decode copy monitor JSON: {e}"
+                            ))),
+                        };
+                    }
+                    if resp.status == StatusCode::UNAUTHORIZED {
+                        // If reqwest auto-followed a 303 redirect to an auth-protected Graph
+                        // item URL, check whether the destination item is already present.
+                        let err = super::classify_graph_status(
+                            "GET(copy monitor)",
+                            resp.status,
+                            &resp.headers,
+                            &resp.body,
+                            false,
+                        );
+                        return PolicyDecision::Ok(MonitorStep::CheckDestination(err));
+                    }
+                    graph_error_decision(
+                        "GET(copy monitor)",
+                        resp.status,
+                        &resp.headers,
+                        &resp.body,
+                        false,
+                    )
+                },
+            )
+            .await?;
+
+            match step {
+                MonitorStep::Completed(resource_id) => {
+                    let bp = BackendPath::new(
+                        dst_path.as_str(),
+                        dst_path.clone(),
+                        resource_id
+                            .as_deref()
+                            .and_then(|rid| encode_node_id(parent_drive_id, rid)),
+                    );
+                    if let Some((item, item_did)) = self.stat_graph_item_with_drive(&bp).await? {
+                        return Ok(CopyMonitorEnd::Copied(Box::new(item), item_did));
+                    }
+                    if let Some((item, item_did)) = self.stat_graph_item_with_drive(dst_bp).await? {
+                        return Ok(CopyMonitorEnd::Copied(Box::new(item), item_did));
+                    }
+                    return Ok(CopyMonitorEnd::Unresolved);
+                }
+                MonitorStep::Redirect => {
+                    if let Some((item, item_did)) = self.stat_graph_item_with_drive(dst_bp).await? {
+                        return Ok(CopyMonitorEnd::Copied(Box::new(item), item_did));
+                    }
+                    return Ok(CopyMonitorEnd::Unresolved);
+                }
+                MonitorStep::CheckDestination(err) => {
+                    if let Some((item, item_did)) = self.stat_graph_item_with_drive(dst_bp).await?
+                        && dst_before != Some(item.id.as_str())
+                    {
+                        return Ok(CopyMonitorEnd::Copied(Box::new(item), item_did));
+                    }
+                    return Err(err);
+                }
+                MonitorStep::TerminalFail => return Ok(CopyMonitorEnd::Failed),
+                MonitorStep::InProgress(retry_after) => {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        return Ok(CopyMonitorEnd::Unresolved);
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    let wait = retry_after
+                        .unwrap_or(poll_delay)
+                        .min(self.inner.cfg.max_retry_delay)
+                        .min(remaining);
+                    if !wait.is_zero() {
+                        self.inner.control_limiter.sleep(wait).await;
+                    }
+                    poll_delay = (poll_delay * 2).min(Duration::from_secs(2));
+                }
+            }
+        }
+    }
+
+    /// Give the copied `item` the source's mtime and return its entry. `item_drive_id`
+    /// falls back to the destination parent's drive.
+    async fn finish_server_side_copy(
+        &self,
+        init: &UploadInit,
+        item: GraphItem,
+        item_drive_id: Option<String>,
+        parent_drive_id: Option<String>,
+    ) -> Result<Option<Entry>> {
+        let effective_did = item_drive_id.or(parent_drive_id);
+        let item = self
+            .patch_item_mtime(
+                item,
+                init.src_mtime_ns,
+                "server_side_copy",
+                effective_did.as_deref(),
+            )
+            .await?;
+        let dst_path = init.dst_path.clone();
+        let dst_raw = dst_path.as_str().to_string();
+        Ok(Some(self.item_to_entry(
+            &item,
+            dst_raw,
+            dst_path,
+            effective_did.as_deref(),
+        )))
     }
 
     pub(super) async fn about_impl(&self) -> Result<Option<StorageQuota>> {
@@ -908,10 +1076,39 @@ impl OnedriveBackend {
     }
 }
 
+/// Maximum concurrent `children` page requests during a listing.
+const MAX_LIST_CONCURRENCY: usize = 8;
+/// Bounded output channel capacity for listings.
+const LIST_CHANNEL_CAPACITY: usize = 256;
+
 struct DirTask {
     raw_rel: String,
     item_id: Option<String>,
     drive_id: Option<String>,
+}
+
+/// One page of one directory still to be fetched.
+struct PendingPage {
+    url: String,
+    dir: DirTask,
+}
+
+struct ListCtx {
+    base_depth: usize,
+    effective_max_depth: Option<usize>,
+    pruner: Option<rship_core::backend::DirPruner>,
+}
+
+fn dir_depth(raw_rel: &str) -> usize {
+    raw_rel.split('/').filter(|s| !s.is_empty()).count()
+}
+
+fn missing_prefix_error(prefix: &RelPath) -> Error {
+    if prefix.is_root() {
+        Error::not_found("OneDrive drive root does not exist")
+    } else {
+        Error::not_found(format!("OneDrive path `{prefix}` does not exist"))
+    }
 }
 
 /// `dst` is a plain file with `src`'s size, and their content hashes agree whenever both
@@ -936,6 +1133,16 @@ fn graph_items_match(src: &GraphItem, dst: &GraphItem) -> bool {
         }
         _ => true,
     }
+}
+
+/// How monitoring an accepted OneDrive `items.copy` ended.
+enum CopyMonitorEnd {
+    /// The copy completed and the copied item (with its drive id) was found.
+    Copied(Box<GraphItem>, Option<String>),
+    /// Graph reported that the copy failed or was cancelled.
+    Failed,
+    /// The monitor ended, or the deadline passed, without locating the item.
+    Unresolved,
 }
 
 #[cfg(test)]

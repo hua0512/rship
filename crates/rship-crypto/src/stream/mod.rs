@@ -5,6 +5,7 @@
 //! once per file and running hardware-accelerated (AVX2 / AVX-512 / NEON via `aws-lc-rs`)
 //! IETF `ChaCha20-Poly1305(subkey, [0,0,0,0] || tail8)` for every 64 KiB block.
 
+pub(crate) mod ledger;
 #[cfg(test)]
 mod tests;
 
@@ -15,8 +16,11 @@ use rand::Rng;
 use rship_core::source::ByteStream;
 use rship_core::{Error, Result};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use zeroize::Zeroize;
+
+use ledger::NonceLedger;
 
 pub const HEADER_MAGIC: [u8; 8] = *b"RSHIPCR1";
 pub const FORMAT_VERSION: u8 = 1;
@@ -424,6 +428,7 @@ pub struct StreamEncryptor {
     out_frame: BytesMut,
     pending_empty_final: bool,
     done: bool,
+    ledger: Option<Arc<NonceLedger>>,
 }
 
 impl StreamEncryptor {
@@ -485,7 +490,29 @@ impl StreamEncryptor {
             out_frame: BytesMut::new(),
             pending_empty_final: expected_pt_len == 0 && is_final_segment,
             done: false,
+            ledger: None,
         }
+    }
+
+    /// Check every sealed block against `ledger` before it is emitted (see [`NonceLedger`]).
+    pub(crate) fn with_nonce_ledger(mut self, ledger: Option<Arc<NonceLedger>>) -> Self {
+        self.ledger = ledger;
+        self
+    }
+
+    /// Record or verify the tag of block `idx` in the nonce ledger. On a mismatch the sealed
+    /// ciphertext still staged in this encryptor is wiped so it can never be emitted.
+    fn check_sealed(&mut self, idx: u64, tag: &[u8]) -> Result<()> {
+        if let Some(ledger) = &self.ledger
+            && let Err(e) = ledger.check_or_record(idx, tag)
+        {
+            self.block.as_mut().zeroize();
+            self.block.clear();
+            self.out_frame.as_mut().zeroize();
+            self.out_frame.clear();
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn seal_block(&mut self, is_last: bool) -> Result<Bytes> {
@@ -494,6 +521,9 @@ impl StreamEncryptor {
         self.next_chunk_idx += 1;
         self.emitted_pt_len = self.emitted_pt_len.saturating_add(pt_len);
         encrypt_chunk_in_place(&self.cipher, idx, is_last, &mut self.block)?;
+        let mut tag = [0u8; TAG_LEN];
+        tag.copy_from_slice(&self.block[self.block.len() - TAG_LEN..]);
+        self.check_sealed(idx, &tag)?;
         Ok(self.block.split().freeze())
     }
 
@@ -518,6 +548,7 @@ impl StreamEncryptor {
             .key
             .seal_in_place_separate_tag(nonce, Aad::from(&aad), &mut self.out_frame[start..])
             .map_err(|_| Error::protocol("AEAD encryption failed"))?;
+        self.check_sealed(idx, tag.as_ref())?;
         self.out_frame.extend_from_slice(tag.as_ref());
         Ok(())
     }
@@ -532,6 +563,7 @@ impl StreamEncryptor {
             .key
             .seal_in_place_separate_tag(nonce, Aad::from(&aad), &mut self.out_frame[start..])
             .map_err(|_| Error::protocol("AEAD encryption failed"))?;
+        self.check_sealed(idx, tag.as_ref())?;
         self.out_frame.extend_from_slice(tag.as_ref());
         Ok(())
     }
@@ -550,6 +582,7 @@ impl StreamEncryptor {
             .key
             .seal_in_place_separate_tag(nonce, Aad::from(&aad), &mut self.out_frame[start..])
             .map_err(|_| Error::protocol("AEAD encryption failed"))?;
+        self.check_sealed(idx, tag.as_ref())?;
         self.out_frame.extend_from_slice(tag.as_ref());
         Ok(())
     }

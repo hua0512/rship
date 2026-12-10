@@ -13,11 +13,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc;
 
 use crate::common::http::{Idempotency, PolicyDecision, ReconcileAction};
+use crate::common::objstore::SkippedListingKeys;
 use crate::gcs::config::gcs_encode_object_name;
 
 use super::{
-    GcsBackend, GcsListResponse, GcsObject, META_OP_ID, append_dst_precondition_query,
-    map_gcs_http_error_with_headers,
+    ControlRequest, GcsBackend, GcsListResponse, GcsObject, META_OP_ID,
+    append_dst_precondition_query, map_gcs_http_error_with_headers, parse_gcs_list_response,
 };
 
 static RENAME_OP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -101,69 +102,108 @@ impl GcsBackend {
         Ok(None)
     }
 
+    /// Fetch one `objects.list` page. A `404` means the bucket itself does not exist
+    /// (a prefix with no objects lists as an empty page) and is returned as `NotFound`;
+    /// a `200` that is not an `objects.list` reply is an error.
+    pub(super) async fn list_objects_page(
+        &self,
+        list_prefix: &str,
+        delimiter: Option<&str>,
+        max_results: u32,
+        page_token: Option<&str>,
+        start_offset: Option<&str>,
+    ) -> Result<GcsListResponse> {
+        let mut url = self.bucket_objects_api_url()?;
+        {
+            let mut qp = url.query_pairs_mut();
+            qp.append_pair("maxResults", &max_results.clamp(1, 1000).to_string());
+            if !list_prefix.is_empty() {
+                qp.append_pair("prefix", list_prefix);
+            }
+            if let Some(d) = delimiter {
+                qp.append_pair("delimiter", d);
+            }
+            if let Some(tok) = page_token {
+                qp.append_pair("pageToken", tok);
+            } else if let Some(so) = start_offset {
+                qp.append_pair("startOffset", so);
+            }
+            self.append_user_project_pair(&mut qp);
+        }
+        let bucket = self.inner.cfg.bucket.clone();
+        self.control_request_with_policy(
+            "GCS list objects",
+            ControlRequest {
+                method: Method::GET,
+                url: url.as_str(),
+                extra_headers: HeaderMap::new(),
+                body: None,
+            },
+            false,
+            Idempotency::Idempotent,
+            |resp| {
+                if resp.status == StatusCode::NOT_FOUND {
+                    return PolicyDecision::Fail(Error::not_found(format!(
+                        "GCS bucket `{bucket}` does not exist (HTTP 404 listing objects)"
+                    )));
+                }
+                if !resp.status.is_success() {
+                    return PolicyDecision::from_error(map_gcs_http_error_with_headers(
+                        "GCS list objects",
+                        resp.status,
+                        Some(&resp.headers),
+                        &resp.body,
+                    ));
+                }
+                match parse_gcs_list_response(&resp.body) {
+                    Ok(page) => PolicyDecision::Ok(page),
+                    Err(e) => PolicyDecision::from_error(e),
+                }
+            },
+        )
+        .await
+    }
+
     pub(super) async fn list_stream_impl(
         &self,
         prefix: &RelPath,
         recursive: bool,
     ) -> Result<EntryStream> {
         let list_prefix = self.list_prefix_for(prefix);
+        let delimiter = (!recursive).then_some("/");
+        // The first page is fetched before the stream is returned so a missing bucket fails
+        // the call itself with `NotFound` (the missing-root contract).
+        let first = self
+            .list_objects_page(&list_prefix, delimiter, 1000, None, None)
+            .await?;
 
         let this = self.clone();
         let (tx, rx) = mpsc::channel::<Result<Entry>>(256);
 
         tokio::spawn(async move {
+            let skipped = SkippedListingKeys::default();
+            let mut next = Some(first);
             let mut page_token: Option<String> = None;
             loop {
-                let mut url = match this.bucket_objects_api_url() {
-                    Ok(u) => u,
-                    Err(e) => {
-                        let _ = tx.send(Err(e)).await;
-                        return;
-                    }
-                };
-                {
-                    let mut qp = url.query_pairs_mut();
-                    qp.append_pair("maxResults", "1000");
-                    if !list_prefix.is_empty() {
-                        qp.append_pair("prefix", &list_prefix);
-                    }
-                    if !recursive {
-                        qp.append_pair("delimiter", "/");
-                    }
-                    if let Some(tok) = &page_token {
-                        qp.append_pair("pageToken", tok);
-                    }
-                    this.append_user_project_pair(&mut qp);
-                }
-
-                let (status, _, body) = match this
-                    .control_request(
-                        "GCS list objects",
-                        Method::GET,
-                        url.as_str(),
-                        HeaderMap::new(),
-                        None,
-                        true,
-                    )
-                    .await
-                {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let _ = tx.send(Err(e)).await;
-                        return;
-                    }
-                };
-                if status == StatusCode::NOT_FOUND {
-                    return;
-                }
-                let page: GcsListResponse = match serde_json::from_slice(&body) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        let _ = tx
-                            .send(Err(Error::protocol(format!("parse GCS list JSON: {e}"))))
-                            .await;
-                        return;
-                    }
+                let page = match next.take() {
+                    Some(page) => page,
+                    None => match this
+                        .list_objects_page(
+                            &list_prefix,
+                            delimiter,
+                            1000,
+                            page_token.as_deref(),
+                            None,
+                        )
+                        .await
+                    {
+                        Ok(page) => page,
+                        // Includes a `404` on a later page: never a clean end of stream.
+                        Err(e) => {
+                            let _ = tx.send(Err(e)).await;
+                            break;
+                        }
+                    },
                 };
 
                 for pfx in page.prefixes {
@@ -195,13 +235,7 @@ impl GcsBackend {
                                 return;
                             }
                         }
-                        Err(e) => {
-                            tracing::warn!(
-                                prefix = %pfx,
-                                error = %e,
-                                "skipping GCS directory prefix with invalid relative path"
-                            );
-                        }
+                        Err(e) => skipped.record(&pfx, &e),
                     }
                 }
 
@@ -222,21 +256,30 @@ impl GcsBackend {
                             }
                         }
                         Ok(None) => {}
+                        Err(e) if e.kind == ErrorKind::InvalidPath => skipped.record(&obj.name, &e),
                         Err(e) => {
-                            tracing::warn!(
-                                object = %obj.name,
-                                error = %e,
-                                "skipping GCS object with invalid relative path"
-                            );
+                            let _ = tx.send(Err(e)).await;
+                            return;
                         }
                     }
                 }
 
                 match page.next_page_token {
-                    Some(tok) if !tok.is_empty() => page_token = Some(tok),
+                    Some(tok) if !tok.is_empty() => {
+                        if page_token.as_deref() == Some(tok.as_str()) {
+                            let _ = tx
+                                .send(Err(Error::protocol(
+                                    "GCS objects.list returned the same nextPageToken twice",
+                                )))
+                                .await;
+                            break;
+                        }
+                        page_token = Some(tok);
+                    }
                     _ => break,
                 }
             }
+            skipped.report("gcs", &list_prefix);
         });
 
         Ok(crate::common::http::rx_to_entry_stream(rx))
@@ -255,44 +298,19 @@ impl GcsBackend {
         let mut last_wire_key = None;
         let mut next_cursor: Option<String>;
 
+        let skipped = SkippedListingKeys::default();
         loop {
-            let mut url = self.bucket_objects_api_url()?;
-            {
-                let mut qp = url.query_pairs_mut();
-                qp.append_pair("maxResults", &max_keys.clamp(1, 1000).to_string());
-                if !list_prefix.is_empty() {
-                    qp.append_pair("prefix", &list_prefix);
-                }
-                if let Some(tok) = &current_continuation {
-                    qp.append_pair("pageToken", tok);
-                } else if let Some(sa) = start_after {
-                    // GCS `startOffset` is inclusive; skip any returned key `<= sa` below.
-                    let full_sa = format!("{list_prefix}{sa}");
-                    qp.append_pair("startOffset", &full_sa);
-                }
-                self.append_user_project_pair(&mut qp);
-            }
-            let (status, _, body) = self
-                .control_request(
-                    "GCS list objects",
-                    Method::GET,
-                    url.as_str(),
-                    HeaderMap::new(),
+            // GCS `startOffset` is inclusive; keys `<= start_after` are skipped below.
+            let full_sa = start_after.map(|sa| format!("{list_prefix}{sa}"));
+            let page = self
+                .list_objects_page(
+                    &list_prefix,
                     None,
-                    true,
+                    max_keys,
+                    current_continuation.as_deref(),
+                    full_sa.as_deref(),
                 )
                 .await?;
-            if status == StatusCode::NOT_FOUND {
-                return Ok(OrderedListPage {
-                    entries: Vec::new(),
-                    is_truncated: false,
-                    next_cursor: None,
-                    last_wire_key: None,
-                    supports_start_after: true,
-                });
-            }
-            let page: GcsListResponse = serde_json::from_slice(&body)
-                .map_err(|e| Error::protocol(format!("parse GCS list JSON: {e}")))?;
 
             let mut last_dir: Option<String> = None;
             for obj in page.items {
@@ -323,13 +341,10 @@ impl GcsBackend {
                                 entries.push(entry);
                             }
                             Ok(None) => {}
-                            Err(e) => {
-                                tracing::warn!(
-                                    object = %obj.name,
-                                    error = %e,
-                                    "skipping GCS directory marker with invalid relative path"
-                                );
+                            Err(e) if e.kind == ErrorKind::InvalidPath => {
+                                skipped.record(&obj.name, &e);
                             }
+                            Err(e) => return Err(e),
                         }
                     }
                     continue;
@@ -337,13 +352,8 @@ impl GcsBackend {
                 match self.object_to_entry_rel(&obj, rel_raw) {
                     Ok(Some(entry)) => entries.push(entry),
                     Ok(None) => {}
-                    Err(e) => {
-                        tracing::warn!(
-                            object = %obj.name,
-                            error = %e,
-                            "skipping GCS object with invalid relative path"
-                        );
-                    }
+                    Err(e) if e.kind == ErrorKind::InvalidPath => skipped.record(&obj.name, &e),
+                    Err(e) => return Err(e),
                 }
             }
 
@@ -359,6 +369,7 @@ impl GcsBackend {
             current_continuation = next_cursor.clone();
         }
 
+        skipped.report("gcs", &list_prefix);
         Ok(OrderedListPage {
             entries,
             is_truncated: next_cursor.is_some(),
@@ -406,63 +417,58 @@ impl GcsBackend {
             return Ok(());
         }
         let full_key = self.inner.cfg.full_key(path.raw_path());
+        let marker = format!("{}/", full_key.trim_end_matches('/'));
         match path.kind {
-            Some(EntryKind::Directory) => {
-                let marker = format!("{}/", full_key.trim_end_matches('/'));
-                let murl = self.object_api_url(&marker)?;
-                let _ = self
-                    .control_request(
-                        "GCS delete dir marker",
-                        Method::DELETE,
-                        murl.as_str(),
-                        HeaderMap::new(),
-                        None,
-                        true,
-                    )
-                    .await?;
-            }
-            Some(EntryKind::File) => {
-                let url = self.object_api_url(&full_key)?;
-                let _ = self
-                    .control_request(
-                        "GCS delete",
-                        Method::DELETE,
-                        url.as_str(),
-                        HeaderMap::new(),
-                        None,
-                        true,
-                    )
-                    .await?;
-            }
+            Some(EntryKind::Directory) => self.delete_empty_dir(path, &marker).await,
+            Some(EntryKind::File) => self
+                .delete_object("GCS delete", &full_key)
+                .await
+                .map(|_| ()),
             _ => {
-                let url = self.object_api_url(&full_key)?;
-                let (status, _, _) = self
-                    .control_request(
-                        "GCS delete",
-                        Method::DELETE,
-                        url.as_str(),
-                        HeaderMap::new(),
-                        None,
-                        true,
-                    )
-                    .await?;
-                if status == StatusCode::NOT_FOUND {
-                    let marker = format!("{}/", full_key.trim_end_matches('/'));
-                    let murl = self.object_api_url(&marker)?;
-                    let _ = self
-                        .control_request(
-                            "GCS delete dir marker",
-                            Method::DELETE,
-                            murl.as_str(),
-                            HeaderMap::new(),
-                            None,
-                            true,
-                        )
-                        .await?;
+                // Unknown kind: the object `full_key` if it exists, else the directory.
+                if self.delete_object("GCS delete", &full_key).await? {
+                    return Ok(());
                 }
+                self.delete_empty_dir(path, &marker).await
             }
         }
-        Ok(())
+    }
+
+    /// `DELETE` one object; `Ok(false)` when it did not exist.
+    async fn delete_object(&self, context: &str, full_key: &str) -> Result<bool> {
+        let url = self.object_api_url(full_key)?;
+        let (status, _, _) = self
+            .control_request(
+                context,
+                Method::DELETE,
+                url.as_str(),
+                HeaderMap::new(),
+                None,
+                true,
+            )
+            .await?;
+        Ok(status != StatusCode::NOT_FOUND)
+    }
+
+    /// Delete the directory marker `marker` (`"<dir>/"`) only when no other object lives
+    /// under it: `delete` is never recursive (contract C2). Raw object names count,
+    /// including ones the listing cannot represent as paths.
+    async fn delete_empty_dir(&self, path: &BackendPath, marker: &str) -> Result<()> {
+        let page = match self.list_objects_page(marker, None, 2, None, None).await {
+            Ok(page) => page,
+            // No bucket: there is nothing to delete.
+            Err(e) if e.kind == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if let Some(child) = page.items.iter().find(|o| o.name != marker) {
+            return Err(Error::directory_not_empty(format!(
+                "GCS directory `{}` is not empty (contains `{}`)",
+                path.nfc_path, child.name
+            )));
+        }
+        self.delete_object("GCS delete dir marker", marker)
+            .await
+            .map(|_| ())
     }
 
     pub(super) async fn compute_hash_impl(
@@ -564,10 +570,12 @@ impl GcsBackend {
             let step = self
                 .control_request_with_reconcile(
                     "GCS rewriteTo server-side copy",
-                    Method::POST,
-                    url.as_str(),
-                    headers,
-                    Some(meta_body.clone()),
+                    ControlRequest {
+                        method: Method::POST,
+                        url: url.as_str(),
+                        extra_headers: headers,
+                        body: Some(meta_body.clone()),
+                    },
                     true,
                     Idempotency::NonIdempotent,
                     |resp| {

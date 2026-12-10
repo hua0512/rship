@@ -239,7 +239,10 @@ async fn onedrive_server_side_copy_survives_slow_monitor_and_handles_delete_fail
     let short_timeout_backend = make_backend_with_cfg(
         &base_url,
         OnedriveConfig::new("od-copy-timeout"),
-        TransportConfig::default().with_long_control_timeout(Duration::from_millis(150)),
+        // `long_control_timeout` is never below `control_timeout`, so lower both.
+        TransportConfig::default()
+            .with_control_timeout(Duration::from_millis(150))
+            .with_long_control_timeout(Duration::from_millis(150)),
     );
     let err = short_timeout_backend
         .server_side_copy(

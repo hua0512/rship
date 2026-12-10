@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <strong>Move millions of files across 10 clouds — fast, crash-safe, and under 64 MiB of RAM.</strong>
+  <strong>Copy, sync and back up files across 8 cloud providers and local disks: resumable after a crash, with client-side encryption and a small memory footprint.</strong>
 </p>
 
 <p align="center">
@@ -20,7 +20,7 @@
 <p align="center">
   <a href="https://hua0512.github.io/rship/"><strong>Explore the Docs »</strong></a><br />
   <a href="https://hua0512.github.io/rship/guide/getting-started">Quick Start</a> ·
-  <a href="https://hua0512.github.io/rship/providers/">10 Providers</a> ·
+  <a href="https://hua0512.github.io/rship/providers/">10 Backends</a> ·
   <a href="https://hua0512.github.io/rship/sdk/embedding">Rust SDK</a> ·
   <a href="https://hua0512.github.io/rship/benchmarks/">Benchmarks</a> ·
   <a href="https://hua0512.github.io/rship/privacy">Privacy Policy</a>
@@ -39,27 +39,27 @@ $ rship copy ./photos gdrive:backups/photos --adaptive --bwlimit 20M
   [S] photos/meta/exif_0412.json            ━━━━━━━━━━━━━━━━  100%  420.0 KiB/s
 ```
 
-**`rship`** is a modern, local-first cloud transfer and sync engine written in Rust — built as a blazing-fast, tiny-memory alternative to `rclone` that won't OOM your VPS, drop your progress on a crash, or duplicate your files.
+**`rship`** is a local-first cloud transfer and sync engine written in Rust, an alternative to `rclone` for small machines: it keeps memory low, resumes interrupted transfers from an on-disk journal, and checks what is already on the destination before it retries, so a retry does not leave duplicates.
 
 ## Why `rship`?
 
-- **Tiny, predictable memory (`<= 64 MiB` RSS)** — Every local NVMe, 1M-file SQLite diff, and live 1 Gbps Google Drive workload stays **strictly under 64 MiB RSS** out of the box (up to **6.8× less RAM** than `rclone`: `54.8 MiB` vs `374.5 MiB` on 4×64 MiB parallel Drive uploads, `31.6 MiB` on 4-stream downloads, and `25.2 MiB` on 1,000,000-file diffs).
-- **Crash-proof resume, zero duplicates** — Hit `Ctrl+C`, lose Wi-Fi, or survive a sudden `SIGKILL`. Re-run `rship resume` and pick up bit-exact where you left off.
-- **Drop-in `rclone.conf` migration** — Already have remotes configured? Import 8 cloud providers in one command, including obscured passwords.
-- **Fast, zero-knowledge encryption** — Wrap any cloud in a seekable encrypted vault (`1,214 MiB/s` local throughput at `52.9 MiB` RSS — `4.07×` faster and `1.5×` less RAM than `rclone crypt`) and read byte ranges without downloading the whole file.
-- **Safe sync & two-way `bisync`** — Never wipes your destination if a network glitch cuts a scan short, and keeps both copies on conflicts by default.
-- **Self-contained single binary** — Bundled SQLite and hardware-accelerated crypto with an interactive terminal dashboard, plus a clean **Rust SDK** (`rship`) when you want to embed transfers directly in your app.
+- **Low memory** — CI tests fail if peak RSS goes over 64 MiB in the gated workloads: a 1 GiB streamed copy, 16 concurrent transfers, 100,000- and 1,000,000-row sync diffs, and a warm local sync of 100,000 files. Lists that grow with the tree are capped and move to disk. Known exceptions: the first `bisync` of a 100,000-file pair measured up to 66 MiB, the hand-run Google Drive change catch-up test measured 64–66 MiB on a 16-core machine, `purge` holds its whole listing in memory, and a vault created with `--kdf-memory 64M` or more goes above 64 MiB when opened ([details](https://hua0512.github.io/rship/benchmarks/#where-the-64-mib-figure-holds)). On 4×64 MiB parallel Drive uploads, rship 0.1.0 used **6.8× less** memory than a 2022 build of `rclone` (`54.8 MiB` vs `374.5 MiB`).
+- **Resumable after a crash** — After `Ctrl+C`, a dropped connection or `SIGKILL`, `rship resume` continues from the last checkpoint instead of starting over.
+- **`rclone.conf` import** — Import remotes for all 8 cloud providers in one command, including obscured passwords.
+- **Client-side encryption** — Wrap any backend in a seekable encrypted vault (`1,214 MiB/s` local throughput at `52.9 MiB` RSS in our benchmark) and read byte ranges without downloading the whole file. Contents and names are encrypted on your machine; the provider still sees sizes, folder structure and timestamps ([details](https://hua0512.github.io/rship/guide/encryption#what-the-storage-provider-can-see-and-do)).
+- **Careful `sync` and two-way `bisync`** — A source path that does not exist (a typo, an unmounted disk) fails the run before anything changes, and a listing that fails or is incomplete turns off deletes for that run. An existing but empty source still means "delete everything" (with a warning), so set `--max-delete` in scheduled jobs. `bisync` keeps both copies on conflict by default.
+- **Single binary** — Bundled SQLite, hardware-accelerated crypto and a terminal dashboard, plus a **Rust SDK** (`rship`) to embed transfers in your own application.
 
 ---
 
 ## Performance Highlights
 
-Head-to-head release benchmarks (MD5 bit-exact verified, default tuned `mimalloc` build) on **1 Gbps Linux VPS** (live Google Drive vs `rclone v1.60.1-DEV`, Linux `wait4 ru_maxrss`) and **Windows 11 NVMe** (vs `rclone v1.76.0`, Win32 `PeakWorkingSetSize`) — see [full benchmarks](https://hua0512.github.io/rship/benchmarks/):
+Measured with **rship 0.1.0** (default `mimalloc` build, MD5-verified output). **The Google Drive comparisons are against `rclone v1.60.1-DEV`, a 2022 build**; the Windows 11 NVMe comparisons are against `rclone v1.76.0`. Current rclone releases may perform differently on Drive, and these figures have not been re-measured for later rship versions. Linux peaks are `wait4` `ru_maxrss`, Windows peaks `PeakWorkingSetSize`. See the [full benchmarks](https://hua0512.github.io/rship/benchmarks/) for setup and method.
 
-| Workload | `rship 0.1.0` | `rclone` | Highlight |
+| Workload | `rship 0.1.0` | `rclone` (GDrive rows: v1.60.1-DEV, 2022 · local rows: v1.76.0) | Highlight |
 | :--- | :--- | :--- | :--- |
 | **GDrive 128 MiB 4-Stream Download (1G)** | **Up to 77.1 MiB/s** · **31.6 MiB RAM** | 21.1 MiB/s · 55.6–59.6 MiB RAM | **Up to 3.66× faster · 1.8× less RAM** |
-| **GDrive 4×64 MiB Parallel Upload (1G)** | **Up to 32.1 MiB/s** · **54.8 MiB RAM** | 28.9 MiB/s (`64M`) · 374.5 MiB RAM | **6.8× less RAM · strictly `< 64 MiB`** |
+| **GDrive 4×64 MiB Parallel Upload (1G)** | **Up to 32.1 MiB/s** · **54.8 MiB RAM** | 28.9 MiB/s (`64M`) · 374.5 MiB RAM | **6.8× less RAM** |
 | **GDrive 128 MiB Single Upload (1G)** | **Up to 27.6 MiB/s** · **29.4 MiB RAM** | 17.9–23.2 MiB/s · 75.8–132.5 MiB RAM | **Up to 1.54× faster · 2.6–4.5× less RAM** |
 | **GDrive 64 MiB Crypt Up / Down (1G)** | **11.2–12.1 / 13.0–26.2 MiB/s** · **47.1 / 45.5 MiB** | 7.6–8.3 / 9.5–13.4 MiB/s · 147.9 / 70.8 MiB | **1.35–1.95× faster · up to 3.1× less RAM** |
 | **GDrive Warm Sync (`changes.list`, 1G)** | **285–304 ms** · **31.1 MiB RAM** | 1,239–1,305 ms · 52.7 MiB RAM | **4.1–4.6× faster · 1.7× less RAM** |
@@ -68,9 +68,9 @@ Head-to-head release benchmarks (MD5 bit-exact verified, default tuned `mimalloc
 | **5,000-File Warm Sync** | **27.6 ms** · **26.3 MiB RAM** | 132.0 ms · 65.8 MiB RAM | **4.78× faster · 2.5× less RAM** |
 | **5,000-File Warm Bisync (`--transfers 16`)** | **42.5 ms** · **25.3 MiB RAM** | 206.9 ms · 58.9 MiB RAM | **4.87× faster · 2.3× less RAM** |
 | **5,000-File Read-Only `ls -r` (Lazy Zero-DB)** | **23.7 ms** · **15.5 MiB RAM** | 103.4 ms · 51.1 MiB RAM | **4.36× faster · 3.3× less RAM** |
-| **1,000,000-Row Sync Diff (Release)** | **1.55 s** · **25.2 MiB RAM** | — | **`~39%` of 64 MiB cap (`16.6 MiB` sys alloc)** |
+| **1,000,000-Row Sync Diff (Release)** | **1.55 s** · **25.2 MiB RAM** | — | **`~39%` of 64 MiB (`16.6 MiB` with the system allocator)** |
 
-<sub>`rship-cli` tunes `mimalloc` v3 at startup (`no_thp`, lazy arena commit, immediate cross-thread page reclaim, 20 ms arena purge) and bounds Tokio async workers (`2..=8`) so every workload stays under `64 MiB` RSS without sacrificing throughput. Build with `--no-default-features --features all-backends` to use the platform system allocator instead.</sub>
+<sub>`rship-cli` tunes `mimalloc` v3 at startup (`no_thp`, lazy arena commit, immediate cross-thread page reclaim, 20 ms arena purge) and bounds Tokio async workers (`2..=8`) to keep peak RSS low. Build with `--no-default-features --features all-backends` to use the platform system allocator instead.</sub>
 
 ---
 
@@ -95,8 +95,6 @@ Head-to-head release benchmarks (MD5 bit-exact verified, default tuned `mimalloc
 
 ### 1. Install
 
-Install the latest release cleanly (verifies `SHA256SUMS.txt` automatically):
-
 ```bash
 # macOS / Linux
 curl -fsSL https://hua0512.github.io/rship/install.sh | sh
@@ -106,6 +104,8 @@ curl -fsSL https://hua0512.github.io/rship/install.sh | sh
 # Windows (PowerShell)
 irm https://hua0512.github.io/rship/install.ps1 | iex
 ```
+
+The installers check the archive against `SHA256SUMS.txt` from the same release. That catches a corrupted or truncated download, but not a release whose files were replaced together. Releases after v0.1.1 also carry build-provenance attestations, which the installers verify when the GitHub CLI (`gh`) is installed and logged in; add `--require-attestation` (`sh -s -- --require-attestation`, or `RSHIP_REQUIRE_ATTESTATION=1` on Windows) to refuse an install without that check. v0.1.0 and v0.1.1 have no attestations. See the [installation guide](https://hua0512.github.io/rship/guide/getting-started#installation).
 
 Or download a prebuilt archive directly from [GitHub Releases (Latest)](https://github.com/hua0512/rship/releases/latest) (includes `SHA256SUMS.txt`):
 
@@ -124,14 +124,21 @@ Extract `rship` (or `rship.exe`) into a directory on your `PATH`, or see the [In
 # Import existing rclone remotes in one shot (preview first with --dry-run)
 rship config import-rclone
 
-# Or connect a cloud directly
-rship auth gdrive gdrive --client-id <CLIENT_ID> --client-secret <CLIENT_SECRET>
-rship auth s3 r2 --provider r2 --bucket backups --region auto --endpoint <ENDPOINT>
-rship auth crypt vault --target r2:encrypted-vault --password "strong-passphrase"
+# Or connect a cloud directly. In a terminal, secrets you leave out are prompted for without echo.
+rship auth gdrive gdrive --client-id <CLIENT_ID>
+rship auth s3 r2 --provider r2 --bucket backups --region auto --endpoint <ENDPOINT> --access-key-id <KEY_ID>
+rship auth crypt vault --target r2:encrypted-vault
+
+# In scripts, pass secrets through the environment or a file, not as flag values
+RSHIP_AUTH_S3_SECRET_ACCESS_KEY="$(pass show r2/secret)" rship auth s3 r2 --provider r2 \
+  --bucket backups --region auto --endpoint <ENDPOINT> --access-key-id <KEY_ID>
+pass show rship/vault | rship auth crypt vault --target r2:encrypted-vault --password-file -
 
 # Optional: lock secrets into your OS Keyring (Windows / macOS / Linux)
 rship auth keyring-migrate
 ```
+
+A secret passed as a flag value (`--password ...`) ends up in your shell history and is visible to other users in `ps`. Every secret flag also reads `RSHIP_AUTH_<PROVIDER>_<FLAG>` and `--<flag>-file PATH` (`-` for stdin). A new passphrase vault records a random salt in `config.toml`: back up that entry, because the passphrase alone cannot open the vault ([encryption guide](https://hua0512.github.io/rship/guide/encryption)).
 
 ### 3. Transfer, Sync, Verify & Resume
 

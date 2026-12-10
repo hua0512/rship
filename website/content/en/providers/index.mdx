@@ -4,7 +4,9 @@ description: Directory of built-in storage backends, per-provider setup guides, 
 section: providers
 ---
 
-Every backend in `rship` is **streaming, feature-gated, crash-resumable, and verified against the universal conformance suite**.
+`rship` has 10 built-in backends: 8 cloud providers (Google Drive, S3-compatible storage, Dropbox, Google Cloud Storage, Azure Blob, OneDrive/SharePoint, WebDAV, SFTP), the local filesystem, and the `crypt` encryption overlay. Every backend is **streaming, feature-gated, crash-resumable, and verified against the universal conformance suite**.
+
+Every backend also follows the same listing and delete rules, checked by the conformance suite: listing a missing bucket or container, or a missing folder on a backend with real folders, is an error (`NotFound`, exit code `3`) rather than an empty listing, anything a backend cannot list completely makes the listing report itself incomplete (so `sync` deletes nothing on that run), and deleting a directory never removes anything inside it. Each provider page lists the details. Except for the local filesystem, SFTP (an in-process SSH server) and S3 (also run against a real S3-compatible server in CI), these tests run against mock servers, not the live services; see the verification matrix in [`CONTRIBUTING.md`](https://github.com/hua0512/rship/blob/main/CONTRIBUTING.md#provider-test-verification-matrix).
 
 ## Provider Directory
 

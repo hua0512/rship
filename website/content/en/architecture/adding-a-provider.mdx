@@ -4,16 +4,21 @@ description: 4-step recipe to implement a feature-gated StorageBackend inside rs
 section: sdk
 ---
 
-`rship` keeps its workspace permanently lean at **7 crates** while already shipping **10 built-in providers**. Adding a new storage backend never requires adding a workspace crate—implement one feature-gated module inside `rship-backends`, wire config/factory once in `rship`, and register a thin `ProviderAdapter` in `rship-cli`.
+`rship` keeps its workspace at **7 crates** while shipping **10 built-in backends** (8 cloud providers, the local filesystem, and the `crypt` overlay). Adding a new storage backend never requires adding a workspace crate—implement one feature-gated module inside `rship-backends`, wire config/factory once in `rship`, and register a thin `ProviderAdapter` in `rship-cli`.
 
 ## Core Invariants Every Provider Must Uphold
 
-1. **Low Memory (`<= 64 MiB` RSS)**: Stream directory entries over bounded `mpsc::channel(256)` (`EntryStream`), stream upload bodies directly without collecting large files into RAM, and return `DataSource::RemoteRangeReadable` from `open_read` for zero-RAM cloud-to-cloud relays.
-2. **Crash-Resumable Uploads**: Declare exact geometry in `Capabilities` (`UploadTopology::Sequential` or `ParallelParts`, `ChunkAlignment`, `single_shot_max_bytes`, `default_chunk_size`) and implement `begin_upload`, `query_upload`, `upload_chunk`, `finish_upload`, `abort_upload`, and `reconcile_operation`.
-3. **Reuse Shared Infrastructure**:
+1. **Bounded Memory**: Stream directory entries over bounded `mpsc::channel(256)` (`EntryStream`), stream upload bodies directly without collecting large files into RAM, and return `DataSource::RemoteRangeReadable` from `open_read` for cloud-to-cloud relays without buffering.
+2. **Listing and Delete Contracts** (the engine's delete safety depends on them):
+   - **A missing root is an error.** `list_stream` / `list_with_options` return `Err(ErrorKind::NotFound)` from the call itself when the root or a prefix component is missing (or, on an object store, the bucket or container). An existing empty directory, or an empty key prefix in an existing bucket, lists as empty. Fetch the first page before returning the stream if that is how you find out.
+   - **Never skip what you could not list.** A failed page, a directory that vanished mid-walk, an entry outside the root, a name that is not a valid path segment, or an HTTP 200 whose body is not a listing must be an `Err` item in the stream; the engine then deletes nothing in that run. Encode names a path cannot hold so they round-trip, or, for object keys that can have no counterpart, count and warn once (`common::objstore::SkippedListingKeys`).
+   - **`delete` on a directory is never recursive.** Fail with `ErrorKind::DirectoryNotEmpty` while any child exists, including ones your listing hides. If the provider's folder delete is recursive, check for children first (conditionally, where the API allows) and document the remaining window.
+   - **Optionally report what was already gone.** Override `delete_batch_detailed` to return the paths that did not exist when the delete ran (`DeleteBatchOutcome::already_gone`), if your backend can tell. The default reports none, so a file someone else removed after the listing is counted as deleted by the run.
+3. **Crash-Resumable Uploads**: Declare exact geometry in `Capabilities` (`UploadTopology::Sequential` or `ParallelParts`, `ChunkAlignment` — `MultipleOfMaxParts` when the provider caps the part count, `single_shot_max_bytes`, `default_chunk_size`) and implement `begin_upload`, `query_upload`, `upload_chunk`, `finish_upload`, `abort_upload`, and `reconcile_operation`. Set `io_profile` too: `IoProfile::NETWORK` (the default) for network storage, `IoProfile::LOCAL_FILESYSTEM` only for a local filesystem. The engine tunes hashing, concurrency, journaling and server-side copy from these flags, not from backend names.
+4. **Reuse Shared Infrastructure**:
    - `rship_transport::HttpTransport` (split H2/H1, `--proxy`, `--ca-cert`, stall watchdog, CUBIC limiter)
    - `rship_transport::oauth` (`PkceSession`, `OAuth2TokenManager`, `FileTokenStore`)
-   - `rship_backends::common` (`rx_to_entry_stream`, `StrictBodyStream`, `ExactDownloadStream`, `common::http`, `common::crc`, `common::google_sa`, `common::xml`)
+   - `rship_backends::common` (`rx_to_entry_stream`, `StrictBodyStream`, `ExactDownloadStream`, `common::http`, `common::crc`, `common::objstore` (`check_range_reply`, `SkippedListingKeys`), `common::google_sa`, `common::xml`)
    - `rship_core::rclone_ini` (INI parser + AES-256-CTR obscured secret decryption)
 
 ## 4-Step Recipe to Add Provider `foo`
@@ -39,11 +44,23 @@ crates/rship-backends/
 
 Implement mandatory identity, namespace (`stat`, `list_stream`, `mkdir`, `delete`, `compute_hash`, `open_read`), and resumable upload methods—plus optional high-value overrides (`delete_batch`, `can_server_side_copy_from`/`server_side_copy`, `about`, `rename`).
 
-Then verify all 9 universal invariants in `foo_conformance.rs` with a single call:
+Then verify the common invariants in `foo_conformance.rs` with one call, and the listing and delete contracts with the separate checks:
 
 ```rust
-rship_core::conformance::run_backend_conformance(Arc::new(backend), clock).await;
+use rship_core::conformance::{
+    assert_dir_delete_is_non_recursive, assert_missing_bucket_is_not_found,
+    assert_missing_root_is_not_found, run_backend_conformance,
+};
+
+run_backend_conformance(backend.clone(), clock.clone()).await;
+// Backends with real directories (fresh, empty backend whose root exists):
+assert_missing_root_is_not_found(backend.clone()).await;
+// Object stores instead, on a backend configured for a bucket that does not exist:
+// assert_missing_bucket_is_not_found(missing_bucket_backend).await;
+assert_dir_delete_is_non_recursive(backend.clone(), clock.clone()).await;
 ```
+
+Also add a test of your own that puts a child your listing hides into a directory and asserts that `delete` fails with `DirectoryNotEmpty`.
 
 ```bash
 # Fast isolated test loop during development
@@ -63,7 +80,7 @@ Because `rship-cli`'s `CliRuntime` wraps `RshipClient` directly, wiring your pro
 ### Step 4: Register CLI Auth & Lifecycle in `rship-cli`
 
 1. **`crates/rship-cli/Cargo.toml`**: Add `backend-foo = ["rship/foo", "rship-backends/foo"]` to features and `all-backends`.
-2. **`crates/rship-cli/src/cli.rs`**: Add `FooAuthArgs` and `AuthAction::Foo(FooAuthArgs)`.
+2. **`crates/rship-cli/src/cli.rs`**: Add `FooAuthArgs` and `AuthAction::Foo(FooAuthArgs)`. Give each secret flag an `RSHIP_AUTH_FOO_<FLAG>` environment variable (`hide_env_values = true`) and a `--<flag>-file` option, list them in `providers/secret_sources.rs`, and prompt for a missing secret without echo.
 3. **`crates/rship-cli/src/ops/config_ops.rs`**: Add summary, description, ordering, and aliases for `RemoteConfig::Foo`.
 4. **`crates/rship-cli/src/providers/foo.rs` + `providers/mod.rs`**: Implement `ProviderAdapter` (`kind`, `rclone_type`, optional `cleanup_secrets` for sidecar tokens, `abort_gc_operation` via `abort_gc_for_remotes`, `export_bundle`, `import_bundle`) + `handle_auth`, register `&foo::FooAdapter` in `registered_providers()`, and dispatch `AuthAction::Foo` in `dispatch_provider_auth`. Secret redaction and keyring migration work automatically via `RemoteConfig::visit_secrets*`.
 

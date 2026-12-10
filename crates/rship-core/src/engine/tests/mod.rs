@@ -1,4 +1,10 @@
 mod cancel_and_pipeline;
+mod delete_during;
+mod direct_stat;
+mod dry_run;
+mod dst_listing;
 mod durability_fence;
 mod falcon_and_move;
+mod io_profile;
+mod max_delete;
 mod retry_and_verify;

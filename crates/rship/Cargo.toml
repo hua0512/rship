@@ -31,7 +31,7 @@ sftp = ["rship-backends/sftp"]
 dropbox = ["rship-backends/dropbox", "http"]
 gcs = ["rship-backends/gcs", "http"]
 azureblob = ["rship-backends/azureblob", "http"]
-crypt = ["dep:rship-crypto"]
+crypt = ["dep:rship-crypto", "dep:zeroize"]
 http = ["dep:rship-transport"]
 sqlite = ["dep:rship-state"]
 keyring = ["dep:keyring"]
@@ -48,6 +48,7 @@ rship-transport = { workspace = true, optional = true }
 serde.workspace = true
 tokio.workspace = true
 toml.workspace = true
+zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
 futures.workspace = true

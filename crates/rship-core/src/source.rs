@@ -335,17 +335,18 @@ impl SpoolSeekableSource {
         let path_create = path.clone();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(8);
         let writer_handle = tokio::task::spawn_blocking(move || -> Result<File> {
-            std::fs::create_dir_all(&dir)
+            crate::private_fs::create_private_dir_all(&dir)
                 .map_err(|e| Error::io(format!("create spool dir `{}`", dir.display()), e))?;
             let _ = std::fs::remove_file(&path_create);
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&path_create)
-                .map_err(|e| {
-                    Error::io(format!("create spool file `{}`", path_create.display()), e)
-                })?;
+            let mut opts = OpenOptions::new();
+            opts.read(true).write(true).create_new(true);
+            // The spool holds a plaintext copy of the source (often bound for an encrypted
+            // vault): create it owner-only rather than relying on the umask.
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            let file = opts.open(&path_create).map_err(|e| {
+                Error::io(format!("create spool file `{}`", path_create.display()), e)
+            })?;
             let mut writer = BufWriter::with_capacity(256 * 1024, file);
             while let Some(chunk) = rx.blocking_recv() {
                 writer
@@ -476,5 +477,40 @@ impl SeekableSource for SpoolSeekableSource {
         .map_err(|e| Error::protocol(format!("spool read join: {e}")))??;
         buf[..tmp.len()].copy_from_slice(&tmp);
         Ok(tmp.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Spool files hold plaintext copies of `rcat` stdin and `--strict-source` snapshots
+    /// (often data bound for an encrypted vault): they must not be readable by other users,
+    /// whatever the process umask.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spool_file_is_created_owner_only() {
+        use super::{ByteStream, SpoolSeekableSource};
+        use bytes::Bytes;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rship-spool-mode-test-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let stream: ByteStream = Box::pin(futures::stream::iter([Ok(Bytes::from_static(
+            b"plaintext bound for a vault",
+        ))]));
+        let spool = SpoolSeekableSource::from_stream(stream, &dir, 1024 * 1024)
+            .await
+            .unwrap();
+        let mode = std::fs::metadata(spool.path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        drop(spool);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(mode, 0o600, "spool file mode {mode:o}");
     }
 }

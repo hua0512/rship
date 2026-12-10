@@ -986,10 +986,17 @@ async fn tier1_s3_delete_batch_and_mkdir() {
                     let expected_md5 = base64_encode(&md5_digest(&req.body));
                     assert_eq!(req.header("content-md5"), Some(expected_md5.as_str()));
                     let keys = extract_xml_tag_values(&req.body_text(), "Key");
-                    assert_eq!(keys, vec!["a.txt", "sub/dir/"]);
-                    let xml = "<DeleteResult><Deleted><Key>a.txt</Key></Deleted><Deleted><Key>sub/dir/</Key></Deleted></DeleteResult>";
+                    assert_eq!(keys, vec!["a.txt"]);
+                    let xml = "<DeleteResult><Deleted><Key>a.txt</Key></Deleted></DeleteResult>";
                     MockAction::Respond(MockResponse::ok(xml.as_bytes().to_vec()))
                 }
+                // Directory delete is non-recursive: the marker goes only once nothing else
+                // is listed under it.
+                ("GET", "/del-bkt", Some(q)) if q.contains("prefix=sub%2Fdir%2F") => {
+                    let xml = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>sub/dir/</Key><Size>0</Size></Contents></ListBucketResult>";
+                    MockAction::Respond(MockResponse::ok(xml.as_bytes().to_vec()))
+                }
+                ("DELETE", "/del-bkt/sub/dir/", _) => MockAction::Respond(MockResponse::empty(204)),
                 _ => MockAction::Respond(MockResponse::empty(404)),
             }
         })
@@ -1016,7 +1023,13 @@ async fn tier1_s3_delete_batch_and_mkdir() {
         .delete_batch(&[p_file, p_dir])
         .await
         .expect("delete_batch");
-    assert!(failures.is_empty());
+    assert!(failures.is_empty(), "{failures:?}");
+    assert!(
+        srv.requests()
+            .iter()
+            .any(|r| r.method == "DELETE" && r.path == "/del-bkt/sub/dir/"),
+        "the empty directory's marker must be deleted"
+    );
 }
 
 // -----------------------------------------------------------------------
@@ -1886,16 +1899,20 @@ async fn tier1_gcs_list_and_stat() {
                 {
                     return MockAction::Respond(MockResponse::json(
                         200,
-                        &serde_json::json!({"items": [{"name": "vdir/inner.txt", "size": "2"}]}),
+                        &serde_json::json!({"kind": "storage#objects", "items": [{"name": "vdir/inner.txt", "size": "2"}]}),
                     ));
                 }
                 if pfx.as_deref() == Some("missing.txt/") {
-                    return MockAction::Respond(MockResponse::json(200, &serde_json::json!({})));
+                    return MockAction::Respond(MockResponse::json(
+                        200,
+                        &serde_json::json!({"kind": "storage#objects"}),
+                    ));
                 }
                 match (delim.as_deref(), tok.as_deref()) {
                     (Some("/"), None) => MockAction::Respond(MockResponse::json(
                         200,
                         &serde_json::json!({
+                            "kind": "storage#objects",
                             "items": [{"name": "file.txt", "size": "5", "generation": "101"}],
                             "prefixes": ["vdir/"],
                             "nextPageToken": "p2"
@@ -1904,19 +1921,24 @@ async fn tier1_gcs_list_and_stat() {
                     (Some("/"), Some("p2")) => MockAction::Respond(MockResponse::json(
                         200,
                         &serde_json::json!({
+                            "kind": "storage#objects",
                             "items": [{"name": "z.txt", "size": "3", "generation": "102"}]
                         }),
                     )),
                     (None, None) => MockAction::Respond(MockResponse::json(
                         200,
                         &serde_json::json!({
+                            "kind": "storage#objects",
                             "items": [
                                 {"name": "file.txt", "size": "5"},
                                 {"name": "vdir/inner.txt", "size": "2"}
                             ]
                         }),
                     )),
-                    _ => MockAction::Respond(MockResponse::json(200, &serde_json::json!({}))),
+                    _ => MockAction::Respond(MockResponse::json(
+                        200,
+                        &serde_json::json!({"kind": "storage#objects"}),
+                    )),
                 }
             }
             _ => MockAction::Respond(MockResponse::empty(404)),
@@ -2118,7 +2140,10 @@ async fn tier1_gcs_resumable_upload_308_and_get() {
         }
         if req.method == "GET" && req.path == "/storage/v1/b/gcs-bkt/o/resumable.bin" {
             if req.query_get("alt").as_deref() == Some("media") {
-                return MockAction::Respond(MockResponse::new(206, buf.clone()));
+                return MockAction::Respond(MockResponse::new(206, buf.clone()).with_header(
+                    "Content-Range",
+                    format!("bytes 0-{}/{}", buf.len() - 1, buf.len()),
+                ));
             }
             return MockAction::Respond(MockResponse::json(
                 200,
@@ -2350,6 +2375,7 @@ async fn tier2_gcs_list_stream_suppresses_self_marker() {
             return MockAction::Respond(MockResponse::json(
                 200,
                 &serde_json::json!({
+                    "kind": "storage#objects",
                     "items": [
                         {"name": "sub/", "size": "0", "generation": "1"},
                         {"name": "sub/a.txt", "size": "4", "generation": "2"}
@@ -3023,6 +3049,7 @@ async fn tier2_gcs_r2_mtime_and_user_project() {
                 ("GET", "/storage/v1/b/gcs-bkt/o") => MockAction::Respond(MockResponse::json(
                     200,
                     &serde_json::json!({
+                        "kind": "storage#objects",
                         "items": [
                             {"name": "rclone-reserved.txt", "size": "3", "metadata": {"goog-reserved-file-mtime": "1700000000"}},
                             {"name": "rclone-rfc.txt", "size": "3", "metadata": {"mtime": "2023-11-14T22:13:20.123456789Z"}},

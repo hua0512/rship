@@ -5,10 +5,11 @@
 //! ```
 
 pub use crate::client::{
-    BisyncBuilder, ClientBuilder, ResolvedTarget, RshipClient, TransferBuilder, TransferTarget,
+    BisyncBuilder, ClientBuilder, PreparedBisync, PreparedTransfer, ResolvedTarget, RshipClient,
+    TransferBuilder, TransferTarget,
 };
 pub use crate::config::{
-    AppConfig, AppPaths, AzureblobRemoteConfig, CryptRemoteConfig, DefaultsConfig,
+    AppConfig, AppPaths, AzureblobRemoteConfig, CryptKdfConfig, CryptRemoteConfig, DefaultsConfig,
     DropboxRemoteConfig, GcsRemoteConfig, GdriveRemoteConfig, LocalRemoteConfig,
     OnedriveRemoteConfig, RemoteConfig, RuntimeOptions, S3RemoteConfig, SftpRemoteConfig,
     TransferOptions, TransferProfile, WebdavRemoteConfig,

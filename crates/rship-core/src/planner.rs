@@ -279,6 +279,7 @@ mod tests {
             supports_change_feed: false,
             supports_server_side_copy: false,
             default_write_qps: None,
+            io_profile: crate::types::IoProfile::NETWORK,
         }
     }
 

@@ -31,6 +31,68 @@ async fn gdrive_passes_full_universal_conformance_suite() {
 }
 
 // =========================================================================
+// Backend contracts: missing roots are `NotFound`, folder deletes are non-recursive
+// =========================================================================
+
+#[tokio::test]
+async fn gdrive_missing_root_is_not_found_and_dir_delete_is_non_recursive() {
+    let srv = MockGdriveServer::start().await;
+    let clock: Arc<dyn Clock> = Arc::new(VirtualClock::new(1_700_000_000));
+
+    // Live listings, trash on delete (default).
+    let live: Arc<dyn StorageBackend> = Arc::new(srv.backend("gd-contract-live"));
+    rship_core::conformance::assert_missing_root_is_not_found(live.clone()).await;
+    rship_core::conformance::assert_dir_delete_is_non_recursive(live, clock.clone()).await;
+
+    // Permanent delete instead of trash.
+    let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+    let auth = Arc::new(StaticBearerAuth::new("test-user", "test-token"));
+    let hard: Arc<dyn StorageBackend> = Arc::new(GdriveBackend::new(
+        srv.config("gd-contract-hard")
+            .with_use_trash_on_delete(false),
+        transport.clone(),
+        auth.clone(),
+        None,
+        None,
+        None,
+    ));
+    rship_core::conformance::assert_missing_root_is_not_found(hard.clone()).await;
+    rship_core::conformance::assert_dir_delete_is_non_recursive(hard, clock.clone()).await;
+
+    // Cached listings from a persistent change-feed inventory.
+    let actor = Arc::new(StateActor::open_in_memory().unwrap());
+    let cached: Arc<dyn StorageBackend> = Arc::new(GdriveBackend::new(
+        srv.config("gd-contract-cached")
+            .with_metadata_cache(rship_core::state::MetadataCacheMode::Full),
+        transport.clone(),
+        auth.clone(),
+        Some(actor.clone()),
+        Some(actor),
+        None,
+    ));
+    rship_core::conformance::assert_missing_root_is_not_found(cached.clone()).await;
+    rship_core::conformance::assert_dir_delete_is_non_recursive(cached, clock).await;
+
+    // A configured root folder that does not exist fails the listing call itself.
+    let missing_root = GdriveBackend::new(
+        srv.config("gd-contract-missing-root")
+            .with_root_folder_id("no-such-folder"),
+        transport,
+        auth,
+        None,
+        None,
+        None,
+    );
+    for recursive in [true, false] {
+        match missing_root.list_stream(&RelPath::root(), recursive).await {
+            Err(e) if e.kind == rship_core::ErrorKind::NotFound => {}
+            Err(e) => panic!("expected NotFound for a missing root folder, got {e}"),
+            Ok(_) => panic!("expected NotFound for a missing root folder, got a stream"),
+        }
+    }
+}
+
+// =========================================================================
 // Test 4: Resumable 308 (no Range -> 0), Pre-gen ID, PATCH Overwrite (No Dup)
 // =========================================================================
 
@@ -495,6 +557,11 @@ async fn gdrive_cross_drive_server_side_copy_and_cross_root_none_node_id_fallbac
     let transport = HttpTransport::new(TransportConfig::default()).unwrap();
     let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
 
+    srv.state
+        .lock()
+        .unwrap()
+        .shared_drive_ids
+        .insert("0ASharedDriveA".into());
     let my_drive = GdriveBackend::new(
         srv.config("my"),
         transport.clone(),

@@ -222,7 +222,7 @@ const PROVIDERS: ProviderItem[] = [
     rclone: true,
     oauth: true,
     zeroHttp: false,
-    authCmd: 'rship auth gdrive gdrive --client-id <ID> --client-secret <SECRET>',
+    authCmd: 'rship auth gdrive gdrive --client-id <ID>',
   },
   {
     id: 's3',
@@ -270,7 +270,7 @@ const PROVIDERS: ProviderItem[] = [
     rclone: true,
     oauth: false,
     zeroHttp: false,
-    authCmd: 'rship auth azureblob az --account myacct --container backups --key <KEY>',
+    authCmd: 'rship auth azureblob az --account myacct --container backups',
   },
   {
     id: 'onedrive',
@@ -319,7 +319,7 @@ const PROVIDERS: ProviderItem[] = [
     rclone: false,
     oauth: false,
     zeroHttp: true,
-    authCmd: 'rship auth crypt vault --target r2:encrypted --password "strong-passphrase"',
+    authCmd: 'rship auth crypt vault --target r2:encrypted',
   },
 ]
 

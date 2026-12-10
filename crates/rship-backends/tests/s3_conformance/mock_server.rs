@@ -41,6 +41,39 @@ pub(crate) struct MockMultipartSession {
     pub(crate) checksum_type: Option<String>,
     pub(crate) parts: BTreeMap<u32, (Vec<u8>, String)>,
     pub(crate) part_checksums: BTreeMap<u32, String>,
+    /// When `CreateMultipartUpload` was received: like AWS, the completed object's
+    /// `LastModified` is the time the upload was INITIATED, not completed.
+    pub(crate) initiated_ns: i64,
+}
+
+/// Wall-clock now in Unix nanoseconds.
+pub(crate) fn mock_now_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64
+}
+
+/// `LastModified` as stored for an object created at `ns` (RFC 3339 with milliseconds, like
+/// MinIO / R2 / Ceph listings; AWS lists `.000`).
+pub(crate) fn mock_last_modified(ns: i64) -> String {
+    rship_core::time::format_rfc3339_millis(ns)
+}
+
+fn last_modified_ns(stored: &str) -> i64 {
+    rship_core::time::parse_rfc3339_to_nanos(stored)
+        .or_else(|| rship_core::time::parse_http_date_to_nanos(stored))
+        .unwrap_or_else(|| panic!("mock object has unparseable last_modified `{stored}`"))
+}
+
+/// `LastModified` in a listing (`2026-11-24T12:00:00.123Z`).
+fn list_last_modified(stored: &str) -> String {
+    rship_core::time::format_rfc3339_millis(last_modified_ns(stored))
+}
+
+/// `Last-Modified` header on `HeadObject` / `GetObject` (an HTTP date: whole seconds).
+fn header_last_modified(stored: &str) -> String {
+    rship_core::time::format_http_date(last_modified_ns(stored).div_euclid(1_000_000_000))
 }
 
 /// Checksum algorithms S3 accepts, with their request header and XML element names.
@@ -125,6 +158,7 @@ pub(crate) struct MockS3Counters {
     pub(crate) get_object_calls: usize,
     pub(crate) head_object_calls: usize,
     pub(crate) list_objects_calls: usize,
+    pub(crate) get_bucket_encryption_calls: usize,
     pub(crate) seen_start_afters: Vec<String>,
     pub(crate) seen_payload_hashes: Vec<String>,
     pub(crate) seen_crc64nvme_headers: Vec<String>,
@@ -169,6 +203,14 @@ pub(crate) struct MockS3Faults {
     pub(crate) sse_kms_mode: bool,
     /// Require SSE-C headers on Put/Head/Get/Copy/UploadPart and return `x-amz-server-side-encryption-customer-algorithm: AES256` with non-MD5 ETag.
     pub(crate) sse_c_mode: bool,
+    /// `SSEAlgorithm` returned by `GetBucketEncryption` (default: `aws:kms` in
+    /// `sse_kms_mode`, else `AES256` like every AWS bucket since 2023).
+    pub(crate) bucket_default_sse: Option<String>,
+    /// Answer `GetBucketEncryption` with `403 AccessDenied` (no `s3:GetEncryptionConfiguration`).
+    pub(crate) deny_get_bucket_encryption: bool,
+    /// Answer the next ranged `GetObject` with the bytes one offset later (and a matching
+    /// `Content-Range`), like a misbehaving cache or gateway.
+    pub(crate) shift_next_range_reply: bool,
 }
 
 pub(crate) struct MockS3State {
@@ -462,6 +504,9 @@ fn classify_s3_op(
             if qmap.contains_key("uploads") {
                 return Some("ListMultipartUploads");
             }
+            if qmap.contains_key("encryption") {
+                return Some("GetBucketEncryption");
+            }
             return Some("ListObjectsV2");
         }
         return None;
@@ -493,6 +538,7 @@ fn increment_s3_counter(counters: &mut MockS3Counters, op: &str) {
     match op {
         "DeleteObjects" => counters.delete_objects_calls += 1,
         "ListObjectsV2" => counters.list_objects_calls += 1,
+        "GetBucketEncryption" => counters.get_bucket_encryption_calls += 1,
         "CreateMultipartUpload" => counters.create_multipart_calls += 1,
         "UploadPartCopy" => counters.upload_part_copy_calls += 1,
         "UploadPart" => counters.upload_part_calls += 1,
@@ -535,6 +581,8 @@ enum S3PreFlight {
         is_list_buckets: bool,
         key: String,
         qmap: HashMap<String, String>,
+        /// When the request arrived, before any injected `SlowFinalize` delay.
+        received_ns: i64,
     },
 }
 
@@ -629,6 +677,7 @@ fn preflight_s3_request(
             is_list_buckets: true,
             key: String::new(),
             qmap: HashMap::new(),
+            received_ns: mock_now_ns(),
         };
     }
 
@@ -669,16 +718,24 @@ fn preflight_s3_request(
             InjectedFault::SlowFinalize { delay } => slow_delay = Some(delay),
             InjectedFault::MidBodyReset { prefix } => {
                 if op == "GetObject"
-                    && g.objects
-                        .get(&key)
-                        .is_some_and(|obj| is_partial_subrange_get(headers, obj.data.len()))
+                    && let Some(total) = g.objects.get(&key).map(|obj| obj.data.len())
+                    && is_partial_subrange_get(headers, total)
                 {
-                    return S3PreFlight::Immediate(
-                        common::build_mid_body_reset_response_with_status(
-                            StatusCode::PARTIAL_CONTENT,
-                            prefix,
-                        ),
+                    let mut resp = common::build_mid_body_reset_response_with_status(
+                        StatusCode::PARTIAL_CONTENT,
+                        prefix,
                     );
+                    if let Some(spec) = headers
+                        .get(http::header::RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.strip_prefix("bytes="))
+                    {
+                        resp.headers_mut().insert(
+                            http::header::CONTENT_RANGE,
+                            format!("bytes {spec}/{total}").parse().unwrap(),
+                        );
+                    }
+                    return S3PreFlight::Immediate(resp);
                 }
                 return S3PreFlight::Immediate(common::build_mid_body_reset_response(prefix));
             }
@@ -695,6 +752,7 @@ fn preflight_s3_request(
         is_list_buckets: false,
         key,
         qmap,
+        received_ns: mock_now_ns(),
     }
 }
 
@@ -705,7 +763,7 @@ async fn handle_s3_request(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let (slow_delay, post_commit_fault, is_list_buckets, key, qmap) =
+    let (slow_delay, post_commit_fault, is_list_buckets, key, qmap, received_ns) =
         match preflight_s3_request(&st, &method, &uri, &headers, &body) {
             S3PreFlight::Immediate(resp) => return resp,
             S3PreFlight::Proceed {
@@ -714,7 +772,15 @@ async fn handle_s3_request(
                 is_list_buckets,
                 key,
                 qmap,
-            } => (slow_delay, post_commit_fault, is_list_buckets, key, qmap),
+                received_ns,
+            } => (
+                slow_delay,
+                post_commit_fault,
+                is_list_buckets,
+                key,
+                qmap,
+                received_ns,
+            ),
         };
 
     // Request body has already been drained by the `Bytes` extractor; sleep with no mutex held.
@@ -731,6 +797,7 @@ async fn handle_s3_request(
         key,
         qmap,
         post_commit_fault,
+        received_ns,
     )
 }
 
@@ -744,6 +811,7 @@ fn execute_s3_request(
     key: String,
     qmap: HashMap<String, String>,
     post_commit_fault: Option<InjectedFault>,
+    received_ns: i64,
 ) -> Response {
     let mut g = st.lock().unwrap();
 
@@ -852,6 +920,23 @@ fn execute_s3_request(
         return (StatusCode::OK, [("content-type", "application/xml")], xml).into_response();
     }
 
+    if key.is_empty() && method == Method::GET && qmap.contains_key("encryption") {
+        if g.faults.deny_get_bucket_encryption {
+            return xml_error(StatusCode::FORBIDDEN, "AccessDenied", "Access Denied");
+        }
+        let alg = g.faults.bucket_default_sse.clone().unwrap_or_else(|| {
+            if g.faults.sse_kms_mode {
+                "aws:kms".to_string()
+            } else {
+                "AES256".to_string()
+            }
+        });
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ServerSideEncryptionConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>{alg}</SSEAlgorithm></ApplyServerSideEncryptionByDefault><BucketKeyEnabled>false</BucketKeyEnabled></Rule></ServerSideEncryptionConfiguration>"
+        );
+        return (StatusCode::OK, [("content-type", "application/xml")], xml).into_response();
+    }
+
     if key.is_empty() && method == Method::GET {
         if qmap.contains_key("uploads") {
             let prefix = qmap.get("prefix").cloned().unwrap_or_default();
@@ -925,7 +1010,7 @@ fn execute_s3_request(
             contents_xml.push_str(&format!(
                 "<Contents><Key>{}</Key><LastModified>{}</LastModified><ETag>{}</ETag><Size>{}</Size></Contents>",
                 encode_s3_url_key(&k),
-                obj.last_modified,
+                list_last_modified(&obj.last_modified),
                 obj.etag.replace('"', "&quot;"),
                 obj.data.len()
             ));
@@ -1029,6 +1114,7 @@ fn execute_s3_request(
                 checksum_type,
                 parts: BTreeMap::new(),
                 part_checksums: BTreeMap::new(),
+                initiated_ns: received_ns,
             },
         );
         if let Some(resp) = post_commit_fault.and_then(InjectedFault::into_post_commit_response) {
@@ -1384,7 +1470,7 @@ fn execute_s3_request(
                 let obj = MockS3Object {
                     data: combined,
                     etag: mp_etag.clone(),
-                    last_modified: "Tue, 24 Nov 2026 12:00:00 GMT".to_string(),
+                    last_modified: mock_last_modified(sess.initiated_ns),
                     metadata: sess.metadata,
                     checksum_crc64nvme: full_crc64.clone(),
                     checksum_crc32c: composite_crc32c.clone(),
@@ -1446,7 +1532,10 @@ fn execute_s3_request(
                 .status(StatusCode::OK)
                 .header(http::header::CONTENT_LENGTH, obj.data.len())
                 .header(http::header::ETAG, &obj.etag)
-                .header(http::header::LAST_MODIFIED, &obj.last_modified);
+                .header(
+                    http::header::LAST_MODIFIED,
+                    header_last_modified(&obj.last_modified),
+                );
             if g.faults.sse_kms_mode {
                 resp = resp.header("x-amz-server-side-encryption", "aws:kms");
             }
@@ -1486,6 +1575,8 @@ fn execute_s3_request(
             } else {
                 false
             };
+            let shift_range = headers.contains_key(http::header::RANGE)
+                && std::mem::take(&mut g.faults.shift_next_range_reply);
             let Some(obj) = g.objects.get(&key) else {
                 return xml_error(StatusCode::NOT_FOUND, "NoSuchKey", "key not found");
             };
@@ -1518,6 +1609,11 @@ fn execute_s3_request(
                 && start <= end
                 && end < total
             {
+                let (start, end) = if shift_range && end + 1 < total {
+                    (start + 1, end + 1)
+                } else {
+                    (start, end)
+                };
                 let mut slice = obj.data[start..=end].to_vec();
                 if corrupt_body && let Some(last) = slice.last_mut() {
                     *last ^= 0xFF;
@@ -1682,7 +1778,7 @@ fn execute_s3_request(
                 let new_obj = MockS3Object {
                     data: src_obj.data,
                     etag: dst_etag.clone(),
-                    last_modified: "Tue, 24 Nov 2026 12:00:00 GMT".to_string(),
+                    last_modified: mock_last_modified(received_ns),
                     metadata: extract_user_meta(&headers),
                     checksum_crc64nvme: None,
                     checksum_crc32c: None,
@@ -1694,7 +1790,8 @@ fn execute_s3_request(
                     return resp;
                 }
                 let xml = format!(
-                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CopyObjectResult><ETag>{}</ETag></CopyObjectResult>",
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CopyObjectResult><LastModified>{}</LastModified><ETag>{}</ETag></CopyObjectResult>",
+                    list_last_modified(&mock_last_modified(received_ns)),
                     dst_etag.replace('"', "&quot;")
                 );
                 let mut resp = Response::builder()
@@ -1738,6 +1835,16 @@ fn execute_s3_request(
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string)
             {
+                // Like S3: a `Content-MD5` that does not match the body is rejected.
+                use base64::Engine as _;
+                let actual = base64::engine::general_purpose::STANDARD.encode(Md5::digest(&body));
+                if cm.trim() != actual {
+                    return xml_error(
+                        StatusCode::BAD_REQUEST,
+                        "BadDigest",
+                        "The Content-MD5 you specified did not match what we received.",
+                    );
+                }
                 g.counters.seen_content_md5_headers.push(cm);
             }
             if headers.contains_key(http::header::IF_NONE_MATCH) {
@@ -1778,7 +1885,10 @@ fn execute_s3_request(
                 }
             }
             let mut etag = if g.faults.sse_kms_mode {
-                format!("\"kms-opaque-{}\"", g.objects.len() + 1)
+                // SSE-KMS ETags are 32 hex digits like an MD5, but not the MD5 of the data.
+                let mut salted = body.to_vec();
+                salted.extend_from_slice(b"\0kms-data-key");
+                format!("\"{}\"", hex::encode(Md5::digest(&salted)))
             } else if g.faults.sse_c_mode {
                 if let Some(resp) = check_ssec_headers(&headers, "PutObject") {
                     return resp;
@@ -1801,10 +1911,12 @@ fn execute_s3_request(
             } else {
                 None
             };
+            // AWS stamps a single PUT with the time the request STARTED (before the body
+            // arrived) and returns no `Last-Modified` header.
             let obj = MockS3Object {
                 data: body.to_vec(),
                 etag: etag.clone(),
-                last_modified: "Tue, 24 Nov 2026 12:00:00 GMT".to_string(),
+                last_modified: mock_last_modified(received_ns),
                 metadata: extract_user_meta(&headers),
                 checksum_crc64nvme: ck64.clone(),
                 checksum_crc32c: resp_ck32.clone(),

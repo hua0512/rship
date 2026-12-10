@@ -1083,12 +1083,18 @@ async fn gcs_user_project_r2_mtime_and_finish_upload_nfd_crc32c() {
     }
 
     // finish_upload with NFD dst_raw_path and Crc32c-only expected checksums catches CRC32C
-    // mismatch even when md5Hash is present and valid.
+    // mismatch even when md5Hash is present and valid. The upload committed (the object
+    // carries this operation's op-id) but its resumable session is gone.
     let nfd_raw = "caf\u{0065}\u{0301}/fin.bin";
     let payload = b"fin-payload".to_vec();
     {
         let mut g = state.lock().unwrap();
         g.seed_object(nfd_raw, payload.clone());
+        g.objects
+            .get_mut(nfd_raw)
+            .unwrap()
+            .metadata
+            .insert("rship-op-id".into(), "op-fin-nfd".into());
     }
     let crc_hex = format!("{:08x}", simple_crc32c(&payload));
     let mut fin_init = simple_init(
@@ -1102,6 +1108,7 @@ async fn gcs_user_project_r2_mtime_and_finish_upload_nfd_crc32c() {
         hex: crc_hex,
     }];
     let sess = backend.begin_upload(&fin_init).await.unwrap();
+    state.lock().unwrap().sessions.clear();
     let op = make_op(
         backend.as_ref(),
         &fin_init,

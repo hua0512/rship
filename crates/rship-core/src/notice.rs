@@ -2,7 +2,9 @@
 //!
 //! Internal coordination points (cross-process scope locks, OAuth2 token refresh
 //! locks, and opt-in process concurrency slots) call [`emit_notice`] when a wait
-//! exceeds the interactive notice threshold (1.5s). Without a registered hook,
+//! exceeds the interactive notice threshold (1.5s). Opening an encrypted remote that
+//! uses a legacy key derivation, or a remote that sends credentials over plain `http://`,
+//! also emits a notice. Without a registered hook,
 //! [`emit_notice`] is a no-op.
 //!
 //! The `rship` CLI installs a hook at startup to surface notices on `stderr`
@@ -39,6 +41,46 @@ pub enum Notice {
         waited: Duration,
         /// Maximum time the drain waits before giving up.
         timeout: Duration,
+    },
+    /// A passphrase `crypt` remote was opened with the legacy rship 0.1 key derivation
+    /// because its config records no `kdf` salt and parameters. Emitted once per remote
+    /// per process.
+    ///
+    /// Such a vault derives its key with Argon2id at 19 MiB / 2 passes and, unless it sets
+    /// its own `salt`, a salt shared by every vault of this kind, so one precomputed
+    /// dictionary attacks all of them. Migrate by creating a new vault remote (which records
+    /// a random salt) and copying the data across.
+    LegacyCryptKdf {
+        /// Name of the `crypt` remote.
+        remote: String,
+        /// `true` when the vault uses the built-in salt shared by every legacy vault.
+        shared_salt: bool,
+    },
+    /// A remote sends its credentials over plain `http://` to a host that is not loopback,
+    /// so anyone on the network path can read and reuse them. Emitted once per remote per
+    /// process.
+    PlaintextCredentials {
+        /// Name of the remote.
+        remote: String,
+        /// Authentication scheme sent in clear (e.g. `"Basic"`, `"Bearer"`).
+        scheme: String,
+        /// Host the credentials are sent to.
+        host: String,
+    },
+    /// A `sync` is about to delete (or, in a dry run, would delete) more than half of the
+    /// destination files it observed. Emitted once, before the first delete; the run
+    /// proceeds unless `--max-delete` is set. The same text is kept in
+    /// [`crate::engine::RunReport::high_delete_warning`]
+    /// (see [`crate::engine::high_delete_warning_message`]).
+    HighDeleteRatio {
+        /// Job that plans the deletions.
+        job_id: String,
+        /// Destination files planned for deletion.
+        planned_file_deletes: u64,
+        /// Destination files the run observed.
+        observed_files: u64,
+        /// `true` for a dry run (nothing is deleted).
+        dry_run: bool,
     },
 }
 

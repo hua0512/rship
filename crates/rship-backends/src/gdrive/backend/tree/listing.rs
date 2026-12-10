@@ -13,12 +13,13 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 use crate::gdrive::changes::{join_raw_seg, shortcut_target_to_entry};
+use crate::gdrive::names::drive_name_to_segment;
 use crate::gdrive::query::{
     FOLDER_MIME, SHORTCUT_MIME, is_exportable_workspace_doc, parse_rfc3339_nanos,
 };
 
-use super::super::GdriveBackend;
 use super::super::inventory::{CatchUpOutcome, CatchUpPolicy, MAX_POINT_OP_CHANGE_PAGES};
+use super::super::{DriveFile, GdriveBackend};
 use super::{ProbeFileOutcome, RemoteChildrenPage, ResolvedDriveNode};
 
 /// Maximum prefix depth (`prefix.segments().count()`) eligible for cold full-drive
@@ -119,13 +120,148 @@ impl BoundedDirTracker {
     }
 }
 
+/// Depth limit and directory pruner of one Drive listing, shared by its live and cached
+/// walks.
+#[derive(Clone)]
+pub(in crate::gdrive::backend) struct ListBounds {
+    /// Segments in the listed prefix; child depths count from there.
+    pub base_depth: usize,
+    /// [`ListOptions::effective_max_depth`].
+    pub max_depth: Option<usize>,
+    pub pruner: Option<DirPruner>,
+}
+
+impl ListBounds {
+    pub(in crate::gdrive::backend) fn new(prefix: &RelPath, options: &ListOptions) -> Self {
+        Self {
+            base_depth: prefix.segments().count(),
+            max_depth: options.effective_max_depth(),
+            pruner: options.dir_pruner().cloned(),
+        }
+    }
+
+    /// `None` when the child at `nfc` lies past the depth limit (it is not listed);
+    /// otherwise whether the walk may descend into it.
+    fn admit(&self, nfc: &RelPath) -> Option<bool> {
+        let rel_depth = nfc.segments().count().saturating_sub(self.base_depth);
+        if self.max_depth.is_some_and(|limit| rel_depth > limit) {
+            return None;
+        }
+        Some(self.max_depth.is_none_or(|limit| rel_depth < limit))
+    }
+
+    /// Whether the caller pruned the directory at `nfc`: it is neither listed nor walked.
+    pub(in crate::gdrive::backend) fn prunes(&self, nfc: &RelPath) -> bool {
+        self.pruner.as_ref().is_some_and(|p| p(nfc))
+    }
+}
+
+/// Why a listing walk stops before its work runs out.
+pub(in crate::gdrive::backend) enum Halt {
+    /// The consumer dropped the stream, or the walk's last item was already sent.
+    Stopped,
+    /// A failure that leaves the listing incomplete; the walk sends it as its last item.
+    Fatal(Error),
+}
+
+impl From<Error> for Halt {
+    fn from(e: Error) -> Self {
+        Self::Fatal(e)
+    }
+}
+
+pub(in crate::gdrive::backend) type WalkResult<T = ()> = std::result::Result<T, Halt>;
+
+/// Send one item of a listing stream; a dropped consumer stops the walk.
+pub(in crate::gdrive::backend) async fn send_item(
+    tx: &mpsc::Sender<Result<Entry>>,
+    item: Result<Entry>,
+) -> WalkResult {
+    tx.send(item).await.map_err(|_| Halt::Stopped)
+}
+
+/// A child a listing walk is about to list: its paths, and whether the walk may descend
+/// into it.
+pub(in crate::gdrive::backend) struct ChildSlot {
+    pub raw: String,
+    pub nfc: RelPath,
+    pub can_descend: bool,
+}
+
+impl ChildSlot {
+    /// Place a child from its computed `paths`. `None` when it is not listed: its name
+    /// cannot be a path (sent as an error item, not skipped: the listing must not look
+    /// complete), or it lies past the depth limit.
+    pub(in crate::gdrive::backend) async fn place(
+        paths: Result<(String, RelPath)>,
+        bounds: &ListBounds,
+        tx: &mpsc::Sender<Result<Entry>>,
+    ) -> WalkResult<Option<Self>> {
+        let (raw, nfc) = match paths {
+            Ok(p) => p,
+            Err(e) => {
+                send_item(tx, Err(e)).await?;
+                return Ok(None);
+            }
+        };
+        Ok(bounds.admit(&nfc).map(|can_descend| Self {
+            raw,
+            nfc,
+            can_descend,
+        }))
+    }
+}
+
+/// Resolve and emit the file shortcuts one listing page deferred (see
+/// [`resolve_and_emit_file_shortcuts`]); a page without any costs nothing.
+pub(in crate::gdrive::backend) async fn emit_file_shortcuts(
+    backend: &GdriveBackend,
+    shortcuts: Vec<PendingFileShortcut>,
+    tx: &mpsc::Sender<Result<Entry>>,
+) -> WalkResult {
+    if shortcuts.is_empty() || resolve_and_emit_file_shortcuts(backend, shortcuts, tx).await {
+        Ok(())
+    } else {
+        Err(Halt::Stopped)
+    }
+}
+
 struct PendingDirPage {
     dir_id: String,
     dir_raw: String,
     dir_nfc: RelPath,
     ancestors: Arc<AncestorNode>,
     page_token: Option<String>,
-    from_shortcut: bool,
+    /// For the first page of a folder reached through a folder shortcut: the shortcut's
+    /// own directory entry, emitted only once that page was fetched. A target that
+    /// cannot be listed (403/404) is a broken shortcut: the shortcut is skipped as a
+    /// single entry. Every other listing failure, including any folder below a
+    /// successfully opened shortcut target, makes the listing incomplete.
+    shortcut_entry: Option<Entry>,
+}
+
+/// Raw and NFC paths of the child named `drive_name` (a Drive item name) of the directory
+/// at `dir_raw`/`dir_nfc`. Names a path segment cannot hold are encoded (see
+/// `gdrive::names`); a name no segment can represent (the empty name) is an error.
+pub(in crate::gdrive::backend) fn child_paths(
+    dir_raw: &str,
+    dir_nfc: &RelPath,
+    drive_name: &str,
+    file_id: &str,
+) -> Result<(String, RelPath)> {
+    let Some(seg) = drive_name_to_segment(drive_name) else {
+        return Err(Error::invalid_path(format!(
+            "Google Drive item `{file_id}` in `{dir_nfc}` has an empty name, which cannot be represented as a path"
+        )));
+    };
+    let nfc = dir_nfc.join(&seg)?;
+    Ok((join_raw_seg(dir_raw, &seg), nfc))
+}
+
+/// `NotFound` for a listing prefix with a missing component (or one that resolves through
+/// a broken, trashed or cyclic shortcut).
+pub(in crate::gdrive::backend) fn missing_prefix_error(prefix: &RelPath) -> Error {
+    Error::not_found(format!("gdrive path `{prefix}` does not exist"))
 }
 
 pub(in crate::gdrive::backend) struct PendingFileShortcut {
@@ -145,10 +281,16 @@ impl GdriveBackend {
     ) -> Result<EntryStream> {
         let base_depth = prefix.segments().count();
         let effective_max_depth = options.effective_max_depth();
+        // A missing root is `NotFound` from the call itself, before any inventory work.
+        self.ensure_root_exists().await?;
 
         let mode = self.inner.cfg.effective_metadata_cache();
         let mut fell_back_from_inventory = false;
-        if matches!(mode, MetadataCacheMode::Auto | MetadataCacheMode::Full) {
+        // `inventory_usable` is false when no change log covers the root: such a root is
+        // always listed live instead of from a snapshot that would never see a change.
+        if matches!(mode, MetadataCacheMode::Auto | MetadataCacheMode::Full)
+            && self.inventory_usable().await?
+        {
             let scope = self.scope();
             let vs = self.inner.inventory.get_validation_state(&scope).await?;
             let now_secs = self.inner.clock.now_unix_secs();
@@ -215,8 +357,9 @@ impl GdriveBackend {
             .resolve_rel_path_raw_opts(prefix, true, !fell_back_from_inventory)
             .await?
         else {
-            // Conformance invariant (`list_not_found_and_empty`): missing prefix -> empty stream.
-            return Ok(Box::pin(futures::stream::empty()));
+            // A missing prefix is `NotFound` from the call, never an empty listing: the
+            // engine fails a sync whose source does not exist before any mutation.
+            return Err(missing_prefix_error(prefix));
         };
         if start_resolved.effective_mime() != FOLDER_MIME {
             let entry = start_resolved.into_entry(self, prefix.as_str(), prefix.clone());
@@ -226,388 +369,423 @@ impl GdriveBackend {
             return Ok(Box::pin(futures::stream::empty()));
         }
 
-        let from_shortcut = start_resolved.node.mime_type == SHORTCUT_MIME;
         let start_id = start_resolved.content_id().to_string();
         Ok(self.stream_remote_dir_from_id(
             start_id,
             prefix.as_str().to_string(),
             prefix.clone(),
-            base_depth,
-            effective_max_depth,
-            from_shortcut,
-            options.dir_pruner().cloned(),
+            ListBounds {
+                base_depth,
+                max_depth: effective_max_depth,
+                pruner: options.dir_pruner().cloned(),
+            },
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Stream the folder `start_id`, listed at `start_raw`/`start_nfc`, live from Drive.
     pub(in crate::gdrive::backend) fn stream_remote_dir_from_id(
         &self,
         start_id: String,
         start_raw: String,
         start_nfc: RelPath,
-        base_depth: usize,
-        effective_max_depth: Option<usize>,
-        from_shortcut: bool,
-        pruner: Option<DirPruner>,
+        bounds: ListBounds,
     ) -> EntryStream {
-        if effective_max_depth == Some(0) {
+        if bounds.max_depth == Some(0) {
             return Box::pin(futures::stream::empty());
         }
 
         let (tx, rx) = mpsc::channel::<Result<Entry>>(LIST_CHANNEL_CAPACITY);
-        let backend = self.clone();
         let root_id = self.inner.cfg.effective_root_id().to_string();
+        let walk = LiveWalk {
+            backend: self.clone(),
+            bounds,
+            tracker: BoundedDirTracker::new(0),
+            actual_root_id: None,
+            tx,
+        };
 
         tokio::spawn(async move {
-            let mut tracker = BoundedDirTracker::new(0);
             let root_ancestors = AncestorNode::root(root_id.as_str());
             let start_ancestors = if start_id == root_id {
                 root_ancestors
             } else {
                 AncestorNode::push(&root_ancestors, start_id.as_str())
             };
-
-            let mut pending_stack: Vec<PendingDirPage> = vec![PendingDirPage {
+            walk.run(PendingDirPage {
                 dir_id: start_id,
                 dir_raw: start_raw,
                 dir_nfc: start_nfc,
                 ancestors: start_ancestors,
                 page_token: None,
-                from_shortcut,
-            }];
-
-            type TreePageItem = (PendingDirPage, Result<RemoteChildrenPage>);
-            let mut in_flight: tokio::task::JoinSet<TreePageItem> = tokio::task::JoinSet::new();
-
-            loop {
-                if tx.is_closed() {
-                    in_flight.abort_all();
-                    return;
-                }
-
-                if in_flight.is_empty()
-                    && !pending_stack.is_empty()
-                    && tx.capacity() == 0
-                    && tx.reserve().await.is_err()
-                {
-                    return;
-                }
-
-                let target_concurrency = if tx.capacity() == 0 {
-                    0
-                } else if pending_stack.len() >= PENDING_STACK_SOFT_CAP
-                    || tx.capacity() < LIST_CHANNEL_CAPACITY / 2
-                {
-                    1
-                } else {
-                    MAX_LIST_CONCURRENCY
-                };
-
-                while in_flight.len() < target_concurrency {
-                    let Some(work) = pending_stack.pop() else {
-                        break;
-                    };
-                    let b = backend.clone();
-                    in_flight.spawn(async move {
-                        let res = b
-                            .list_children_remote_page(&work.dir_id, work.page_token.as_deref())
-                            .await;
-                        (work, res)
-                    });
-                }
-
-                if in_flight.is_empty() {
-                    break;
-                }
-
-                let joined = tokio::select! {
-                    biased;
-                    _ = tx.closed() => {
-                        in_flight.abort_all();
-                        return;
-                    }
-                    next = in_flight.join_next() => match next {
-                        Some(j) => j,
-                        None => break,
-                    }
-                };
-
-                let (work, page_res) = match joined {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let _ = tx
-                            .send(Err(Error::protocol(format!(
-                                "gdrive list task failed: {e}"
-                            ))))
-                            .await;
-                        in_flight.abort_all();
-                        return;
-                    }
-                };
-                let page = match page_res {
-                    Ok(p) => p,
-                    Err(e) => {
-                        if work.from_shortcut
-                            && matches!(e.kind, ErrorKind::PermissionDenied | ErrorKind::NotFound)
-                        {
-                            warn!(
-                                dir_id = %work.dir_id,
-                                path = %work.dir_nfc,
-                                error = %e,
-                                "skipping broken or inaccessible folder shortcut target during listing"
-                            );
-                            continue;
-                        }
-                        if e.is_not_found() {
-                            backend
-                                .heal_stale_dir_cache(std::slice::from_ref(&work.dir_id))
-                                .await;
-                        }
-                        let _ = tx.send(Err(e)).await;
-                        in_flight.abort_all();
-                        return;
-                    }
-                };
-                if page.incomplete_search {
-                    let _ = tx
-                        .send(Err(Error::protocol(
-                            "Google Drive returned incompleteSearch=true during listing; blocking incomplete observation",
-                        )))
-                        .await;
-                    in_flight.abort_all();
-                    return;
-                }
-
-                if work.dir_id == "root"
-                    && !backend.inner.cfg.shared_with_me
-                    && backend.inner.cfg.effective_root_id() == "root"
-                    && backend.inner.actual_root_id.get().is_none()
-                {
-                    for file in &page.files {
-                        if let Some(raw_parent) = file.parents.first() {
-                            backend.record_root_alias_id(raw_parent);
-                            break;
-                        }
-                    }
-                }
-                let actual_root_id = backend.inner.actual_root_id.get().map(String::as_str);
-
-                let mut pending_file_shortcuts: Vec<PendingFileShortcut> = Vec::new();
-                let mut discovered_subdirs: Vec<PendingDirPage> = Vec::new();
-
-                for file in page.files {
-                    if tx.is_closed() {
-                        in_flight.abort_all();
-                        return;
-                    }
-                    if (!backend.inner.cfg.trashed_only && file.trashed)
-                        || is_exportable_workspace_doc(&file.mime_type)
-                    {
-                        continue;
-                    }
-
-                    let child_raw = join_raw_seg(&work.dir_raw, &file.name);
-                    let Ok(child_nfc) = work.dir_nfc.join(&file.name) else {
-                        warn!(name = %file.name, "skipping Drive entry with invalid relative path segment");
-                        continue;
-                    };
-                    let rel_depth = child_nfc.segments().count().saturating_sub(base_depth);
-                    if effective_max_depth.is_some_and(|limit| rel_depth > limit) {
-                        continue;
-                    }
-                    let can_descend = effective_max_depth.is_none_or(|limit| rel_depth < limit);
-
-                    // Handle Google Drive Shortcuts with strict loop detection & ID separation!
-                    if file.mime_type == SHORTCUT_MIME {
-                        let Some(sd) = &file.shortcut_details else {
-                            continue;
-                        };
-                        backend.record_shortcut_target(
-                            &file.id,
-                            &sd.target_id,
-                            &sd.target_mime_type,
-                        );
-                        let shortcut_mtime = file
-                            .modified_time
-                            .as_deref()
-                            .map(parse_rfc3339_nanos)
-                            .unwrap_or(0);
-
-                        if sd.target_mime_type == FOLDER_MIME {
-                            if pruner.as_ref().is_some_and(|p| p(&child_nfc)) {
-                                continue;
-                            }
-                            if !tracker.try_enter(&work.ancestors, &sd.target_id, actual_root_id) {
-                                warn!(
-                                    shortcut_id = %file.id,
-                                    target_id = %sd.target_id,
-                                    path = %child_nfc,
-                                    "detected cyclic Google Drive folder shortcut; breaking loop"
-                                );
-                                continue;
-                            }
-                            let dir_entry = Entry {
-                                node_id: Some(NodeId(file.id.clone())),
-                                parent_id: Some(NodeId(work.dir_id.clone())),
-                                raw_path: rship_core::types::raw_path_override(
-                                    &child_nfc, &child_raw,
-                                ),
-                                nfc_path: child_nfc.clone(),
-                                kind: EntryKind::Directory,
-                                size: 0,
-                                mtime_ns: shortcut_mtime,
-                                ctime_ns: None,
-                                etag: None,
-                                checksum: None,
-                            };
-                            if tx.send(Ok(dir_entry)).await.is_err() {
-                                in_flight.abort_all();
-                                return;
-                            }
-                            if can_descend {
-                                discovered_subdirs.push(PendingDirPage {
-                                    dir_id: sd.target_id.clone(),
-                                    dir_raw: child_raw,
-                                    dir_nfc: child_nfc,
-                                    ancestors: AncestorNode::push(
-                                        &work.ancestors,
-                                        sd.target_id.as_str(),
-                                    ),
-                                    page_token: None,
-                                    from_shortcut: true,
-                                });
-                            }
-                        } else if sd.target_mime_type == SHORTCUT_MIME {
-                            match backend.resolve_shortcut_target(file.clone()).await {
-                                Ok(Some(resolved_target)) => {
-                                    let resolved_is_dir = resolved_target.mime_type == FOLDER_MIME;
-                                    if resolved_is_dir {
-                                        if pruner.as_ref().is_some_and(|p| p(&child_nfc)) {
-                                            continue;
-                                        }
-                                        if !tracker.try_enter(
-                                            &work.ancestors,
-                                            &resolved_target.id,
-                                            actual_root_id,
-                                        ) {
-                                            continue;
-                                        }
-                                    }
-                                    let entry = ResolvedDriveNode {
-                                        node: file,
-                                        target: Some(resolved_target.clone()),
-                                    }
-                                    .into_entry(
-                                        &backend,
-                                        child_raw.clone(),
-                                        child_nfc.clone(),
-                                    );
-                                    if tx.send(Ok(entry)).await.is_err() {
-                                        in_flight.abort_all();
-                                        return;
-                                    }
-                                    if resolved_is_dir && can_descend {
-                                        discovered_subdirs.push(PendingDirPage {
-                                            dir_id: resolved_target.id.clone(),
-                                            dir_raw: child_raw,
-                                            dir_nfc: child_nfc,
-                                            ancestors: AncestorNode::push(
-                                                &work.ancestors,
-                                                resolved_target.id.as_str(),
-                                            ),
-                                            page_token: None,
-                                            from_shortcut: true,
-                                        });
-                                    }
-                                }
-                                Ok(None) => {}
-                                Err(e) => {
-                                    let _ = tx.send(Err(e)).await;
-                                    in_flight.abort_all();
-                                    return;
-                                }
-                            }
-                        } else if !is_exportable_workspace_doc(&sd.target_mime_type) {
-                            pending_file_shortcuts.push(PendingFileShortcut {
-                                shortcut_id: file.id,
-                                shortcut_parent_id: work.dir_id.clone(),
-                                shortcut_mtime_ns: shortcut_mtime,
-                                target_id: sd.target_id.clone(),
-                                child_raw,
-                                child_nfc,
-                            });
-                        }
-                        continue;
-                    }
-
-                    let is_dir = file.mime_type == FOLDER_MIME;
-                    if is_dir {
-                        backend.insert_dir_cache(&work.dir_id, &file.name, &file.id);
-                        if pruner.as_ref().is_some_and(|p| p(&child_nfc)) {
-                            continue;
-                        }
-                    } else {
-                        backend.record_regular_file(&file.id);
-                    }
-                    let entry =
-                        backend.drive_file_to_entry(&file, child_raw.clone(), child_nfc.clone());
-                    let next_subdir = if can_descend
-                        && is_dir
-                        && tracker.try_enter(&work.ancestors, &file.id, actual_root_id)
-                    {
-                        Some(PendingDirPage {
-                            dir_id: file.id.clone(),
-                            dir_raw: child_raw,
-                            dir_nfc: child_nfc,
-                            ancestors: AncestorNode::push(&work.ancestors, file.id.as_str()),
-                            page_token: None,
-                            from_shortcut: work.from_shortcut,
-                        })
-                    } else {
-                        None
-                    };
-                    if tx.send(Ok(entry)).await.is_err() {
-                        in_flight.abort_all();
-                        return;
-                    }
-
-                    if let Some(subdir) = next_subdir {
-                        discovered_subdirs.push(subdir);
-                    }
-                }
-
-                if tx.is_closed() {
-                    in_flight.abort_all();
-                    return;
-                }
-
-                if !pending_file_shortcuts.is_empty()
-                    && !resolve_and_emit_file_shortcuts(&backend, pending_file_shortcuts, &tx).await
-                {
-                    in_flight.abort_all();
-                    return;
-                }
-
-                // Push the continuation page of the current directory BEFORE newly
-                // discovered subdirectories so DFS finishes this page's subtrees
-                // first, bounding pending stack memory to `O(depth * page_size)`.
-                if let Some(next_tok) = page.next_page_token {
-                    pending_stack.push(PendingDirPage {
-                        dir_id: work.dir_id,
-                        dir_raw: work.dir_raw,
-                        dir_nfc: work.dir_nfc,
-                        ancestors: work.ancestors,
-                        page_token: Some(next_tok),
-                        from_shortcut: work.from_shortcut,
-                    });
-                }
-                for subdir in discovered_subdirs.into_iter().rev() {
-                    pending_stack.push(subdir);
-                }
-            }
+                // The listed prefix itself is never skipped, even when it is a shortcut.
+                shortcut_entry: None,
+            })
+            .await;
         });
 
         crate::common::rx_to_entry_stream(rx)
+    }
+}
+
+type TreePageItem = (PendingDirPage, Result<RemoteChildrenPage>);
+
+/// One live listing walk, run on its own task: a bounded depth-first traversal that keeps
+/// up to `MAX_LIST_CONCURRENCY` page fetches in flight.
+struct LiveWalk {
+    backend: GdriveBackend,
+    bounds: ListBounds,
+    tracker: BoundedDirTracker,
+    /// The real id behind the `"root"` alias, read before each page until known (it never
+    /// changes after that).
+    actual_root_id: Option<String>,
+    tx: mpsc::Sender<Result<Entry>>,
+}
+
+impl LiveWalk {
+    async fn run(mut self, start: PendingDirPage) {
+        let mut pending_stack = vec![start];
+        let mut in_flight: tokio::task::JoinSet<TreePageItem> = tokio::task::JoinSet::new();
+        if let Err(Halt::Fatal(e)) = self.walk(&mut pending_stack, &mut in_flight).await {
+            let _ = self.tx.send(Err(e)).await;
+        }
+        in_flight.abort_all();
+    }
+
+    /// Fetch and list pages until the stack and the in-flight fetches run out.
+    async fn walk(
+        &mut self,
+        pending_stack: &mut Vec<PendingDirPage>,
+        in_flight: &mut tokio::task::JoinSet<TreePageItem>,
+    ) -> WalkResult {
+        loop {
+            if self.tx.is_closed() {
+                return Err(Halt::Stopped);
+            }
+
+            if in_flight.is_empty()
+                && !pending_stack.is_empty()
+                && self.tx.capacity() == 0
+                && self.tx.reserve().await.is_err()
+            {
+                return Err(Halt::Stopped);
+            }
+
+            let target_concurrency = self.target_concurrency(pending_stack.len());
+            while in_flight.len() < target_concurrency {
+                let Some(work) = pending_stack.pop() else {
+                    break;
+                };
+                let b = self.backend.clone();
+                in_flight.spawn(async move {
+                    let res = b
+                        .list_children_remote_page(&work.dir_id, work.page_token.as_deref())
+                        .await;
+                    (work, res)
+                });
+            }
+
+            if in_flight.is_empty() {
+                return Ok(());
+            }
+
+            let joined = tokio::select! {
+                biased;
+                _ = self.tx.closed() => return Err(Halt::Stopped),
+                next = in_flight.join_next() => match next {
+                    Some(j) => j,
+                    None => return Ok(()),
+                }
+            };
+            let (work, page_res) =
+                joined.map_err(|e| Error::protocol(format!("gdrive list task failed: {e}")))?;
+            self.walk_page(work, page_res, pending_stack).await?;
+        }
+    }
+
+    /// Page fetches to keep in flight: none while the consumer's channel is full, one at a
+    /// time while it is half full or the stack is very deep (so it drains depth-first
+    /// instead of expanding wide frontiers in parallel).
+    fn target_concurrency(&self, pending_pages: usize) -> usize {
+        if self.tx.capacity() == 0 {
+            0
+        } else if pending_pages >= PENDING_STACK_SOFT_CAP
+            || self.tx.capacity() < LIST_CHANNEL_CAPACITY / 2
+        {
+            1
+        } else {
+            MAX_LIST_CONCURRENCY
+        }
+    }
+
+    /// List one fetched page: emit its children, then push the folder's next page and the
+    /// subfolders found on this one.
+    async fn walk_page(
+        &mut self,
+        mut work: PendingDirPage,
+        page_res: Result<RemoteChildrenPage>,
+        pending_stack: &mut Vec<PendingDirPage>,
+    ) -> WalkResult {
+        let page = match page_res {
+            Ok(p) => p,
+            Err(e) => {
+                if work.shortcut_entry.is_some()
+                    && matches!(e.kind, ErrorKind::PermissionDenied | ErrorKind::NotFound)
+                {
+                    warn!(
+                        dir_id = %work.dir_id,
+                        path = %work.dir_nfc,
+                        error = %e,
+                        "skipping broken or inaccessible folder shortcut during listing"
+                    );
+                    return Ok(());
+                }
+                if e.is_not_found() {
+                    self.backend
+                        .heal_stale_dir_cache(std::slice::from_ref(&work.dir_id))
+                        .await;
+                }
+                return Err(e.into());
+            }
+        };
+        if page.incomplete_search {
+            return Err(Error::protocol(
+                "Google Drive returned incompleteSearch=true during listing; blocking incomplete observation",
+            )
+            .into());
+        }
+        if let Some(entry) = work.shortcut_entry.take() {
+            send_item(&self.tx, Ok(entry)).await?;
+        }
+        self.learn_root_alias(&work.dir_id, &page.files);
+
+        let mut file_shortcuts: Vec<PendingFileShortcut> = Vec::new();
+        let mut discovered_subdirs: Vec<PendingDirPage> = Vec::new();
+        for file in page.files {
+            if self.tx.is_closed() {
+                return Err(Halt::Stopped);
+            }
+            if (!self.backend.inner.cfg.trashed_only && file.trashed)
+                || is_exportable_workspace_doc(&file.mime_type)
+            {
+                continue;
+            }
+            let paths = child_paths(&work.dir_raw, &work.dir_nfc, &file.name, &file.id);
+            let Some(slot) = ChildSlot::place(paths, &self.bounds, &self.tx).await? else {
+                continue;
+            };
+            if file.mime_type == SHORTCUT_MIME {
+                self.visit_shortcut(
+                    &work,
+                    file,
+                    slot,
+                    &mut file_shortcuts,
+                    &mut discovered_subdirs,
+                )
+                .await?;
+            } else {
+                self.visit_item(&work, file, slot, &mut discovered_subdirs)
+                    .await?;
+            }
+        }
+
+        if self.tx.is_closed() {
+            return Err(Halt::Stopped);
+        }
+        emit_file_shortcuts(&self.backend, file_shortcuts, &self.tx).await?;
+
+        // Push the continuation page of the current directory BEFORE newly
+        // discovered subdirectories so DFS finishes this page's subtrees
+        // first, bounding pending stack memory to `O(depth * page_size)`.
+        if let Some(next_tok) = page.next_page_token {
+            pending_stack.push(PendingDirPage {
+                dir_id: work.dir_id,
+                dir_raw: work.dir_raw,
+                dir_nfc: work.dir_nfc,
+                ancestors: work.ancestors,
+                page_token: Some(next_tok),
+                shortcut_entry: None,
+            });
+        }
+        pending_stack.extend(discovered_subdirs.into_iter().rev());
+        Ok(())
+    }
+
+    /// While the real id behind the `"root"` alias is unknown, learn it from the parent
+    /// of a child listed under `"root"`.
+    fn learn_root_alias(&mut self, dir_id: &str, files: &[DriveFile]) {
+        let backend = &self.backend;
+        if dir_id == "root"
+            && !backend.inner.cfg.shared_with_me
+            && backend.inner.cfg.effective_root_id() == "root"
+            && backend.inner.actual_root_id.get().is_none()
+            && let Some(raw_parent) = files.iter().find_map(|f| f.parents.first())
+        {
+            backend.record_root_alias_id(raw_parent);
+        }
+        if self.actual_root_id.is_none() {
+            self.actual_root_id = backend.inner.actual_root_id.get().cloned();
+        }
+    }
+
+    /// Whether the walk may enter `target_id` from `work` without forming a cycle.
+    fn may_enter(&mut self, work: &PendingDirPage, target_id: &str) -> bool {
+        self.tracker
+            .try_enter(&work.ancestors, target_id, self.actual_root_id.as_deref())
+    }
+
+    /// List a shortcut with strict loop detection and ID separation: a folder shortcut is
+    /// descended into, a shortcut to a shortcut is resolved now, and a file shortcut waits
+    /// for the page's batched resolution.
+    async fn visit_shortcut(
+        &mut self,
+        work: &PendingDirPage,
+        file: DriveFile,
+        slot: ChildSlot,
+        file_shortcuts: &mut Vec<PendingFileShortcut>,
+        discovered_subdirs: &mut Vec<PendingDirPage>,
+    ) -> WalkResult {
+        let Some(sd) = &file.shortcut_details else {
+            return Ok(());
+        };
+        self.backend
+            .record_shortcut_target(&file.id, &sd.target_id, &sd.target_mime_type);
+        let shortcut_mtime = file
+            .modified_time
+            .as_deref()
+            .map(parse_rfc3339_nanos)
+            .unwrap_or(0);
+
+        if sd.target_mime_type == FOLDER_MIME {
+            if self.bounds.prunes(&slot.nfc) {
+                return Ok(());
+            }
+            if !self.may_enter(work, &sd.target_id) {
+                warn!(
+                    shortcut_id = %file.id,
+                    target_id = %sd.target_id,
+                    path = %slot.nfc,
+                    "detected cyclic Google Drive folder shortcut; breaking loop"
+                );
+                return Ok(());
+            }
+            let dir_entry = shortcut_target_to_entry(
+                &file.id,
+                Some(&work.dir_id),
+                shortcut_mtime,
+                true,
+                None,
+                &slot.raw,
+                slot.nfc.clone(),
+            );
+            return self
+                .descend_or_emit(
+                    work,
+                    slot,
+                    sd.target_id.clone(),
+                    dir_entry,
+                    discovered_subdirs,
+                )
+                .await;
+        }
+        if sd.target_mime_type == SHORTCUT_MIME {
+            let Some(resolved_target) = self.backend.resolve_shortcut_target(file.clone()).await?
+            else {
+                return Ok(());
+            };
+            let resolved_is_dir = resolved_target.mime_type == FOLDER_MIME;
+            if resolved_is_dir
+                && (self.bounds.prunes(&slot.nfc) || !self.may_enter(work, &resolved_target.id))
+            {
+                return Ok(());
+            }
+            let target_id = resolved_target.id.clone();
+            let entry = ResolvedDriveNode {
+                node: file,
+                target: Some(resolved_target),
+            }
+            .into_entry(&self.backend, slot.raw.clone(), slot.nfc.clone());
+            if resolved_is_dir {
+                return self
+                    .descend_or_emit(work, slot, target_id, entry, discovered_subdirs)
+                    .await;
+            }
+            return send_item(&self.tx, Ok(entry)).await;
+        }
+        if !is_exportable_workspace_doc(&sd.target_mime_type) {
+            file_shortcuts.push(PendingFileShortcut {
+                shortcut_id: file.id,
+                shortcut_parent_id: work.dir_id.clone(),
+                shortcut_mtime_ns: shortcut_mtime,
+                target_id: sd.target_id.clone(),
+                child_raw: slot.raw,
+                child_nfc: slot.nfc,
+            });
+        }
+        Ok(())
+    }
+
+    /// Queue the folder `target_id`, reached through a folder shortcut whose directory
+    /// `entry` is emitted with the folder's first page; past the depth limit, just emit
+    /// the entry.
+    async fn descend_or_emit(
+        &self,
+        work: &PendingDirPage,
+        slot: ChildSlot,
+        target_id: String,
+        entry: Entry,
+        discovered_subdirs: &mut Vec<PendingDirPage>,
+    ) -> WalkResult {
+        if !slot.can_descend {
+            return send_item(&self.tx, Ok(entry)).await;
+        }
+        discovered_subdirs.push(PendingDirPage {
+            ancestors: AncestorNode::push(&work.ancestors, target_id.as_str()),
+            dir_id: target_id,
+            dir_raw: slot.raw,
+            dir_nfc: slot.nfc,
+            page_token: None,
+            shortcut_entry: Some(entry),
+        });
+        Ok(())
+    }
+
+    /// List a plain file or folder, and queue the folder unless pruned, past the depth
+    /// limit, or already on the path.
+    async fn visit_item(
+        &mut self,
+        work: &PendingDirPage,
+        file: DriveFile,
+        slot: ChildSlot,
+        discovered_subdirs: &mut Vec<PendingDirPage>,
+    ) -> WalkResult {
+        let is_dir = file.mime_type == FOLDER_MIME;
+        if is_dir {
+            self.backend
+                .insert_dir_cache(&work.dir_id, &file.name, &file.id);
+            if self.bounds.prunes(&slot.nfc) {
+                return Ok(());
+            }
+        } else {
+            self.backend.record_regular_file(&file.id);
+        }
+        let entry = self
+            .backend
+            .drive_file_to_entry(&file, slot.raw.clone(), slot.nfc.clone());
+        let next_subdir = if slot.can_descend && is_dir && self.may_enter(work, &file.id) {
+            Some(PendingDirPage {
+                ancestors: AncestorNode::push(&work.ancestors, file.id.as_str()),
+                dir_id: file.id,
+                dir_raw: slot.raw,
+                dir_nfc: slot.nfc,
+                page_token: None,
+                shortcut_entry: None,
+            })
+        } else {
+            None
+        };
+        send_item(&self.tx, Ok(entry)).await?;
+        discovered_subdirs.extend(next_subdir);
+        Ok(())
     }
 }
 

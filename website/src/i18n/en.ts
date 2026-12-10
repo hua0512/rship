@@ -20,7 +20,7 @@ export const en: Dictionary = {
     overline: 'Rust · Single Binary · Zero Telemetry',
     titlePrimary: 'Cloud sync,',
     titleMuted: 'engineered in Rust.',
-    lead: 'Move millions of files across 10 clouds with crash-proof resumption, zero-knowledge encryption, and a footprint that fits on any VPS.',
+    lead: 'Copy and sync files across 8 cloud providers and local disks, with resumable transfers, client-side encryption, and a memory footprint sized for small VPS hosts.',
     ctaGetStarted: 'Get Started',
     ctaCopied: 'Copied',
     ctaCopy: 'Copy',
@@ -43,7 +43,7 @@ export const en: Dictionary = {
       {
         index: '01',
         title: 'Tiny Memory',
-        desc: '54.8 MiB vs rclone 374.5 MiB on 1 Gbps Drive uploads (6.8× less RAM) — every workload stays under 64 MiB RSS.',
+        desc: '54.8 MiB vs 374.5 MiB for rclone v1.60.1 (a 2022 build) on 1 Gbps Drive uploads, measured with rship 0.1.0. Every workload in these rclone comparisons peaked under 64 MiB RSS.',
         to: '/benchmarks/',
       },
       {

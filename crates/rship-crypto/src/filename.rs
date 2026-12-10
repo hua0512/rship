@@ -15,6 +15,20 @@ use crate::stream::{TAG_LEN, hchacha20};
 
 pub(crate) const NAME_AAD: &[u8] = b"rship-fname-v1";
 const SIV_LEN: usize = 16;
+/// Bytes added to every segment before base32 encoding: the 16-byte SIV and the 16-byte tag.
+const SEGMENT_OVERHEAD: usize = SIV_LEN + TAG_LEN;
+
+/// Per-name limit (bytes or characters) of most file systems and several providers.
+pub const MAX_ENCRYPTED_SEGMENT_LEN: usize = 255;
+
+/// Longest plaintext segment, in bytes, whose encrypted name fits
+/// [`MAX_ENCRYPTED_SEGMENT_LEN`] (127).
+pub const MAX_PLAINTEXT_SEGMENT_LEN: usize = MAX_ENCRYPTED_SEGMENT_LEN * 5 / 8 - SEGMENT_OVERHEAD;
+
+/// Length in characters of the encrypted (base32) form of a `plain_len`-byte segment.
+pub fn encrypted_segment_len(plain_len: usize) -> usize {
+    ((plain_len + SEGMENT_OVERHEAD) * 8).div_ceil(5)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -328,6 +342,20 @@ fn base32_lower_decode(input: &str) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn encrypted_segment_length_formula_matches_the_codec() {
+        use crate::keys::MasterKey;
+        let keys = MasterKey::from_bytes([3u8; 32]).derive_subkeys();
+        for len in [1usize, 2, 50, 126, 127, 128, 200] {
+            let seg = "x".repeat(len);
+            let enc = super::encrypt_segment(&keys, &seg).unwrap();
+            assert_eq!(enc.len(), super::encrypted_segment_len(len), "len={len}");
+        }
+        assert_eq!(super::MAX_PLAINTEXT_SEGMENT_LEN, 127);
+        assert!(super::encrypted_segment_len(127) <= super::MAX_ENCRYPTED_SEGMENT_LEN);
+        assert!(super::encrypted_segment_len(128) > super::MAX_ENCRYPTED_SEGMENT_LEN);
+    }
+
     use super::*;
     use crate::keys::MasterKey;
 

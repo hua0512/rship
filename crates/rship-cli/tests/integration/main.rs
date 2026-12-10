@@ -1,5 +1,6 @@
 mod auth_and_config;
 mod crypt_and_fs;
+mod product;
 mod transfers;
 
 pub(crate) fn rship_bin() -> &'static str {

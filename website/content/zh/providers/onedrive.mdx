@@ -34,16 +34,18 @@ rship ls sp-docs:
 </CodeTab>
 </CodeTabs>
 
+如果你的应用注册带有客户端密钥，可以让 rship 提示输入（不带参数运行即进入完整交互配置），或通过 `RSHIP_AUTH_ONEDRIVE_CLIENT_SECRET`、`--client-secret-file` 传入。不要在命令行里写 `--client-secret <值>` 或 `--access-token <值>`：这些值会留在 shell 历史记录里，其他用户也能通过 `ps` 看到。
+
 ## 参数参考（`rship auth onedrive`）
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `<REMOTE>` | — | 远端别名（如 `onedrive`、`sp-docs`） |
 | `--client-id` | 交互提示 | Azure 应用注册（Entra ID）里的应用程序 `client_id` |
-| `--client-secret` | 无 | 可选的客户端密钥（公开移动/桌面 PKCE 应用不需要） |
+| `--client-secret` / `--client-secret-file` | 无 | 可选的客户端密钥（公开移动/桌面 PKCE 应用不需要），或从文件读取（`-` 表示从标准输入读取）；也可从 `RSHIP_AUTH_ONEDRIVE_CLIENT_SECRET` 读取 |
 | `--drive-id` | `/me/drive` | SharePoint 文档库对应的 Microsoft Graph `drive_id` |
 | `--scope` | `Files.ReadWrite.All offline_access User.Read` | 自定义 Microsoft Graph OAuth 权限范围 |
-| `--access-token` | 无 | 直接传入 Graph Bearer 令牌，适合自动化脚本或测试 |
+| `--access-token` / `--access-token-file` | 无 | 直接传入 Graph Bearer 令牌（适合自动化脚本或测试），或从文件读取；也可从 `RSHIP_AUTH_ONEDRIVE_ACCESS_TOKEN` 读取 |
 
 <Callout type="info" title="配置 Entra ID 重定向 URI">
 在 Azure 应用注册的 **Authentication → Mobile and desktop applications** 中添加 `http://localhost`（或勾选启用本地回环重定向），即可在 Linux、macOS 和 Windows 上顺利完成桌面端 PKCE 登录。
@@ -55,3 +57,26 @@ rship ls sp-docs:
 - **基于 `nextExpectedRanges` 的断点续传**：恢复中断的任务时，直接向 Graph 查询上传会话 URL，按照服务端返回的 `nextExpectedRanges` 字节偏移续传。
 - **异步服务端拷贝**：同驱动器内拷贝调用 Microsoft Graph 异步拷贝接口，并轮询 monitor URL 等待服务端提交完成。
 - **从 rclone 迁移**：运行 `rship config import-rclone` 即可导入现有的 OneDrive 配置（`token`、`drive_id`、`drive_type`、`client_id`、`client_secret`）。
+- **加密库**：OneDrive 的名称上限为 255 个字符，因此开启文件名加密后，OneDrive 上的 `crypt` 加密库只接受不超过 127 字节的名称，更长的名称会被直接拒绝（详见[客户端加密](/guide/encryption)）。
+
+<span id="office-files-in-sharepoint-libraries" className="block scroll-mt-24" aria-hidden="true" />
+
+## SharePoint 文档库中的 Office 文件
+
+SharePoint 和 OneDrive for Business 文档库会把库元数据写入其保存的 Word、Excel 和 PowerPoint 文件，导致存储后的文件与上传内容永远不一致，上传校验因而失败。微软没有说明哪些文档库和格式会这样处理，所以 rship 不做假设：默认情况下这类上传会以完整性错误失败，错误信息会说明如何开启接受。要接受这类文件，请在该远端的 `config.toml` 条目中设置（没有对应的 CLI 参数）：
+
+```toml
+[remotes.sp-docs]
+type = "onedrive"
+accept_rewritten_office_uploads = true
+```
+
+该设置只对存放在类型为 `business` 或 `documentLibrary` 的驱动器中的 Word、Excel 和 PowerPoint 文件生效。每个被接受的文件都会输出一条警告，并按未校验处理。个人驱动器、类型未知的驱动器以及其他所有文件类型始终严格校验；`drive_type = "personal"` 的远端设置该项会被拒绝。由于存储后的文件与你的文件不同，之后的同步可能会再次上传这些文件。
+
+<span id="listing--delete-safety" className="block scroll-mt-24" aria-hidden="true" />
+
+## 列举与删除的安全保障
+
+- **路径不存在会直接报错**：列举不存在的路径、不存在的驱动器根目录，或本身是 OneNote 笔记本的路径，会以 `NotFound`（退出码 `3`）失败，不会改动任何内容。
+- **列举不完整时不执行删除**：列举过程中返回 `404` 的子文件夹，或名称无法表示为路径的子项，会作为列举错误上报而不是被跳过，因此该次 `sync` 不会删除任何内容。列举按深度优先遍历，最多同时发出 8 个分页请求，内存随文件夹层级深度增长，而不随文件夹总数增长。
+- **删除文件夹绝不递归**：Graph 对文件夹执行 `DELETE` 会连同其中所有内容一起删除，而列举结果不包含 OneNote 笔记本。删除文件夹（或笔记本）之前，rship 会用不带过滤条件的 `children` 请求查询是否有子项，只要有就保留该文件夹；笔记本也算作子项。由于 Graph 不提供非递归的文件夹删除，在检查与删除之间的短暂窗口内新加入的条目会随文件夹一起被删除。

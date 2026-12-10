@@ -9,6 +9,7 @@ use rship_core::backend::{
     BackendPath, ChunkAck, ChunkUpload, CompletedPart, ReconcileOutcome, StorageBackend,
     UploadInit, UploadProgress, UploadSessionInit,
 };
+use rship_core::path::RelPath;
 use rship_core::source::{ByteStream, DataSource, RemoteRangeReadable};
 use rship_core::state::OperationRecord;
 use rship_core::types::{ByteRange, Checksum, Entry, EntryKind, HashKind};
@@ -24,7 +25,9 @@ use crate::common::{
     BoundedSessionMap, ExactDownloadStream, Sha256Hasher, StreamingHashStream, StrictBodyStream,
     VerifyingDownloadStream, checksum_mismatch_error, lock_unpoisoned,
 };
-use crate::onedrive::config::{MAX_ONEDRIVE_CHUNK_BYTES, ONEDRIVE_CHUNK_ALIGN_BYTES};
+use crate::onedrive::config::{
+    MAX_ONEDRIVE_CHUNK_BYTES, ONEDRIVE_CHUNK_ALIGN_BYTES, OnedriveDriveType,
+};
 use crate::onedrive::quickxor::{QuickXorHasher, QuickXorState};
 
 /// Running QuickXorHash of the bytes OneDrive has accepted for each upload session, keyed by
@@ -156,6 +159,77 @@ fn verify_onedrive_upload_hashes(
         verified = true;
     }
     Ok(verified)
+}
+
+/// Word, Excel and PowerPoint formats a SharePoint document library may write library
+/// metadata into when it stores them.
+const LIBRARY_REWRITTEN_EXTENSIONS: &[&str] = &[
+    "doc", "docm", "docx", "dot", "dotm", "dotx", "xls", "xlsb", "xlsm", "xlsx", "xlt", "xltm",
+    "xltx", "ppt", "pptm", "pptx", "pot", "potm", "potx", "pps", "ppsm", "ppsx",
+];
+
+fn is_library_rewritten_type(path: &RelPath) -> bool {
+    path.file_name()
+        .and_then(|name| name.rsplit_once('.'))
+        .is_some_and(|(_, ext)| {
+            LIBRARY_REWRITTEN_EXTENSIONS
+                .iter()
+                .any(|e| ext.eq_ignore_ascii_case(e))
+        })
+}
+
+impl OnedriveBackend {
+    /// [`verify_onedrive_upload_hashes`] for an upload to `path`, allowing for business and
+    /// SharePoint libraries that rewrite Office files as they store them.
+    ///
+    /// A mismatch is tolerated only for an Office file stored in a drive the upload
+    /// response (or else the remote's `drive_type`) identifies as `business` or
+    /// `documentLibrary`, and only when the remote sets `accept_rewritten_office_uploads`;
+    /// the upload then counts as unverified and a warning names the file. Without the
+    /// setting the integrity error says how to enable it.
+    fn verify_upload_hashes(
+        &self,
+        context: &str,
+        path: &RelPath,
+        item: &GraphItem,
+        streamed_sha256: Option<&str>,
+        streamed_quickxor: Option<&str>,
+        known_checksums: &[Checksum],
+    ) -> Result<bool> {
+        let err = match verify_onedrive_upload_hashes(
+            context,
+            item,
+            streamed_sha256,
+            streamed_quickxor,
+            known_checksums,
+        ) {
+            Err(e) if e.kind == ErrorKind::Integrity && is_library_rewritten_type(path) => e,
+            other => return other,
+        };
+        let drive_type = item
+            .parent_reference
+            .as_ref()
+            .and_then(|p| p.drive_type.as_deref())
+            .and_then(OnedriveDriveType::parse)
+            .or(self.inner.cfg.drive_type);
+        if !drive_type.is_some_and(OnedriveDriveType::is_business_or_sharepoint) {
+            return Err(err);
+        }
+        let remote = &self.inner.cfg.remote_name;
+        if !self.inner.cfg.accept_rewritten_office_uploads {
+            return Err(Error::integrity(format!(
+                "{}; SharePoint document libraries can write library metadata into Office files they store. To accept such uploads without verifying the stored content, set `accept_rewritten_office_uploads = true` on remote `{remote}`",
+                err.message()
+            )));
+        }
+        tracing::warn!(
+            remote = %remote,
+            path = %path,
+            stored_size = item.effective().size,
+            "OneDrive stored a different version of this Office file than was uploaded (SharePoint library metadata); accepted unverified because `accept_rewritten_office_uploads` is set"
+        );
+        Ok(false)
+    }
 }
 
 /// Full-object hash a download is verified against.
@@ -666,8 +740,9 @@ impl OnedriveBackend {
 
         let mut item: GraphItem = serde_json::from_slice(&resp_body)
             .map_err(|e| Error::protocol(format!("decode PUT(simple) GraphItem: {e}")))?;
-        let verified = verify_onedrive_upload_hashes(
+        let verified = self.verify_upload_hashes(
             "OneDrive upload",
+            &init.dst_path,
             &item,
             streamed_sha256.as_deref(),
             streamed_quickxor.as_deref(),
@@ -699,8 +774,9 @@ impl OnedriveBackend {
                 .await?;
             match serde_json::from_slice::<GraphItem>(&pbody) {
                 Ok(patched) => {
-                    verify_onedrive_upload_hashes(
+                    self.verify_upload_hashes(
                         "OneDrive upload",
+                        &init.dst_path,
                         &patched,
                         streamed_sha256.as_deref(),
                         streamed_quickxor.as_deref(),
@@ -1022,8 +1098,9 @@ impl OnedriveBackend {
                 .quickxor
                 .filter(|h| h.len() == chunk.total_size)
                 .map(|h| h.finalize_hex());
-            let verified = verify_onedrive_upload_hashes(
+            let verified = self.verify_upload_hashes(
                 "OneDrive upload session",
+                &op.dst_nfc_path,
                 &item,
                 streamed_sha256.as_deref(),
                 streamed_quickxor.as_deref(),

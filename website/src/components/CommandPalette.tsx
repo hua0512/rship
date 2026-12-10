@@ -76,8 +76,8 @@ const CLI_FLAG_ENTRIES: StaticCommandDef[] = [
   {
     id: 'flag-max-buffer-mem',
     title: '--max-buffer-mem <SIZE>',
-    subtitle: 'Hard cap on BufferPool byte semaphore (<= 64 MiB RSS)',
-    subtitleZh: 'BufferPool 缓冲池内存硬上限（默认稳控 64 MiB RSS 以内）',
+    subtitle: 'Cap on the transfer BufferPool, cached and in-use buffers together',
+    subtitleZh: '传输缓冲池 BufferPool 的上限（已缓存与使用中的缓冲合计）',
     keywords: 'bufferpool memory rss max-buffer-mem 16M 8M 内存 缓冲池',
     to: '/guide/cli-reference#key-transfer-flags',
   },

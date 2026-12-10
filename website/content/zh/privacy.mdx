@@ -30,7 +30,7 @@ section: performance
 
 ## 4. 数据保留与删除
 
-- 配置文件（`config.toml`）、SQLite 续传状态库（`state.db`）和 OAuth 令牌全部存放在你本机，你对这些数据的保留与清除拥有完全控制权。
+- 配置文件（`config.toml`）、SQLite 续传状态库（`journal.db` 与基线文件）和 OAuth 令牌全部存放在你本机，你对这些数据的保留与清除拥有完全控制权。
 - 你可以随时在 [Google 账号第三方应用与服务](https://myaccount.google.com/permissions)页面撤销授权，并通过 `rship config rm <remote>` 移除本地凭据，或直接删除 `rship config path` 输出的配置与状态目录。
 
 ## 5. 联系与反馈

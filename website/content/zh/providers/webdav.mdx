@@ -12,12 +12,12 @@ section: providers
 <CodeTab label="Nextcloud / OwnCloud">
 
 ```bash
-# 自动推导 /remote.php/dav/uploads/<user>，启用 Chunked Upload v2
+# 自动推导 /remote.php/dav/uploads/<user>，启用 Chunked Upload v2。
+# 会提示输入（应用专用）密码，输入内容不回显。
 rship auth webdav nc \
   --vendor nextcloud \
   --url https://cloud.example.com/remote.php/dav/files/alice \
-  --username alice \
-  --password "<APP_PASSWORD>"
+  --username alice
 
 rship about nc:
 ```
@@ -32,15 +32,22 @@ rship auth webdav syno \
   --url https://nas.example.com:5006/backups \
   --username backup-bot
 
-# Alist / OpenList 或使用 Bearer 令牌的 WebDAV 服务
+# Alist / OpenList 或使用 Bearer 令牌的 WebDAV 服务：令牌从文件
+# （`-` 表示标准输入）或 RSHIP_AUTH_WEBDAV_BEARER_TOKEN 读取
 rship auth webdav alist \
   --vendor alist \
   --url https://alist.example.com/dav \
-  --bearer-token "<TOKEN>"
+  --bearer-token-file ~/.config/rship/alist.token
 ```
 
 </CodeTab>
 </CodeTabs>
+
+在脚本中，请通过 `RSHIP_AUTH_WEBDAV_PASSWORD` 或 `--password-file` 传入密码。不要在命令行里写 `--password <值>` 或 `--bearer-token <值>`：这些值会留在 shell 历史记录里，其他用户也能通过 `ps` 看到。
+
+<Callout type="warning" title="带凭据的远端请使用 https://">
+使用明文 `http://` URL 时，Basic 和 Bearer 凭据会在每个请求中以明文传输。打开这类远端时，rship 会为每个远端输出一次提示（`127.0.0.1` 等回环地址除外）。
+</Callout>
 
 ## 支持的厂商预设（`--vendor`）
 
@@ -61,12 +68,23 @@ rship auth webdav alist \
 | `--url` | 必填 | WebDAV 基础 URL |
 | `--vendor` | `generic` | 可选 `nextcloud`、`owncloud`、`alist`、`synology`、`infinicloud`、`generic` |
 | `--username` | 无 | Basic 认证用户名 |
-| `--password` | 无 | Basic 认证密码 |
-| `--bearer-token` | 无 | HTTP Bearer 认证令牌（可替代用户名和密码） |
+| `--password` / `--password-file` | 交互提示 | Basic 认证密码，或从文件读取（`-` 表示从标准输入读取）。在终端中给出 `--username` 时会提示输入且不回显；也可从 `RSHIP_AUTH_WEBDAV_PASSWORD` 读取 |
+| `--bearer-token` / `--bearer-token-file` | 无 | HTTP Bearer 认证令牌（可替代用户名和密码），或从文件读取；也可从 `RSHIP_AUTH_WEBDAV_BEARER_TOKEN` 读取 |
 | `--chunked-upload-root` | 自动推导 | 手动指定 Nextcloud / OwnCloud 的 `/remote.php/dav/uploads/<user>` 路径 |
 
 ## 协议细节
 
-- **Nextcloud / OwnCloud Chunked Upload v2**：超过 `10 MiB` 的文件默认按 `10 MiB` 分片（上限 `100 MiB`）写入 `/remote.php/dav/uploads/<user>/<op_id>`，全部上传完再执行原子 `MOVE` 提交到最终位置，避免中途断线留下残缺文件。
+- **Nextcloud / OwnCloud Chunked Upload v2**：超过 `10 MiB` 的文件默认按 `10 MiB` 分片（上限 `100 MiB`）写入 `/remote.php/dav/uploads/<user>/<op_id>`，全部上传完再执行原子 `MOVE` 提交到最终位置，传输中断时不会在目标位置留下残缺文件。
+- **Nextcloud 的 10,000 分片上限**：Nextcloud 的分片编号为 1 到 10,000。文件能放下时 rship 保持默认的 `10 MiB` 分片，否则逐步增大分片（最大 `100 MiB`）直到放得下。超过 10,000 × 100 MiB（约 976 GiB）的文件会在上传前被拒绝；显式指定的 `--chunk-size` 过小、无法放下时同样会被拒绝（错误信息会给出最小值）。
 - **自动推导上传目录**：当 `--url` 形如 `https://host/remote.php/dav/files/alice[/subpath]` 且未手填 `--chunked-upload-root` 时，会自动推导出对应的 `/remote.php/dav/uploads/alice`。
 - **企业代理与 NAS 自签证书**：直接搭配全局参数 `--ca-cert ./nas-ca.pem` 与 `--proxy` 使用即可。
+- **大目录**：每个目录的 `PROPFIND` 响应边接收边解析，内存不会随目录大小增长，16 MiB 的控制面响应上限也不再限制目录规模。
+- **加密库**：大多数 WebDAV 服务器的名称上限为 255 个字符，因此开启文件名加密后，WebDAV 上的 `crypt` 加密库只接受不超过 127 字节的名称，更长的名称会被直接拒绝（详见[客户端加密](/guide/encryption)）。
+
+<span id="listing--delete-safety" className="block scroll-mt-24" aria-hidden="true" />
+
+## 列举与删除的安全保障
+
+- **路径不存在会直接报错**：遍历之前，rship 会用 `Depth: 0` 的 `PROPFIND` 检查起始集合。根目录或路径不存在时以 `NotFound`（退出码 `3`）失败，不会改动任何内容。如果服务器的响应描述的不是所请求的集合（例如反向代理改写了路径前缀，或基础 URL 的大小写、Unicode 写法与服务器不一致），本次运行会以配置错误失败，并给出对应的 `href` 和期望的基础路径。
+- **列举不完整时不执行删除**：父目录已列出、自身却返回 `404` 的集合，缺少集合自身条目的响应，无法映射到基础路径之下或位于被列举集合之外的 `href`，以及属性请求被拒绝（`403`、`423` 等）的子项，都会作为列举错误上报，因此该次 `sync` 不会删除任何内容。
+- **删除集合绝不递归**：WebDAV 对集合执行 `DELETE` 会连同其中所有内容一起删除。每次删除之前，rship 都会对目标发送 `Depth: 1` 的 `PROPFIND`，只要有子项就保留。随后的 `DELETE` 会带上该集合 ETag 的 `If-Match`，因此在集合 ETag 会随成员增加而变化的服务器上（Nextcloud、Apache `mod_dav_fs`），期间新加入的子项会使删除失败并重新检查。在没有可用集合 ETag 的服务器上，检查与 `DELETE` 之间那一次往返内新建的子项会随集合一起被删除。

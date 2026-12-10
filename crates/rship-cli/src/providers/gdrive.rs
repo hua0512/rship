@@ -203,12 +203,11 @@ pub(super) async fn handle_auth(
     let prev_cid = existing.client_id.clone();
     let prev_scope = existing.scope.clone();
     let oauth_creds = resolve_oauth_client_creds(
+        &mut wiz,
         args.client_id,
         args.client_secret,
         existing.client_id.as_deref(),
         existing.client_secret.as_deref(),
-        wiz.full_wizard,
-        wiz.ctx.interactive,
         &OAuthClientPrompt {
             provider_label: "Google Drive",
             client_id_prompt: "Google Cloud OAuth Desktop client_id",
@@ -227,7 +226,6 @@ pub(super) async fn handle_auth(
         .runtime_secret
         .ok_or_else(|| rship_core::Error::config("missing Google Drive OAuth2 client_secret"))?;
     let csec_changed = oauth_creds.secret_changed;
-    wiz.did_prompt |= oauth_creds.did_prompt;
 
     let eff_scope = if let Some(s) = resolved_scope {
         s

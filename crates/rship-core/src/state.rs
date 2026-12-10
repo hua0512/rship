@@ -1037,6 +1037,11 @@ pub trait DeltaInventoryStore: Send + Sync {
     /// Atomically apply node upserts, removals, recursive subtree evictions, and
     /// optional change-token update in ONE durable transaction (honoring optional
     /// [`DeltaChangeBatch::expected_token`] CAS precondition).
+    ///
+    /// Upserts are applied first; subtree evictions then walk the resulting parent
+    /// pointers, so a node this batch re-parents is not evicted with its former ancestor
+    /// (only if its new location is inside an evicted subtree). Individual removals come
+    /// last. A node that is both upserted and evicted or removed ends up removed.
     async fn apply_change_batch_cas(
         &self,
         scope: &DeltaScope,

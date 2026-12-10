@@ -16,7 +16,8 @@ use crate::azureblob::auth::{AzureAuth, sas_is_resource_scoped};
 use crate::azureblob::config::{
     append_rfc3986_query, azure_encode_blob_path, azure_encode_segment,
 };
-use crate::azureblob::xml::{ListedBlob, parse_list_blobs};
+use crate::azureblob::xml::ListedBlob;
+use crate::common::objstore::SkippedListingKeys;
 
 use super::{
     AzureBlobBackend, HDR_META_MTIME, HDR_META_OP_ID, META_KEY_MTIME, META_KEY_MTIME_LEGACY,
@@ -32,7 +33,9 @@ fn delete_blob_headers() -> HeaderMap {
     h
 }
 
-fn prefix_to_entry(rel_raw: &str) -> Option<Entry> {
+/// Entry for a listed `BlobPrefix`. A name that cannot be represented as a path (`..`
+/// segment, NUL) is counted in `skipped` and reported once per listing.
+fn prefix_to_entry(rel_raw: &str, skipped: &SkippedListingKeys) -> Option<Entry> {
     let trimmed = rel_raw.trim_end_matches('/');
     if trimmed.is_empty() {
         return None;
@@ -40,7 +43,7 @@ fn prefix_to_entry(rel_raw: &str) -> Option<Entry> {
     let nfc_path = match RelPath::parse(trimmed) {
         Ok(p) => p,
         Err(e) => {
-            tracing::warn!(raw_rel = %rel_raw, error = %e, "skipping Azure BlobPrefix with invalid RelPath");
+            skipped.record(rel_raw, &e);
             return None;
         }
     };
@@ -58,7 +61,13 @@ fn prefix_to_entry(rel_raw: &str) -> Option<Entry> {
     })
 }
 
-fn listed_blob_to_entry(rel_raw: &str, blob: &ListedBlob) -> Option<Entry> {
+/// Entry for a listed blob. A name that cannot be represented as a path (`..` segment,
+/// NUL) is counted in `skipped` and reported once per listing.
+fn listed_blob_to_entry(
+    rel_raw: &str,
+    blob: &ListedBlob,
+    skipped: &SkippedListingKeys,
+) -> Option<Entry> {
     let is_dir = blob.is_directory();
     let trimmed = if is_dir {
         rel_raw.trim_end_matches('/')
@@ -71,7 +80,7 @@ fn listed_blob_to_entry(rel_raw: &str, blob: &ListedBlob) -> Option<Entry> {
     let nfc_path = match RelPath::parse(trimmed) {
         Ok(p) => p,
         Err(e) => {
-            tracing::warn!(raw_rel = %rel_raw, error = %e, "skipping Azure blob with invalid RelPath");
+            skipped.record(rel_raw, &e);
             return None;
         }
     };
@@ -185,51 +194,28 @@ impl AzureBlobBackend {
         recursive: bool,
     ) -> Result<EntryStream> {
         let list_prefix = self.list_prefix_for(prefix);
+        let delimiter = (!recursive).then_some("/");
+        // The first page is fetched before the stream is handed out, so a missing
+        // container (or any first-page failure) is an error from the call itself.
+        let first = self
+            .list_blobs_page(&self.list_blobs_url(&list_prefix, delimiter, None, None))
+            .await?;
         let this = self.clone();
         let (tx, rx) = mpsc::channel::<Result<Entry>>(256);
 
         tokio::spawn(async move {
-            let mut marker: Option<String> = None;
+            let skipped = SkippedListingKeys::default();
             let mut seen_dirs: HashSet<RelPath> = HashSet::new();
-            let delimiter = (!recursive).then_some("/");
+            let mut page = first;
+            let mut last_marker: Option<String> = None;
             loop {
-                let url = this.list_blobs_url(&list_prefix, delimiter, marker.as_deref(), None);
-
-                let (status, _, body) = match this
-                    .control_request(
-                        "Azure ListBlobs",
-                        Method::GET,
-                        &url,
-                        HeaderMap::new(),
-                        None,
-                        true,
-                    )
-                    .await
-                {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let _ = tx.send(Err(e)).await;
-                        return;
-                    }
-                };
-                if status == StatusCode::NOT_FOUND {
-                    return;
-                }
-
-                let page = match parse_list_blobs(&body) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        let _ = tx.send(Err(e)).await;
-                        return;
-                    }
-                };
-
+                let next_marker = page.next_marker.take().filter(|m| !m.is_empty());
                 for pfx in page.prefixes {
                     if !list_prefix.is_empty() && pfx == list_prefix {
                         continue;
                     }
                     if let Some(rel_raw) = this.inner.cfg.strip_prefix(&pfx)
-                        && let Some(entry) = prefix_to_entry(rel_raw)
+                        && let Some(entry) = prefix_to_entry(rel_raw, &skipped)
                     {
                         if !recursive && !seen_dirs.insert(entry.nfc_path.clone()) {
                             continue;
@@ -255,7 +241,7 @@ impl AzureBlobBackend {
                     if rel_raw.is_empty() {
                         continue;
                     }
-                    let Some(entry) = listed_blob_to_entry(rel_raw, &blob) else {
+                    let Some(entry) = listed_blob_to_entry(rel_raw, &blob, &skipped) else {
                         continue;
                     };
                     if !recursive
@@ -269,11 +255,30 @@ impl AzureBlobBackend {
                     }
                 }
 
-                match page.next_marker {
-                    Some(m) if !m.is_empty() => marker = Some(m),
-                    _ => break,
+                let Some(marker) = next_marker else {
+                    break;
+                };
+                if last_marker.as_deref() == Some(marker.as_str()) {
+                    let _ = tx
+                        .send(Err(Error::protocol(format!(
+                            "Azure ListBlobs returned the same NextMarker `{marker}` twice"
+                        ))))
+                        .await;
+                    return;
                 }
+                let url = this.list_blobs_url(&list_prefix, delimiter, Some(&marker), None);
+                last_marker = Some(marker);
+                // A later page that fails (including a 404 because the container was
+                // deleted mid-listing) is an error item, never a silently complete tree.
+                page = match this.list_blobs_page(&url).await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = tx.send(Err(e)).await;
+                        return;
+                    }
+                };
             }
+            skipped.report("azureblob", &list_prefix);
         });
 
         Ok(crate::common::http::rx_to_entry_stream(rx))
@@ -293,28 +298,11 @@ impl AzureBlobBackend {
         }
         let list_prefix = self.list_prefix_for(prefix);
         let mut cursor = continuation.map(str::to_string);
+        let skipped = SkippedListingKeys::default();
         loop {
             let url = self.list_blobs_url(&list_prefix, None, cursor.as_deref(), Some(max_keys));
-            let (status, _, body) = self
-                .control_request(
-                    "Azure ListBlobs",
-                    Method::GET,
-                    &url,
-                    HeaderMap::new(),
-                    None,
-                    true,
-                )
-                .await?;
-            if status == StatusCode::NOT_FOUND {
-                return Ok(OrderedListPage {
-                    entries: Vec::new(),
-                    is_truncated: false,
-                    next_cursor: None,
-                    last_wire_key: None,
-                    supports_start_after: false,
-                });
-            }
-            let page = parse_list_blobs(&body)?;
+            // A missing container is `NotFound`, never an empty complete listing.
+            let page = self.list_blobs_page(&url).await?;
             let mut entries = Vec::with_capacity(page.blobs.len());
             let mut last_wire_key = None;
             let mut seen_dirs: HashSet<RelPath> = HashSet::new();
@@ -339,7 +327,7 @@ impl AzureBlobBackend {
                     continue;
                 }
                 last_wire_key = Some(rel_raw.to_string());
-                let Some(entry) = listed_blob_to_entry(rel_raw, &blob) else {
+                let Some(entry) = listed_blob_to_entry(rel_raw, &blob, &skipped) else {
                     continue;
                 };
                 if entry.kind == EntryKind::Directory && !seen_dirs.insert(entry.nfc_path.clone()) {
@@ -348,7 +336,14 @@ impl AzureBlobBackend {
                 entries.push(entry);
             }
             let next_cursor = page.next_marker.filter(|m| !m.is_empty());
+            if next_cursor.is_some() && next_cursor == cursor {
+                return Err(Error::protocol(format!(
+                    "Azure ListBlobs returned the same NextMarker `{}` twice",
+                    next_cursor.unwrap_or_default()
+                )));
+            }
             if !entries.is_empty() || next_cursor.is_none() {
+                skipped.report("azureblob", &list_prefix);
                 return Ok(OrderedListPage {
                     entries,
                     is_truncated: next_cursor.is_some(),
@@ -388,67 +383,69 @@ impl AzureBlobBackend {
         Ok(())
     }
 
+    /// Delete one blob; `Ok(false)` when it did not exist.
+    async fn delete_blob_key(&self, context: &str, key: &str) -> Result<bool> {
+        let url = self.inner.cfg.blob_url(key);
+        let (status, _, _) = self
+            .control_request(
+                context,
+                Method::DELETE,
+                &url,
+                delete_blob_headers(),
+                None,
+                true,
+            )
+            .await?;
+        Ok(status != StatusCode::NOT_FOUND)
+    }
+
+    /// Remove the directory marker of `raw_rel`, refusing with `DirectoryNotEmpty` while any
+    /// blob other than the marker remains under the directory prefix. Directory delete is
+    /// never recursive; blobs whose names cannot be listed as paths still count as children.
+    async fn delete_empty_dir(&self, raw_rel: &str) -> Result<()> {
+        let marker = self.inner.cfg.dir_marker_key(raw_rel);
+        let url = self.list_blobs_url(&marker, None, None, Some(2));
+        let page = match self.list_blobs_page(&url).await {
+            Ok(page) => page,
+            // No container: there is nothing to delete.
+            Err(e) if e.kind == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if let Some(child) = page
+            .blobs
+            .iter()
+            .map(|b| b.name.as_str())
+            .chain(page.prefixes.iter().map(String::as_str))
+            .find(|name| *name != marker)
+        {
+            return Err(Error::directory_not_empty(format!(
+                "Azure directory `{raw_rel}` is not empty (contains `{child}`)"
+            )));
+        }
+        self.delete_blob_key("Azure delete dir marker", &marker)
+            .await?;
+        Ok(())
+    }
+
     pub(super) async fn delete_impl(&self, path: &BackendPath) -> Result<()> {
         if path.nfc_path.is_root() {
             return Ok(());
         }
         let raw_rel = path.raw_path();
         let full_key = self.inner.cfg.full_key(raw_rel);
-        let headers = delete_blob_headers();
         match path.kind {
-            Some(EntryKind::Directory) => {
-                let marker = self.inner.cfg.dir_marker_key(raw_rel);
-                let murl = self.inner.cfg.blob_url(&marker);
-                self.control_request(
-                    "Azure delete dir marker",
-                    Method::DELETE,
-                    &murl,
-                    headers,
-                    None,
-                    true,
-                )
-                .await?;
-            }
+            Some(EntryKind::Directory) => self.delete_empty_dir(raw_rel).await,
             Some(EntryKind::File) => {
-                let url = self.inner.cfg.blob_url(&full_key);
-                self.control_request(
-                    "Azure delete blob",
-                    Method::DELETE,
-                    &url,
-                    headers,
-                    None,
-                    true,
-                )
-                .await?;
+                self.delete_blob_key("Azure delete blob", &full_key).await?;
+                Ok(())
             }
             _ => {
-                let url = self.inner.cfg.blob_url(&full_key);
-                let (status, _, _) = self
-                    .control_request(
-                        "Azure delete blob",
-                        Method::DELETE,
-                        &url,
-                        headers.clone(),
-                        None,
-                        true,
-                    )
-                    .await?;
-                if status == StatusCode::NOT_FOUND {
-                    let marker = self.inner.cfg.dir_marker_key(raw_rel);
-                    let murl = self.inner.cfg.blob_url(&marker);
-                    self.control_request(
-                        "Azure delete dir marker",
-                        Method::DELETE,
-                        &murl,
-                        headers,
-                        None,
-                        true,
-                    )
-                    .await?;
+                if self.delete_blob_key("Azure delete blob", &full_key).await? {
+                    return Ok(());
                 }
+                self.delete_empty_dir(raw_rel).await
             }
         }
-        Ok(())
     }
 
     pub(super) async fn compute_hash_impl(

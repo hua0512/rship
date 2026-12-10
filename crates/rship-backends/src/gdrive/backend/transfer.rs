@@ -35,7 +35,7 @@ use crate::gdrive::query::{
 
 use super::streams::GdriveRangeReader;
 use super::tree::{EnsuredDir, ProbeFileOutcome};
-use super::{DriveFile, GdriveBackend, GdriveSessionMeta};
+use super::{DriveFile, ExpectedNode, GdriveBackend, GdriveSessionMeta};
 
 struct PreparedUploadTarget {
     file_name: String,
@@ -193,11 +193,12 @@ impl GdriveBackend {
         init: &UploadInit,
         stale_dir_ids: Option<&HashSet<String>>,
     ) -> Result<PreparedUploadTarget> {
-        let file_name = init
-            .dst_path
-            .file_name()
-            .ok_or_else(|| Error::invalid_path("cannot upload to root path"))?
-            .to_string();
+        let file_name = crate::gdrive::names::segment_to_drive_name(
+            init.dst_path
+                .file_name()
+                .ok_or_else(|| Error::invalid_path("cannot upload to root path"))?,
+        )?
+        .into_owned();
         let parent_rel = init.dst_path.parent().unwrap_or_else(RelPath::root);
         let parent = match stale_dir_ids {
             Some(stale) => self.ensure_dir_chain_bypassing(&parent_rel, stale).await?,
@@ -1240,9 +1241,11 @@ impl GdriveBackend {
                 "files.copy",
                 url.clone(),
                 &build_copy_meta(&parent_id),
-                &copy_id,
-                Some(&init.op_id),
-                false,
+                ExpectedNode {
+                    id: &copy_id,
+                    op_id: Some(&init.op_id),
+                    folder: false,
+                },
                 self.inner.cfg.stop_on_upload_limit,
                 Some(self.inner.transport.config().long_control_timeout),
             )
@@ -1267,9 +1270,11 @@ impl GdriveBackend {
                     "files.copy",
                     url,
                     &build_copy_meta(&parent_id),
-                    &copy_id,
-                    Some(&init.op_id),
-                    false,
+                    ExpectedNode {
+                        id: &copy_id,
+                        op_id: Some(&init.op_id),
+                        folder: false,
+                    },
                     self.inner.cfg.stop_on_upload_limit,
                     Some(self.inner.transport.config().long_control_timeout),
                 )

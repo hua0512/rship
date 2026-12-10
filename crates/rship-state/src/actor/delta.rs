@@ -28,6 +28,7 @@ use crate::maintenance::{
     delete_remote_inventories_inner, delete_remote_rows_in_conn, inspect_inventory_conn_with_need,
     maybe_vacuum_conn, prune_inventory_dir,
 };
+use crate::private_fs::{create_private_dir_all, precreate_private_db_file};
 use crate::schema::{
     FLAG_DELTA_TRASHED, STATE_DB_BUSY_TIMEOUT, configure_inventory_db, decode_entry_meta,
     encode_entry_meta,
@@ -214,7 +215,7 @@ impl InventoryActorState {
         let conn = match self.inventory_path(&key) {
             Some(path) => {
                 if create && let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| {
+                    create_private_dir_all(parent).map_err(|e| {
                         Error::io(format!("create inventory dir `{}`", parent.display()), e)
                     })?;
                 }
@@ -244,6 +245,9 @@ impl InventoryActorState {
                 if !create && !path.exists() {
                     drop(gc_guard);
                     return Ok(None);
+                }
+                if create {
+                    precreate_private_db_file(&path);
                 }
                 let c = Connection::open(&path).map_err(|e| {
                     Error::state_store(format!("open inventory db `{}`: {e}", path.display()))
@@ -779,30 +783,11 @@ fn apply_change_batch_cas_impl(
         .map_err(|e| Error::state_store(format!("initialize active_generation: {e}")))?;
     }
 
-    for root_id in &batch.evict_subtree_root_ids {
-        tx.execute(
-            "WITH RECURSIVE sub(fid) AS (
-                VALUES (?2)
-                UNION
-                SELECT n.file_id FROM delta_nodes n
-                JOIN sub s ON n.parent_id = s.fid
-                WHERE n.generation = ?1
-            )
-            DELETE FROM delta_nodes
-            WHERE generation = ?1 AND file_id IN (SELECT fid FROM sub)",
-            params![active_gen, root_id],
-        )
-        .map_err(|e| Error::state_store(format!("evict delta subtree `{root_id}`: {e}")))?;
-    }
-
-    for fid in &batch.remove_file_ids {
-        tx.execute(
-            "DELETE FROM delta_nodes WHERE generation = ?1 AND file_id = ?2",
-            params![active_gen, fid],
-        )
-        .map_err(|e| Error::state_store(format!("delete delta node `{fid}`: {e}")))?;
-    }
-
+    // Upserts first, so subtree evictions below walk the parent pointers this batch
+    // establishes: a node re-parented by this batch is not evicted with its former
+    // ancestor (a folder moved out of a directory that is trashed in the same batch keeps
+    // its unchanged descendants). A node that is both upserted and evicted or removed ends
+    // up removed.
     if !batch.upserts.is_empty() {
         let mut stmt = tx
             .prepare_cached(
@@ -841,6 +826,30 @@ fn apply_change_batch_cas_impl(
             ])
             .map_err(|e| Error::state_store(format!("upsert delta node: {e}")))?;
         }
+    }
+
+    for root_id in &batch.evict_subtree_root_ids {
+        tx.execute(
+            "WITH RECURSIVE sub(fid) AS (
+                VALUES (?2)
+                UNION
+                SELECT n.file_id FROM delta_nodes n
+                JOIN sub s ON n.parent_id = s.fid
+                WHERE n.generation = ?1
+            )
+            DELETE FROM delta_nodes
+            WHERE generation = ?1 AND file_id IN (SELECT fid FROM sub)",
+            params![active_gen, root_id],
+        )
+        .map_err(|e| Error::state_store(format!("evict delta subtree `{root_id}`: {e}")))?;
+    }
+
+    for fid in &batch.remove_file_ids {
+        tx.execute(
+            "DELETE FROM delta_nodes WHERE generation = ?1 AND file_id = ?2",
+            params![active_gen, fid],
+        )
+        .map_err(|e| Error::state_store(format!("delete delta node `{fid}`: {e}")))?;
     }
 
     if let Some(tok) = &batch.new_start_page_token {

@@ -8,6 +8,7 @@ use rship_core::{Error, Result};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use tokio::sync::Semaphore;
 
+use crate::stream::ledger::NonceLedger;
 use crate::stream::{
     CIPHERTEXT_CHUNK_LEN, HEADER_LEN, PLAINTEXT_CHUNK_LEN, StreamEncryptor, StreamHeader,
     ciphertext_size,
@@ -24,60 +25,72 @@ pub(super) fn encrypt_pipeline_slots() -> &'static Arc<Semaphore> {
     SLOTS.get_or_init(|| Arc::new(Semaphore::new(MAX_GLOBAL_ENCRYPT_PIPELINES)))
 }
 
+/// The part of a STREAM one encryptor produces: `pt_len` plaintext bytes starting at block
+/// `first_block`, preceded by the stream header when the part starts the stream, and sealed
+/// with the final-block flag when it ends it.
+pub(super) struct StreamSegment {
+    pub(super) first_block: u64,
+    pub(super) pt_len: u64,
+    pub(super) emit_header: bool,
+    pub(super) is_final: bool,
+}
+
+impl StreamSegment {
+    /// A whole stream of `pt_len` plaintext bytes.
+    pub(super) fn whole(pt_len: u64) -> Self {
+        Self {
+            first_block: 0,
+            pt_len,
+            emit_header: true,
+            is_final: true,
+        }
+    }
+}
+
 /// Coalesce OAE2 blocks (`512 KiB` pipelined / `256 KiB` inline) per output frame, and for
 /// multi-MiB payloads acquire one of [`MAX_GLOBAL_ENCRYPT_PIPELINES`] slots to overlap
 /// `ChaCha20-Poly1305` on a dedicated Tokio worker task (`channel(2)`) with TLS/socket I/O.
 /// When all global pipeline slots are saturated (e.g. `-t 16` concurrent large uploads),
 /// falls back cleanly to zero-queue inline encryption so memory stays strictly bounded.
+///
+/// With a `ledger`, every sealed block is checked against earlier attempts of the same upload
+/// session before it is emitted (see [`NonceLedger`]).
 pub(super) fn build_fast_encrypt_stream(
     body: ByteStream,
-    data_key: [u8; 32],
+    data_key: &[u8; 32],
     header: StreamHeader,
-    start_chunk_idx: u64,
-    expected_pt_len: u64,
-    emit_header: bool,
-    is_final_segment: bool,
+    segment: StreamSegment,
+    ledger: Option<Arc<NonceLedger>>,
 ) -> ByteStream {
     const PIPELINED_COALESCE_BLOCKS: usize = 8; // 512 KiB per yielded frame
     const INLINE_COALESCE_BLOCKS: usize = 4; // 256 KiB per yielded frame
     const PIPELINE_MIN_BYTES: u64 = 1024 * 1024; // >= 1 MiB
 
-    if expected_pt_len < PIPELINE_MIN_BYTES {
-        return Box::pin(StreamEncryptor::with_coalesced_blocks(
-            body,
-            &data_key,
-            header,
-            start_chunk_idx,
-            expected_pt_len,
-            emit_header,
-            is_final_segment,
-            INLINE_COALESCE_BLOCKS,
-        ));
-    }
-
-    let Ok(permit) = encrypt_pipeline_slots().clone().try_acquire_owned() else {
-        return Box::pin(StreamEncryptor::with_coalesced_blocks(
-            body,
-            &data_key,
-            header,
-            start_chunk_idx,
-            expected_pt_len,
-            emit_header,
-            is_final_segment,
-            INLINE_COALESCE_BLOCKS,
-        ));
+    let permit = if segment.pt_len < PIPELINE_MIN_BYTES {
+        None
+    } else {
+        encrypt_pipeline_slots().clone().try_acquire_owned().ok()
     };
-
+    let coalesce_blocks = if permit.is_some() {
+        PIPELINED_COALESCE_BLOCKS
+    } else {
+        INLINE_COALESCE_BLOCKS
+    };
     let mut enc = StreamEncryptor::with_coalesced_blocks(
         body,
-        &data_key,
+        data_key,
         header,
-        start_chunk_idx,
-        expected_pt_len,
-        emit_header,
-        is_final_segment,
-        PIPELINED_COALESCE_BLOCKS,
-    );
+        segment.first_block,
+        segment.pt_len,
+        segment.emit_header,
+        segment.is_final,
+        coalesce_blocks,
+    )
+    .with_nonce_ledger(ledger);
+    let Some(permit) = permit else {
+        return Box::pin(enc);
+    };
+
     struct AbortOnDrop(tokio::task::JoinHandle<()>);
     impl Drop for AbortOnDrop {
         fn drop(&mut self) {

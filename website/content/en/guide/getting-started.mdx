@@ -8,29 +8,35 @@ section: getting-started
 
 ## Installation
 
-Install the latest prebuilt binary cleanly via the universal installer script (automatically resolves the latest version from [GitHub Releases](https://github.com/hua0512/rship/releases/latest), detects your OS/architecture and libc — using `gnu` on Linux hosts with `glibc >= 2.28` and static `musl` on Alpine/older systems — and verifies `SHA256SUMS.txt`), or download an archive manually for Linux glibc ≥ 2.28 (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`), Linux static musl (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`), macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`), or Windows (`x86_64-pc-windows-msvc`).
+Install the latest prebuilt binary with the installer script (it resolves the latest version from [GitHub Releases](https://github.com/hua0512/rship/releases/latest), detects your OS, architecture and libc — `gnu` on Linux hosts with `glibc >= 2.28`, static `musl` on Alpine and older systems — and checks the download as described [below](#verifying-the-download)), or download an archive manually for Linux glibc ≥ 2.28 (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`), Linux static musl (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`), macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`), or Windows (`x86_64-pc-windows-msvc`).
 
 <CodeTabs>
 <CodeTab label="macOS / Linux">
 
 ```bash
-# Resolves latest GitHub release, auto-detects gnu (glibc >= 2.28) vs musl & verifies SHA256SUMS.txt
+# Resolves the latest GitHub release, picks gnu (glibc >= 2.28) or musl, checks SHA256SUMS.txt
 curl -fsSL https://hua0512.github.io/rship/install.sh | sh
+
+# Optional: refuse to install unless build provenance is verified (needs gh, logged in)
+# curl -fsSL https://hua0512.github.io/rship/install.sh | sh -s -- --require-attestation
 
 # Optional: pin a version, libc (gnu|musl), or custom directory
 # curl -fsSL https://hua0512.github.io/rship/install.sh \
-#   | RSHIP_VERSION=v0.1.1 RSHIP_LIBC=musl RSHIP_INSTALL_DIR=/usr/local/bin sh
+#   | RSHIP_VERSION=v0.1.2 RSHIP_LIBC=musl RSHIP_INSTALL_DIR=/usr/local/bin sh
 ```
 
 </CodeTab>
 <CodeTab label="Windows (PowerShell)">
 
 ```powershell
-# Resolves latest GitHub release, verifies SHA256, and adds rship to user PATH
+# Resolves the latest GitHub release, checks SHA256SUMS.txt, and adds rship to the user PATH
 irm https://hua0512.github.io/rship/install.ps1 | iex
 
+# Optional: refuse to install unless build provenance is verified (needs gh, logged in)
+# $env:RSHIP_REQUIRE_ATTESTATION = "1"
+
 # Optional: pin a release version first
-# $env:RSHIP_VERSION = "v0.1.1"
+# $env:RSHIP_VERSION = "v0.1.2"
 # irm https://hua0512.github.io/rship/install.ps1 | iex
 ```
 
@@ -67,42 +73,70 @@ Expand-Archive $Archive -DestinationPath "$env:LOCALAPPDATA\rship" -Force
 </CodeTab>
 </CodeTabs>
 
-<Callout type="tip" title="Checksum Verification">
-Both `install.sh` and `install.ps1` verify `SHA256SUMS.txt` automatically before installing. For manual downloads, verify integrity against the same release tag:
+### Verifying the Download
+
+Both installers check the archive's SHA-256 against `SHA256SUMS.txt` from the same release before installing anything. Because that file is published next to the archive, this proves the download is complete and uncorrupted (integrity), not that the release is the one the project built (authenticity): someone able to replace the archive could replace the checksum file too.
+
+Releases **after v0.1.1** also carry build-provenance attestations signed by the project's release workflow. When the GitHub CLI (`gh`) is installed and logged in, both installers run `gh attestation verify` and refuse to install if the check fails. Without `gh`, they say that only the checksum was verified and continue.
+
+| Option (`install.sh`) | Environment variable (both installers) | Effect |
+| :--- | :--- | :--- |
+| `--require-attestation` | `RSHIP_REQUIRE_ATTESTATION=1` | Fail unless build provenance is verified |
+| `--no-attestation` | `RSHIP_NO_ATTESTATION=1` | Skip the provenance check; the checksum is still verified |
+| `--no-verify` | `RSHIP_NO_VERIFY=1` | Skip both checks (prints a warning) |
+
+v0.1.0 and v0.1.1 were published before attestations existed, so for them only the checksum can be checked. For a manual download, check the archive yourself:
 
 ```bash
 curl -fsSLO "https://github.com/hua0512/rship/releases/download/${VERSION}/SHA256SUMS.txt"
 sha256sum -c --ignore-missing SHA256SUMS.txt
+
+# Releases after v0.1.1: verify build provenance
+gh attestation verify "rship-${VERSION}-${TARGET}.tar.gz" --repo hua0512/rship \
+  --signer-workflow hua0512/rship/.github/workflows/release.yml \
+  --source-ref "refs/tags/${VERSION}" --deny-self-hosted-runners
 ```
-</Callout>
 
 ## Connect a Remote
 
-Already using `rclone`? Jump to [Migrating from rclone](/guide/migration) to import 8 cloud backends in a single command (`rship config import-rclone`), or authorize a backend directly (see [5-minute Google Drive OAuth setup](/providers/gdrive#oauth-20-setup), [S3 / R2 12 presets](/providers/s3), or [Dropbox App Console](/providers/dropbox) for obtaining credentials):
+Already using `rclone`? Jump to [Migrating from rclone](/guide/migration) to import the remotes of all 8 cloud providers in a single command (`rship config import-rclone`), or authorize a backend directly (see [5-minute Google Drive OAuth setup](/providers/gdrive#oauth-20-setup), [S3 / R2 12 presets](/providers/s3), or [Dropbox App Console](/providers/dropbox) for obtaining credentials).
+
+Run `rship auth` in a terminal and leave the secrets out: it prompts for them without echoing what you type. A secret passed as a flag value ends up in your shell history and is visible to other users in `ps`.
 
 ```bash
-# Google Drive (Desktop OAuth2 PKCE loopback)
-rship auth gdrive gdrive --client-id <CLIENT_ID> --client-secret <CLIENT_SECRET>
+# Google Drive (Desktop OAuth2 PKCE loopback); prompts for the client secret
+rship auth gdrive gdrive --client-id <CLIENT_ID>
 
-# Cloudflare R2 / AWS S3 / MinIO (12 presets built in)
+# Cloudflare R2 / AWS S3 / MinIO (12 presets built in); prompts for the secret access key
 rship auth s3 r2 \
   --provider r2 \
   --bucket my-backups \
   --region auto \
   --endpoint https://<ACCOUNT_ID>.r2.cloudflarestorage.com \
-  --access-key-id <AK> \
-  --secret-access-key <SK>
+  --access-key-id <ACCESS_KEY_ID>
 
-# SSH / SFTP
+# SSH / SFTP with a key file
 rship auth sftp vps --host 10.0.0.5 --user deploy --key-file ~/.ssh/id_ed25519
 
-# Zero-knowledge STREAM OAE2 encrypted vault wrapping any backend
-rship auth crypt vault --target r2:encrypted-vault --password "strong-passphrase"
+# Client-side encrypted vault over any backend; prompts for the passphrase twice
+rship auth crypt vault --target r2:encrypted-vault
 
 # Verify connectivity & inspect storage quota
 rship config test r2
 rship about r2:
 ```
+
+In scripts and CI, every secret flag also reads an environment variable named `RSHIP_AUTH_<PROVIDER>_<FLAG>` and a `--<flag>-file PATH` option (`-` reads stdin):
+
+```bash
+export RSHIP_AUTH_S3_SECRET_ACCESS_KEY="$(pass show r2/secret-access-key)"
+rship auth s3 r2 --provider r2 --bucket my-backups --region auto \
+  --endpoint https://<ACCOUNT_ID>.r2.cloudflarestorage.com --access-key-id <ACCESS_KEY_ID>
+
+pass show rship/vault | rship auth crypt vault --target r2:encrypted-vault --password-file -
+```
+
+A new passphrase vault records a random salt in `config.toml`, and the passphrase alone cannot open the vault without it: back up the vault's config entry (see [Client-Side Encryption](/guide/encryption#back-up-the-vaults-config-entry)). The provider still sees file sizes, folder structure and timestamps; see [what the storage provider can see](/guide/encryption#what-the-storage-provider-can-see-and-do).
 
 Need a guided config generator? Try the interactive [Provider Composer](/providers/).
 
@@ -113,25 +147,29 @@ Need a guided config generator? Try the interactive [Provider Composer](/provide
 rship copy ./photos gdrive:backups/photos --dry-run
 rship copy ./photos gdrive:backups/photos
 
-# Tuned transfer with Falcon adaptive concurrency, bandwidth cap, and 16 MiB RAM budget
+# Tuned transfer with Falcon adaptive concurrency, bandwidth cap, and a 16 MiB buffer pool
 rship copy ./photos gdrive:backups/photos --adaptive --bwlimit 20M --max-buffer-mem 16M
 
-# Mirror sync with ordered filters, size/age bounds, and delete circuit breaker
+# Mirror sync with ordered filters, size/age bounds, and a cap on deletions
 rship sync ./workspace r2:workspace --filter-from ./rules.txt --min-size 1K --max-age 30d --max-delete 100
 
 # Zero-bandwidth server-side copy & rename on the same cloud
 rship copyto r2:backups/a.bin r2:backups/b.bin
 
-# Safe Three-Tree bidirectional sync (default: keep-both zero-data-loss conflicts)
+# Three-Tree bidirectional sync (default: keep both versions on conflict)
 rship bisync ./notes gdrive:notes --conflict-strategy keep-both
 
 # Concurrent read-only integrity check (size + common hash)
 rship check ./photos gdrive:backups/photos --checkers 16
 ```
 
+<Callout type="warning" title="What sync deletes">
+`sync` makes the destination match the source. It deletes nothing when a listing fails or is incomplete, and a source path that does not exist (a typo, an unmounted disk) fails the run with exit code `3` before anything changes. But a source that **exists and is empty** is a valid source: `sync` then deletes everything on the destination, printing a warning before the first delete but not stopping. `--dry-run` lists every path it would delete; use it first, and set `--max-delete` (a count or a percentage) in scheduled jobs.
+</Callout>
+
 ## Interrupt & Resume Safely
 
-Pressing `Ctrl+C` (`SIGINT`) or sending `SIGTERM` cancels in-flight streams cleanly, flushes the SQLite WAL journal, preserves active multipart/resumable sessions, and exits `130` with a ready-to-run resume command:
+Pressing `Ctrl+C` (`SIGINT`) or sending `SIGTERM` cancels in-flight streams cleanly, flushes the SQLite WAL journal, preserves active multipart/resumable sessions, and exits `130` (`SIGINT`) or `143` (`SIGTERM`) with a ready-to-run resume command. If the process is killed outright, `rship status` shows the job as `interrupted`:
 
 ```bash
 # List recent jobs and active resumable sessions
@@ -140,7 +178,7 @@ rship status
 # Resume with all original persisted flags & filters intact
 rship resume <job-id>
 
-# Garbage-collect abandoned remote multipart/resumable staging sessions
+# Clean up resumable sessions abandoned for 30 days (and abort them on the provider)
 rship gc
 ```
 

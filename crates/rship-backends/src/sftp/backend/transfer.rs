@@ -348,7 +348,82 @@ async fn check_dst_precondition_sftp(
     }
 }
 
+/// What [`SftpBackend::settle_backup`] did with a backup an interrupted overwrite left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackupSettled {
+    /// There was no backup.
+    None,
+    /// The destination was missing: the backup was renamed back over it.
+    Restored,
+    /// The destination exists (the overwrite completed, or something replaced it): the
+    /// superseded backup was removed.
+    Removed,
+}
+
 impl SftpBackend {
+    /// Resolve the backup `<dir>/.rship.bak.<op_id>` that the non-atomic overwrite fallback
+    /// ([`Self::rename_with_backup_fallback`]) leaves when it is interrupted between moving
+    /// the destination aside and publishing the staged file.
+    ///
+    /// - Destination missing: the backup is the only copy of the previous version, so it is
+    ///   renamed back. The operation then counts as not committed and may run again.
+    /// - Destination present: the backup is a superseded version and is removed.
+    async fn settle_backup(
+        &self,
+        sftp: &SftpSession,
+        final_remote: &str,
+        op_id: &str,
+    ) -> std::result::Result<BackupSettled, SftpOpError> {
+        let backup_remote = self.backup_remote_path(final_remote, op_id);
+        match sftp.symlink_metadata(&backup_remote).await {
+            Ok(_) => {}
+            Err(e) if is_sftp_not_found(&e) => return Ok(BackupSettled::None),
+            Err(e) => return Err(SftpOpError::Sftp(e)),
+        }
+        match sftp.symlink_metadata(final_remote).await {
+            Err(e) if is_sftp_not_found(&e) => {
+                sftp.rename(&backup_remote, final_remote).await?;
+                tracing::warn!(
+                    backup = %backup_remote,
+                    target = %final_remote,
+                    "restored the previous version from the backup of an interrupted SFTP overwrite"
+                );
+                Ok(BackupSettled::Restored)
+            }
+            Err(e) => Err(SftpOpError::Sftp(e)),
+            Ok(_) => match sftp.remove_file(&backup_remote).await {
+                Ok(()) => Ok(BackupSettled::Removed),
+                Err(e) if is_sftp_not_found(&e) => Ok(BackupSettled::Removed),
+                Err(e) => Err(SftpOpError::Sftp(e)),
+            },
+        }
+    }
+
+    /// [`check_dst_precondition_sftp`], first restoring the destination from this
+    /// operation's backup when an earlier, interrupted attempt left it moved aside (an
+    /// `Existing` precondition would otherwise fail on the missing destination forever).
+    async fn check_dst_precondition_settling(
+        &self,
+        sftp: &SftpSession,
+        final_remote: &str,
+        op_id: &str,
+        precondition: &DstPrecondition,
+    ) -> std::result::Result<(), SftpOpError> {
+        match check_dst_precondition_sftp(sftp, final_remote, precondition).await {
+            Err(SftpOpError::Core(e))
+                if e.kind() == ErrorKind::PreconditionFailed
+                    && matches!(precondition, DstPrecondition::Existing { .. }) =>
+            {
+                if self.settle_backup(sftp, final_remote, op_id).await? == BackupSettled::Restored {
+                    check_dst_precondition_sftp(sftp, final_remote, precondition).await
+                } else {
+                    Err(SftpOpError::Core(e))
+                }
+            }
+            other => other,
+        }
+    }
+
     /// Publish staged `part_remote` to `final_remote` atomically without risking deletion
     /// of an existing destination file on permission, missing-staging, or transport errors.
     async fn publish_atomic(
@@ -403,6 +478,13 @@ impl SftpBackend {
         }
     }
 
+    /// Overwrite without `posix-rename@openssh.com`: plain SFTP `rename` refuses an existing
+    /// target, so the destination is first moved to `.rship.bak.<op_id>`, the staged file
+    /// renamed into place, and the backup removed. Not atomic: if the connection or the
+    /// process dies between the two renames, the destination name is missing and the
+    /// previous version survives only as the backup. Listings report such a backup as an
+    /// incomplete listing, and [`Self::settle_backup`] (run by reconcile, abort and the next
+    /// attempt's precondition check) renames it back or removes it once superseded.
     async fn rename_with_backup_fallback(
         &self,
         sftp: &SftpSession,
@@ -411,7 +493,21 @@ impl SftpBackend {
         final_remote: &str,
     ) -> std::result::Result<(), SftpOpError> {
         match sftp.rename(part_remote, final_remote).await {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                // The destination was absent. If an earlier attempt of this operation moved
+                // it aside and died, that backup is now superseded.
+                let backup_remote = self.backup_remote_path(final_remote, op_id);
+                if let Err(e) = sftp.remove_file(&backup_remote).await
+                    && !is_sftp_not_found(&e)
+                {
+                    tracing::warn!(
+                        backup = %backup_remote,
+                        error = %e,
+                        "failed to remove a superseded SFTP backup after publish"
+                    );
+                }
+                Ok(())
+            }
             Err(first_err) => {
                 if is_sftp_connection_error(&first_err) {
                     return Err(SftpOpError::Sftp(first_err));
@@ -517,7 +613,7 @@ impl SftpBackend {
             .as_deref()
             .or(entry.raw_path.as_deref())
             .unwrap_or_else(|| path.nfc_path.as_str());
-        let remote_path = self.remote_path(raw_rel);
+        let remote_path = self.remote_path(raw_rel)?;
         Ok(DataSource::RemoteRangeReadable(Arc::new(SftpRangeReader {
             backend: self.clone(),
             remote_path,
@@ -531,7 +627,7 @@ impl SftpBackend {
         mut body: ByteStream,
     ) -> Result<Entry> {
         self.ensure_parent_dirs(&init.dst_path).await?;
-        let final_remote = self.remote_path(init.dst_path.as_str());
+        let final_remote = self.remote_path(init.dst_path.as_str())?;
         let part_remote = self.staging_remote_path(&final_remote, &init.op_id);
 
         let (mut conn, file) = self
@@ -539,7 +635,13 @@ impl SftpBackend {
                 let final_remote = final_remote.clone();
                 let part_remote = part_remote.clone();
                 async move {
-                    check_dst_precondition_sftp(&sftp, &final_remote, &init.precondition).await?;
+                    self.check_dst_precondition_settling(
+                        &sftp,
+                        &final_remote,
+                        &init.op_id,
+                        &init.precondition,
+                    )
+                    .await?;
                     sftp.open_with_flags(
                         &part_remote,
                         OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
@@ -563,8 +665,14 @@ impl SftpBackend {
         .await?;
 
         // Re-check destination precondition immediately prior to atomic publish.
-        if let Err(err) =
-            check_dst_precondition_sftp(conn.session(), &final_remote, &init.precondition).await
+        if let Err(err) = self
+            .check_dst_precondition_settling(
+                conn.session(),
+                &final_remote,
+                &init.op_id,
+                &init.precondition,
+            )
+            .await
         {
             match err {
                 SftpOpError::Core(core_err) => {
@@ -645,7 +753,7 @@ impl SftpBackend {
 
     pub(super) async fn begin_upload_impl(&self, init: &UploadInit) -> Result<UploadSessionInit> {
         self.ensure_parent_dirs(&init.dst_path).await?;
-        let final_remote = self.remote_path(init.dst_path.as_str());
+        let final_remote = self.remote_path(init.dst_path.as_str())?;
         let part_remote = self.staging_remote_path(&final_remote, &init.op_id);
         let io_timeout = self.inner.cfg.io_timeout;
 
@@ -654,7 +762,13 @@ impl SftpBackend {
                 let final_remote = final_remote.clone();
                 let part_remote = part_remote.clone();
                 async move {
-                    check_dst_precondition_sftp(&sftp, &final_remote, &init.precondition).await?;
+                    self.check_dst_precondition_settling(
+                        &sftp,
+                        &final_remote,
+                        &init.op_id,
+                        &init.precondition,
+                    )
+                    .await?;
                     sftp.open_with_flags(
                         &part_remote,
                         OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
@@ -813,7 +927,7 @@ impl SftpBackend {
             op.dst_raw_path.as_str()
         };
         let final_remote = if op.backend_meta.is_empty() {
-            self.remote_path(dst_raw)
+            self.remote_path(dst_raw)?
         } else {
             op.backend_meta.clone()
         };
@@ -848,7 +962,13 @@ impl SftpBackend {
                 }
 
                 if let Err(err) =
-                    check_dst_precondition_sftp(&sftp, &final_remote, &op.dst_precondition).await
+                    self.check_dst_precondition_settling(
+                        &sftp,
+                        &final_remote,
+                        &op.op_id,
+                        &op.dst_precondition,
+                    )
+                    .await
                 {
                     if let SftpOpError::Core(ref ce) = err
                         && !ce.is_retryable()
@@ -893,7 +1013,7 @@ impl SftpBackend {
             op.dst_raw_path.as_str()
         };
         let final_remote = if op.backend_meta.is_empty() {
-            self.remote_path(dst_raw)
+            self.remote_path(dst_raw)?
         } else {
             op.backend_meta.clone()
         };
@@ -903,7 +1023,11 @@ impl SftpBackend {
             .unwrap_or_else(|| self.staging_remote_path(&final_remote, &op.op_id));
         self.with_sftp_retry("abort SFTP upload", |sftp| {
             let part_remote = part_remote.clone();
+            let final_remote = final_remote.clone();
             async move {
+                // An interrupted overwrite fallback may have left the previous version in
+                // this operation's backup: put it back (or drop it once superseded).
+                self.settle_backup(&sftp, &final_remote, &op.op_id).await?;
                 match sftp.remove_file(&part_remote).await {
                     Ok(()) => Ok(()),
                     Err(e) if is_sftp_not_found(&e) => Ok(()),
@@ -924,7 +1048,7 @@ impl SftpBackend {
             op.dst_raw_path.as_str()
         };
         let final_remote = if op.backend_meta.is_empty() {
-            self.remote_path(dst_raw)
+            self.remote_path(dst_raw)?
         } else {
             op.backend_meta.clone()
         };
@@ -937,6 +1061,11 @@ impl SftpBackend {
             let final_remote = final_remote.clone();
             let part_remote = part_remote.clone();
             async move {
+                // An overwrite interrupted between its two renames left the destination
+                // missing and its previous version in the backup: restore it, so the
+                // operation reads as not committed and runs again. A backup next to an
+                // existing destination is superseded and removed.
+                self.settle_backup(&sftp, &final_remote, &op.op_id).await?;
                 let part_exists = match sftp.symlink_metadata(&part_remote).await {
                     Ok(_) => true,
                     Err(e) if is_sftp_not_found(&e) => false,

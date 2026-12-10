@@ -4,10 +4,16 @@ description: Head-to-head RSS and throughput comparisons against rclone on 1 Gbp
 section: performance
 ---
 
-Measured head-to-head with MD5 bit-exact verification across two environments using the default **`rship 0.1.0`** release build (tuned `mimalloc` v3 with `no_thp` and bounded `2..=8` Tokio workers — **every workload strictly under 64 MiB RSS**):
+Measured head-to-head with MD5 bit-exact verification across two environments using the default **`rship 0.1.0`** release build (tuned `mimalloc` v3 with `no_thp` and bounded `2..=8` Tokio workers). In every rship workload in the two comparison tables, peak RSS stayed under 64 MiB.
 
-- **1 Gbps Linux VPS (Live Google Drive)**: Debian 13 · 4 vCPU AMD EPYC · RAM-backed `tmpfs` (zero disk bottleneck) · exact Linux kernel `wait4` `ru_maxrss` — **`rship 0.1.0`** vs **`rclone v1.60.1-DEV`** hitting the same Google Drive account.
-- **Local Windows 11 NVMe**: alternating-order rounds · Win32 `PeakWorkingSetSize` — **`rship 0.1.0`** vs **`rclone v1.76.0`**.
+- **1 Gbps Linux VPS (Live Google Drive)**: Debian 13 · 4 vCPU AMD EPYC · local files on a RAM-backed `tmpfs`, so disk speed plays no part in these figures · Linux kernel `wait4` `ru_maxrss` — **`rship 0.1.0`** vs **`rclone v1.60.1-DEV`** hitting the same Google Drive account.
+- **Local Windows 11 NVMe**: files on an NVMe SSD · alternating-order rounds · Win32 `PeakWorkingSetSize` — **`rship 0.1.0`** vs **`rclone v1.76.0`**.
+
+<Callout type="warning" title="How old these comparisons are">
+The Google Drive comparison was re-measured on 2026-12-10 with **rship 0.1.2** against **`rclone v1.76.1`**; that table comes first below. The other rship figures on this page come from **rship 0.1.0** and have not been re-measured: the older Google Drive table was run against **`rclone v1.60.1-DEV`, a 2022 development build**, and the Windows comparisons used `rclone v1.76.0`. The live Drive benchmarks are run by hand, not in CI.
+</Callout>
+
+These are the workloads that were measured, not a limit that holds for every workload. See [Where the 64 MiB figure holds](#where-the-64-mib-figure-holds) for the workloads that tests hold to 64 MiB and the known exceptions.
 
 ## VPS Memory Cliff Simulator
 
@@ -15,13 +21,35 @@ Select a VPS container RAM budget (`128 MiB`, `256 MiB`, `512 MiB`) and switch b
 
 <VpsMemoryLab />
 
-## Live Google Drive (1 Gbps Linux VPS)
+## Live Google Drive, re-measured for 0.1.2 (rclone v1.76.1)
 
-| Workload | `rship 0.1.0` (tuned `mimalloc`) | `rclone v1.60.1-DEV` | Advantage |
+Measured on 2026-12-10 on the same VPS (Debian 13, 4 vCPU, 1 Gbps) with **`rship 0.1.2`** and **`rclone v1.76.1`**, both using the same OAuth client and the same Google Drive account. Each figure is the median of the runs in the last column, run alternately; peak RSS is `wait4` `ru_maxrss`. Local files were on `tmpfs`, except the 1.3 GiB set, which was on disk. Uploads were MD5-checked against Drive and downloads against the source.
+
+| Workload | `rship 0.1.2` | `rclone v1.76.1` | Runs |
+| :--- | :--- | :--- | :--- |
+| 128 MiB single upload | 17.6 MiB/s · 28 MiB RSS | 13.3 MiB/s · 95 MiB (default 8M chunks)<br />14.7 MiB/s · 150 MiB (`--drive-chunk-size 64M`) | 2 |
+| 128 MiB download | 44.2 MiB/s · 32 MiB | 20.8 MiB/s · 72 MiB (`--multi-thread-streams 4`) | 2 |
+| 4 × 64 MiB upload (`--transfers 4`) | 42.6 MiB/s · 39 MiB | 29.6 MiB/s · 172 MiB (8M chunks)<br />29.5 MiB/s · 333 MiB (`--drive-chunk-size 64M`) | 2 |
+| 64 MiB vault upload | 10.3 MiB/s · 56 MiB | 8.9 MiB/s · 139 MiB (`--drive-chunk-size 64M`) | 2 |
+| 64 MiB vault download | 15.4 MiB/s · 56 MiB | 14.7 MiB/s · 98 MiB | 2 |
+| 1.3 GiB in 2 files, 128M chunks, 4 transfers | 51.0 MiB/s · 34 MiB | 51.1 MiB/s · 623 MiB (`--drive-chunk-size 128M`) | 1 |
+| 1.3 GiB download | 128.5 MiB/s · 47 MiB | 126.0 MiB/s · 72 MiB (`--multi-thread-streams 4`) | 1 |
+| 300 × 100 KB upload, 4 transfers | 132.1 s · 27 MiB | 130.5 s · 73 MiB | 1 |
+| 300 × 100 KB upload, 16 transfers | 41.7 s · 29 MiB | 55.0 s · 78 MiB | 1 |
+| 300 × 100 KB download, 4 transfers | 52.1 s · 30 MiB | 55.1 s · 73 MiB | 1 |
+| Warm sync, 300 files, nothing to do | 1.48 s · 25 MiB | 1.84 s · 72 MiB (1.75 s with `--fast-list`) | 5 |
+
+How to read it: on large files both tools are limited by the link and by Drive, and finish in the same time; the difference there is memory. Small-file uploads are limited by Drive itself, which took about 1.5 s to create each file from this host whatever its size. These are one or two runs on one host on one day, so treat differences of a few percent as noise.
+
+## Live Google Drive (1 Gbps Linux VPS), rship 0.1.0
+
+Compared with `rclone v1.60.1-DEV`, a 2022 build (see the note above).
+
+| Workload | `rship 0.1.0` (tuned `mimalloc`) | `rclone v1.60.1-DEV` (2022) | Advantage |
 | :--- | :--- | :--- | :--- |
 | **128 MiB Single Upload** | **Up to 27.6 MiB/s** · **29.4 MiB RSS** | `17.9 MiB/s` · `75.8 MiB` (default 8M)<br />`23.2 MiB/s` · `132.5 MiB` (`--drive-chunk-size 64M`) | **Up to 1.54× faster · 2.6–4.5× lower RSS** |
 | **128 MiB 4-Stream Download** | **Up to 77.1 MiB/s** (~647 Mbps) · **31.6 MiB RSS** | `14.5–21.1 MiB/s` · `55.6–59.6 MiB` (`--multi-thread-streams 4`) | **Up to 3.66× faster · 1.8× lower RSS · MD5 exact** |
-| **4 × 64 MiB Parallel Upload (`--transfers 4`)** | **Up to 32.1 MiB/s** · **54.8 MiB RSS** | `27.9 MiB/s` · `149.4 MiB` (default 8M)<br />`28.9 MiB/s` · `374.5 MiB` (`--drive-chunk-size 64M`) | **2.7–6.8× lower RSS · strictly `< 64 MiB`** |
+| **4 × 64 MiB Parallel Upload (`--transfers 4`)** | **Up to 32.1 MiB/s** · **54.8 MiB RSS** | `27.9 MiB/s` · `149.4 MiB` (default 8M)<br />`28.9 MiB/s` · `374.5 MiB` (`--drive-chunk-size 64M`) | **2.7–6.8× lower RSS** |
 | **64 MiB Crypt Upload (STREAM OAE2)** | **11.2–12.1 MiB/s** · **47.1 MiB RSS** | `7.6–8.3 MiB/s` · `147.9 MiB` (`64M`) | **1.35–1.58× faster · 3.1× lower RSS** |
 | **64 MiB Crypt Download (4-Part OAE2)** | **13.0–26.2 MiB/s** · **45.5 MiB RSS** | `9.5–13.4 MiB/s` · `70.8 MiB` | **1.37–1.95× faster · 1.6× lower RSS · MD5 exact** |
 | **Warm Sync (`changes.list` incremental)** | **285–304 ms** · **31.1 MiB RSS** | `1,239–1,305 ms` · `52.7 MiB` | **4.1–4.6× faster · 1.7× lower RSS** |
@@ -39,16 +67,65 @@ Select a VPS container RAM budget (`128 MiB`, `256 MiB`, `512 MiB`) and switch b
 | **Local 5,000-File Warm Bisync (`--transfers 16`)** | **42.5 ms** · **25.3 MiB RSS** | `206.9 ms` · `58.9 MiB RSS` | **4.87× faster · 2.3× lower RSS** |
 | **Local 5,000-File Check (`--checkers 8`)** | **215 ms** · **23.5 MiB RSS** | `318 ms` · `67.3 MiB RSS` | **1.48× faster · 2.9× lower RSS** |
 | **Local 5,000-File Read-Only `ls -r` (Lazy)** | **23.7 ms** · **15.5 MiB RSS** (zero SQLite DB created) | `103.4 ms` · `51.1 MiB RSS` | **4.36× faster · 3.3× lower RSS** |
-| **1,000,000-Row Sync Diff (`SqliteSyncIndex`)** | **1.55 s** (release) · **25.2 MiB RSS** | — | **`~39%` of 64 MiB cap (`16.6 MiB` sys alloc)** |
+| **1,000,000-Row Sync Diff (`SqliteSyncIndex`)** | **1.55 s** (release) · **25.2 MiB RSS** | — | **`~39%` of 64 MiB (`16.6 MiB` with the system allocator)** |
 
-<Callout type="info" title="How rship Keeps mimalloc Strictly Under 64 MiB RSS">
+The last row is the `acceptance_sqlite_sync_index_1m_rows_rss_under_64mib` test, not a comparison with rclone; the storage it ran on was not recorded.
+
+<Callout type="warning" title="Small files on a physical disk">
+With the default `--fsync batch`, rship records each file copied to a local destination in its journal, and journal commits are fully synchronous (`PRAGMA synchronous = FULL`). Concurrent transfers share commits. On a physical disk, small-file throughput is therefore limited by how fast the disk completes these flushes, not by bandwidth.
+
+A cold `copy` of 10,000 one-byte files, local to local on ext4 on an NVMe SSD, with a release build, took:
+
+- about 3.5 s and about 5,100 journal fsyncs at the default `--transfers 4`;
+- about 1.1 s and about 1,300 journal fsyncs at `--transfers 16`;
+- about 0.5–0.6 s with `--fsync never`, which does not flush copied files to disk.
+
+rship 0.1.1 measured the same in the same session. The 5,000 × 2 KiB figure above (Windows, NVMe) and the Google Drive figures (RAM-backed `tmpfs`) do not predict a cold small-file copy to a slower disk such as a hard drive, an SD card or network storage.
+</Callout>
+
+<Callout type="info" title="How rship Keeps Peak RSS Low with mimalloc">
 `rship-cli` enables `mimalloc` v3 with `no_thp` (64 KiB Linux purge granularity instead of 2 MiB THP), configures low-RSS defaults at startup (`arena_eager_commit=0`, `purge_decommits=1`, `purge_delay=10ms`, `arena_purge_mult=2`, `page_reclaim_on_free=1` — all overridable via `MIMALLOC_*` env vars), bounds Tokio async workers to `2..=8` with fast blocking-thread reclaim, and caps off-pool local writer queues to 3 frames. You can also build with `--no-default-features --features all-backends` to use the platform system allocator.
 </Callout>
+
+## Where the 64 MiB figure holds
+
+Tests in CI run these workloads in a separate process and fail if its peak RSS goes over 64 MiB:
+
+- streaming 1 GiB as 16 × 64 MiB files with 8 concurrent transfers;
+- 16 concurrent local transfers;
+- a 100,000-row sync diff;
+- a warm local `sync` of 100,000 files (nothing to transfer);
+- a 1,000,000-row sync diff (nightly CI only).
+
+A Google Drive change catch-up test against a mock server (`acceptance_gdrive_sync_changes_mem_cap_rss_under_64mib`) is run by hand, not in CI, and its result depends on the machine (see the exceptions below).
+
+Lists that grow with the size of the tree are capped. Past the cap, the destination snapshot (28,672 entries), the in-memory part of the sync index (32,768 rows) and each delete log (16,384 items) move to disk. The run report keeps at most 10,000 per-file results, 10,000 deleted paths, 1,000 errors and 1,000 conflicts; past that it keeps counting but stops recording paths (`deleted_items_truncated` in `--json`). Streaming buffers are bounded by `--max-buffer-mem`. Peak memory still depends on path length, the buffer-pool size, the number of runtime threads and SQLite caches.
+
+Known exceptions:
+
+- The first `bisync` of a 100,000-file pair measured up to 66 MiB (table below). No test gates it.
+- `rship purge` holds its whole listing in memory, so its peak grows with the number of items it removes.
+- The Google Drive change catch-up test measured 57.75 MiB when it was recorded on a smaller machine. On a 16-core machine (release build, `mimalloc`, two runs each) it measured 67–68 MiB with v0.1.1 and 64–66 MiB with rship 0.1.2, so it is not under 64 MiB everywhere.
+- Opening a passphrase vault derives its key with 32 MiB of memory by default (46 MiB peak measured on a 200 MB vault copy). A vault created with `--kdf-memory 64M` or more takes the peak above 64 MiB.
+
+### 100,000 files, local to local
+
+A release build on a 16-core Linux machine: 100,000 one-byte files in 200 directories, copied from one local directory to another with default flags. The files were on ext4 on an NVMe SSD. The figures are the child process's peak RSS; these runs measure memory, not speed.
+
+| Workload | `rship 0.1.1` | `rship 0.1.2` |
+| :--- | :--- | :--- |
+| Warm `sync` | 76–80 MiB | 48–54 MiB |
+| `check` | 50–58 MiB | ~54 MiB |
+| Warm `bisync` | 47–54 MiB | 52–57 MiB |
+| First `bisync` | 56–57 MiB | 60–66 MiB |
+| `sync` that deletes all 100,000 files | not measured | 42 MiB |
+
+The warm `sync` drop comes from capping the destination snapshot and moving it to disk in batches. On a development build before these fixes, the `sync` that deletes everything peaked at 73 MiB.
 
 ## Reproduce Locally
 
 ```bash
-# Standard quantitative suite (16-concurrency RSS <= 64 MiB, 100k-row SQLite RSS, 10 GiB GDrive plan)
+# Standard quantitative suite (each RSS gate asserts a 64 MiB peak: 16 concurrent transfers, 1 GiB streaming, 100k-row SQLite index, warm sync of 100k files; plus a 10 GiB GDrive plan)
 cargo test --release -p rship-cli --test acceptance_benchmarks -- --nocapture
 
 # Full 1,000,000-row (500k src + 500k dst) SQLite SyncIndex RSS verification (default tuned mimalloc)

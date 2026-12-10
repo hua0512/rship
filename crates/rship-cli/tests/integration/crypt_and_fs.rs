@@ -929,3 +929,365 @@ mod unix_signal_tests {
         }
     }
 }
+
+fn copy_tree(src: &std::path::Path, dst: &std::path::Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let to = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &to);
+        } else {
+            std::fs::copy(entry.path(), &to).unwrap();
+        }
+    }
+}
+
+/// `auth crypt` records a random salt for a new passphrase vault and tells the user to back
+/// up the config entry; a vault written by rship 0.1.1 still opens through a legacy config
+/// and the CLI prints the legacy-derivation warning once per run.
+#[test]
+fn cli_auth_crypt_records_kdf_and_legacy_vault_opens_with_one_warning() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let state_dir = tmp.path().join("state");
+    let run = |args: &[&str], stdin: Option<&[u8]>| {
+        use std::io::Write as _;
+        let mut child = Command::new(rship_bin())
+            .args([
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+                "--non-interactive",
+            ])
+            .args(args)
+            .env_remove("RSHIP_CRYPT_PASSWORD")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        if let Some(input) = stdin {
+            pipe.write_all(input).unwrap();
+        }
+        drop(pipe);
+        child.wait_with_output().unwrap()
+    };
+
+    // 1. New passphrase vault.
+    let vault_dir = tmp.path().join("vault_raw");
+    std::fs::create_dir_all(&vault_dir).unwrap();
+    let out = run(
+        &[
+            "auth",
+            "crypt",
+            "vault",
+            "--target",
+            vault_dir.to_str().unwrap(),
+            "--password",
+            "fixture-pw",
+        ],
+        None,
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "auth crypt failed: {stderr}");
+    assert!(
+        stderr.contains("Back up the `[remotes.vault]` entry"),
+        "{stderr}"
+    );
+    let saved = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(saved.contains("[remotes.vault.kdf]"), "{saved}");
+    assert!(saved.contains("algorithm = \"argon2id\""), "{saved}");
+    assert!(saved.contains("memory_kib = 32768"), "{saved}");
+    assert!(saved.contains("iterations = 3"), "{saved}");
+    assert!(saved.contains("parallelism = 1"), "{saved}");
+
+    let out = run(&["rcat", "vault:note.txt"], Some(b"kdf-vault-payload"));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = run(&["cat", "vault:note.txt"], None);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"kdf-vault-payload");
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("legacy"),
+        "a vault with a kdf record must not warn"
+    );
+
+    // 2. Vault written by rship 0.1.1 (fixture), configured the 0.1 way.
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../rship-crypto/tests/fixtures/legacy-v0.1/default-salt");
+    let legacy_dir = tmp.path().join("legacy_raw");
+    copy_tree(&fixture, &legacy_dir);
+    let mut cfg_text = std::fs::read_to_string(&cfg_path).unwrap();
+    cfg_text.push_str(&format!(
+        "\n[remotes.oldvault]\ntype = \"crypt\"\nremote = {:?}\npassword = \"rship-legacy-fixture-passphrase\"\n",
+        legacy_dir.to_str().unwrap()
+    ));
+    std::fs::write(&cfg_path, cfg_text).unwrap();
+
+    let out = run(&["cat", "oldvault:docs/hello.bin"], None);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let want: Vec<u8> = (0..70_000usize)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(7))
+        .collect();
+    assert_eq!(out.stdout, want);
+    assert_eq!(
+        stderr.matches("legacy rship 0.1 key derivation").count(),
+        1,
+        "{stderr}"
+    );
+
+    // 3. A too-short legacy salt is an error, not a silent fallback.
+    let mut cfg_text = std::fs::read_to_string(&cfg_path).unwrap();
+    cfg_text.push_str("salt = \"short\"\n");
+    std::fs::write(&cfg_path, cfg_text).unwrap();
+    let out = run(&["cat", "oldvault:docs/hello.bin"], None);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(stderr.contains("delete the `salt` line"), "{stderr}");
+}
+
+/// Secret flags take their value from `RSHIP_AUTH_*` environment variables or from
+/// `--<flag>-file` (stdin for `-`), and `--help` never prints an environment value.
+#[test]
+fn cli_auth_secrets_from_env_and_stdin_never_echo_in_help() {
+    use std::io::Write as _;
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let state_dir = tmp.path().join("state");
+    let vault_dir = tmp.path().join("vault_raw");
+    std::fs::create_dir_all(&vault_dir).unwrap();
+    let base = |cmd: &mut Command| {
+        cmd.args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--non-interactive",
+        ])
+        .env_remove("RSHIP_CRYPT_PASSWORD")
+        .env_remove("RSHIP_AUTH_CRYPT_PASSWORD")
+        .env_remove("RSHIP_AUTH_S3_SECRET_ACCESS_KEY");
+    };
+
+    let mut cmd = Command::new(rship_bin());
+    base(&mut cmd);
+    let out = cmd
+        .args(["auth", "crypt", "envvault", "--target"])
+        .arg(&vault_dir)
+        .env("RSHIP_AUTH_CRYPT_PASSWORD", "env-secret-pw")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mut cmd = Command::new(rship_bin());
+    base(&mut cmd);
+    let mut child = cmd
+        .args([
+            "auth",
+            "crypt",
+            "stdinvault",
+            "--password-file",
+            "-",
+            "--target",
+        ])
+        .arg(&vault_dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"stdin-secret-pw\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mut cmd = Command::new(rship_bin());
+    base(&mut cmd);
+    let out = cmd
+        .args([
+            "auth",
+            "s3",
+            "s3env",
+            "--provider",
+            "minio",
+            "--endpoint",
+            "http://127.0.0.1:9",
+            "--bucket",
+            "b",
+            "--access-key-id",
+            "AKID",
+        ])
+        .env("RSHIP_AUTH_S3_SECRET_ACCESS_KEY", "env-s3-secret")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let saved: toml::Value = toml::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    let remotes = &saved["remotes"];
+    assert_eq!(
+        remotes["envvault"]["password"].as_str(),
+        Some("env-secret-pw")
+    );
+    assert_eq!(
+        remotes["stdinvault"]["password"].as_str(),
+        Some("stdin-secret-pw")
+    );
+    assert_eq!(
+        remotes["s3env"]["secret_access_key"].as_str(),
+        Some("env-s3-secret")
+    );
+
+    for sub in ["crypt", "s3"] {
+        let out = Command::new(rship_bin())
+            .args(["auth", sub, "--help"])
+            .env("RSHIP_AUTH_CRYPT_PASSWORD", "env-secret-pw")
+            .env("RSHIP_AUTH_S3_SECRET_ACCESS_KEY", "env-s3-secret")
+            .output()
+            .unwrap();
+        let help = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success());
+        assert!(help.contains("RSHIP_AUTH_"), "{help}");
+        assert!(
+            !help.contains("env-secret-pw") && !help.contains("env-s3-secret"),
+            "{help}"
+        );
+    }
+}
+
+/// `rship bisync` never acts on a side it could not list, and never treats an entry a
+/// one-sided attribute filter dropped as deleted (review 2026-12, findings 1, 2 and 4).
+#[test]
+fn cli_bisync_unknown_side_state_is_not_absent() {
+    use std::time::{Duration, SystemTime};
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let bisync = |a: &std::path::Path, b: &std::path::Path, extra: &[&str]| {
+        let mut args = vec![
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "bisync",
+            a.to_str().unwrap(),
+            b.to_str().unwrap(),
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        Command::new(rship_bin()).args(&args).output().unwrap()
+    };
+    let count = |dir: &std::path::Path, prefix: &str| {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(prefix)
+            })
+            .count()
+    };
+
+    // A side whose root vanished (an unmounted disk) is never written to.
+    let pa = tmp.path().join("PA");
+    let pb = tmp.path().join("PB");
+    std::fs::create_dir_all(&pa).unwrap();
+    std::fs::create_dir_all(&pb).unwrap();
+    for i in 0..5 {
+        std::fs::write(pa.join(format!("old{i}.txt")), format!("old{i}")).unwrap();
+    }
+    let first = bisync(&pa, &pb, &[]);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_json: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(
+        first_json["implicit_resync"], true,
+        "the first bisync of a pair is a union merge"
+    );
+    std::fs::rename(&pa, tmp.path().join("PA.real")).unwrap();
+    for i in 0..10 {
+        std::fs::write(pb.join(format!("new{i}.txt")), format!("new{i}")).unwrap();
+    }
+    for _ in 0..2 {
+        let out = bisync(&pa, &pb, &[]);
+        assert!(!out.status.success());
+        // `--json` prints the fatal error as JSON on stdout.
+        let printed = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            printed.contains("side A") && printed.contains("does not exist"),
+            "{printed}"
+        );
+        assert!(!pa.exists(), "the vanished root must not be recreated");
+        assert_eq!(count(&pb, "old"), 5, "the surviving side keeps its files");
+    }
+
+    // The first bisync into a root that does not exist fails before copying.
+    let fa = tmp.path().join("FA");
+    std::fs::create_dir_all(&fa).unwrap();
+    std::fs::write(fa.join("x"), b"x").unwrap();
+    let missing = tmp.path().join("FB_missing");
+    let out = bisync(&fa, &missing, &[]);
+    assert!(!out.status.success());
+    assert!(!missing.exists());
+
+    // An edit too fresh for `--min-age` on one side leaves the other side's copy alone.
+    let qa = tmp.path().join("QA");
+    let qb = tmp.path().join("QB");
+    std::fs::create_dir_all(&qa).unwrap();
+    std::fs::create_dir_all(&qb).unwrap();
+    let old = SystemTime::now() - Duration::from_secs(2 * 86_400);
+    for i in 0..4 {
+        let p = qa.join(format!("f{i}.txt"));
+        std::fs::write(&p, format!("f{i}")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+    let out = bisync(&qa, &qb, &["--min-age", "1h"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::write(qa.join("f1.txt"), b"fresh edit").unwrap();
+    let out = bisync(&qa, &qb, &["--min-age", "1h"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::read(qb.join("f1.txt")).unwrap(), b"f1");
+    assert_eq!(std::fs::read(qa.join("f1.txt")).unwrap(), b"fresh edit");
+}

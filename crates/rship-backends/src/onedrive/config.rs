@@ -129,6 +129,17 @@ pub struct OnedriveConfig {
     pub max_retry_delay: Duration,
     /// Optional cross-process quota group name (defaults to `remote_name`).
     pub quota_group: Option<String>,
+    /// Accept an uploaded Office file whose stored hash differs from the uploaded bytes
+    /// when it landed in a business or SharePoint document library drive.
+    ///
+    /// SharePoint document libraries write library metadata into Word, Excel and
+    /// PowerPoint files they ingest, so the stored file never matches what was uploaded.
+    /// Microsoft does not document which libraries and formats this affects, so it is not
+    /// assumed: by default such an upload fails verification. When set, the upload is
+    /// accepted with a warning and the stored content is left unverified. Personal drives,
+    /// drives whose type the upload response does not report, and every other file type
+    /// are always verified.
+    pub accept_rewritten_office_uploads: bool,
 }
 
 impl OnedriveConfig {
@@ -148,6 +159,7 @@ impl OnedriveConfig {
             base_retry_delay: Duration::from_millis(250),
             max_retry_delay: rship_core::engine::DEFAULT_MAX_RETRY_DELAY,
             quota_group: None,
+            accept_rewritten_office_uploads: false,
         }
     }
 
@@ -179,6 +191,12 @@ impl OnedriveConfig {
 
     pub fn with_chunk_size(mut self, chunk_size: u64) -> Self {
         self.default_chunk_size = chunk_size;
+        self
+    }
+
+    /// See [`OnedriveConfig::accept_rewritten_office_uploads`].
+    pub fn with_accept_rewritten_office_uploads(mut self, accept: bool) -> Self {
+        self.accept_rewritten_office_uploads = accept;
         self
     }
 

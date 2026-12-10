@@ -78,6 +78,12 @@ pub enum ErrorKind {
     /// Checksum mismatch between the bytes read from the source and the bytes the
     /// destination committed (or between a download and its advertised hash).
     Integrity,
+    /// A directory could not be deleted because it still has at least one child (including
+    /// children the backend's own listing hides). See [`crate::backend::StorageBackend::delete`].
+    ///
+    /// Always [`RetryClass::Permanent`]: the directory is kept, and the engine reports it as
+    /// kept rather than as a failure when it deletes destination-only directories.
+    DirectoryNotEmpty,
 }
 
 impl ErrorKind {
@@ -104,6 +110,7 @@ impl ErrorKind {
             Self::Cancelled => "cancelled",
             Self::Protocol => "protocol",
             Self::Integrity => "integrity",
+            Self::DirectoryNotEmpty => "directory_not_empty",
         }
     }
 }
@@ -134,7 +141,8 @@ pub enum ErrorCategory {
     LockBusy,
     /// Transient network, timeout, session, source-mutation, or retryable I/O failure.
     Transient,
-    /// Namespace/data conflict, type-flip, precondition mismatch, or already-exists error.
+    /// Namespace/data conflict, type-flip, precondition mismatch, already-exists error, or a
+    /// non-empty directory that a non-recursive delete refused.
     Conflict,
     /// Operation interrupted by signal or caller cancellation.
     Cancelled,
@@ -182,9 +190,10 @@ impl ErrorCategory {
             | ErrorKind::SessionExpired
             | ErrorKind::SourceMutated
             | ErrorKind::Integrity => Self::Transient,
-            ErrorKind::Conflict | ErrorKind::PreconditionFailed | ErrorKind::AlreadyExists => {
-                Self::Conflict
-            }
+            ErrorKind::Conflict
+            | ErrorKind::PreconditionFailed
+            | ErrorKind::AlreadyExists
+            | ErrorKind::DirectoryNotEmpty => Self::Conflict,
             ErrorKind::Io | ErrorKind::StateStore => match retry {
                 RetryClass::Retryable => Self::Transient,
                 RetryClass::Throttled => Self::RateLimited,
@@ -333,6 +342,12 @@ impl Error {
         self.kind == ErrorKind::Integrity || self.retry == RetryClass::Integrity
     }
 
+    /// Returns `true` when a directory delete was refused because the directory still has
+    /// children (see [`ErrorKind::DirectoryNotEmpty`]).
+    pub fn is_directory_not_empty(&self) -> bool {
+        self.kind == ErrorKind::DirectoryNotEmpty
+    }
+
     pub fn is_source_mutated(&self) -> bool {
         self.kind == ErrorKind::SourceMutated || self.retry == RetryClass::SourceMutated
     }
@@ -404,6 +419,11 @@ impl Error {
         Self::new(ErrorKind::Conflict, RetryClass::Permanent, msg)
     }
 
+    /// A non-recursive directory delete found children. See [`ErrorKind::DirectoryNotEmpty`].
+    pub fn directory_not_empty(msg: impl Into<String>) -> Self {
+        Self::new(ErrorKind::DirectoryNotEmpty, RetryClass::Permanent, msg)
+    }
+
     /// Data-integrity failure (checksum mismatch). See [`RetryClass::Integrity`].
     pub fn integrity(msg: impl Into<String>) -> Self {
         Self::new(ErrorKind::Integrity, RetryClass::Integrity, msg)
@@ -445,6 +465,7 @@ impl Error {
             std::io::ErrorKind::PermissionDenied => ErrorKind::PermissionDenied,
             std::io::ErrorKind::AlreadyExists => ErrorKind::AlreadyExists,
             std::io::ErrorKind::TimedOut => ErrorKind::Timeout,
+            std::io::ErrorKind::DirectoryNotEmpty => ErrorKind::DirectoryNotEmpty,
             _ => ErrorKind::Io,
         };
         let retry = match err.kind() {
@@ -493,6 +514,18 @@ mod tests {
             ErrorCategory::Transient
         );
         assert_eq!(Error::conflict("flip").category(), ErrorCategory::Conflict);
+        let not_empty = Error::directory_not_empty("rmdir `a`");
+        assert_eq!(not_empty.category(), ErrorCategory::Conflict);
+        assert!(not_empty.is_directory_not_empty());
+        assert!(not_empty.is_permanent());
+        assert!(!not_empty.is_retryable());
+        assert_eq!(not_empty.kind.as_str(), "directory_not_empty");
+        let io_not_empty = Error::io(
+            "rmdir",
+            std::io::Error::from(std::io::ErrorKind::DirectoryNotEmpty),
+        );
+        assert_eq!(io_not_empty.kind, ErrorKind::DirectoryNotEmpty);
+        assert!(io_not_empty.is_permanent());
         let integrity = Error::integrity("crc mismatch");
         assert_eq!(integrity.category(), ErrorCategory::Transient);
         assert!(integrity.is_integrity());

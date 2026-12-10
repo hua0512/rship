@@ -7,4 +7,5 @@ mod common;
 mod conformance;
 mod faults_and_checksums;
 mod mock_server;
+mod review_fixes;
 mod tree_and_shortcuts;

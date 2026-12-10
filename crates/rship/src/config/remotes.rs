@@ -30,6 +30,25 @@ fn debug_secret_headers(headers: &[(String, String)]) -> Vec<(&str, &str)> {
         .collect()
 }
 
+/// Mask credentials embedded in a URL-valued setting for display: `user:pass@` userinfo and,
+/// when the HTTP transport is compiled in, credential-bearing query parameters (signatures,
+/// SAS tokens, OAuth codes). Used by `Debug`, `rship config show`, and `rship config list`.
+pub fn redact_url_credentials(url: &str) -> String {
+    #[cfg(feature = "http")]
+    {
+        rship_transport::redact_url_for_dump(url)
+    }
+    #[cfg(not(feature = "http"))]
+    {
+        // Conservative fallback: masks everything before the last `@` of the URL.
+        super::profiles::redact_proxy_url(url)
+    }
+}
+
+fn debug_url_opt(opt: &Option<String>) -> Option<String> {
+    opt.as_deref().map(redact_url_credentials)
+}
+
 fn redact_opt(field: &mut Option<String>) {
     if let Some(v) = field.as_mut()
         && !is_keyring_ref(v)
@@ -407,10 +426,10 @@ impl std::fmt::Debug for GdriveRemoteConfig {
             .field("write_qps", &self.write_qps)
             .field("stop_on_upload_limit", &self.stop_on_upload_limit)
             .field("max_retries", &self.max_retries)
-            .field("api_base_url", &self.api_base_url)
-            .field("upload_base_url", &self.upload_base_url)
-            .field("token_url", &self.token_url)
-            .field("auth_url", &self.auth_url)
+            .field("api_base_url", &debug_url_opt(&self.api_base_url))
+            .field("upload_base_url", &debug_url_opt(&self.upload_base_url))
+            .field("token_url", &debug_url_opt(&self.token_url))
+            .field("auth_url", &debug_url_opt(&self.auth_url))
             .field("access_token", &debug_secret_opt(&self.access_token))
             .field("quota_group", &self.quota_group)
             .field("max_concurrent_processes", &self.max_concurrent_processes)
@@ -667,7 +686,7 @@ impl std::fmt::Debug for S3RemoteConfig {
             .field("bucket", &self.bucket)
             .field("prefix", &self.prefix)
             .field("region", &self.region)
-            .field("endpoint", &self.endpoint)
+            .field("endpoint", &debug_url_opt(&self.endpoint))
             .field("access_key_id", &self.access_key_id)
             .field(
                 "secret_access_key",
@@ -741,6 +760,12 @@ pub struct OnedriveRemoteConfig {
     /// (`>= 1`; unset = unlimited).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent_processes: Option<usize>,
+    /// Accept Word, Excel and PowerPoint uploads that a business or SharePoint document
+    /// library stores with different content (it writes library metadata into them). Such
+    /// uploads are reported with a warning and their stored content is not verified.
+    /// Not allowed with `drive_type = "personal"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accept_rewritten_office_uploads: Option<bool>,
 }
 
 impl OnedriveRemoteConfig {
@@ -826,6 +851,13 @@ impl OnedriveRemoteConfig {
         self.max_concurrent_processes = Some(max_processes);
         self
     }
+
+    /// Accept Office uploads a business or SharePoint library stores with different
+    /// content, leaving them unverified (see the field documentation).
+    pub fn with_accept_rewritten_office_uploads(mut self, accept: bool) -> Self {
+        self.accept_rewritten_office_uploads = Some(accept);
+        self
+    }
 }
 
 impl std::fmt::Debug for OnedriveRemoteConfig {
@@ -838,12 +870,16 @@ impl std::fmt::Debug for OnedriveRemoteConfig {
             .field("drive_type", &self.drive_type)
             .field("chunk_size", &self.chunk_size)
             .field("scope", &self.scope)
-            .field("api_base_url", &self.api_base_url)
-            .field("auth_url", &self.auth_url)
-            .field("token_url", &self.token_url)
+            .field("api_base_url", &debug_url_opt(&self.api_base_url))
+            .field("auth_url", &debug_url_opt(&self.auth_url))
+            .field("token_url", &debug_url_opt(&self.token_url))
             .field("access_token", &debug_secret_opt(&self.access_token))
             .field("quota_group", &self.quota_group)
             .field("max_concurrent_processes", &self.max_concurrent_processes)
+            .field(
+                "accept_rewritten_office_uploads",
+                &self.accept_rewritten_office_uploads,
+            )
             .finish()
     }
 }
@@ -972,7 +1008,7 @@ impl WebdavRemoteConfig {
 impl std::fmt::Debug for WebdavRemoteConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WebdavRemoteConfig")
-            .field("url", &self.url)
+            .field("url", &redact_url_credentials(&self.url))
             .field("vendor", &self.vendor)
             .field("username", &self.username)
             .field("password", &debug_secret_opt(&self.password))
@@ -982,7 +1018,10 @@ impl std::fmt::Debug for WebdavRemoteConfig {
                 &debug_secret_opt(&self.bearer_token_command),
             )
             .field("headers", &debug_secret_headers(&self.headers))
-            .field("chunked_upload_root", &self.chunked_upload_root)
+            .field(
+                "chunked_upload_root",
+                &debug_url_opt(&self.chunked_upload_root),
+            )
             .field("quota_group", &self.quota_group)
             .field("max_concurrent_processes", &self.max_concurrent_processes)
             .finish()
@@ -1242,10 +1281,10 @@ impl std::fmt::Debug for DropboxRemoteConfig {
             .field("root_namespace", &self.root_namespace)
             .field("impersonate", &self.impersonate)
             .field("shared_folders", &self.shared_folders)
-            .field("api_base_url", &self.api_base_url)
-            .field("content_base_url", &self.content_base_url)
-            .field("auth_url", &self.auth_url)
-            .field("token_url", &self.token_url)
+            .field("api_base_url", &debug_url_opt(&self.api_base_url))
+            .field("content_base_url", &debug_url_opt(&self.content_base_url))
+            .field("auth_url", &debug_url_opt(&self.auth_url))
+            .field("token_url", &debug_url_opt(&self.token_url))
             .field("access_token", &debug_secret_opt(&self.access_token))
             .field("quota_group", &self.quota_group)
             .field("max_concurrent_processes", &self.max_concurrent_processes)
@@ -1464,11 +1503,11 @@ impl std::fmt::Debug for GcsRemoteConfig {
             .field("impersonate", &self.impersonate)
             .field("env_auth", &self.env_auth)
             .field("anonymous", &self.anonymous)
-            .field("endpoint", &self.endpoint)
-            .field("api_base_url", &self.api_base_url)
-            .field("upload_base_url", &self.upload_base_url)
-            .field("auth_url", &self.auth_url)
-            .field("token_url", &self.token_url)
+            .field("endpoint", &debug_url_opt(&self.endpoint))
+            .field("api_base_url", &debug_url_opt(&self.api_base_url))
+            .field("upload_base_url", &debug_url_opt(&self.upload_base_url))
+            .field("auth_url", &debug_url_opt(&self.auth_url))
+            .field("token_url", &debug_url_opt(&self.token_url))
             .field("access_token", &debug_secret_opt(&self.access_token))
             .field("quota_group", &self.quota_group)
             .field("max_concurrent_processes", &self.max_concurrent_processes)
@@ -1590,7 +1629,7 @@ impl std::fmt::Debug for AzureblobRemoteConfig {
             .field("prefix", &self.prefix)
             .field("key", &debug_secret_opt(&self.key))
             .field("sas_url", &debug_secret_opt(&self.sas_url))
-            .field("endpoint", &self.endpoint)
+            .field("endpoint", &debug_url_opt(&self.endpoint))
             .field("access_tier", &self.access_tier)
             .field("anonymous", &self.anonymous)
             .field("quota_group", &self.quota_group)
@@ -1599,7 +1638,109 @@ impl std::fmt::Debug for AzureblobRemoteConfig {
     }
 }
 
+/// Key-derivation record of a passphrase `crypt` vault: the random per-vault salt and the
+/// Argon2id cost parameters the vault was created with.
+///
+/// Without this record the passphrase alone cannot reproduce the vault key, so back up the
+/// remote's config entry. Parameters are read at open time, which lets later versions use
+/// stronger defaults for new vaults without breaking existing ones.
+///
+/// A passphrase vault with no `kdf` record is a legacy rship 0.1 vault: it opens with the 0.1
+/// derivation (a fixed salt shared by every such vault, or the optional `salt` string, and
+/// 19 MiB / 2 passes / 1 lane) and emits a [`rship_core::notice::Notice::LegacyCryptKdf`].
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct CryptKdfConfig {
+    /// Key-derivation function. Only `"argon2id"` (Argon2 version 0x13) is supported.
+    pub algorithm: String,
+    /// Random per-vault salt as lowercase hex; at least 16 bytes. Not secret.
+    pub salt: String,
+    /// Argon2id memory cost in KiB.
+    pub memory_kib: u32,
+    /// Argon2id number of passes.
+    pub iterations: u32,
+    /// Argon2id number of lanes.
+    pub parallelism: u32,
+}
+
+impl CryptKdfConfig {
+    /// The only supported `algorithm` value.
+    pub const ARGON2ID: &'static str = "argon2id";
+
+    /// Describe an Argon2id derivation with an explicit hex `salt` and cost parameters.
+    pub fn argon2id(
+        salt_hex: impl Into<String>,
+        memory_kib: u32,
+        iterations: u32,
+        parallelism: u32,
+    ) -> Self {
+        Self {
+            algorithm: Self::ARGON2ID.to_string(),
+            salt: salt_hex.into(),
+            memory_kib,
+            iterations,
+            parallelism,
+        }
+    }
+
+    /// A new record for a new vault: a random 16-byte salt from the OS CSPRNG and the default
+    /// Argon2id parameters (32 MiB, 3 passes, 1 lane; see `rship_crypto::Argon2idParams::DEFAULT`).
+    ///
+    /// # Errors
+    ///
+    /// Fails only if the operating system cannot supply random bytes.
+    #[cfg(feature = "crypt")]
+    pub fn generate() -> rship_core::Result<Self> {
+        let p = rship_crypto::Argon2idParams::DEFAULT;
+        Self::generate_with(p.memory_kib, p.iterations, p.parallelism)
+    }
+
+    /// A new record for a new vault with a random 16-byte salt and explicit Argon2id cost
+    /// parameters (for vaults that want more than the default).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the parameters are outside rship's accepted bounds or the operating system
+    /// cannot supply random bytes.
+    #[cfg(feature = "crypt")]
+    pub fn generate_with(
+        memory_kib: u32,
+        iterations: u32,
+        parallelism: u32,
+    ) -> rship_core::Result<Self> {
+        rship_crypto::Argon2idParams {
+            memory_kib,
+            iterations,
+            parallelism,
+        }
+        .validate()?;
+        let salt = rship_crypto::generate_salt()?;
+        Ok(Self::argon2id(
+            hex_lower(&salt),
+            memory_kib,
+            iterations,
+            parallelism,
+        ))
+    }
+}
+
+#[cfg(feature = "crypt")]
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
+}
+
 /// Declarative STREAM OAE2 client-side encryption overlay remote configuration.
+///
+/// A passphrase vault needs its [`CryptKdfConfig`] record to open: create new vaults with
+/// [`CryptRemoteConfig::with_kdf`] (for example `CryptKdfConfig::generate()?`) and store the
+/// resulting config. A passphrase config without `kdf` opens as a legacy rship 0.1 vault.
 #[must_use]
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -1613,9 +1754,13 @@ pub struct CryptRemoteConfig {
     /// Direct 64-character hex master key (or `keyring://rship/...` pointer).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_hex: Option<String>,
-    /// Optional Argon2id salt string.
+    /// Legacy rship 0.1 salt string (at least 8 bytes), used only by passphrase vaults
+    /// without a `kdf` record. New vaults record a random salt in `kdf` instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub salt: Option<String>,
+    /// Argon2id salt and parameters of a passphrase vault (see [`CryptKdfConfig`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kdf: Option<CryptKdfConfig>,
     /// Filename encryption mode: `"standard"` (default, deterministic base32 SIV) or `"off"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filename_encryption: Option<String>,
@@ -1631,6 +1776,9 @@ impl CryptRemoteConfig {
     }
 
     /// Set the Argon2id passphrase (inline or `keyring://rship/...`).
+    ///
+    /// Pair it with [`CryptRemoteConfig::with_kdf`] for a new vault; without a `kdf` record
+    /// the passphrase opens a vault with the legacy rship 0.1 derivation.
     pub fn with_password(mut self, password: impl Into<String>) -> Self {
         self.password = Some(password.into());
         self
@@ -1642,9 +1790,18 @@ impl CryptRemoteConfig {
         self
     }
 
-    /// Set an optional Argon2id key-derivation salt.
+    /// Set the legacy rship 0.1 salt string of an existing vault (at least 8 bytes).
+    ///
+    /// Only for opening vaults created by rship 0.1 with a custom salt; a too-short salt makes
+    /// opening the remote fail. New vaults use [`CryptRemoteConfig::with_kdf`].
     pub fn with_salt(mut self, salt: impl Into<String>) -> Self {
         self.salt = Some(salt.into());
+        self
+    }
+
+    /// Set the key-derivation record (random salt and Argon2id parameters) of a passphrase vault.
+    pub fn with_kdf(mut self, kdf: CryptKdfConfig) -> Self {
+        self.kdf = Some(kdf);
         self
     }
 
@@ -1662,6 +1819,7 @@ impl std::fmt::Debug for CryptRemoteConfig {
             .field("password", &debug_secret_opt(&self.password))
             .field("key_hex", &debug_secret_opt(&self.key_hex))
             .field("salt", &self.salt)
+            .field("kdf", &self.kdf)
             .field("filename_encryption", &self.filename_encryption)
             .finish()
     }
@@ -1718,7 +1876,7 @@ pub enum RemoteConfig {
     Gcs(Box<GcsRemoteConfig>),
     /// Azure Blob Storage remote.
     Azureblob(Box<AzureblobRemoteConfig>),
-    /// Zero-knowledge STREAM OAE2 encryption overlay remote.
+    /// Client-side STREAM OAE2 encryption overlay remote.
     Crypt(Box<CryptRemoteConfig>),
 }
 
@@ -1957,9 +2115,56 @@ impl RemoteConfig {
         }
     }
 
-    /// Mask all inline secrets in place (preserving safe `keyring://` references).
+    /// Mutably visit every URL-valued setting (endpoints, base URLs, OAuth URLs), which may
+    /// embed `user:pass@` credentials or signed query parameters.
+    pub fn visit_urls_mut(&mut self, mut f: impl FnMut(&mut String)) {
+        let mut opt = |field: &mut Option<String>| {
+            if let Some(v) = field.as_mut() {
+                f(v);
+            }
+        };
+        match self {
+            Self::Local(_) | Self::Sftp(_) | Self::Crypt(_) => {}
+            Self::Gdrive(g) => {
+                opt(&mut g.api_base_url);
+                opt(&mut g.upload_base_url);
+                opt(&mut g.auth_url);
+                opt(&mut g.token_url);
+            }
+            Self::S3(s) => opt(&mut s.endpoint),
+            Self::Onedrive(o) => {
+                opt(&mut o.api_base_url);
+                opt(&mut o.auth_url);
+                opt(&mut o.token_url);
+            }
+            Self::Webdav(w) => {
+                f(&mut w.url);
+                if let Some(v) = w.chunked_upload_root.as_mut() {
+                    f(v);
+                }
+            }
+            Self::Dropbox(d) => {
+                opt(&mut d.api_base_url);
+                opt(&mut d.content_base_url);
+                opt(&mut d.auth_url);
+                opt(&mut d.token_url);
+            }
+            Self::Gcs(g) => {
+                opt(&mut g.endpoint);
+                opt(&mut g.api_base_url);
+                opt(&mut g.upload_base_url);
+                opt(&mut g.auth_url);
+                opt(&mut g.token_url);
+            }
+            Self::Azureblob(a) => opt(&mut a.endpoint),
+        }
+    }
+
+    /// Mask all inline secrets in place (preserving safe `keyring://` references), including
+    /// credentials embedded in URL-valued settings.
     pub fn redact_in_place(&mut self) {
         self.visit_secrets_mut(|_, field| redact_opt(field));
+        self.visit_urls_mut(|url| *url = redact_url_credentials(url));
         if let Self::Webdav(w) = self {
             for (_, val) in &mut w.headers {
                 if !is_keyring_ref(val) {
@@ -2130,6 +2335,59 @@ bucket = "my-gcs"
         assert!(!serialized.contains("bearer_token_command"));
         assert!(!serialized.contains("key_pem"));
         assert!(!serialized.contains("user_project"));
+    }
+
+    /// Credentials embedded in URL-valued fields (`https://user:pass@host/...`) must be
+    /// masked by `Debug` and by `AppConfig::redacted` (what `rship config show` prints).
+    #[test]
+    fn url_userinfo_is_redacted_in_debug_and_config_show() {
+        let webdav = WebdavRemoteConfig::new(
+            "https://alice:dav-pass-123@cloud.example.com/remote.php/dav/files/alice",
+        )
+        .with_chunked_upload_root("https://alice:dav-pass-123@cloud.example.com/uploads");
+        let s3 = S3RemoteConfig::new("minio")
+            .with_endpoint("https://AKIAX:s3-pass-456@minio.local:9000");
+        let mut gcs = GcsRemoteConfig::new();
+        gcs.endpoint = Some("http://u:gcs-pass-789@127.0.0.1:4443".into());
+        gcs.token_url = Some("https://u:tok-pass-000@oauth.example.com/token".into());
+        let mut az = AzureblobRemoteConfig::new();
+        az.endpoint = Some("https://acct:az-pass-321@acct.blob.example.com".into());
+        let mut gd = GdriveRemoteConfig::new();
+        gd.auth_url = Some("https://u:gd-pass-654@accounts.example.com/auth".into());
+
+        let cfg = crate::config::AppConfig::new()
+            .with_remote("dav", webdav)
+            .with_remote("s3", s3)
+            .with_remote("gcs", RemoteConfig::Gcs(Box::new(gcs)))
+            .with_remote("az", RemoteConfig::Azureblob(Box::new(az)))
+            .with_remote("gd", RemoteConfig::Gdrive(Box::new(gd)));
+        let secrets = [
+            "dav-pass-123",
+            "s3-pass-456",
+            "gcs-pass-789",
+            "tok-pass-000",
+            "az-pass-321",
+            "gd-pass-654",
+        ];
+        let debug = format!("{cfg:?}");
+        let shown = toml::to_string_pretty(&cfg.redacted()).unwrap();
+        for secret in secrets {
+            assert!(!debug.contains(secret), "Debug leaked {secret}: {debug}");
+            assert!(
+                !shown.contains(secret),
+                "config show leaked {secret}: {shown}"
+            );
+        }
+        // Hosts stay visible so the output remains useful.
+        assert!(shown.contains("cloud.example.com"), "{shown}");
+        assert!(shown.contains("minio.local:9000"), "{shown}");
+        assert!(debug.contains("cloud.example.com"), "{debug}");
+        // `--show-secrets` (no redaction) still round-trips the real value.
+        assert!(
+            toml::to_string_pretty(&cfg)
+                .unwrap()
+                .contains("dav-pass-123")
+        );
     }
 
     #[test]

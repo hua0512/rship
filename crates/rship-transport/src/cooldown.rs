@@ -185,9 +185,10 @@ impl SharedCooldownStore for FileCooldownStore {
         let mut final_until = backoff_until_ms.min(max_until);
 
         // Non-recursive `create_dir`: only creates `<state_dir>/cooldowns` if `state_dir`
-        // still exists; never recreates a concurrently-removed `state_dir`.
+        // still exists; never recreates a concurrently-removed `state_dir`. Owner-only, like
+        // the rest of the state directory.
         let dir = self.cooldowns_dir();
-        match std::fs::create_dir(&dir) {
+        match rship_core::private_fs::create_private_dir(&dir) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 if !dir.is_dir() {

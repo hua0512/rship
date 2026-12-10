@@ -8,7 +8,7 @@ section: getting-started
 
 ## 安装
 
-最省事的方式是运行通用安装脚本。脚本会自动从 [GitHub Releases](https://github.com/hua0512/rship/releases/latest) 拉取最新版，识别系统、CPU 架构和 libc 环境（`glibc >= 2.28` 的 Linux 默认选 `gnu`，Alpine 或老版本系统自动切到静态 `musl`），并在安装前校验 `SHA256SUMS.txt`。
+最省事的方式是运行通用安装脚本。脚本会自动从 [GitHub Releases](https://github.com/hua0512/rship/releases/latest) 拉取最新版，识别系统、CPU 架构和 libc 环境（`glibc >= 2.28` 的 Linux 默认选 `gnu`，Alpine 或老版本系统自动切到静态 `musl`），并按[下文](#verifying-the-download)所述校验下载的文件。
 
 你也可以按平台手动下载压缩包：
 - **Linux（glibc >= 2.28）**：`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`
@@ -23,20 +23,26 @@ section: getting-started
 # 自动获取最新 Release、识别 gnu (glibc >= 2.28) / musl，并校验 SHA256SUMS.txt
 curl -fsSL https://hua0512.github.io/rship/install.sh | sh
 
+# 可选：未通过构建来源（provenance）验证就拒绝安装（需要已登录的 gh）
+# curl -fsSL https://hua0512.github.io/rship/install.sh | sh -s -- --require-attestation
+
 # 可选：指定版本、libc（gnu|musl）或自定义安装目录
 # curl -fsSL https://hua0512.github.io/rship/install.sh \
-#   | RSHIP_VERSION=v0.1.1 RSHIP_LIBC=musl RSHIP_INSTALL_DIR=/usr/local/bin sh
+#   | RSHIP_VERSION=v0.1.2 RSHIP_LIBC=musl RSHIP_INSTALL_DIR=/usr/local/bin sh
 ```
 
 </CodeTab>
 <CodeTab label="Windows (PowerShell)">
 
 ```powershell
-# 自动获取最新版、校验 SHA256，并将 rship 加入当前用户的 PATH
+# 自动获取最新版、校验 SHA256SUMS.txt，并将 rship 加入当前用户的 PATH
 irm https://hua0512.github.io/rship/install.ps1 | iex
 
+# 可选：未通过构建来源验证就拒绝安装（需要已登录的 gh）
+# $env:RSHIP_REQUIRE_ATTESTATION = "1"
+
 # 可选：先指定需要安装的版本
-# $env:RSHIP_VERSION = "v0.1.1"
+# $env:RSHIP_VERSION = "v0.1.2"
 # irm https://hua0512.github.io/rship/install.ps1 | iex
 ```
 
@@ -73,44 +79,74 @@ Expand-Archive $Archive -DestinationPath "$env:LOCALAPPDATA\rship" -Force
 </CodeTab>
 </CodeTabs>
 
-<Callout type="tip" title="安装包完整性校验">
-`install.sh` 和 `install.ps1` 在写入二进制之前都会自动校验 `SHA256SUMS.txt`。如果你是手动下载的压缩包，可以用同一版本的校验文件自行核对：
+<span id="verifying-the-download" className="block scroll-mt-24" aria-hidden="true" />
+
+### 校验下载文件
+
+两个安装脚本在安装任何文件之前，都会用同一版本发布的 `SHA256SUMS.txt` 核对压缩包的 SHA-256。由于这个校验文件和压缩包放在同一个发布页里，它只能证明下载完整、没有损坏（完整性），不能证明这就是项目自己构建的版本（真实性）：能替换压缩包的人，也能一起替换校验文件。
+
+**v0.1.1 之后**的版本还会附带由项目发布工作流签名的构建来源证明（build-provenance attestation）。如果本机装有 GitHub CLI（`gh`）并已登录，两个安装脚本都会运行 `gh attestation verify`，验证失败就拒绝安装；没有 `gh` 时，脚本会明确提示只校验了 checksum，然后继续安装。
+
+| 选项（`install.sh`） | 环境变量（两个脚本通用） | 作用 |
+| :--- | :--- | :--- |
+| `--require-attestation` | `RSHIP_REQUIRE_ATTESTATION=1` | 未通过构建来源验证就失败 |
+| `--no-attestation` | `RSHIP_NO_ATTESTATION=1` | 跳过构建来源验证，仍然校验 checksum |
+| `--no-verify` | `RSHIP_NO_VERIFY=1` | 两项校验都跳过（会打印警告） |
+
+v0.1.0 和 v0.1.1 发布时还没有构建来源证明，所以这两个版本只能校验 checksum。手动下载时可以自行核对：
 
 ```bash
 curl -fsSLO "https://github.com/hua0512/rship/releases/download/${VERSION}/SHA256SUMS.txt"
 sha256sum -c --ignore-missing SHA256SUMS.txt
+
+# v0.1.1 之后的版本：验证构建来源
+gh attestation verify "rship-${VERSION}-${TARGET}.tar.gz" --repo hua0512/rship \
+  --signer-workflow hua0512/rship/.github/workflows/release.yml \
+  --source-ref "refs/tags/${VERSION}" --deny-self-hosted-runners
 ```
-</Callout>
 
 ## 连接存储后端
 
-如果本机已经配好了 `rclone`，可以直接看[从 rclone 迁移](/guide/migration)，一条 `rship config import-rclone` 就能导入 8 种云盘配置。
+如果本机已经配好了 `rclone`，可以直接看[从 rclone 迁移](/guide/migration)，一条 `rship config import-rclone` 就能导入全部 8 个云存储服务的配置。
 
-如果要从头授权，可以先按[Google Drive OAuth 配置指南](/providers/gdrive#oauth-20-setup)、[S3 与兼容存储（12 个预设）](/providers/s3)或 [Dropbox 配置指南](/providers/dropbox)拿到凭据，再执行 `rship auth`：
+如果要从头授权，可以先按[Google Drive OAuth 配置指南](/providers/gdrive#oauth-20-setup)、[S3 与兼容存储（12 个预设）](/providers/s3)或 [Dropbox 配置指南](/providers/dropbox)拿到凭据，再执行 `rship auth`。
+
+请在终端里运行 `rship auth`，并且不要在命令行里写密钥：缺少的密钥会以不回显的方式提示输入。作为参数值传入的密钥会留在 shell 历史里，本机其他用户也能通过 `ps` 看到。
 
 ```bash
-# Google Drive（桌面端 OAuth 2.0 PKCE 本地回调）
-rship auth gdrive gdrive --client-id <CLIENT_ID> --client-secret <CLIENT_SECRET>
+# Google Drive（桌面端 OAuth 2.0 PKCE 本地回调）；会提示输入 client secret
+rship auth gdrive gdrive --client-id <CLIENT_ID>
 
-# Cloudflare R2 / AWS S3 / MinIO（内置 12 个常用服务商预设）
+# Cloudflare R2 / AWS S3 / MinIO（内置 12 个常用服务商预设）；会提示输入 Secret Access Key
 rship auth s3 r2 \
   --provider r2 \
   --bucket my-backups \
   --region auto \
   --endpoint https://<ACCOUNT_ID>.r2.cloudflarestorage.com \
-  --access-key-id <AK> \
-  --secret-access-key <SK>
+  --access-key-id <ACCESS_KEY_ID>
 
-# SSH / SFTP
+# SSH / SFTP（使用私钥文件）
 rship auth sftp vps --host 10.0.0.5 --user deploy --key-file ~/.ssh/id_ed25519
 
-# 在任意后端之上叠加零知识 STREAM OAE2 加密库
-rship auth crypt vault --target r2:encrypted-vault --password "strong-passphrase"
+# 在任意后端之上叠加客户端加密库；会提示输入两次口令
+rship auth crypt vault --target r2:encrypted-vault
 
 # 检查连通性并查看剩余空间
 rship config test r2
 rship about r2:
 ```
+
+在脚本和 CI 中，每个密钥参数都可以改用环境变量 `RSHIP_AUTH_<PROVIDER>_<FLAG>`，或 `--<flag>-file PATH` 参数（`-` 表示从标准输入读取）：
+
+```bash
+export RSHIP_AUTH_S3_SECRET_ACCESS_KEY="$(pass show r2/secret-access-key)"
+rship auth s3 r2 --provider r2 --bucket my-backups --region auto \
+  --endpoint https://<ACCOUNT_ID>.r2.cloudflarestorage.com --access-key-id <ACCESS_KEY_ID>
+
+pass show rship/vault | rship auth crypt vault --target r2:encrypted-vault --password-file -
+```
+
+新建的口令加密库会在 `config.toml` 中记录一个随机 salt，没有它，仅凭口令无法打开加密库：请备份该加密库的配置条目（见[客户端加密](/guide/encryption#备份加密库的配置条目)）。存储服务商仍然能看到文件大小、目录结构和时间戳，详见[存储服务商能看到什么](/guide/encryption#存储服务商能看到什么能做什么)。
 
 想省去手拼参数？可以用[存储后端配置生成器](/providers/)直接勾选生成整套命令。
 
@@ -121,25 +157,29 @@ rship about r2:
 rship copy ./photos gdrive:backups/photos --dry-run
 rship copy ./photos gdrive:backups/photos
 
-# 生产常用：启用 Falcon 双通道自适应并发，限制带宽与 16 MiB 内存缓冲池
+# 生产常用：启用 Falcon 双通道自适应并发，限制带宽，并把缓冲池设为 16 MiB
 rship copy ./photos gdrive:backups/photos --adaptive --bwlimit 20M --max-buffer-mem 16M
 
-# 镜像同步：配合过滤规则、文件大小/修改时间筛选，以及误删保护上限
+# 镜像同步：配合过滤规则、文件大小/修改时间筛选，以及删除数量上限
 rship sync ./workspace r2:workspace --filter-from ./rules.txt --min-size 1K --max-age 30d --max-delete 100
 
 # 同云内零流量服务端直接拷贝或重命名
 rship copyto r2:backups/a.bin r2:backups/b.bin
 
-# 三树双向同步（默认 keep-both，冲突时保留双方副本，不丢数据）
+# 三树双向同步（默认 keep-both，冲突时保留双方副本）
 rship bisync ./notes gdrive:notes --conflict-strategy keep-both
 
 # 并发只读校验（对比文件大小与共同哈希）
 rship check ./photos gdrive:backups/photos --checkers 16
 ```
 
+<Callout type="warning" title="sync 会删除什么">
+`sync` 会让目标端与源端保持一致。列举失败或列举不完整时，它不会删除任何文件；源路径不存在（拼写错误、磁盘没有挂载）时，任务会在改动任何东西之前以退出码 `3` 失败。但**存在且为空**的源目录是合法的源：此时 `sync` 会删除目标端的全部文件，在第一次删除之前打印一条警告，但不会停止。`--dry-run` 会列出它将删除的每个路径；请先用它预览，并在定时任务中设置 `--max-delete`（数量或百分比）。
+</Callout>
+
 ## 安全中断与断点续传
 
-按下 `Ctrl+C`（`SIGINT`）或发送 `SIGTERM` 时，`rship` 会先停掉进行中的传输流，把进度刷入 SQLite WAL 并保留尚未提交的分片会话，最后以退出码 `130` 退出，同时在终端打印可以直接复制执行的续传命令：
+按下 `Ctrl+C`（`SIGINT`）或发送 `SIGTERM` 时，`rship` 会先停掉进行中的传输流，把进度刷入 SQLite WAL 并保留尚未提交的分片会话，最后以退出码 `130`（`SIGINT`）或 `143`（`SIGTERM`）退出，同时在终端打印可以直接复制执行的续传命令。如果进程被直接杀掉，`rship status` 会把该作业显示为 `interrupted`：
 
 ```bash
 # 查看最近的作业记录和可恢复的会话
@@ -148,7 +188,7 @@ rship status
 # 沿用原来的全部参数和过滤规则继续传输
 rship resume <job-id>
 
-# 清理不再需要的本地临时分片，以及远端未完成的分片上传
+# 清理已闲置 30 天的可续传会话（同时在服务商一侧中止这些上传）
 rship gc
 ```
 

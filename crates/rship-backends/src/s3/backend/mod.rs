@@ -34,21 +34,25 @@ use crate::common::http::{
 use crate::common::{StreamingHashStream, StrictBodyStream, lock_unpoisoned};
 use crate::s3::config::{S3Config, S3ServerSideEncryption, infer_content_type};
 use crate::s3::credentials::{S3CredentialProvider, S3CredentialSource};
-use crate::s3::error::{classify_s3_error, is_expired_token_error};
+use crate::s3::error::{classify_s3_error, classify_s3_xml_error, is_expired_token_error};
 use crate::s3::provider::ProviderProfile;
 use crate::s3::sigv4::{
     EMPTY_SHA256_HEX, UNSIGNED_PAYLOAD, aws_uri_encode, aws_uri_encode_path, build_canonical_query,
     sha256_hex, sign_v4_request,
 };
-use crate::s3::xml::{parse_list_objects_v2, parse_s3_error_xml, parse_s3_server_time_xml};
+use crate::s3::xml::{
+    parse_bucket_encryption_algorithm, parse_list_objects_v2, parse_s3_error_xml,
+    parse_s3_server_time_xml,
+};
 use base64::Engine as _;
 use md5::{Digest as _, Md5};
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use streams::{
     PreparedUpload, S3StreamUploadDigests, S3StreamUploadHasher,
-    extract_verified_checksum_from_headers, insert_upload_checksum_header, parse_http_date_nanos,
-    prepare_hashed_upload, prepare_in_memory_checksum_upload, prepare_required_checksum_upload,
+    extract_verified_checksum_from_headers, insert_upload_checksum_header,
+    is_kms_or_customer_encrypted, parse_http_date_nanos, prepare_hashed_upload,
+    prepare_in_memory_checksum_upload, prepare_required_checksum_upload,
     verify_s3_upload_response_checksums,
 };
 
@@ -88,6 +92,16 @@ struct S3SessionMeta {
     expected_checksums: Vec<Checksum>,
 }
 
+/// One signed S3 control-plane request, signed again for every attempt.
+pub(super) struct SignedRequest<'a> {
+    pub method: Method,
+    /// Object key under the bucket (`""` for the bucket itself).
+    pub full_key: &'a str,
+    pub query_pairs: &'a [(String, String)],
+    pub extra_headers: HeaderMap,
+    pub body: Bytes,
+}
+
 /// S3-compatible storage backend.
 #[derive(Clone)]
 pub struct S3Backend {
@@ -105,6 +119,12 @@ struct S3Inner {
     bucket_prefix_with_slash: String,
     creds: Arc<S3CredentialProvider>,
     strict_hash_mem_budget: Arc<tokio::sync::Semaphore>,
+    /// Whether a listed 32-hex `ETag` may be reported as the object's MD5 (see
+    /// [`S3Backend::listing_etag_is_md5`]); probed once per backend instance.
+    listing_etag_md5: tokio::sync::OnceCell<bool>,
+    /// Set once any response showed an SSE-KMS / SSE-C object: from then on listed ETags
+    /// are never reported as MD5s by this instance.
+    saw_encrypted_object: std::sync::atomic::AtomicBool,
 }
 
 impl S3Backend {
@@ -157,12 +177,120 @@ impl S3Backend {
                 strict_hash_mem_budget: Arc::new(tokio::sync::Semaphore::new(
                     STRICT_HASH_MEM_BUDGET_UNITS,
                 )),
+                listing_etag_md5: tokio::sync::OnceCell::new(),
+                saw_encrypted_object: std::sync::atomic::AtomicBool::new(false),
             }),
         })
     }
 
     pub(super) fn is_non_md5_sse(&self) -> bool {
         self.inner.cfg.is_non_md5_sse()
+    }
+
+    /// Record the encryption an object response shows: once any object is SSE-KMS or
+    /// SSE-C encrypted, this instance stops reporting listed ETags as MD5s.
+    pub(super) fn note_object_encryption(&self, headers: &HeaderMap) {
+        if is_kms_or_customer_encrypted(headers) {
+            self.inner
+                .saw_encrypted_object
+                .store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether 32-hex ETags from a listing of this bucket can be reported as MD5 checksums.
+    ///
+    /// A listing does not say how an object is encrypted, and the ETag of an SSE-KMS or
+    /// SSE-C object is not the MD5 of its data. Reporting it as one would send a wrong
+    /// `Content-MD5` when the object is copied (every single-part copy fails with
+    /// `BadDigest`) and make the object look changed on every run. So listed ETags are
+    /// only reported as MD5s when:
+    /// - the remote config does not use SSE-KMS / SSE-C,
+    /// - the bucket's default encryption (`GetBucketEncryption`, one request per backend
+    ///   instance) is not SSE-KMS / DSSE-KMS; when it cannot be read (no permission, not
+    ///   implemented), one `HeadObject` of a listed object (`sample_key`) decides instead,
+    /// - and no response in this run has shown an SSE-KMS / SSE-C object.
+    ///
+    /// Objects explicitly written with SSE-KMS into a bucket whose default is not KMS are
+    /// not detected until one of them is read or stat'ed; `stat` and `compute_hash` always
+    /// read the encryption from `HeadObject`.
+    pub(super) async fn listing_etag_is_md5(&self, sample_key: Option<&str>) -> bool {
+        if self.is_non_md5_sse() || self.inner.saw_encrypted_object.load(Ordering::Relaxed) {
+            return false;
+        }
+        if let Some(&known) = self.inner.listing_etag_md5.get() {
+            return known && !self.inner.saw_encrypted_object.load(Ordering::Relaxed);
+        }
+        let Some(sample_key) = sample_key else {
+            // Nothing on this page could be mislabelled; decide on a later page.
+            return false;
+        };
+        let trusted = *self
+            .inner
+            .listing_etag_md5
+            .get_or_init(|| self.probe_listing_etag_md5(sample_key))
+            .await;
+        trusted && !self.inner.saw_encrypted_object.load(Ordering::Relaxed)
+    }
+
+    async fn probe_listing_etag_md5(&self, sample_key: &str) -> bool {
+        match self.bucket_default_encryption().await {
+            Ok(Some(alg)) => !alg.to_ascii_lowercase().starts_with("aws:kms"),
+            Ok(None) => true,
+            Err(e) => {
+                tracing::debug!(
+                    bucket = %self.inner.cfg.bucket,
+                    error = %e,
+                    "GetBucketEncryption unavailable; sampling one object's encryption instead"
+                );
+                match self.head_object_raw(sample_key).await {
+                    Ok(Some(h)) => !is_kms_or_customer_encrypted(&h),
+                    // Gone since it was listed: no evidence either way, stay safe.
+                    Ok(None) | Err(_) => false,
+                }
+            }
+        }
+    }
+
+    /// The bucket's default `SSEAlgorithm` (`AES256`, `aws:kms`, `aws:kms:dsse`), or `None`
+    /// when the bucket has no default encryption configured.
+    async fn bucket_default_encryption(&self) -> Result<Option<String>> {
+        let query = vec![("encryption".to_string(), String::new())];
+        self.control_signed_request_with_policy(
+            "GetBucketEncryption",
+            SignedRequest {
+                method: Method::GET,
+                full_key: "",
+                query_pairs: &query,
+                extra_headers: HeaderMap::new(),
+                body: Bytes::new(),
+            },
+            false,
+            Idempotency::Idempotent,
+            |resp| {
+                if resp.status.is_success() {
+                    return match parse_bucket_encryption_algorithm(&resp.body) {
+                        Ok(alg) => PolicyDecision::Ok(alg),
+                        Err(e) => PolicyDecision::Fail(e),
+                    };
+                }
+                if let Some(xml_err) = parse_s3_error_xml(&resp.body)
+                    && xml_err.code == "ServerSideEncryptionConfigurationNotFoundError"
+                {
+                    return PolicyDecision::Ok(None);
+                }
+                let err = classify_s3_error(
+                    "GetBucketEncryption",
+                    resp.status,
+                    &resp.headers,
+                    &resp.body,
+                    false,
+                );
+                // Probing must not burn the retry budget on a permission problem.
+                PolicyDecision::Fail(err)
+            },
+            |err| async move { Ok(ReconcileAction::Fail(err)) },
+        )
+        .await
     }
 
     pub(super) fn effective_unix_secs(&self) -> i64 {
@@ -526,7 +654,6 @@ impl S3Backend {
         cfg
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn control_signed_request_with_policy<
         T,
         ClassifyFn,
@@ -535,11 +662,7 @@ impl S3Backend {
     >(
         &self,
         context: &str,
-        method: Method,
-        full_key: &str,
-        query_pairs: &[(String, String)],
-        extra_headers: HeaderMap,
-        body: Bytes,
+        request: SignedRequest<'_>,
         long_timeout: bool,
         idempotency: Idempotency,
         mut classify: ClassifyFn,
@@ -550,6 +673,13 @@ impl S3Backend {
         ReconcileFn: FnMut(Error) -> ReconcileFut,
         ReconcileFut: Future<Output = Result<ReconcileAction<T>>>,
     {
+        let SignedRequest {
+            method,
+            full_key,
+            query_pairs,
+            extra_headers,
+            body,
+        } = request;
         let (url, canonical_uri, host_header) = self.build_request_target(full_key, query_pairs)?;
         let payload_hash = if body.is_empty() {
             EMPTY_SHA256_HEX.to_string()
@@ -633,25 +763,16 @@ impl S3Backend {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn control_signed_request(
         &self,
         context: &str,
-        method: Method,
-        full_key: &str,
-        query_pairs: &[(String, String)],
-        extra_headers: HeaderMap,
-        body: Bytes,
+        request: SignedRequest<'_>,
         allow_404: bool,
         is_multipart_op: bool,
     ) -> Result<(StatusCode, HeaderMap, Bytes)> {
         self.control_signed_request_with_policy(
             context,
-            method,
-            full_key,
-            query_pairs,
-            extra_headers,
-            body,
+            request,
             false,
             Idempotency::Idempotent,
             |resp| {
@@ -684,11 +805,13 @@ impl S3Backend {
         let (status, resp_headers, _) = self
             .control_signed_request(
                 "HeadObject",
-                Method::HEAD,
-                full_key,
-                &[],
-                headers,
-                Bytes::new(),
+                SignedRequest {
+                    method: Method::HEAD,
+                    full_key,
+                    query_pairs: &[],
+                    extra_headers: headers,
+                    body: Bytes::new(),
+                },
                 true,
                 false,
             )
@@ -696,6 +819,7 @@ impl S3Backend {
         if status == StatusCode::NOT_FOUND {
             return Ok(None);
         }
+        self.note_object_encryption(&resp_headers);
         Ok(Some(resp_headers))
     }
 
@@ -754,19 +878,46 @@ impl S3Backend {
         } else {
             "ListObjectsV2"
         };
-        let (_, _, body) = self
-            .control_signed_request(
-                op_name,
-                Method::GET,
-                "",
-                &query,
-                HeaderMap::new(),
-                Bytes::new(),
-                false,
-                false,
-            )
-            .await?;
-        parse_list_objects_v2(&body)
+        // Parse inside the policy so a truncated or foreign `200` body is retried like any
+        // other transient failure, and an `<Error>` document inside a `200` is classified
+        // (a missing bucket is `NotFound`) instead of being read as an empty final page.
+        self.control_signed_request_with_policy(
+            op_name,
+            SignedRequest {
+                method: Method::GET,
+                full_key: "",
+                query_pairs: &query,
+                extra_headers: HeaderMap::new(),
+                body: Bytes::new(),
+            },
+            false,
+            Idempotency::Idempotent,
+            |resp| {
+                if !resp.status.is_success() {
+                    return PolicyDecision::from_error(classify_s3_error(
+                        op_name,
+                        resp.status,
+                        &resp.headers,
+                        &resp.body,
+                        false,
+                    ));
+                }
+                if let Some(xml_err) = parse_s3_error_xml(&resp.body) {
+                    return PolicyDecision::from_error(classify_s3_xml_error(
+                        &format!("{op_name}(200)"),
+                        resp.status,
+                        &resp.headers,
+                        &xml_err,
+                    ));
+                }
+                match parse_list_objects_v2(&resp.body) {
+                    Ok(page) => PolicyDecision::Ok(page),
+                    Err(e) => PolicyDecision::from_error(e),
+                }
+            },
+            |err| async move { Ok(ReconcileAction::Fail(err)) },
+        )
+        .await
     }
 
     fn headers_to_entry(
@@ -1061,7 +1212,7 @@ impl S3Backend {
         has_preknown_checksum_header: bool,
         multipart_checksum: Option<HashKind>,
         is_multipart_op: bool,
-    ) -> Result<(HeaderMap, Option<String>)> {
+    ) -> Result<DataPutReply> {
         let (url, canonical_uri, host_header) = self.build_request_target(full_key, query_pairs)?;
         let upload_ck_kind = self.resolve_upload_checksum_kind(
             is_multipart_op,
@@ -1111,6 +1262,7 @@ impl S3Backend {
             .data_client()
             .put(&url)
             .headers(headers);
+        let sent_at = std::time::Instant::now();
         let resp = send_watched_sized_upload_with_capture(
             &self.inner.transport,
             context,
@@ -1120,6 +1272,7 @@ impl S3Backend {
             stream_err,
         )
         .await?;
+        let elapsed = sent_at.elapsed();
 
         let status = resp.status();
         let resp_headers = resp.headers().clone();
@@ -1154,6 +1307,7 @@ impl S3Backend {
             return Err(err);
         }
 
+        self.note_object_encryption(&resp_headers);
         if let Some(streamed) = lock_unpoisoned(&digest_slot).take() {
             verify_s3_upload_response_checksums(
                 context,
@@ -1164,8 +1318,21 @@ impl S3Backend {
         }
 
         self.inner.data_limiter.record_success(false, false);
-        Ok((resp_headers, sent_part_checksum))
+        Ok(DataPutReply {
+            headers: resp_headers,
+            sent_part_checksum,
+            elapsed,
+        })
     }
+}
+
+/// Successful `PutObject` / `UploadPart` reply from [`S3Backend::send_data_put`].
+struct DataPutReply {
+    headers: HeaderMap,
+    /// Tagged checksum sent with an `UploadPart`, if any.
+    sent_part_checksum: Option<String>,
+    /// Time from sending the request to receiving the response headers.
+    elapsed: std::time::Duration,
 }
 
 #[async_trait]

@@ -12,16 +12,24 @@ section: providers
 <CodeTab label="桌面端 PKCE 回调授权">
 
 ```bash
-# 自动打开浏览器，并通过 http://127.0.0.1:<随机端口>/callback 完成回调
+# 先提示输入 client secret（输入内容不回显），再打开浏览器，
+# 通过 http://127.0.0.1:<端口>/callback 完成回调
 rship auth gdrive gdrive \
   --client-id "<YOUR_CLIENT_ID>.apps.googleusercontent.com" \
-  --client-secret "<YOUR_CLIENT_SECRET>" \
   --scope drive
 
-# 可选：将敏感凭据迁入系统密钥环
+# 脚本中：从环境变量或文件读取密钥（`-` 表示从标准输入读取）
+export RSHIP_AUTH_GDRIVE_CLIENT_SECRET="$(pass show rship/gdrive-client-secret)"
+rship auth gdrive gdrive --client-id "<YOUR_CLIENT_ID>.apps.googleusercontent.com"
+rship auth gdrive gdrive --client-id "<YOUR_CLIENT_ID>.apps.googleusercontent.com" \
+  --client-secret-file ~/.config/rship/gdrive-client-secret
+
+# 可选：将保存的密钥迁入系统密钥环
 rship auth keyring-migrate
 rship about gdrive:
 ```
+
+不要在命令行里写 `--client-secret <值>`：这个值会留在 shell 历史记录里，其他用户也能通过 `ps` 看到。
 
 </CodeTab>
 <CodeTab label="共享云端硬盘（服务账号）">
@@ -73,7 +81,7 @@ rship auth gdrive corp \
    - `https://www.googleapis.com/auth/drive.readonly`（`--scope drive.readonly`）— 只读备份或镜像拉取。
    接着在 **Audience → Test users** 中把要授权的 Google 邮箱加进白名单。
 4. **创建桌面端凭据**：在 **Google Auth Platform → Clients → Create Client** 中选择 **Desktop app**（Google 只允许桌面端类型使用 `http://127.0.0.1:<port>/callback` 本地回调），保存生成的 **Client ID** 和 **Client Secret**。
-5. **授权并验证**：执行 `rship auth gdrive gdrive --client-id ... --client-secret ...`，再跑 `rship config test gdrive` 和 `rship about gdrive:` 确认连通。需要部署到远程 VPS 时，参考 [VPS、Docker 与密钥环](/guide/deployment)。
+5. **授权并验证**：执行 `rship auth gdrive gdrive --client-id ...`（会提示输入 client secret），再跑 `rship config test gdrive` 和 `rship about gdrive:` 确认连通。需要部署到远程 VPS 时，参考 [VPS、Docker 与密钥环](/guide/deployment)。
 
 <Callout type="tip" title="避免 7 天后刷新令牌过期">
 处于 **Testing** 状态的 *External* 应用，Google 会在 **7 天**后让刷新令牌失效。跑长期无人值守任务时，建议选择 **Internal**（Workspace），或者点击 **Publish app** 将个人应用切到 *In production*（个人账号首次登录时在提示页点一次 *Advanced → Continue* 即可）；访问共享云端硬盘则推荐直接用**方案 C（服务账号）**。
@@ -101,13 +109,15 @@ rship auth gdrive corp \
 | :--- | :--- | :--- |
 | `<REMOTE>` | — | 远端别名（如 `gdrive`、`work-drive`） |
 | `--client-id` | 无 | Google Cloud OAuth 2.0 **Desktop app** 的 `client_id` |
-| `--client-secret` | 无 | OAuth 2.0 `client_secret`（Google 桌面端换取令牌时必填） |
+| `--client-secret` | 交互提示 | OAuth 2.0 `client_secret`（Google 桌面端换取令牌时必填）。在终端中省略时会提示输入且不回显；也可从 `RSHIP_AUTH_GDRIVE_CLIENT_SECRET` 读取 |
+| `--client-secret-file` | 无 | 从文件读取 client secret（`-` 表示从标准输入读取） |
 | `--scope` | `drive` | 权限别名（`drive`、`drive.file`、`drive.readonly`）或完整 scope URL |
 | `--root-folder-id` | `root` | 将操作根目录限定为“我的云端硬盘”里的某个文件夹 ID |
 | `--shared-drive-id` | 无 | 共享云端硬盘（`team_drive`）ID；设置后自动启用 `corpora=drive` 与 `supportsAllDrives=true` |
 | `--service-account-file` | 无 | 服务账号 JSON 密钥路径（RS256 JWT，适合 CI 与服务器） |
 | `--impersonate` | 无 | 域内委派要模拟的用户邮箱（`sub`） |
 | `--guide` | `false` | 在终端打印 Cloud Console 配置步骤并退出 |
+| `--manual` / `--no-browser` | `false` | 无界面登录：打印授权 URL，再把跳转后的回调 URL 粘贴回来；或仅不自动打开浏览器 |
 
 ## 元数据缓存模式与调优参数
 
@@ -127,6 +137,7 @@ rship auth gdrive corp \
 - **旧配置 `use_changes_feed` 映射**：`use_changes_feed = true` 现已映射为 `metadata_cache = "auto"`，`use_changes_feed = false` 映射为 `metadata_cache = "sparse"`。显式配置 `metadata_cache` 会覆盖 `use_changes_feed`；全局参数 `--no-changes-feed` 优先级最高，始终强制为 `sparse`。
 - **无阻塞 bootstrap 租约**：全量构建通过 SQLite 租约（TTL `120s`，每 `30s` 心跳续期）协调，不再持有长耗时文件锁。若另一进程正在构建同一目录作用域，其他进程不会阻塞等待，而是立刻回退到实时流式遍历。
 - **点操作 L1 时效校验（`l1_validation_ttl`）**：点操作（`stat`、`mkdir`、`delete`、单文件读写）在 `now - validated_at <= l1_validation_ttl`（默认 `"60s"`；设为 `"0s"` 可关闭）期间直接零锁、零 RPC 信任 L1。超过 TTL 后仅执行一次非阻塞试锁与最多 `10` 页增量 `changes.list`（绝不触发全盘重建）；锁忙或积压过大时立即退回实时查询 + L0 LRU。
+- **由哪条变更日志保持缓存最新**：rship 每次运行时会检查一次所配置的根目录位于何处。“我的云端硬盘”或其中的文件夹使用你自己的变更日志；共享云端硬盘或其中的文件夹使用该共享云端硬盘自己的变更日志，无论是否设置了 `shared_drive_id`。如果没有任何变更日志覆盖该根目录（例如别人分享给你、仍位于对方云端硬盘且未添加到你名下的文件夹，或不在所配置 `shared_drive_id` 之内的 `root_folder_id`），rship 对该远端永远不使用缓存索引，始终实时列举；旧版本为这类根目录建立的索引会被清除，并给出警告。
 
 ### 远程调优与多进程协作配置
 
@@ -150,10 +161,36 @@ stop_on_upload_limit = true
 | `metadata_cache` | `"auto"` | 缓存模式（`auto`、`sparse`、`full`、`off`），可透传给 `crypt` 包装的内层远程。 |
 | `max_inventory_nodes` | `500000` | `auto` 模式冷启动节点上限；超限时中止暂存代、记录 `overflowed_at` 并回退为实时流式遍历。 |
 | `overflow_cooldown` | `"7d"` | 触发 `max_inventory_nodes` 后跳过重复 `auto` 冷启动的冷却时长（`>= 1s` 或 `"0s"`）。 |
-| `sync_changes_mem_cap` | `20000` | 增量 `changes.list` 追平允许在内存中缓冲的最大变更/移入节点数，超出后切换有界流式重建（确保 release 峰值 RSS `<= 64 MiB`）。 |
+| `sync_changes_mem_cap` | `20000` | 增量 `changes.list` 追平允许在内存中缓冲的最大变更/移入节点数，超出后切换有界流式重建（取 `20000` 时，最坏情况测试检查峰值 RSS 是否不超过 64 MiB，该测试需手动运行，结果取决于机器：最初在一台较小的机器上为 57.75 MiB，在 16 核机器上 v0.1.1 及之后的版本为 67–69 MiB；取 `50000` 时该测试超过 100 MiB）。 |
 | `l1_validation_ttl` | `"60s"` | 点操作在无需重查 `changes.list` 前信任 `scope_meta.validated_at` 的时长。 |
 | `quota_group` | 远端别名 | 逻辑配额组名，让指向同一账号的多个别名共享 `<state_dir>/cooldowns/*.json` 与进程槽位（全部 7 个 HTTP 后端均支持）。 |
 | `max_concurrent_processes` | 未设置 | 可选的同 `quota_group` 最大并发 `rship` 进程数，基于 `<state_dir>/locks/slots/` 实现；同一 `quota_group` 内所有远程须取相同值；未设置时零文件系统活动。 |
+
+<span id="listing--delete-safety" className="block scroll-mt-24" aria-hidden="true" />
+
+## 列举与删除的安全保障
+
+- **路径不存在会直接报错**：如果你传入的路径不存在、不是文件夹、位于回收站中，或者要经过一个失效的快捷方式，列举会以 `NotFound`（退出码 `3`）失败，而不会被当成空文件夹。所配置的 `root_folder_id` 或 `shared_drive_id` 不存在时同样如此。像 `rship sync gdrive:photso ./backup` 这样的拼写错误会在改动任何内容之前就停下来。
+- **列举不完整时不执行删除**：目标无法打开（首页返回 `403`/`404`）的文件夹快捷方式会作为单个条目跳过。列举过程中的其他任何失败（已打开的快捷方式目标下的子文件夹、后续分页、被列举的文件夹本身，或名称为空的条目）都会作为列举错误上报，因此该次 `sync` 不会删除任何内容。
+- **删除文件夹绝不递归**：Drive 自身的移入回收站和删除操作会连同文件夹内的所有内容一起删除，包括 rship 不会列出的原生 Google 文档和快捷方式。删除文件夹之前，rship 会向 Drive 查询是否存在任何未进回收站的子项（不按类型或名称过滤），只要有就保留该文件夹。由于 Drive API 不提供非递归的文件夹删除，在检查与删除之间的短暂窗口内新建的子项会随文件夹一起被删除。删除所配置的根目录本身会被拒绝。
+
+<span id="file-names" className="block scroll-mt-24" aria-hidden="true" />
+
+## 文件名
+
+Drive 允许名称中包含 `/`、`\` 和 NUL，也允许名称为 `.` 或 `..`，而这些都无法放进路径。rship 会以编码后的名称列出这类条目，并在上传、`mkdir`、重命名和查找时还原为 Drive 上的原始名称（沿用 rclone 的约定）：
+
+| Drive 名称包含 | 列出为 |
+| :--- | :--- |
+| `/` | `／`（U+FF0F） |
+| `\` | `＼`（U+FF3C） |
+| NUL | `␀`（U+2400） |
+| 名称 `.` / `..` | `．` / `．．`（U+FF0E） |
+
+如果 Drive 名称里本身就包含这些替代字符，会用 `‛`（U+201B）加以引用：Drive 名称 `a／b` 列出为 `a‛／b`，而 `a/b` 列出为 `a／b`。名称为空的条目无法表示，会作为列举错误上报。
+
+- **从 0.1.x 升级后的一次性变化**：名称中含有 `/`、`\` 或 NUL、或名为 `.` / `..` 的条目以前会被直接漏掉，现在会出现在列表中并被复制。Drive 名称中本身含有 `／`、`＼` 或 `␀`（或恰好是 `．`、`．．`）的条目，列出名称里会多出一个 `‛`，因此下一次 `sync` 会以新名称复制它们，并删除目标端旧名称的副本。
+- **只接受完全一致的名称**：Drive 的名称搜索不区分大小写，但 rship 只接受完全一致的结果（经 Unicode NFC 规范化后相同的名称仍视为一致）。本地的 `Docs/` 不会再误用远端的 `docs/` 文件夹，上传到 `README` 时也不会再覆盖已有的 `readme`。
 
 ## 协议细节、锁等待通知、配额切号与去重
 

@@ -22,7 +22,7 @@ Linux 下默认遵循 XDG 目录规范，配置文件位于 `~/.config/rship/con
 
 ## 把桌面端授权迁移到远程 VPS
 
-没有浏览器、也没有系统密钥环的远程服务器不用折腾 OAuth 回调：先在本地电脑完成授权，再把自包含的凭据包导过去就行。`rship auth export` 会自动把 `keyring://` 引用的密钥取出来一起打包，远端执行 `rship auth import` 后会直接写成 `0600` 权限的本地文件：
+没有浏览器、也没有系统密钥环的远程服务器不用折腾 OAuth 回调：先在本地电脑完成授权，再把自包含的凭据包导过去就行。`rship auth export` 会自动把 `keyring://` 引用的密钥取出来一起打包，远端执行 `rship auth import` 后会直接写成 `0600` 权限的本地文件。凭据包以明文保存凭据（对加密库而言，包括口令或主密钥及其 `kdf` salt），请像对待密码一样保管，导入后立即删除：
 
 ```bash
 # 1. 在本地电脑导出凭据包（自动解析 keyring:// 密钥）
@@ -55,8 +55,22 @@ services:
 ```
 
 <Callout type="warning" title="不要把 state/ 挂载为只读">
-**切勿**给 `state/` 加上 `:ro`。`rship` 运行期间需要把刷新后的 OAuth 令牌写回 `state/tokens/<remote>.json`，也要在 `state/state.db`（SQLite WAL）里保存上传进度和续传断点。如果容器以非 root 用户运行，请确保对应 UID/GID 对 `/srv/rship/state` 有写权限。
+**切勿**给 `state/` 加上 `:ro`。`rship` 运行期间需要把刷新后的 OAuth 令牌写回 `state/tokens/<remote>.json`，在 `state/journal.db`（SQLite WAL）里保存上传进度和续传断点，并在 `state/baselines/` 中保存 `bisync` 基线。如果容器以非 root 用户运行，请确保对应 UID/GID 对 `/srv/rship/state` 有写权限。在 Unix 系统上，rship 新建的状态文件只对所有者开放（`0700`/`0600`）。
 </Callout>
+
+## 在服务器上传入密钥
+
+没有终端时就不会弹出提示，因此请通过环境变量（`RSHIP_AUTH_<PROVIDER>_<FLAG>`）或 `--<flag>-file` 参数把密钥交给 `rship auth`，而不要直接写成参数值——那样会留在 shell 历史里，也会出现在 `ps` 中：
+
+```bash
+# 例如在从密钥管理工具读取密钥的部署脚本中
+RSHIP_AUTH_WEBDAV_PASSWORD="$(cat /run/secrets/nas-password)" \
+  rship --non-interactive auth webdav nas --vendor synology --url https://nas.example.com:5006/backups --username backup-bot
+
+rship --non-interactive auth crypt vault --target nas:vault --password-file /run/secrets/vault-passphrase
+```
+
+全部环境变量见[`rship auth` 中的密钥](/guide/cli-reference#secrets-in-rship-auth)。创建加密库之后，请备份它的 `[remotes.<name>]` 与 `[remotes.<name>.kdf]` 条目：仅凭口令无法打开加密库。
 
 ## 桌面端使用系统密钥环
 
@@ -74,7 +88,7 @@ rship config show
 
 ### 1. 夜间加密定时备份（Cron / Systemd）
 
-用 `flock -n` 防止上一次任务还没跑完就重叠触发，再配合 `--max-delete` 避免源目录异常挂空导致误删：
+用 `flock -n` 防止上一次任务还没跑完就重叠触发，再配合 `--max-delete`。列举失败或不完整时本来就不会删除，源路径不存在时任务也会直接失败；但如果源目录存在却是空的（比如备份任务这次什么都没生成），不设上限就会删掉目标端的全部文件：
 
 ```bash
 flock -n /tmp/rship-nightly.lock \

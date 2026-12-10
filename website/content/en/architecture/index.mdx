@@ -1,10 +1,10 @@
 ---
 title: System Architecture & Invariants
-description: Explore the 7-crate Rust workspace topology and the 6 architectural invariants enforcing <= 64 MiB RSS and zero-duplicate crash recovery.
+description: Explore the 7-crate Rust workspace topology and the architectural invariants behind rship's bounded memory, delete safety and crash recovery.
 section: sdk
 ---
 
-`rship` is engineered around **strict architectural invariants** across a permanently lean **7-crate Rust workspace**.
+`rship` is built around a small set of **architectural invariants** across a **7-crate Rust workspace**. The [`ARCHITECTURE.md`](https://github.com/hua0512/rship/blob/main/ARCHITECTURE.md) file in the repository has the full version, with the tests behind each claim.
 
 ## 7-Crate Workspace Topology
 
@@ -15,8 +15,8 @@ Click any crate below to inspect its responsibilities, invariants, key types, an
 | Crate | Role |
 | :--- | :--- |
 | **`rship`** | Ergonomic top-level Rust SDK facade (`RshipClient` with lazy `HttpTransport` & `StateActor`, `ClientBuilder`, `TransferBuilder`, `BisyncBuilder`, `TransferTarget`, `ResolvedTarget`, `#[non_exhaustive]` `*RemoteConfig` fluent builders, cached backend registry, shared `config`/`secrets`/`factory`, graceful `shutdown()`, `default = ["local"]`). |
-| **`rship-core`** | Zero-I/O transfer/sync/bisync engine (`engine/run/{mod,streaming,delete}.rs`), `JoinSet` parallel multipart, Falcon adaptive controller, `BufferPool`, `ChunkStrategy`, `FilterSet`, `FailoverPool`, panic-isolated sequenced `TransferEvent`/`EventSink`, `MemoryJournalStore`, `MemorySyncIndex`, `rclone_ini`, `ChaosBackend` DST & universal conformance suite. |
-| **`rship-state`** | Bundled SQLite `StateActor` (`actor/{mod,worker,baselines,delta}.rs`, `WAL + FULL` on `journal.db`, dedicated `rship-inventory-actor` thread for schema v3 leased `delta_nodes` shards, `ActiveOpIndex`, graceful `shutdown()`), ephemeral `SqliteSyncIndex`, `DeltaInventoryStore`, cross-platform `ProcessLock` & `FileScopeLocker`. |
+| **`rship-core`** | Transfer/sync/bisync engine with no network or database I/O of its own: backends, journal and clock are injected, and it touches local files only for spools, the delete spill log and memory probing (`engine/run/{mod,streaming,pipelined,delete}.rs`, `engine/safety.rs`), `JoinSet` parallel multipart, Falcon adaptive controller, `BufferPool`, `ChunkStrategy`, `FilterSet`, `FailoverPool`, panic-isolated sequenced `TransferEvent`/`EventSink`, `MemoryJournalStore`, `MemorySyncIndex`, `rclone_ini`, `ChaosBackend` DST & universal conformance suite. |
+| **`rship-state`** | Bundled SQLite `StateActor` (`actor/{mod,worker,baselines,delta}.rs`, `WAL + FULL` on `journal.db`, dedicated `rship-inventory-actor` thread for schema v3 leased `delta_nodes` shards, graceful `shutdown()`), per-job liveness locks and baseline leases, ephemeral `SqliteSyncIndex`, `DeltaInventoryStore`, cross-platform `ProcessLock` & `FileScopeLocker`. |
 | **`rship-transport`** | Split HTTP/2 Control Plane & HTTP/1.1 Data Plane, `--proxy`, `--ca-cert`, byte-progress stall watchdog, CUBIC adaptive rate limiter, retry quota, write-QPS buckets, cross-process `FileCooldownStore`, opt-in process slots & shielded `oauth` PKCE/refresh engine. |
 | **`rship-crypto`** | `#![forbid(unsafe_code)]` hardware-accelerated (`aws-lc-rs` + `HChaCha20`) STREAM OAE2 seekable 64 KiB `XChaCha20-Poly1305` overlay, Argon2id/HKDF/`zeroize`, SIV base32 filenames. |
 | **`rship-backends`** | Unified feature-gated driver crate (`local`, `gdrive`, `s3` [12 presets], `dropbox`, `gcs`, `azureblob`, `onedrive`, `webdav`, `sftp`) + shared `common` (`rx_to_entry_stream`, `http`, `crc`, `StrictBodyStream`, `ExactDownloadStream`, `google_sa`, `xml`). |
@@ -24,25 +24,30 @@ Click any crate below to inspect its responsibilities, invariants, key types, an
 
 ## Core Architectural Invariants
 
-### 1. Permit-Bound Zero-Copy Buffers (`<= 64 MiB` RSS)
-- `BufferPool` is gated by a **4 KiB-unit byte semaphore** (`min(25% cgroup_limit, 16 MiB)` default, explicit `--max-buffer-mem` override).
+### 1. Permit-Bound Zero-Copy Buffers
+- `BufferPool` is gated by a **4 KiB-unit byte semaphore** (`min(25% cgroup_limit, 16 MiB)` default, explicit `--max-buffer-mem` override) that bounds cached and in-use buffers together.
+- Isolated-subprocess tests assert a 64 MiB peak RSS for their workloads: 16 concurrent transfers, 1 GiB of streaming transfers, a warm local sync of 100,000 files and a 100,000-row sync index in the normal suite; a 1,000,000-row sync index in nightly CI; Google Drive change catch-up against a mock server, run by hand. These are not a bound for every workload: the first `bisync` of a 100,000-file pair measured up to 66 MiB, the Google Drive test measured 64–66 MiB on a 16-core machine (57.75 MiB on the smaller machine where it was first recorded), and `purge` holds its whole listing in memory. Memory outside the pool (HTTP clients, SQLite caches, a vault's key derivation) comes on top of `--max-buffer-mem`.
+- Lists that grow with the tree are capped and move to disk past the cap: the pipelined destination snapshot at 28,672 entries, the sync index's RAM tier at 32,768 rows, each delete log at 16,384 targets. The run report keeps at most 10,000 per-file results and 10,000 deleted paths, and 1,000 errors and 1,000 conflicts; past that it counts without recording.
 - Streaming buffers (`256 KiB`) are wrapped in `PooledSlice` and yielded via **`Bytes::from_owner(PooledSlice)`**, holding semaphore permits until sockets or disks finish draining.
 - **Anti-deadlock invariant**: no task may hold more than one `PooledSlice` or call `acquire()` while already holding one.
 - Work admission is strictly pull-driven (`mpsc::channel(256)` → fixed worker pool). SQLite enforces `PRAGMA mmap_size = 0; temp_store = FILE;` with bounded page caches (`-4096` for `journal.db`, `-8192` for ephemeral `SqliteSyncIndex`).
 
 ### 2. Decoupled I/O Slices vs. Protocol Chunks
 - *I/O Stream Slices* (`256 KiB` pooled) stream from `SeekableSource::read_at` or `RemoteRangeReadable` into a single HTTP request body with zero extra API calls.
-- *Protocol Chunks* (`256 MiB` GDrive aligned to `256 KiB`, tiered `16–512 MiB` S3 respecting the 10,000-part limit, `4 MiB` Dropbox, `320 KiB` OneDrive, and single-shot fast paths `<= 5 MiB` GDrive / `<= 16 MiB` S3) minimize QPS and PUT fees at **zero extra RAM cost**.
+- *Protocol Chunks* (`256 MiB` GDrive aligned to `256 KiB`, tiered `16–512 MiB` S3 within the 10,000-part limit (1,000 on Scaleway), `48 MiB` Dropbox aligned to `4 MiB`, `10 MiB` OneDrive aligned to `320 KiB`, `10 MiB` Nextcloud growing to fit 10,000 chunks, and single-shot fast paths `<= 5 MiB` GDrive / `<= 16 MiB` S3) minimize QPS and PUT fees without buffering whole chunks in RAM.
 
 ### 3. Write-Ahead Operation Journal & Ambiguous Commit Reconciliation
 - Every transfer persists its `Intent` (`op_id`, source freshness fingerprint, destination precondition, upload geometry, remote idempotency key) to SQLite WAL **before** mutating remote state.
 - Before final commit, `completing` intent is persisted and source freshness is re-verified (rejecting live TOCTOU / same-length middle edits). On ambiguous failures (`404`/`NoSuchUpload`/power loss), destination identity (`fileId` / `x-amz-meta-rship-op-id`) is reconciled before restarting—guaranteeing zero duplicates and zero silent corruption.
+- Journal writes are group-committed: the `StateActor` commits a batch of writes with one sync and acknowledges each write only after its batch commits. Point reads (`get_operation_by_key`, `get_job`, `list_parts`) come from a small pool of read-only connections that see the latest committed state, including other processes' writes, without waiting for a commit in progress; other reads that arrive while a batch is being collected are answered after it commits instead of ending it, so concurrent transfers share commits.
 
 ### 4. Namespace Identity & Three-Tree Bisync (Unison + Dropbox Canopy)
 - Every observed `Entry` retains `(node_id, parent_id, raw_path, nfc_path)`.
 - Ephemeral `SqliteSyncIndex` uses surrogate row IDs and non-unique `nfc_path` / `fold_path` indexes to surface NFC/case collisions explicitly without silent overwrites.
 - Dual-side `sync_baseline` solves S3 `LastModified`/`ETag` false diffs and powers Three-Tree `bisync` with zero-data-loss `keep-both` conflict copies.
-- **Observation Completeness Gate**: any partial listing error strictly blocks all destination deletions (`--delete-after` default + `--max-delete` circuit breaker).
+- **Missing roots are errors**: every backend lists a missing root (or bucket or container) as `NotFound`, so a mistyped or unmounted source fails the run before anything changes instead of looking empty.
+- **Observation Completeness Gate**: a listing that failed or could not represent everything reports itself incomplete, and the run then deletes nothing (`--delete-after` default + `--max-delete` circuit breaker). `bisync` stops before changing either side.
+- **Non-recursive directory deletes**: `delete` on a directory fails with `DirectoryNotEmpty` while anything is inside, including entries the listing hides; the engine keeps such directories. Size and age filters are applied after pairing, so a filtered-out source file never makes its destination copy deletable.
 
 ### 5. OSDI-2014 Crash-Consistent Local Publication & Fast Copy
 - OS-native local fast copy (`CopyFileExW` / `copy_file_range` / `fclonefileat` for large files; single-syscall `read_exact` + Windows in-handle `SetFileInformationByHandle(FileRenameInfo)` atomic staging for small files).
@@ -51,5 +56,10 @@ Click any crate below to inspect its responsibilities, invariants, key types, an
 
 ### 6. Split-Plane Transport & Protocol-Aware Recovery
 - **Control Plane**: multiplexed HTTP/2 with `rustls-tls-native-roots`, `--ca-cert`, and `--proxy`.
-- **Data Plane**: `.http1_only()` by default (preventing HTTP/2 stream coalescing across bulk uploads and unbounded `h2` receive slabs) protected by a byte-progress idle stall watchdog.
+- **Data Plane**: `.http1_only()` by default (preventing HTTP/2 stream coalescing across bulk uploads and unbounded `h2` receive slabs) protected by a byte-progress idle stall watchdog (`--bwlimit` pacing does not count as a stall) and a post-upload finalize timeout; an overall per-request cap is optional (`--data-total-timeout`).
+- **Redirects**: `https` → `http` is refused; a cross-origin redirect is followed without credential headers or `Referer`, and a request body is never sent to another origin.
 - Recovery lives inside protocol-aware state machines backed by proactive `--tpslimit`, CUBIC adaptive limiting, and retry-quota buckets.
+
+### 7. Client-Side Encryption
+- `crypt` encrypts contents (64 KiB `XChaCha20-Poly1305` blocks) and, by default, names on your machine. A passphrase is stretched with Argon2id using a random per-vault salt and parameters recorded in the vault's config.
+- The storage provider still sees sizes, tree shape and timestamps, and can swap or roll back whole files; see [what the storage provider can see and do](/guide/encryption#what-the-storage-provider-can-see-and-do).

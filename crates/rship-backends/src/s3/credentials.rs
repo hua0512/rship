@@ -27,6 +27,13 @@ use crate::s3::xml::parse_sts_credentials_xml;
 
 /// Refresh temporary STS/ECS/IMDS credentials 5 minutes before expiry.
 const REFRESH_MARGIN_SECS: i64 = 300;
+/// Cached credentials are used until this close to their expiry, even when refreshing
+/// them failed, so a request signed now does not expire in flight.
+const EXPIRY_SAFETY_SECS: i64 = 10;
+/// Backoff between refresh attempts while still-valid cached credentials are being used
+/// after a failed refresh: 5 s, doubling per consecutive failure, at most 60 s.
+const REFRESH_RETRY_BASE_SECS: i64 = 5;
+const REFRESH_RETRY_MAX_SECS: i64 = 60;
 /// Minimum interval between forced refreshes so repeated IAM `HEAD 403 AccessDenied`
 /// responses never stampede ECS/IMDSv2 metadata endpoints.
 const FORCE_REFRESH_COOLDOWN_SECS: i64 = 5;
@@ -109,6 +116,45 @@ struct ResolvedCreds {
 struct CredCache {
     resolved: Option<ResolvedCreds>,
     last_forced_refresh_unix_secs: Option<i64>,
+    /// Consecutive failed refreshes while the cached credentials were still valid.
+    refresh_failures: u32,
+    /// While still-valid cached credentials are in use after a failed refresh, no new
+    /// refresh is attempted before this time.
+    next_refresh_attempt_unix_secs: Option<i64>,
+}
+
+impl CredCache {
+    /// Cached credentials callers can use now without attempting a refresh: fresh ones, or
+    /// still-valid ones while backing off after a failed refresh.
+    fn usable_without_refresh(&self, now: i64) -> Option<&S3Credentials> {
+        let cached = self.resolved.as_ref()?;
+        if is_fresh(cached, now) {
+            return Some(&cached.creds);
+        }
+        (is_unexpired(cached, now)
+            && self
+                .next_refresh_attempt_unix_secs
+                .is_some_and(|next| now < next))
+        .then_some(&cached.creds)
+    }
+
+    fn record_refresh(&mut self, resolved: ResolvedCreds) {
+        self.resolved = Some(resolved);
+        self.refresh_failures = 0;
+        self.next_refresh_attempt_unix_secs = None;
+    }
+
+    /// After a failed refresh: the cached credentials if they are still valid (and when to
+    /// try again), or `None` when they have expired too.
+    fn fall_back_after_failed_refresh(&mut self, now: i64) -> Option<S3Credentials> {
+        let cached = self.resolved.as_ref().filter(|c| is_unexpired(c, now))?;
+        self.refresh_failures = self.refresh_failures.saturating_add(1);
+        let backoff = REFRESH_RETRY_BASE_SECS
+            .saturating_mul(1i64 << self.refresh_failures.saturating_sub(1).min(8))
+            .min(REFRESH_RETRY_MAX_SECS);
+        self.next_refresh_attempt_unix_secs = Some(now.saturating_add(backoff));
+        Some(cached.creds.clone())
+    }
 }
 
 /// Thread-safe, single-flight caching credential provider for [`crate::s3::S3Backend`].
@@ -116,7 +162,14 @@ pub struct S3CredentialProvider {
     source: S3CredentialSource,
     transport: HttpTransport,
     clock: Arc<dyn Clock>,
-    cache: Mutex<CredCache>,
+    /// Resolved credentials; held only briefly, never across I/O.
+    cache: std::sync::Mutex<CredCache>,
+    /// Single-flight guard around credential resolution (metadata / STS round-trips).
+    refresh: Mutex<()>,
+    /// HTTP client for the link-local EC2 instance-metadata and ECS / EKS container
+    /// credential endpoints: never routed through a configured `--proxy` (a proxy cannot
+    /// reach them, or would answer with ITS OWN instance's credentials).
+    metadata_client: std::sync::OnceLock<reqwest::Client>,
     sts_endpoint: Option<String>,
     sso_cache_dir: Option<PathBuf>,
     sso_endpoint: Option<String>,
@@ -132,7 +185,9 @@ impl S3CredentialProvider {
             source,
             transport,
             clock,
-            cache: Mutex::new(CredCache::default()),
+            cache: std::sync::Mutex::new(CredCache::default()),
+            refresh: Mutex::new(()),
+            metadata_client: std::sync::OnceLock::new(),
             sts_endpoint: None,
             sso_cache_dir: None,
             sso_endpoint: None,
@@ -176,23 +231,79 @@ impl S3CredentialProvider {
 
     /// Fetch valid SigV4 credentials, refreshing automatically before expiry under a
     /// single-flight lock so concurrent workers never stampede ECS/IMDS endpoints.
+    ///
+    /// Within the 5-minute pre-expiry window one caller refreshes while the others keep
+    /// using the cached credentials. When the refresh fails (a transient IMDS / ECS / STS
+    /// error) the cached credentials stay in use until they actually expire, and refresh
+    /// attempts back off (5 s doubling to 60 s) instead of putting every request behind
+    /// another metadata round-trip. Only once they have expired is the failure returned.
     pub async fn credentials(&self) -> Result<S3Credentials> {
         if let S3CredentialSource::Static(ref creds) = self.source {
             return Ok(creds.clone());
         }
 
         let now = self.clock.now_unix_secs();
-        let mut guard = self.cache.lock().await;
-        if let Some(ref cached) = guard.resolved
-            && is_fresh(cached, now)
-        {
-            return Ok(cached.creds.clone());
-        }
+        let still_valid = {
+            let cache = crate::common::lock_unpoisoned(&self.cache);
+            if let Some(creds) = cache.usable_without_refresh(now) {
+                return Ok(creds.clone());
+            }
+            cache
+                .resolved
+                .as_ref()
+                .filter(|c| is_unexpired(c, now))
+                .map(|c| c.creds.clone())
+        };
 
-        let resolved = self.resolve_chain().await?;
-        let creds = resolved.creds.clone();
-        guard.resolved = Some(resolved);
-        Ok(creds)
+        // Someone else is already refreshing and the cached credentials still work: do not
+        // wait for that round-trip.
+        let _refreshing = match still_valid {
+            Some(creds) => match self.refresh.try_lock() {
+                Ok(guard) => guard,
+                Err(_) => return Ok(creds),
+            },
+            None => self.refresh.lock().await,
+        };
+
+        let now = self.clock.now_unix_secs();
+        if let Some(creds) = crate::common::lock_unpoisoned(&self.cache).usable_without_refresh(now)
+        {
+            return Ok(creds.clone());
+        }
+        match self.resolve_chain().await {
+            Ok(resolved) => {
+                let creds = resolved.creds.clone();
+                crate::common::lock_unpoisoned(&self.cache).record_refresh(resolved);
+                Ok(creds)
+            }
+            Err(e) => {
+                let now = self.clock.now_unix_secs();
+                let mut cache = crate::common::lock_unpoisoned(&self.cache);
+                if let Some(creds) = cache.fall_back_after_failed_refresh(now) {
+                    tracing::warn!(
+                        error = %e,
+                        retry_in_secs = cache
+                            .next_refresh_attempt_unix_secs
+                            .map_or(0, |t| t.saturating_sub(now)),
+                        "refreshing AWS credentials failed; using the cached credentials until they expire"
+                    );
+                    return Ok(creds);
+                }
+                if cache.resolved.is_some() {
+                    // Credentials that worked have expired and could not be renewed: a
+                    // transient metadata outage, so let the caller retry.
+                    return Err(Error::new(
+                        e.kind,
+                        RetryClass::Retryable,
+                        format!(
+                            "AWS credentials expired and could not be refreshed: {}",
+                            e.message
+                        ),
+                    ));
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Force a credential refresh after S3 reports `ExpiredToken` / `InvalidToken`.
@@ -209,28 +320,51 @@ impl S3CredentialProvider {
             return Ok(None);
         }
 
+        let _refreshing = self.refresh.lock().await;
         let now = self.clock.now_unix_secs();
-        let mut guard = self.cache.lock().await;
-        if let Some(ref cached) = guard.resolved
-            && is_fresh(cached, now)
-            && (cached.creds.access_key_id != failed_access_key
-                || cached.creds.session_token.as_deref() != failed_session_token)
         {
-            return Ok(Some(cached.creds.clone()));
-        }
-        if let Some(last) = guard.last_forced_refresh_unix_secs
-            && now.saturating_sub(last) < FORCE_REFRESH_COOLDOWN_SECS
-        {
-            return Ok(None);
+            let mut cache = crate::common::lock_unpoisoned(&self.cache);
+            if let Some(ref cached) = cache.resolved
+                && is_fresh(cached, now)
+                && (cached.creds.access_key_id != failed_access_key
+                    || cached.creds.session_token.as_deref() != failed_session_token)
+            {
+                return Ok(Some(cached.creds.clone()));
+            }
+            if let Some(last) = cache.last_forced_refresh_unix_secs
+                && now.saturating_sub(last) < FORCE_REFRESH_COOLDOWN_SECS
+            {
+                return Ok(None);
+            }
+            cache.last_forced_refresh_unix_secs = Some(now);
         }
 
-        guard.last_forced_refresh_unix_secs = Some(now);
         let resolved = self.resolve_chain().await?;
         let changed = resolved.creds.access_key_id != failed_access_key
             || resolved.creds.session_token.as_deref() != failed_session_token;
         let creds = resolved.creds.clone();
-        guard.resolved = Some(resolved);
+        crate::common::lock_unpoisoned(&self.cache).record_refresh(resolved);
         if changed { Ok(Some(creds)) } else { Ok(None) }
+    }
+
+    /// Client for an instance-metadata / container-credentials endpoint: without any
+    /// proxy (`--proxy` or `*_PROXY`) for link-local and loopback targets.
+    fn metadata_client_for(&self, url: &str) -> Result<&reqwest::Client> {
+        if !is_local_metadata_url(url) {
+            return Ok(self.transport.control_client());
+        }
+        if let Some(client) = self.metadata_client.get() {
+            return Ok(client);
+        }
+        let client = reqwest::Client::builder()
+            .user_agent(&self.transport.config().user_agent)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(METADATA_TIMEOUT)
+            .timeout(METADATA_TIMEOUT)
+            .build()
+            .map_err(|e| Error::protocol(format!("build metadata HTTP client: {e}")))?;
+        Ok(self.metadata_client.get_or_init(|| client))
     }
 
     async fn resolve_chain(&self) -> Result<ResolvedCreds> {
@@ -887,8 +1021,7 @@ impl S3CredentialProvider {
         };
 
         let mut req = self
-            .transport
-            .control_client()
+            .metadata_client_for(&url)?
             .get(&url)
             .timeout(METADATA_TIMEOUT);
         if let Some(tok) = env
@@ -948,9 +1081,9 @@ impl S3CredentialProvider {
 
         // Step 1: Acquire IMDSv2 session token via PUT /latest/api/token.
         let token_url = format!("{base}/latest/api/token");
-        let tok_req = self
-            .transport
-            .control_client()
+        // The instance-metadata service is link-local: never send it through a proxy.
+        let client = self.metadata_client_for(DEFAULT_IMDS_ENDPOINT)?;
+        let tok_req = client
             .put(&token_url)
             .header("x-aws-ec2-metadata-token-ttl-seconds", "21600")
             .timeout(METADATA_TIMEOUT);
@@ -974,9 +1107,7 @@ impl S3CredentialProvider {
 
         // Step 2: Discover attached IAM instance profile role name.
         let roles_url = format!("{base}/latest/meta-data/iam/security-credentials/");
-        let roles_req = self
-            .transport
-            .control_client()
+        let roles_req = client
             .get(&roles_url)
             .header("x-aws-ec2-metadata-token", token_header.clone())
             .timeout(METADATA_TIMEOUT);
@@ -1002,9 +1133,7 @@ impl S3CredentialProvider {
 
         // Step 3: Fetch temporary STS credentials for that role.
         let creds_url = format!("{base}/latest/meta-data/iam/security-credentials/{role_name}");
-        let creds_req = self
-            .transport
-            .control_client()
+        let creds_req = client
             .get(&creds_url)
             .header("x-aws-ec2-metadata-token", token_header)
             .timeout(METADATA_TIMEOUT);
@@ -1027,6 +1156,33 @@ fn is_fresh(cached: &ResolvedCreds, now_unix_secs: i64) -> bool {
     match cached.expires_at_unix_secs {
         Some(exp) => now_unix_secs.saturating_add(REFRESH_MARGIN_SECS) < exp,
         None => true,
+    }
+}
+
+/// Still valid for at least [`EXPIRY_SAFETY_SECS`] (credentials without an expiry never
+/// expire).
+fn is_unexpired(cached: &ResolvedCreds, now_unix_secs: i64) -> bool {
+    match cached.expires_at_unix_secs {
+        Some(exp) => now_unix_secs.saturating_add(EXPIRY_SAFETY_SECS) < exp,
+        None => true,
+    }
+}
+
+/// Whether `url` targets a loopback or link-local host (EC2 IMDS `169.254.169.254` /
+/// `[fd00:ec2::254]`, ECS `169.254.170.2`, EKS Pod Identity `169.254.170.23`, localhost).
+fn is_local_metadata_url(url: &str) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    match parsed.host() {
+        Some(Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(ip)) => ip.is_loopback() || ip.is_link_local(),
+        Some(Host::Ipv6(ip)) => {
+            ip.is_loopback()
+                || ip.segments()[0] & 0xffc0 == 0xfe80
+                || ip == std::net::Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)
+        }
+        None => false,
     }
 }
 
@@ -1613,6 +1769,211 @@ mod tests {
         assert_eq!(mock.cred_calls.load(Ordering::SeqCst), 3);
     }
 
+    /// IMDSv2 mock whose credentials endpoint can be failed or held, issuing credentials
+    /// `ASIA_IMDS_<n>` that expire one hour after `1_700_000_000`.
+    #[derive(Clone)]
+    struct FlakyImds {
+        cred_calls: Arc<AtomicUsize>,
+        fail: Arc<std::sync::atomic::AtomicBool>,
+        hold: Arc<std::sync::atomic::AtomicBool>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    async fn spawn_flaky_imds() -> (String, FlakyImds) {
+        let mock = FlakyImds {
+            cred_calls: Arc::new(AtomicUsize::new(0)),
+            fail: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hold: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            release: Arc::new(tokio::sync::Notify::new()),
+        };
+        let app = Router::new()
+            .route(
+                "/latest/api/token",
+                put(|| async { (StatusCode::OK, "tok") }),
+            )
+            .route(
+                "/latest/meta-data/iam/security-credentials/",
+                get(|| async { (StatusCode::OK, "role\n") }),
+            )
+            .route(
+                "/latest/meta-data/iam/security-credentials/role",
+                get(|State(st): State<FlakyImds>| async move {
+                    let n = st.cred_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    if st.hold.load(Ordering::SeqCst) {
+                        st.release.notified().await;
+                    }
+                    if st.fail.load(Ordering::SeqCst) {
+                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
+                    let exp = rship_core::time::format_rfc3339_secs(
+                        1_700_003_600 + 3600 * (n as i64 - 1),
+                    );
+                    (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "AccessKeyId": format!("ASIA_IMDS_{n}"),
+                            "SecretAccessKey": format!("SECRET_{n}"),
+                            "Token": format!("SESSION_{n}"),
+                            "Expiration": exp,
+                        })),
+                    )
+                        .into_response()
+                }),
+            )
+            .with_state(mock.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), mock)
+    }
+
+    fn imds_provider(
+        imds: &str,
+        transport: HttpTransport,
+        clock: Arc<VirtualClock>,
+        dir: &Path,
+    ) -> S3CredentialProvider {
+        let missing = dir.join("nonexistent");
+        S3CredentialProvider::new(
+            S3CredentialSource::AwsChain {
+                profile: None,
+                credentials_file: Some(missing.clone()),
+                config_file: Some(missing),
+                ecs_endpoint: None,
+                imds_endpoint: Some(imds.to_string()),
+            },
+            transport,
+            clock,
+        )
+    }
+
+    #[tokio::test]
+    async fn failed_refresh_keeps_cached_credentials_until_they_expire() {
+        if S3Credentials::from_env().is_some() {
+            return;
+        }
+        let (imds, mock) = spawn_flaky_imds().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let clock = Arc::new(VirtualClock::new(1_700_000_000));
+        let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+        let provider = imds_provider(&imds, transport, clock.clone(), tmp.path());
+
+        assert_eq!(
+            provider.credentials().await.unwrap().access_key_id,
+            "ASIA_IMDS_1"
+        );
+        assert_eq!(mock.cred_calls.load(Ordering::SeqCst), 1);
+
+        // 200 s before expiry, inside the refresh window, IMDS fails: keep using #1.
+        mock.fail.store(true, Ordering::SeqCst);
+        clock.advance(Duration::from_secs(3400));
+        assert_eq!(
+            provider.credentials().await.unwrap().access_key_id,
+            "ASIA_IMDS_1"
+        );
+        assert_eq!(mock.cred_calls.load(Ordering::SeqCst), 2);
+        // Backing off: no metadata round-trip on every call.
+        for _ in 0..5 {
+            assert_eq!(
+                provider.credentials().await.unwrap().access_key_id,
+                "ASIA_IMDS_1"
+            );
+        }
+        assert_eq!(mock.cred_calls.load(Ordering::SeqCst), 2);
+        clock.advance(Duration::from_secs(6));
+        assert_eq!(
+            provider.credentials().await.unwrap().access_key_id,
+            "ASIA_IMDS_1"
+        );
+        assert_eq!(mock.cred_calls.load(Ordering::SeqCst), 3);
+
+        // Once they have actually expired, the failure is returned (retryable).
+        clock.advance(Duration::from_secs(200));
+        let err = provider.credentials().await.unwrap_err();
+        assert_eq!(err.retry, RetryClass::Retryable, "{err}");
+
+        // IMDS recovers: fresh credentials again.
+        mock.fail.store(false, Ordering::SeqCst);
+        let fresh = provider.credentials().await.unwrap();
+        assert_ne!(fresh.access_key_id, "ASIA_IMDS_1");
+    }
+
+    #[tokio::test]
+    async fn callers_do_not_wait_for_a_refresh_while_cached_credentials_are_valid() {
+        if S3Credentials::from_env().is_some() {
+            return;
+        }
+        let (imds, mock) = spawn_flaky_imds().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let clock = Arc::new(VirtualClock::new(1_700_000_000));
+        let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+        let provider = Arc::new(imds_provider(&imds, transport, clock.clone(), tmp.path()));
+        provider.credentials().await.unwrap();
+
+        clock.advance(Duration::from_secs(3400));
+        mock.hold.store(true, Ordering::SeqCst);
+        let refresher = {
+            let p = provider.clone();
+            tokio::spawn(async move { p.credentials().await })
+        };
+        while mock.cred_calls.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+        // The refresh is stuck on IMDS; other callers still get the valid cached ones.
+        let other = tokio::time::timeout(Duration::from_secs(1), provider.credentials())
+            .await
+            .expect("must not wait for the in-flight refresh")
+            .unwrap();
+        assert_eq!(other.access_key_id, "ASIA_IMDS_1");
+        mock.hold.store(false, Ordering::SeqCst);
+        mock.release.notify_waiters();
+        assert_eq!(
+            refresher.await.unwrap().unwrap().access_key_id,
+            "ASIA_IMDS_2"
+        );
+    }
+
+    /// The instance-metadata service is link-local: a configured `--proxy` cannot reach it
+    /// (or would return the proxy host's own credentials), so it is never used for it.
+    #[tokio::test]
+    async fn instance_metadata_requests_bypass_the_configured_proxy() {
+        if S3Credentials::from_env().is_some() {
+            return;
+        }
+        let (imds, mock) = spawn_flaky_imds().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        // Nothing listens on the proxy port: any request sent through it fails.
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = format!("http://{}", dead.local_addr().unwrap());
+        drop(dead);
+        let transport =
+            HttpTransport::new(TransportConfig::default().with_proxy_url(proxy)).unwrap();
+        let clock = Arc::new(VirtualClock::new(1_700_000_000));
+        let provider = imds_provider(&imds, transport, clock, tmp.path());
+        assert_eq!(
+            provider.credentials().await.unwrap().access_key_id,
+            "ASIA_IMDS_1"
+        );
+        assert_eq!(mock.cred_calls.load(Ordering::SeqCst), 1);
+
+        assert!(is_local_metadata_url(
+            "http://169.254.169.254/latest/api/token"
+        ));
+        assert!(is_local_metadata_url(
+            "http://169.254.170.2/v2/credentials/x"
+        ));
+        assert!(is_local_metadata_url(
+            "http://169.254.170.23/v1/credentials"
+        ));
+        assert!(is_local_metadata_url(
+            "http://[fd00:ec2::254]/latest/api/token"
+        ));
+        assert!(is_local_metadata_url("http://localhost:8080/creds"));
+        assert!(!is_local_metadata_url("https://creds.example.com/v1"));
+    }
+
     #[test]
     fn sha1_hex_matches_rfc3174_vectors() {
         assert_eq!(sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
@@ -1973,7 +2334,10 @@ sso_role_name = ReadOnly
         // Verify epoch-ms converted to 1_700_003_600 secs -> advancing 3400s enters 300s refresh margin!
         clock.advance(Duration::from_secs(3400));
         assert!(!is_fresh(
-            modern.cache.lock().await.resolved.as_ref().unwrap(),
+            crate::common::lock_unpoisoned(&modern.cache)
+                .resolved
+                .as_ref()
+                .unwrap(),
             clock.now_unix_secs()
         ));
 

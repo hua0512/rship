@@ -615,9 +615,10 @@ async fn sdk_fresh_client_run_maintenance_prunes_existing_journal_without_prior_
                 planned_chunk_size: 64,
                 confirmed_offset: 0,
                 state: OperationState::Active,
-                created_at: now - 10 * 86_400,
-                updated_at: now - 10 * 86_400,
-                expires_at: Some(now - 7200),
+                // Abandoned: untouched and locally expired for longer than 30 days.
+                created_at: now - 40 * 86_400,
+                updated_at: now - 40 * 86_400,
+                expires_at: Some(now - 35 * 86_400),
             })
             .await
             .unwrap();
@@ -648,6 +649,7 @@ async fn sdk_fresh_client_run_maintenance_prunes_existing_journal_without_prior_
                 max_age: Duration::from_secs(30 * 86_400),
                 keep_recent: 0,
                 include_non_terminal: false,
+                abandoned_after: None,
             },
             operations: OperationPrunePolicy::default(),
             prune_empty_inventories: true,
@@ -753,9 +755,10 @@ async fn sdk_persistent_client_runs_throttled_maintenance_on_transfer_and_explic
                 planned_chunk_size: 64,
                 confirmed_offset: 0,
                 state: OperationState::Active,
-                created_at: now - 10 * 86_400,
-                updated_at: now - 10 * 86_400,
-                expires_at: Some(now - 7200),
+                // Abandoned: untouched and locally expired for longer than 30 days.
+                created_at: now - 40 * 86_400,
+                updated_at: now - 40 * 86_400,
+                expires_at: Some(now - 35 * 86_400),
             })
             .await
             .unwrap();
@@ -798,6 +801,7 @@ async fn sdk_persistent_client_runs_throttled_maintenance_on_transfer_and_explic
                 max_age: Duration::from_secs(30 * 86_400),
                 keep_recent: 0,
                 include_non_terminal: false,
+                abandoned_after: None,
             },
             operations: OperationPrunePolicy::default(),
             prune_empty_inventories: true,
@@ -888,13 +892,19 @@ async fn sdk_client_maintenance_honors_injected_virtual_clock() {
     let r2 = client.run_maintenance(&policy).await.unwrap();
     assert!(!r2.ran);
 
-    // Advance virtual clock past 7d expiry + 1h grace: runs again and prunes the now-expired op.
+    // Eight virtual days later the session's local deadline has passed, but it is not
+    // abandoned: a resume may still use it, so maintenance keeps it.
     vclock.advance(Duration::from_secs(8 * 86_400));
     client.maybe_run_maintenance().await;
     let actor = client.state_actor().unwrap().unwrap();
+    assert_eq!(actor.list_active_operations().await.unwrap().len(), 1);
+
+    // Advance the virtual clock until the row and its deadline are 30+ days old: abandoned.
+    vclock.advance(Duration::from_secs(40 * 86_400));
+    client.maybe_run_maintenance().await;
     assert!(
         actor.list_active_operations().await.unwrap().is_empty(),
-        "advancing VirtualClock past expiry must let maybe_run_maintenance prune expired op"
+        "advancing VirtualClock past abandonment must let maybe_run_maintenance prune the op"
     );
 
     client.shutdown().await.unwrap();
@@ -1485,4 +1495,466 @@ async fn perf_crypt_pool_override_shares_within_pool_isolates_across_pools_and_r
         "ephemeral_pool_backend_cache must not retain Crypt backends or BufferPools after callers drop them"
     );
     client.shutdown().await.unwrap();
+}
+
+/// Review 2026-12 finding 1: with `.ephemeral_index_dir(dir)`, maintenance must never sweep
+/// or create lock files in `dir` itself (an embedder may pass the system temp dir).
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn r12_sdk_maintenance_never_sweeps_caller_supplied_index_dir() {
+    use rship::MaintenancePolicy;
+    use std::time::Duration;
+
+    let tmp = TempDir::new().unwrap();
+    let shared = tmp.path().join("shared-tmp");
+    let foreign_run = shared.join("run-other-app");
+    std::fs::create_dir_all(&foreign_run).unwrap();
+    std::fs::write(foreign_run.join("data.bin"), b"other software").unwrap();
+    let foreign_db = shared.join("sync-other-app.db");
+    std::fs::write(&foreign_db, b"other software").unwrap();
+
+    let client = RshipClient::builder()
+        .ephemeral()
+        .ephemeral_index_dir(&shared)
+        .build()
+        .unwrap();
+    let _ = client
+        .run_maintenance(&MaintenancePolicy {
+            min_interval: Duration::ZERO,
+            run_min_age: Duration::ZERO,
+            ..MaintenancePolicy::default()
+        })
+        .await
+        .unwrap();
+
+    assert!(foreign_run.join("data.bin").exists());
+    assert!(!foreign_run.join(".run.lock").exists());
+    assert!(foreign_db.exists());
+    assert!(!shared.join(".gc.lock").exists());
+    client.shutdown().await.unwrap();
+}
+
+/// Review 2026-12 finding 4: a transfer holds its job's liveness lock from before its
+/// maintenance pass until it ends, so maintenance never prunes the rows it resumes from, and a
+/// second process cannot run the same job concurrently.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn r12_sdk_transfer_holds_its_job_lock_across_maintenance() {
+    use rship::state::{JobLiveness, StateActor, probe_job};
+    use rship_core::state::{
+        DstPrecondition, JobMode, JobRecord, JobStatus, JournalStore, OperationRecord,
+        OperationState, SourceVersion, compute_session_key,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let state_dir = tmp.path().join("state");
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.txt"), b"hello").unwrap();
+    let now = rship_core::time::now_unix_secs();
+    let old = now - 40 * 86_400;
+    {
+        let actor = StateActor::open(&state_dir).unwrap();
+        actor
+            .upsert_job(&JobRecord {
+                job_id: "resume-me".into(),
+                mode: JobMode::Copy,
+                src_spec: "a".into(),
+                dst_spec: "b".into(),
+                status: JobStatus::Paused,
+                files_total: 1,
+                files_done: 0,
+                bytes_total: 5,
+                bytes_done: 0,
+                created_at: old,
+                updated_at: old,
+                options_json: None,
+                resume_cursor: None,
+            })
+            .await
+            .unwrap();
+        let rel = RelPath::parse("big.bin").unwrap();
+        // Old enough that maintenance would treat it as abandoned if the job were not running.
+        actor
+            .put_operation(&OperationRecord {
+                op_id: "op-resume-me".into(),
+                session_key: compute_session_key("local://a", "big.bin", "gcs://b", &rel),
+                job_id: "resume-me".into(),
+                src_endpoint: "local://a".into(),
+                dst_endpoint: "gcs://b".into(),
+                src_raw_path: "big.bin".into(),
+                dst_raw_path: "big.bin".into(),
+                dst_nfc_path: rel,
+                src_version: SourceVersion {
+                    node_id: None,
+                    size: 100,
+                    mtime_ns: 1,
+                    ctime_ns: None,
+                    etag: None,
+                },
+                dst_precondition: DstPrecondition::Absent,
+                existing_dst_node_id: None,
+                remote_op_id: None,
+                backend_kind: "gcs".into(),
+                session_token: Some("sess".into()),
+                backend_meta: "{}".into(),
+                planned_chunk_size: 64,
+                confirmed_offset: 32,
+                state: OperationState::Active,
+                created_at: old,
+                updated_at: old,
+                expires_at: Some(old),
+            })
+            .await
+            .unwrap();
+        actor.shutdown().await.unwrap();
+    }
+
+    let client = RshipClient::builder()
+        .paths(AppPaths::new(&cfg_path, &state_dir))
+        .build()
+        .unwrap();
+
+    // Another process running the job: this one must refuse to run it concurrently.
+    let other = rship::JobLock::acquire(&state_dir, "resume-me")
+        .await
+        .unwrap();
+    let err = client
+        .copy(src.as_path(), dst.as_path())
+        .job_id("resume-me")
+        .run()
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::LockBusy, "{err}");
+    drop(other);
+
+    let rep = client
+        .copy(src.as_path(), dst.as_path())
+        .job_id("resume-me")
+        .run()
+        .await
+        .unwrap();
+    assert!(rep.is_success(), "{:?}", rep.errors);
+    assert!(
+        state_dir.join(".maintenance.lock").exists(),
+        "maintenance ran"
+    );
+    let actor = client.state_actor().unwrap().unwrap();
+    let ops: Vec<String> = actor
+        .list_active_operations()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|o| o.op_id)
+        .collect();
+    assert_eq!(
+        ops,
+        vec!["op-resume-me".to_string()],
+        "maintenance must not prune the rows of the job that is running"
+    );
+    assert_eq!(probe_job(&state_dir, "resume-me"), JobLiveness::NotRunning);
+    client.shutdown().await.unwrap();
+}
+
+/// The SDK takes the same per-pair process lock as `rship bisync`, so two processes never
+/// bisync one pair at the same time.
+#[cfg(all(feature = "local", feature = "sqlite"))]
+#[tokio::test]
+async fn sdk_bisync_takes_the_cli_pair_lock() {
+    let tmp = TempDir::new().unwrap();
+    let a = tmp.path().join("a");
+    let b = tmp.path().join("b");
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    std::fs::write(a.join("one.txt"), b"1").unwrap();
+    let client = RshipClient::builder()
+        .state_dir(tmp.path().join("state"))
+        .build()
+        .unwrap();
+    let (ab, _) = client.resolve(a.to_str().unwrap()).unwrap();
+    let (bb, _) = client.resolve(b.to_str().unwrap()).unwrap();
+    let scope =
+        rship::core::bisync::pair_lock_scope(&ab.endpoint_identity(), &bb.endpoint_identity());
+    let held = rship::state::ProcessLock::try_acquire(&client.paths().locks_dir(), &scope).unwrap();
+
+    let err = client
+        .bisync(a.as_path(), b.as_path())
+        .run()
+        .await
+        .expect_err("a held pair lock blocks a second bisync of the pair");
+    assert_eq!(err.kind(), ErrorKind::LockBusy, "{err}");
+    assert!(!b.join("one.txt").exists());
+
+    drop(held);
+    let rep = client.bisync(a.as_path(), b.as_path()).run().await.unwrap();
+    assert!(rep.is_success(), "{:?}", rep.errors);
+    assert!(b.join("one.txt").exists());
+}
+
+/// A persistent client keeps a run's scratch files (here a `--strict-source` snapshot) in the
+/// job's run directory under the state dir, as the CLI does, not in a system temp dir.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn r12_sdk_strict_source_snapshot_goes_to_the_job_run_dir() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.txt"), b"snapshot me").unwrap();
+    let state_dir = tmp.path().join("state");
+    let client = RshipClient::builder()
+        .state_dir(&state_dir)
+        .build()
+        .unwrap();
+
+    let job_id = "strict-scratch";
+    let snapshot_dir = client
+        .paths()
+        .ephemeral_dir()
+        .join(format!("run-{job_id}"))
+        .join("strict-source");
+    let seen = Arc::new(AtomicBool::new(false));
+    let (seen_c, snapshot_c) = (seen.clone(), snapshot_dir.clone());
+    let rep = client
+        .copy(src.as_path(), dst.as_path())
+        .job_id(job_id)
+        .strict_source(true)
+        .on_event(move |ev| {
+            if matches!(ev, TransferEvent::FileCompleted { .. }) && snapshot_c.is_dir() {
+                seen_c.store(true, Ordering::SeqCst);
+            }
+        })
+        .run()
+        .await
+        .unwrap();
+    assert!(rep.is_success(), "{:?}", rep.errors);
+    assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"snapshot me");
+    assert!(
+        seen.load(Ordering::SeqCst),
+        "the snapshot was taken in {}",
+        snapshot_dir.display()
+    );
+    assert!(
+        !snapshot_dir.exists(),
+        "the run dir is removed after the run"
+    );
+    client.shutdown().await.unwrap();
+}
+
+/// An ephemeral client reading `config_toml` from a `config.toml` in `tmp`.
+fn client_with_config(tmp: &TempDir, config_toml: &str) -> RshipClient {
+    let config_file = tmp.path().join("config.toml");
+    std::fs::write(&config_file, config_toml).unwrap();
+    RshipClient::builder()
+        .ephemeral()
+        .config_file(config_file)
+        .build()
+        .unwrap()
+}
+
+/// A source tree with one file under 1 KiB and one over it, and an empty destination.
+fn small_and_big_files(tmp: &TempDir) -> (std::path::PathBuf, std::path::PathBuf) {
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&dst).unwrap();
+    std::fs::write(src.join("small.txt"), b"small").unwrap();
+    std::fs::write(src.join("big.bin"), vec![7u8; 4096]).unwrap();
+    (src, dst)
+}
+
+/// A `[defaults]` setting applies to a builder that leaves the option unset.
+#[tokio::test]
+async fn sdk_config_defaults_apply_when_the_builder_is_silent() {
+    let tmp = TempDir::new().unwrap();
+    let (src, dst) = small_and_big_files(&tmp);
+    let client = client_with_config(&tmp, "[defaults]\nmin_size = \"1K\"\n");
+
+    let rep = client
+        .copy(src.as_path(), dst.as_path())
+        .run()
+        .await
+        .unwrap();
+    assert!(rep.is_success(), "{:?}", rep.errors);
+    assert!(dst.join("big.bin").exists());
+    assert!(
+        !dst.join("small.txt").exists(),
+        "`[defaults] min_size` filters the small file out"
+    );
+
+    let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    std::fs::write(a.join("small.txt"), b"small").unwrap();
+    std::fs::write(a.join("big.bin"), vec![7u8; 4096]).unwrap();
+    let rep = client.bisync(a.as_path(), b.as_path()).run().await.unwrap();
+    assert!(rep.is_success(), "{:?}", rep.errors);
+    assert!(b.join("big.bin").exists());
+    assert!(!b.join("small.txt").exists(), "bisync applies it too");
+}
+
+/// An option set on the builder wins over the config, also when it is set to the built-in
+/// default, and also over a cap the config sets.
+#[cfg(unix)]
+#[tokio::test]
+async fn sdk_builder_options_win_over_config_defaults() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("target.txt"), b"target").unwrap();
+    std::os::unix::fs::symlink("target.txt", src.join("link.txt")).unwrap();
+    let client = client_with_config(&tmp, "[defaults]\ncopy_links = true\nmax_delete = \"0\"\n");
+
+    // The config's `copy_links = true` follows the link when the builder is silent...
+    let followed = tmp.path().join("followed");
+    let rep = client
+        .copy(src.as_path(), followed.as_path())
+        .run()
+        .await
+        .unwrap();
+    assert!(rep.is_success(), "{:?}", rep.errors);
+    assert_eq!(std::fs::read(followed.join("link.txt")).unwrap(), b"target");
+
+    // ...but not when the builder sets `copy_links(false)`, the built-in default.
+    let skipped = tmp.path().join("skipped");
+    let rep = client
+        .copy(src.as_path(), skipped.as_path())
+        .copy_links(false)
+        .run()
+        .await
+        .unwrap();
+    assert!(rep.is_success(), "{:?}", rep.errors);
+    assert_eq!(rep.symlinks_skipped, 1);
+    assert!(!skipped.join("link.txt").exists());
+
+    // `max_delete_limits(None, None)` lifts the config's `max_delete = "0"`.
+    std::fs::write(skipped.join("extra.txt"), b"extra").unwrap();
+    let rep = client
+        .sync(src.as_path(), skipped.as_path())
+        .copy_links(false)
+        .max_delete_limits(None, None)
+        .run()
+        .await
+        .unwrap();
+    assert!(rep.is_success(), "{:?}", rep.errors);
+    assert_eq!(rep.items_deleted, 1);
+    assert!(!skipped.join("extra.txt").exists());
+}
+
+/// The selected profile wins over `[defaults]`; an unknown profile is a config error.
+#[tokio::test]
+async fn sdk_profile_wins_over_config_defaults() {
+    let tmp = TempDir::new().unwrap();
+    let (src, dst) = small_and_big_files(&tmp);
+    let client = client_with_config(
+        &tmp,
+        "[defaults]\nmin_size = \"1K\"\n\n[profiles.everything]\nmin_size = \"0\"\n",
+    );
+
+    let rep = client
+        .copy(src.as_path(), dst.as_path())
+        .profile("everything")
+        .run()
+        .await
+        .unwrap();
+    assert!(rep.is_success(), "{:?}", rep.errors);
+    assert!(dst.join("big.bin").exists());
+    assert!(
+        dst.join("small.txt").exists(),
+        "the profile's `min_size` replaces the one in `[defaults]`"
+    );
+
+    let err = client
+        .copy(src.as_path(), dst.as_path())
+        .profile("missing")
+        .prepare()
+        .await
+        .expect_err("an unknown profile fails");
+    assert_eq!(err.kind(), ErrorKind::Config, "{err}");
+    assert!(err.to_string().contains("missing"), "{err}");
+}
+
+/// `max_delete` from the config stops a sync that would delete more than it allows,
+/// before deleting anything.
+#[tokio::test]
+async fn sdk_config_max_delete_stops_a_sync_that_exceeds_it() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&dst).unwrap();
+    std::fs::write(src.join("keep.txt"), b"keep").unwrap();
+    std::fs::write(dst.join("keep.txt"), b"keep").unwrap();
+    for i in 0..3 {
+        std::fs::write(dst.join(format!("extra_{i}.txt")), b"extra").unwrap();
+    }
+    let client = client_with_config(&tmp, "[defaults]\nmax_delete = \"2\"\n");
+
+    let rep = client
+        .sync(src.as_path(), dst.as_path())
+        .run()
+        .await
+        .unwrap();
+    assert!(
+        !rep.is_success(),
+        "3 planned deletions exceed `max_delete = 2`"
+    );
+    assert_eq!(rep.items_deleted, 0);
+    assert!(
+        rep.errors.iter().any(|e| e.contains("max-delete=2")),
+        "{:?}",
+        rep.errors
+    );
+    for i in 0..3 {
+        assert!(dst.join(format!("extra_{i}.txt")).exists());
+    }
+}
+
+/// An invalid config value fails `prepare` and `run` with a config error naming the setting,
+/// before either side is touched. A value the builder sets is not read from the config.
+#[tokio::test]
+async fn sdk_invalid_config_value_fails_prepare_and_run() {
+    let tmp = TempDir::new().unwrap();
+    let (src, dst) = small_and_big_files(&tmp);
+    let client = client_with_config(
+        &tmp,
+        "[defaults]\nmax_delete = \"lots\"\nconflict_strategy = \"coin-flip\"\n",
+    );
+
+    let err = client
+        .sync(src.as_path(), dst.as_path())
+        .prepare()
+        .await
+        .expect_err("an invalid `max_delete` fails prepare");
+    assert_eq!(err.kind(), ErrorKind::Config, "{err}");
+    assert!(err.to_string().contains("`max_delete`"), "{err}");
+    let err = client
+        .sync(src.as_path(), dst.as_path())
+        .run()
+        .await
+        .expect_err("an invalid `max_delete` fails run");
+    assert_eq!(err.kind(), ErrorKind::Config, "{err}");
+    assert!(std::fs::read_dir(&dst).unwrap().next().is_none());
+
+    let err = client
+        .bisync(src.as_path(), dst.as_path())
+        .max_delete(10)
+        .run()
+        .await
+        .expect_err("an invalid `conflict_strategy` fails a bisync");
+    assert_eq!(err.kind(), ErrorKind::Config, "{err}");
+    assert!(err.to_string().contains("`conflict_strategy`"), "{err}");
+    assert!(std::fs::read_dir(&dst).unwrap().next().is_none());
+
+    let rep = client
+        .sync(src.as_path(), dst.as_path())
+        .max_delete(10)
+        .run()
+        .await
+        .unwrap();
+    assert!(rep.is_success(), "{:?}", rep.errors);
 }

@@ -14,11 +14,13 @@ use crate::progress::{JobEventEmitter, TransferProgress};
 use crate::types::Capabilities;
 
 use super::diff::SafeWatermarkTracker;
+use super::safety::RemovedTree;
 use super::task::{TransferOutcome, TransferTask, execute_transfer_task};
 use super::{
     EngineConfig, FileTransferResult, MAX_REPORT_ERRORS, RunReport, TransferEngine,
     TransferErrorInfo, WORK_QUEUE_CAPACITY, push_file_result,
 };
+use crate::path::RelPath;
 
 #[derive(Clone)]
 struct SharedWorkerStats {
@@ -34,6 +36,9 @@ struct SharedWorkerStats {
     dispatch_failed: Arc<AtomicBool>,
     worker_errors: Arc<Mutex<Vec<TransferErrorInfo>>>,
     file_results: Arc<Mutex<(Vec<FileTransferResult>, bool)>>,
+    /// What `--force-type-replace` removed to put a file where a directory was: the
+    /// directories and everything under them.
+    replaced: Arc<Mutex<RemovedTree>>,
 }
 
 impl SharedWorkerStats {
@@ -49,6 +54,7 @@ impl SharedWorkerStats {
             dispatch_failed: Arc::new(AtomicBool::new(false)),
             worker_errors: Arc::new(Mutex::new(Vec::new())),
             file_results: Arc::new(Mutex::new((Vec::new(), false))),
+            replaced: Arc::new(Mutex::new(RemovedTree::new(RelPath::root(), None))),
         }
     }
 
@@ -544,6 +550,9 @@ impl TransferWorkerPool {
                             let task_path = task.dst_rel.as_str().to_string();
                             let task_size = task.src.size;
                             let wire_key = task.wire_key.clone();
+                            let mut replaced = task.replace_dst_dir.is_some().then(|| {
+                                RemovedTree::new(cfg_c.dst_prefix.clone(), Some(emitter_c.clone()))
+                            });
                             emitter_c.emit_file_started(&task_path, task_size);
                             let slot_guard = prog
                                 .as_ref()
@@ -564,11 +573,16 @@ impl TransferWorkerPool {
                                 &src_caps_c,
                                 &dst_caps_c,
                                 task,
+                                replaced.as_mut(),
                             )
                             .await;
                             drop(slot_guard);
                             if let (Some(wm), Some(wk)) = (&wm_c, wire_key.as_deref()) {
                                 wm.mark_completed(wk, res.is_ok());
+                            }
+                            // Whatever the transfer's outcome: what was removed is gone.
+                            if let Some(replaced) = replaced {
+                                stats_c.replaced.lock().await.absorb(replaced);
                             }
                             if !stats_c
                                 .record_outcome(
@@ -639,6 +653,9 @@ impl TransferWorkerPool {
                         let task_path = task.dst_rel.as_str().to_string();
                         let task_size = task.src.size;
                         let wire_key = task.wire_key.clone();
+                        let mut replaced = task.replace_dst_dir.is_some().then(|| {
+                            RemovedTree::new(cfg_c.dst_prefix.clone(), Some(emitter_c.clone()))
+                        });
                         emitter_c.emit_file_started(&task_path, task_size);
                         let slot_guard = prog
                             .as_ref()
@@ -659,11 +676,15 @@ impl TransferWorkerPool {
                             &src_caps_c,
                             &dst_caps_c,
                             task,
+                            replaced.as_mut(),
                         )
                         .await;
                         drop(slot_guard);
                         if let (Some(wm), Some(wk)) = (&wm_c, wire_key.as_deref()) {
                             wm.mark_completed(wk, res.is_ok());
+                        }
+                        if let Some(replaced) = replaced {
+                            stats_c.replaced.lock().await.absorb(replaced);
                         }
                         if !stats_c
                             .record_outcome(
@@ -834,6 +855,11 @@ impl TransferWorkerPool {
         if fr_guard.1 {
             report.file_results_truncated = true;
         }
+        let replaced = std::mem::replace(
+            &mut *self.stats.replaced.lock().await,
+            RemovedTree::new(RelPath::root(), None),
+        );
+        replaced.merge_into(report);
     }
 }
 

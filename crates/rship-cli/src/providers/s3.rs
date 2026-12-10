@@ -104,7 +104,7 @@ fn provider_endpoint_hint(p: S3Provider, region: &str) -> String {
     }
 }
 
-pub(super) fn handle_auth(args: S3AuthArgs, ctx: &mut AuthContext<'_>) -> Result<AuthOutcome> {
+pub(super) fn handle_auth(mut args: S3AuthArgs, ctx: &mut AuthContext<'_>) -> Result<AuthOutcome> {
     let any_config_flag = args.provider.is_some()
         || args.bucket.is_some()
         || args.prefix.is_some()
@@ -125,12 +125,13 @@ pub(super) fn handle_auth(args: S3AuthArgs, ctx: &mut AuthContext<'_>) -> Result
         || args.kms_key_id.is_some();
 
     let default_name = args.provider.as_deref().unwrap_or("s3");
-    let mut wiz = PromptWizard::begin(args.remote, default_name, "s3", any_config_flag, ctx)?;
+    let mut wiz = PromptWizard::begin(args.remote.take(), default_name, "s3", any_config_flag, ctx)?;
 
     let existing = match wiz.ctx.app_cfg.remotes.get(&wiz.remote) {
         Some(RemoteConfig::S3(s)) => Some((**s).clone()),
         _ => None,
     };
+    let existing = existing.as_ref();
 
     wiz.section(
         &format!("Configure S3 remote `{}`", wiz.remote),
@@ -140,9 +141,7 @@ pub(super) fn handle_auth(args: S3AuthArgs, ctx: &mut AuthContext<'_>) -> Result
     );
 
     // 1. Provider preset
-    let existing_prov = existing
-        .as_ref()
-        .and_then(|s| S3Provider::parse(&s.provider));
+    let existing_prov = existing.and_then(|s| S3Provider::parse(&s.provider));
     let parsed_provider = wiz.select_flag_or_menu(
         "S3 provider preset",
         args.provider.as_deref(),
@@ -159,60 +158,149 @@ pub(super) fn handle_auth(args: S3AuthArgs, ctx: &mut AuthContext<'_>) -> Result
     let prof = parsed_provider.profile();
 
     // 2. Authentication mode & credentials
-    let mut env_auth = if args.env_auth {
-        Some(true)
-    } else if args.access_key_id.is_some() || args.secret_access_key.is_some() {
-        None
-    } else {
-        existing.as_ref().and_then(|s| s.env_auth)
-    };
-    let mut access_key_id = if args.env_auth && args.access_key_id.is_none() {
-        None
-    } else {
-        args.access_key_id
+    let mut creds = S3CredentialSettings::resolve(&mut wiz, &args, existing)?;
+
+    // 3. Region
+    let region = resolve_region(&mut wiz, &args, existing, prof.default_region)?;
+    let effective_region = region.as_deref().unwrap_or(prof.default_region);
+
+    // 4. Endpoint
+    let endpoint = resolve_endpoint(&mut wiz, &args, existing, parsed_provider, effective_region)?;
+
+    // 5. Default bucket
+    let bucket = wiz.optional_text(
+        "Default bucket name",
+        args.bucket.take(),
+        existing.and_then(|s| s.bucket.clone()),
+        Some("Optional — leave empty to pass bucket per command (`remote:bucket/path`)"),
+    )?;
+
+    // 6. Optional advanced settings
+    let mut advanced = S3Advanced::from_flags(&mut args, existing)?;
+    if wiz.full_wizard
+        && prompt::confirm(
+            "Configure advanced options (prefix, profile, storage class, SSE, path-style, checksums)?",
+            false,
+        )?
+    {
+        advanced.prompt(&mut wiz, &mut creds, prof.default_force_path_style)?;
+    }
+
+    let mut scfg = S3RemoteConfig::new(parsed_provider.as_str());
+    scfg.bucket = bucket;
+    scfg.prefix = advanced.prefix;
+    scfg.region = region;
+    scfg.endpoint = endpoint;
+    scfg.access_key_id = creds.access_key_id;
+    scfg.secret_access_key = creds.secret_access_key;
+    scfg.session_token = creds.session_token;
+    scfg.env_auth = creds.env_auth;
+    scfg.profile = creds.profile;
+    scfg.force_path_style = advanced.force_path_style;
+    scfg.strict_sigv4 = advanced.strict_sigv4;
+    scfg.payload_signing = advanced.payload_signing;
+    scfg.pin_read_etag = advanced.pin_read_etag;
+    scfg.storage_class = advanced.storage_class;
+    scfg.sse = advanced.sse;
+    scfg.kms_key_id = advanced.kms_key_id;
+    scfg.send_upload_checksum = advanced.send_upload_checksum;
+    scfg.list_prefix_concurrency = existing.and_then(|s| s.list_prefix_concurrency);
+    // Keep keys the wizard never prompts for (cross-process coordination settings).
+    scfg.quota_group = existing.and_then(|s| s.quota_group.clone());
+    scfg.max_concurrent_processes = existing.and_then(|s| s.max_concurrent_processes);
+
+    let msg = format!(
+        "configured S3 remote `{}` (provider={}) in {}",
+        wiz.remote,
+        parsed_provider.as_str(),
+        wiz.ctx.paths.config_file.display()
+    );
+    wiz.finish(scfg.into(), &msg)
+}
+
+/// How the remote authenticates: static keys, `env_auth`, or an AWS profile.
+struct S3CredentialSettings {
+    env_auth: Option<bool>,
+    access_key_id: Option<String>,
+    secret_access_key: Option<String>,
+    session_token: Option<String>,
+    profile: Option<String>,
+}
+
+impl S3CredentialSettings {
+    /// Credentials from the flags over the existing config; the wizard (or an interactive
+    /// run that has none) then asks for the authentication method and missing keys.
+    fn resolve(
+        wiz: &mut PromptWizard<'_, '_>,
+        args: &S3AuthArgs,
+        existing: Option<&S3RemoteConfig>,
+    ) -> Result<Self> {
+        let env_auth = if args.env_auth {
+            Some(true)
+        } else if args.access_key_id.is_some() || args.secret_access_key.is_some() {
+            None
+        } else {
+            existing.and_then(|s| s.env_auth)
+        };
+        let access_key_id = if args.env_auth && args.access_key_id.is_none() {
+            None
+        } else {
+            args.access_key_id
+                .clone()
+                .or_else(|| existing.and_then(|s| s.access_key_id.clone()))
+        };
+        let secret_access_key = if args.env_auth && args.secret_access_key.is_none() {
+            clear_secret_opt(existing.and_then(|s| s.secret_access_key.as_deref()))
+        } else {
+            merge_flag_secret(
+                args.secret_access_key.clone(),
+                existing.and_then(|s| s.secret_access_key.as_deref()),
+            )?
+        };
+        let session_token = if args.env_auth && args.session_token.is_none() {
+            clear_secret_opt(existing.and_then(|s| s.session_token.as_deref()))
+        } else {
+            merge_flag_secret(
+                args.session_token.clone(),
+                existing.and_then(|s| s.session_token.as_deref()),
+            )?
+        };
+        let profile = args
+            .aws_profile
             .clone()
-            .or_else(|| existing.as_ref().and_then(|s| s.access_key_id.clone()))
-    };
-    let mut secret_access_key = if args.env_auth && args.secret_access_key.is_none() {
-        clear_secret_opt(
-            existing
-                .as_ref()
-                .and_then(|s| s.secret_access_key.as_deref()),
-        )
-    } else {
-        merge_flag_secret(
-            args.secret_access_key.clone(),
-            existing
-                .as_ref()
-                .and_then(|s| s.secret_access_key.as_deref()),
-        )?
-    };
-    let mut session_token = if args.env_auth && args.session_token.is_none() {
-        clear_secret_opt(existing.as_ref().and_then(|s| s.session_token.as_deref()))
-    } else {
-        merge_flag_secret(
-            args.session_token.clone(),
-            existing.as_ref().and_then(|s| s.session_token.as_deref()),
-        )?
-    };
+            .or_else(|| existing.and_then(|s| s.profile.clone()));
+        let mut creds = Self {
+            env_auth,
+            access_key_id,
+            secret_access_key,
+            session_token,
+            profile,
+        };
 
-    let mut profile = args
-        .aws_profile
-        .clone()
-        .or_else(|| existing.as_ref().and_then(|s| s.profile.clone()));
-    let has_creds = env_auth == Some(true)
-        || profile.as_deref().is_some_and(|s| !s.trim().is_empty())
-        || (access_key_id.as_deref().is_some_and(|s| !s.is_empty())
-            && secret_access_key.as_deref().is_some_and(|s| !s.is_empty()));
+        let has_creds = creds.env_auth == Some(true)
+            || creds.profile.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || (creds.access_key_id.as_deref().is_some_and(|s| !s.is_empty())
+                && creds.secret_access_key.as_deref().is_some_and(|s| !s.is_empty()));
 
-    if wiz.full_wizard || (wiz.ctx.interactive && !has_creds) {
+        if wiz.full_wizard || (wiz.ctx.interactive && !has_creds) {
+            creds.prompt(wiz, args)?;
+        } else if !has_creds {
+            return Err(config_err(format!(
+                "S3 remote `{}` requires `--access-key-id` + `--secret-access-key` or `--env-auth` (run interactively in a terminal or pass flags)",
+                wiz.remote
+            )));
+        }
+        Ok(creds)
+    }
+
+    fn prompt(&mut self, wiz: &mut PromptWizard<'_, '_>, args: &S3AuthArgs) -> Result<()> {
         wiz.did_prompt = true;
         let use_env = if args.env_auth {
             true
         } else if args.access_key_id.is_some() || args.secret_access_key.is_some() {
             false
         } else {
-            let def_auth = usize::from(env_auth == Some(true));
+            let def_auth = usize::from(self.env_auth == Some(true));
             let auth_items = [
                 SelectItem::new("Static Access Key ID & Secret Access Key")
                     .with_desc("Stored in config.toml or migrated into OS Keyring"),
@@ -223,61 +311,72 @@ pub(super) fn handle_auth(args: S3AuthArgs, ctx: &mut AuthContext<'_>) -> Result
         };
 
         if use_env {
-            env_auth = Some(true);
-            access_key_id = None;
-            secret_access_key = clear_secret_opt(secret_access_key.as_deref());
-            session_token = clear_secret_opt(session_token.as_deref());
-        } else {
-            env_auth = None;
-            if args.access_key_id.is_none() && (wiz.full_wizard || access_key_id.is_none()) {
-                access_key_id =
-                    prompt::text("Access Key ID", access_key_id.as_deref(), None, true)?;
-            }
-            if args.secret_access_key.is_none()
-                && (wiz.full_wizard || secret_access_key.is_none())
-            {
-                secret_access_key = wiz.prompt_secret(
-                    "Secret Access Key",
-                    secret_access_key.as_deref(),
-                    true,
-                    None,
-                )?;
-            }
+            self.env_auth = Some(true);
+            self.access_key_id = None;
+            self.secret_access_key = clear_secret_opt(self.secret_access_key.as_deref());
+            self.session_token = clear_secret_opt(self.session_token.as_deref());
+            return Ok(());
         }
-    } else if !has_creds {
-        return Err(config_err(format!(
-            "S3 remote `{}` requires `--access-key-id` + `--secret-access-key` or `--env-auth` (run interactively in a terminal or pass flags)",
-            wiz.remote
-        )));
+        self.env_auth = None;
+        if args.access_key_id.is_none() && (wiz.full_wizard || self.access_key_id.is_none()) {
+            self.access_key_id =
+                prompt::text("Access Key ID", self.access_key_id.as_deref(), None, true)?;
+        }
+        if args.secret_access_key.is_none()
+            && (wiz.full_wizard || self.secret_access_key.is_none())
+        {
+            self.secret_access_key = wiz.prompt_secret(
+                "Secret Access Key",
+                self.secret_access_key.as_deref(),
+                true,
+                None,
+            )?;
+        }
+        Ok(())
     }
+}
 
-    // 3. Region
+fn resolve_region(
+    wiz: &mut PromptWizard<'_, '_>,
+    args: &S3AuthArgs,
+    existing: Option<&S3RemoteConfig>,
+    provider_default: &str,
+) -> Result<Option<String>> {
     let mut region = args
         .region
         .clone()
-        .or_else(|| existing.as_ref().and_then(|s| s.region.clone()));
+        .or_else(|| existing.and_then(|s| s.region.clone()));
     if wiz.full_wizard && args.region.is_none() {
-        let def_region = region.as_deref().unwrap_or(prof.default_region);
+        let def_region = region.as_deref().unwrap_or(provider_default);
         region = prompt::text(
             "Region",
             Some(def_region),
-            Some(&format!("Provider default: {}", prof.default_region)),
+            Some(&format!("Provider default: {provider_default}")),
             true,
         )?;
         wiz.did_prompt = true;
     }
-    let effective_region = region.as_deref().unwrap_or(prof.default_region);
+    Ok(region)
+}
 
-    // 4. Endpoint
+/// The custom endpoint, prompted for in the wizard and whenever the provider needs one;
+/// without a terminal a provider that needs one and has none is an error.
+fn resolve_endpoint(
+    wiz: &mut PromptWizard<'_, '_>,
+    args: &S3AuthArgs,
+    existing: Option<&S3RemoteConfig>,
+    provider: S3Provider,
+    effective_region: &str,
+) -> Result<Option<String>> {
     let mut endpoint = args
         .endpoint
         .clone()
-        .or_else(|| existing.as_ref().and_then(|s| s.endpoint.clone()));
-    let need_endpoint = provider_requires_endpoint(parsed_provider);
+        .or_else(|| existing.and_then(|s| s.endpoint.clone()));
+    let need_endpoint = provider_requires_endpoint(provider);
     if (wiz.full_wizard && args.endpoint.is_none())
         || (wiz.ctx.interactive && need_endpoint && endpoint.is_none())
     {
-        let hint = provider_endpoint_hint(parsed_provider, effective_region);
+        let hint = provider_endpoint_hint(provider, effective_region);
         endpoint = prompt::text_validated(
             "Custom endpoint URL",
             endpoint.as_deref(),
@@ -295,127 +394,115 @@ pub(super) fn handle_auth(args: S3AuthArgs, ctx: &mut AuthContext<'_>) -> Result
     } else if need_endpoint && endpoint.as_deref().is_none_or(|s| s.trim().is_empty()) {
         return Err(config_err(format!(
             "S3 provider `{}` requires `--endpoint <URL>` (e.g. {})",
-            parsed_provider.as_str(),
-            provider_endpoint_hint(parsed_provider, effective_region)
+            provider.as_str(),
+            provider_endpoint_hint(provider, effective_region)
         )));
     }
+    Ok(endpoint)
+}
 
-    // 5. Default bucket
-    let bucket = wiz.optional_text(
-        "Default bucket name",
-        args.bucket,
-        existing.as_ref().and_then(|s| s.bucket.clone()),
-        Some("Optional — leave empty to pass bucket per command (`remote:bucket/path`)"),
-    )?;
+/// Settings behind the wizard's "advanced options" question.
+struct S3Advanced {
+    prefix: Option<String>,
+    storage_class: Option<String>,
+    force_path_style: Option<bool>,
+    strict_sigv4: Option<bool>,
+    payload_signing: Option<String>,
+    pin_read_etag: Option<bool>,
+    send_upload_checksum: Option<bool>,
+    sse: Option<String>,
+    kms_key_id: Option<String>,
+}
 
-    // 6. Optional advanced settings
-    let mut prefix = args
-        .prefix
-        .or_else(|| existing.as_ref().and_then(|s| s.prefix.clone()));
-    let mut storage_class = args
-        .storage_class
-        .or_else(|| existing.as_ref().and_then(|s| s.storage_class.clone()));
-    let mut force_path_style = args
-        .force_path_style
-        .or_else(|| existing.as_ref().and_then(|s| s.force_path_style));
-    let mut strict_sigv4 = if args.strict_sigv4 {
-        Some(true)
-    } else if args.payload_signing.is_some() {
-        None
-    } else {
-        existing.as_ref().and_then(|s| s.strict_sigv4)
-    };
-    let payload_signing = if let Some(ref raw) = args.payload_signing {
-        let parsed = PayloadSigningMode::parse(raw).ok_or_else(|| {
-            anyhow::anyhow!("invalid --payload-signing `{raw}` (expected: auto, unsigned, sha256)")
-        })?;
-        Some(parsed.as_str().to_string())
-    } else if args.strict_sigv4 {
-        Some(PayloadSigningMode::StrictSha256.as_str().to_string())
-    } else {
-        existing.as_ref().and_then(|s| s.payload_signing.clone())
-    };
-    let mut pin_read_etag = args
-        .pin_read_etag
-        .or_else(|| existing.as_ref().and_then(|s| s.pin_read_etag));
-    let mut send_upload_checksum = args
-        .send_upload_checksum
-        .or_else(|| existing.as_ref().and_then(|s| s.send_upload_checksum));
+impl S3Advanced {
+    /// The advanced settings from their flags over the existing config, with the payload
+    /// signing, SSE and KMS key flags validated.
+    fn from_flags(args: &mut S3AuthArgs, existing: Option<&S3RemoteConfig>) -> Result<Self> {
+        let prefix = args
+            .prefix
+            .take()
+            .or_else(|| existing.and_then(|s| s.prefix.clone()));
+        let storage_class = args
+            .storage_class
+            .take()
+            .or_else(|| existing.and_then(|s| s.storage_class.clone()));
+        let force_path_style = args
+            .force_path_style
+            .or_else(|| existing.and_then(|s| s.force_path_style));
+        let strict_sigv4 = if args.strict_sigv4 {
+            Some(true)
+        } else if args.payload_signing.is_some() {
+            None
+        } else {
+            existing.and_then(|s| s.strict_sigv4)
+        };
+        let payload_signing = if let Some(ref raw) = args.payload_signing {
+            let parsed = PayloadSigningMode::parse(raw).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "invalid --payload-signing `{raw}` (expected: auto, unsigned, sha256)"
+                )
+            })?;
+            Some(parsed.as_str().to_string())
+        } else if args.strict_sigv4 {
+            Some(PayloadSigningMode::StrictSha256.as_str().to_string())
+        } else {
+            existing.and_then(|s| s.payload_signing.clone())
+        };
+        let pin_read_etag = args
+            .pin_read_etag
+            .or_else(|| existing.and_then(|s| s.pin_read_etag));
+        let send_upload_checksum = args
+            .send_upload_checksum
+            .or_else(|| existing.and_then(|s| s.send_upload_checksum));
+        let (sse, kms_key_id) = resolve_sse(args, existing)?;
+        Ok(Self {
+            prefix,
+            storage_class,
+            force_path_style,
+            strict_sigv4,
+            payload_signing,
+            pin_read_etag,
+            send_upload_checksum,
+            sse,
+            kms_key_id,
+        })
+    }
 
-    let explicit_kms_key_id = args
-        .kms_key_id
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty() && s.trim() != "-");
-    let mut kms_key_id = match args.kms_key_id.as_deref() {
-        Some(raw) => {
-            let trimmed = raw.trim();
-            (!trimmed.is_empty() && trimmed != "-").then(|| trimmed.to_string())
-        }
-        None => existing
-            .as_ref()
-            .and_then(|s| s.kms_key_id.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "-")
-            .map(str::to_string),
-    };
-    let mut sse = if let Some(ref raw) = args.sse {
-        let parsed = rship_backends::s3::S3ServerSideEncryption::parse(raw, kms_key_id.clone())
-            .ok_or_else(|| anyhow::anyhow!("invalid --sse `{raw}` (expected: AES256, aws:kms)"))?;
-        if matches!(parsed, rship_backends::s3::S3ServerSideEncryption::Aes256) {
-            if explicit_kms_key_id {
-                return Err(config_err(
-                    "--kms-key-id cannot be combined with --sse AES256 (use --sse aws:kms)",
-                ));
-            }
-            kms_key_id = None;
-        }
-        Some(parsed.as_header_value().to_string())
-    } else if let Some(prev) = existing.as_ref().and_then(|s| s.sse.clone()) {
-        if prev.eq_ignore_ascii_case("AES256") && kms_key_id.is_some() {
-            return Err(config_err(
-                "--kms-key-id conflicts with existing sse=AES256 (pass --sse aws:kms)",
-            ));
-        }
-        Some(prev)
-    } else if kms_key_id.is_some() {
-        Some("aws:kms".to_string())
-    } else {
-        None
-    };
-
-    if wiz.full_wizard
-        && prompt::confirm(
-            "Configure advanced options (prefix, profile, storage class, SSE, path-style, checksums)?",
-            false,
-        )?
-    {
-        prefix = prompt::text(
+    /// Ask for every advanced setting, plus the profile and (without `env_auth`) the STS
+    /// session token in `creds`.
+    fn prompt(
+        &mut self,
+        wiz: &mut PromptWizard<'_, '_>,
+        creds: &mut S3CredentialSettings,
+        provider_path_style: bool,
+    ) -> Result<()> {
+        self.prefix = prompt::text(
             "Default key prefix inside bucket",
-            prefix.as_deref(),
+            self.prefix.as_deref(),
             Some("Optional subfolder prefix, e.g. backups/prod"),
             false,
         )?;
-        profile = prompt::text(
+        creds.profile = prompt::text(
             "AWS credentials profile (~/.aws/credentials)",
-            profile.as_deref(),
+            creds.profile.as_deref(),
             Some("Optional — e.g. prod, default"),
             false,
         )?;
-        storage_class = prompt::text(
+        self.storage_class = prompt::text(
             "Storage class header (x-amz-storage-class)",
-            storage_class.as_deref(),
+            self.storage_class.as_deref(),
             Some("Optional, e.g. STANDARD_IA, GLACIER_IR"),
             false,
         )?;
-        if env_auth != Some(true) {
-            session_token = wiz.prompt_secret(
+        if creds.env_auth != Some(true) {
+            creds.session_token = wiz.prompt_secret(
                 "STS Session Token",
-                session_token.as_deref(),
+                creds.session_token.as_deref(),
                 false,
                 None,
             )?;
         }
-        let ps_default = match force_path_style {
+        let ps_default = match self.force_path_style {
             None => 0,
             Some(true) => 1,
             Some(false) => 2,
@@ -423,7 +510,7 @@ pub(super) fn handle_auth(args: S3AuthArgs, ctx: &mut AuthContext<'_>) -> Result
         let ps_items = [
             SelectItem::new(format!(
                 "Provider default ({})",
-                if prof.default_force_path_style {
+                if provider_path_style {
                     "path-style"
                 } else {
                     "virtual-hosted"
@@ -432,27 +519,27 @@ pub(super) fn handle_auth(args: S3AuthArgs, ctx: &mut AuthContext<'_>) -> Result
             SelectItem::new("Force path-style (endpoint/bucket/key)"),
             SelectItem::new("Force virtual-hosted-style (bucket.endpoint/key)"),
         ];
-        force_path_style = match prompt::select("Addressing style", &ps_items, ps_default)? {
+        self.force_path_style = match prompt::select("Addressing style", &ps_items, ps_default)? {
             1 => Some(true),
             2 => Some(false),
             _ => None,
         };
         let strict = prompt::confirm(
             "Force strict SHA-256 payload signing even over HTTPS?",
-            strict_sigv4 == Some(true),
+            self.strict_sigv4 == Some(true),
         )?;
-        strict_sigv4 = strict.then_some(true);
+        self.strict_sigv4 = strict.then_some(true);
 
-        send_upload_checksum = Some(prompt::confirm(
+        self.send_upload_checksum = Some(prompt::confirm(
             "Send hardware upload checksum header (CRC64NVME / CRC32C)?",
-            send_upload_checksum.unwrap_or(true),
+            self.send_upload_checksum.unwrap_or(true),
         )?);
-        pin_read_etag = Some(prompt::confirm(
+        self.pin_read_etag = Some(prompt::confirm(
             "Pin S3 range reads with `If-Match: <etag>`?",
-            pin_read_etag.unwrap_or(true),
+            self.pin_read_etag.unwrap_or(true),
         )?);
 
-        let sse_default = match sse.as_deref() {
+        let sse_default = match self.sse.as_deref() {
             Some(s) if s.eq_ignore_ascii_case("AES256") => 1,
             Some(s) if s.eq_ignore_ascii_case("aws:kms") => 2,
             _ => 0,
@@ -464,55 +551,73 @@ pub(super) fn handle_auth(args: S3AuthArgs, ctx: &mut AuthContext<'_>) -> Result
         ];
         match prompt::select("Server-Side Encryption (SSE)", &sse_items, sse_default)? {
             1 => {
-                sse = Some("AES256".to_string());
-                kms_key_id = None;
+                self.sse = Some("AES256".to_string());
+                self.kms_key_id = None;
             }
             2 => {
-                sse = Some("aws:kms".to_string());
-                kms_key_id = prompt::text(
+                self.sse = Some("aws:kms".to_string());
+                self.kms_key_id = prompt::text(
                     "AWS KMS Key ID or ARN",
-                    kms_key_id.as_deref(),
+                    self.kms_key_id.as_deref(),
                     Some("Optional — leave empty for account default KMS key"),
                     false,
                 )?;
             }
             _ => {
-                sse = None;
-                kms_key_id = None;
+                self.sse = None;
+                self.kms_key_id = None;
             }
         }
+        Ok(())
     }
+}
 
-    let mut scfg = S3RemoteConfig::new(parsed_provider.as_str());
-    scfg.bucket = bucket;
-    scfg.prefix = prefix;
-    scfg.region = region;
-    scfg.endpoint = endpoint;
-    scfg.access_key_id = access_key_id;
-    scfg.secret_access_key = secret_access_key;
-    scfg.session_token = session_token;
-    scfg.env_auth = env_auth;
-    scfg.profile = profile;
-    scfg.force_path_style = force_path_style;
-    scfg.strict_sigv4 = strict_sigv4;
-    scfg.payload_signing = payload_signing;
-    scfg.pin_read_etag = pin_read_etag;
-    scfg.storage_class = storage_class;
-    scfg.sse = sse;
-    scfg.kms_key_id = kms_key_id;
-    scfg.send_upload_checksum = send_upload_checksum;
-    scfg.list_prefix_concurrency = existing.as_ref().and_then(|s| s.list_prefix_concurrency);
-    // Keep keys the wizard never prompts for (cross-process coordination settings).
-    scfg.quota_group = existing.as_ref().and_then(|s| s.quota_group.clone());
-    scfg.max_concurrent_processes = existing.as_ref().and_then(|s| s.max_concurrent_processes);
-
-    let msg = format!(
-        "configured S3 remote `{}` (provider={}) in {}",
-        wiz.remote,
-        parsed_provider.as_str(),
-        wiz.ctx.paths.config_file.display()
-    );
-    wiz.finish(scfg.into(), &msg)
+/// Server-side encryption and its KMS key from `--sse` / `--kms-key-id` over the existing
+/// config. `AES256` takes no KMS key; a KMS key alone implies `aws:kms`.
+fn resolve_sse(
+    args: &S3AuthArgs,
+    existing: Option<&S3RemoteConfig>,
+) -> Result<(Option<String>, Option<String>)> {
+    let explicit_kms_key_id = args
+        .kms_key_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty() && s.trim() != "-");
+    let mut kms_key_id = match args.kms_key_id.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty() && trimmed != "-").then(|| trimmed.to_string())
+        }
+        None => existing
+            .and_then(|s| s.kms_key_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "-")
+            .map(str::to_string),
+    };
+    let sse = if let Some(ref raw) = args.sse {
+        let parsed = rship_backends::s3::S3ServerSideEncryption::parse(raw, kms_key_id.clone())
+            .ok_or_else(|| anyhow::anyhow!("invalid --sse `{raw}` (expected: AES256, aws:kms)"))?;
+        if matches!(parsed, rship_backends::s3::S3ServerSideEncryption::Aes256) {
+            if explicit_kms_key_id {
+                return Err(config_err(
+                    "--kms-key-id cannot be combined with --sse AES256 (use --sse aws:kms)",
+                ));
+            }
+            kms_key_id = None;
+        }
+        Some(parsed.as_header_value().to_string())
+    } else if let Some(prev) = existing.and_then(|s| s.sse.clone()) {
+        if prev.eq_ignore_ascii_case("AES256") && kms_key_id.is_some() {
+            return Err(config_err(
+                "--kms-key-id conflicts with existing sse=AES256 (pass --sse aws:kms)",
+            ));
+        }
+        Some(prev)
+    } else if kms_key_id.is_some() {
+        Some("aws:kms".to_string())
+    } else {
+        None
+    };
+    Ok((sse, kms_key_id))
 }
 
 fn extract_s3_bucket_from_endpoint(dst_endpoint: &str, rcfg: &S3RemoteConfig) -> Option<String> {

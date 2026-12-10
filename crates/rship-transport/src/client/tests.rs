@@ -420,3 +420,546 @@ fn transport_plane_limiters_and_data_watchdog_finalize_config() {
     assert!(data.snapshot().cubic_enabled);
     assert!(!ctrl.snapshot().cubic_enabled);
 }
+
+// --- Review 2026-12 regression tests -------------------------------------------------
+
+/// Finding 1: a data-plane request has no wall-clock cap by default. A slow but healthy
+/// single-shot PUT (e.g. generic WebDAV, which cannot chunk) must not be killed after a
+/// fixed number of hours: only the stall and finalize timeouts bound it.
+#[tokio::test(start_paused = true)]
+async fn data_watchdog_has_no_wall_clock_cap_by_default() {
+    let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+    assert_eq!(transport.config().data_total_timeout, None);
+
+    let wd = transport.data_watchdog();
+    let handle = wd.handle();
+    let res = wd
+        .run(async move {
+            // Trickle one byte every 10 s (well inside the 30 s stall timeout) for 7 h.
+            let end = tokio::time::Instant::now() + Duration::from_secs(7 * 3600);
+            while tokio::time::Instant::now() < end {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                handle.record_bytes(1);
+            }
+            Ok::<_, Error>(())
+        })
+        .await;
+    assert!(res.is_ok(), "healthy 7 h upload must not time out: {res:?}");
+
+    // The optional cap still works when configured explicitly.
+    let capped = HttpTransport::new(
+        TransportConfig::new().with_data_total_timeout(Some(Duration::from_secs(60))),
+    )
+    .unwrap();
+    let wd = capped.data_watchdog();
+    let handle = wd.handle();
+    let err = wd
+        .run(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                handle.record_bytes(1);
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), Error>(())
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Timeout);
+    assert!(err.message.contains("total timeout"), "{err}");
+}
+
+/// Finding 2: the fixed "long" timeouts never undercut the timeouts a user raised.
+#[test]
+fn long_and_finalize_timeouts_never_undercut_raised_control_and_stall_timeouts() {
+    let transport = HttpTransport::new(
+        TransportConfig::new()
+            .with_control_timeout(Duration::from_secs(20 * 60))
+            .with_data_stall_timeout(Duration::from_secs(10 * 60)),
+    )
+    .unwrap();
+    assert_eq!(
+        transport.config().long_control_timeout,
+        Duration::from_secs(20 * 60),
+        "long_control_timeout must be at least control_timeout"
+    );
+    assert_eq!(
+        transport.config().data_finalize_timeout,
+        Duration::from_secs(10 * 60),
+        "data_finalize_timeout must be at least data_stall_timeout"
+    );
+    assert_eq!(
+        transport.data_watchdog().finalize_timeout(),
+        Duration::from_secs(10 * 60)
+    );
+
+    // Explicitly configured larger values are kept as-is.
+    let transport = HttpTransport::new(
+        TransportConfig::new()
+            .with_long_control_timeout(Duration::from_secs(3600))
+            .with_data_finalize_timeout(Duration::from_secs(1800)),
+    )
+    .unwrap();
+    assert_eq!(
+        transport.config().long_control_timeout,
+        Duration::from_secs(3600)
+    );
+    assert_eq!(
+        transport.config().data_finalize_timeout,
+        Duration::from_secs(1800)
+    );
+}
+
+/// Finding 2 (behavioural): with a raised control timeout, a "long" control request must
+/// not get a shorter deadline than an ordinary one.
+#[tokio::test]
+async fn long_control_request_never_gets_less_time_than_an_ordinary_request() {
+    let app = Router::new().route(
+        "/slow-copy",
+        get(|| async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            "copied"
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let transport = HttpTransport::new(
+        TransportConfig::new()
+            .with_control_timeout(Duration::from_secs(5))
+            .with_long_control_timeout(Duration::from_millis(50)),
+    )
+    .unwrap();
+    let req = transport
+        .control_client()
+        .get(format!("http://{addr}/slow-copy"));
+    let resp = transport
+        .send_long_control_request("CopyObject", req)
+        .await
+        .expect("long control request must get at least control_timeout");
+    assert_eq!(resp.text().await.unwrap(), "copied");
+}
+/// Finding 5: in `--dump headers` mode the transport must execute a request on the client
+/// that built it (e.g. a backend's no-redirect client), exactly like non-dump mode.
+#[tokio::test]
+async fn dump_mode_executes_on_the_client_that_built_the_request() {
+    let app = Router::new()
+        .route(
+            "/moved",
+            get(|| async {
+                (
+                    http::StatusCode::FOUND,
+                    [(http::header::LOCATION, "/target")],
+                )
+            }),
+        )
+        .route("/target", get(|| async { "followed" }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let no_redirect = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    for dump_mode in [HttpDumpMode::None, HttpDumpMode::Headers] {
+        let transport =
+            HttpTransport::new(TransportConfig::new().with_dump_mode(dump_mode)).unwrap();
+        let resp = transport
+            .send_control_request("ctl", no_redirect.get(format!("http://{addr}/moved")))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            http::StatusCode::FOUND,
+            "{dump_mode:?} control"
+        );
+        let resp = transport
+            .send_data_request("data", no_redirect.get(format!("http://{addr}/moved")))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), http::StatusCode::FOUND, "{dump_mode:?} data");
+    }
+}
+#[derive(Clone, Default)]
+struct SeenHeaders(Arc<std::sync::Mutex<Vec<HeaderMap>>>);
+
+async fn spawn_header_recorder() -> (std::net::SocketAddr, SeenHeaders) {
+    let seen = SeenHeaders::default();
+    let app = Router::new()
+        .route(
+            "/landing",
+            get(
+                |axum::extract::State(seen): axum::extract::State<SeenHeaders>,
+                 headers: HeaderMap| async move {
+                    seen.0.lock().unwrap().push(headers);
+                    "landed"
+                },
+            ),
+        )
+        .with_state(seen.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (addr, seen)
+}
+
+/// Finding 7: a cross-origin redirect is still followed (providers legitimately redirect
+/// downloads to pre-signed URLs on other hosts) but never forwards credential-bearing
+/// headers, and never leaks the previous URL's query (e.g. an Azure SAS) via `Referer`.
+#[tokio::test]
+async fn cross_origin_redirect_is_followed_without_credential_headers_or_referer() {
+    let (foreign, seen) = spawn_header_recorder().await;
+    let origin_app = Router::new().route(
+        "/start",
+        get(move || async move {
+            (
+                http::StatusCode::FOUND,
+                [(http::header::LOCATION, format!("http://{foreign}/landing"))],
+            )
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, origin_app).await;
+    });
+
+    let mut secret = HeaderValue::from_static("SESSION_TOKEN_SECRET");
+    secret.set_sensitive(true);
+    let mut sse_key = HeaderValue::from_static("SSE_C_KEY_SECRET");
+    sse_key.set_sensitive(true);
+    let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+    let start = format!("http://{origin}/start?sv=2024&sig=SAS_SECRET");
+    for plane in ["control", "data"] {
+        let client = if plane == "control" {
+            transport.control_client()
+        } else {
+            transport.data_client()
+        };
+        let req = client
+            .get(&start)
+            .header(http::header::AUTHORIZATION, "Bearer AUTH_SECRET")
+            .header("x-amz-security-token", secret.clone())
+            .header("x-amz-server-side-encryption-customer-key", sse_key.clone())
+            .header(http::header::RANGE, "bytes=0-9");
+        let resp = if plane == "control" {
+            transport.send_control_request("ctl", req).await.unwrap()
+        } else {
+            transport.send_data_request("data", req).await.unwrap()
+        };
+        assert_eq!(resp.status(), http::StatusCode::OK, "{plane}");
+        assert_eq!(resp.text().await.unwrap(), "landed");
+    }
+
+    let seen = seen.0.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    for headers in seen.iter() {
+        assert!(headers.get(http::header::AUTHORIZATION).is_none());
+        assert!(headers.get("x-amz-security-token").is_none(), "{headers:?}");
+        assert!(
+            headers
+                .get("x-amz-server-side-encryption-customer-key")
+                .is_none(),
+            "{headers:?}"
+        );
+        assert!(
+            headers.get(http::header::REFERER).is_none(),
+            "Referer leaks the previous URL's query: {headers:?}"
+        );
+        // Non-credential headers survive, so a redirected ranged GET still works.
+        assert_eq!(headers.get(http::header::RANGE).unwrap(), "bytes=0-9");
+    }
+}
+
+/// Finding 7: a streamed upload body cannot be replayed. A cross-origin redirect on it is
+/// never followed: reqwest hands back a 307/308 as-is, and a 303 (which would turn into a
+/// bodiless GET) fails with a protocol error. The other host is never contacted.
+#[tokio::test]
+async fn cross_origin_redirect_on_a_streamed_upload_never_reaches_the_target() {
+    let (foreign, seen) = spawn_header_recorder().await;
+    let origin_app = Router::new().route(
+        "/upload/{code}",
+        axum::routing::put(
+            move |axum::extract::Path(code): axum::extract::Path<u16>| async move {
+                (
+                    http::StatusCode::from_u16(code).unwrap(),
+                    [(http::header::LOCATION, format!("http://{foreign}/landing"))],
+                )
+            },
+        ),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, origin_app).await;
+    });
+
+    let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+    let streamed_put = |code: u16| {
+        let body = futures::stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from_static(
+            b"payload",
+        ))]);
+        transport
+            .data_client()
+            .put(format!("http://{origin}/upload/{code}"))
+            .header(http::header::CONTENT_LENGTH, "7")
+            .header(http::header::AUTHORIZATION, "Bearer AUTH_SECRET")
+            .body(reqwest::Body::wrap_stream(body))
+    };
+
+    let resp = transport
+        .send_data_request("PUT", streamed_put(307))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), http::StatusCode::TEMPORARY_REDIRECT);
+
+    let err = transport
+        .send_data_request("PUT", streamed_put(303))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Protocol, "{err}");
+    assert!(err.message.contains("stream"), "{err}");
+
+    assert!(seen.0.lock().unwrap().is_empty());
+}
+/// Finding 3: the control-body cap error says what was being read and how to raise it.
+#[tokio::test]
+async fn control_body_cap_error_names_the_response_and_the_setting_to_raise() {
+    let app = Router::new()
+        .route(
+            "/dav/flat-dir/",
+            get(|| async { Body::from(vec![b'x'; 8192]) }),
+        )
+        .route(
+            "/dav/streamed-dir/",
+            get(|| async {
+                let chunks = (0..8).map(|_| Ok::<_, std::io::Error>(Bytes::from(vec![b'y'; 1024])));
+                Body::from_stream(futures::stream::iter(chunks))
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let transport = HttpTransport::new(TransportConfig {
+        max_control_response_bytes: 1024,
+        ..Default::default()
+    })
+    .unwrap();
+    for path in ["/dav/flat-dir/", "/dav/streamed-dir/"] {
+        let resp = transport
+            .control_client()
+            .get(format!("http://{addr}{path}"))
+            .send()
+            .await
+            .unwrap();
+        let err = transport.read_control_body(resp).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Protocol);
+        assert!(err.message.contains(path), "error must name the URL: {err}");
+        assert!(
+            err.message.contains("max_control_response"),
+            "error must say how to raise the limit: {err}"
+        );
+    }
+}
+
+/// Finding 3: a streamed control-plane body is bounded by the data-plane idle watchdog,
+/// not by the control total deadline, and can carry its own byte cap.
+#[tokio::test]
+async fn streamed_control_body_is_bounded_by_idle_watchdog_not_control_deadline() {
+    fn slow_body(gap_ms: u64) -> Body {
+        let chunks = futures::stream::iter(0..6).then(move |_| async move {
+            tokio::time::sleep(Duration::from_millis(gap_ms)).await;
+            Ok::<_, std::io::Error>(Bytes::from(vec![b'z'; 1024]))
+        });
+        Body::from_stream(chunks)
+    }
+    let app = Router::new()
+        .route("/listing", get(|| async { slow_body(80) }))
+        .route("/stalls", get(|| async { slow_body(900) }))
+        .route(
+            "/slow-headers",
+            get(|| async {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                "late"
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // The whole body takes ~480 ms: longer than the 200 ms control timeout, but no gap
+    // reaches the 400 ms idle timeout.
+    let transport = HttpTransport::new(
+        TransportConfig::new()
+            .with_control_timeout(Duration::from_millis(200))
+            .with_data_stall_timeout(Duration::from_millis(400))
+            .with_max_control_response_bytes(1024),
+    )
+    .unwrap();
+    let url = |p: &str| format!("http://{addr}{p}");
+
+    let buffered = transport
+        .send_control_request("list", transport.control_client().get(url("/listing")))
+        .await
+        .unwrap();
+    assert!(transport.read_control_body(buffered).await.is_err());
+
+    let resp = transport
+        .send_control_request_streaming(
+            "list",
+            transport.control_client().get(url("/listing")),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut body = transport.control_body_stream("list", resp, None);
+    let mut total = 0usize;
+    while let Some(chunk) = body.next().await {
+        total += chunk.unwrap().len();
+    }
+    assert_eq!(total, 6 * 1024);
+
+    // Idle watchdog: a 900 ms gap trips the 400 ms stall timeout.
+    let resp = transport
+        .send_control_request_streaming(
+            "list",
+            transport.control_client().get(url("/stalls")),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut body = transport.control_body_stream("list", resp, None);
+    let err = loop {
+        match body.next().await {
+            Some(Ok(_)) => continue,
+            Some(Err(e)) => break e,
+            None => panic!("stalled body must fail"),
+        }
+    };
+    assert_eq!(err.kind, ErrorKind::Timeout);
+    assert!(err.is_retryable());
+
+    // Per-request byte cap on the stream.
+    let resp = transport
+        .send_control_request_streaming(
+            "list",
+            transport.control_client().get(url("/listing")),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut body = transport.control_body_stream("list", resp, Some(2048));
+    let err = loop {
+        match body.next().await {
+            Some(Ok(_)) => continue,
+            Some(Err(e)) => break e,
+            None => panic!("capped body must fail"),
+        }
+    };
+    assert_eq!(err.kind, ErrorKind::Protocol);
+    assert!(err.message.contains("/listing"), "{err}");
+    assert!(body.next().await.is_none());
+
+    // Headers are still bounded (by `control_timeout` unless overridden).
+    let err = transport
+        .send_control_request_streaming(
+            "list",
+            transport.control_client().get(url("/slow-headers")),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Timeout);
+    let resp = transport
+        .send_control_request_streaming(
+            "list",
+            transport.control_client().get(url("/slow-headers")),
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.text().await.unwrap(), "late");
+
+    // Per-request buffered cap override (with a long enough deadline for the slow body).
+    let resp = transport
+        .send_control_request_with_timeout(
+            "list",
+            transport.control_client().get(url("/listing")),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    let body = transport
+        .read_control_body_limited(resp, 64 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(body.len(), 6 * 1024);
+}
+
+/// Finding 7: credentials also travel in request bodies (an OAuth refresh form). A
+/// cross-origin 307/308 would resend the body, so it is refused; a 303 turns the request
+/// into a bodiless GET and is followed.
+#[tokio::test]
+async fn cross_origin_redirect_never_resends_a_request_body() {
+    let (foreign, seen) = spawn_header_recorder().await;
+    let origin_app = Router::new().route(
+        "/token/{code}",
+        axum::routing::post(
+            move |axum::extract::Path(code): axum::extract::Path<u16>| async move {
+                (
+                    http::StatusCode::from_u16(code).unwrap(),
+                    [(http::header::LOCATION, format!("http://{foreign}/landing"))],
+                )
+            },
+        ),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, origin_app).await;
+    });
+
+    let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+    let form = [
+        ("grant_type", "refresh_token"),
+        ("refresh_token", "RT_SECRET"),
+    ];
+    for code in [307u16, 308] {
+        let req = transport
+            .control_client()
+            .post(format!("http://{origin}/token/{code}"))
+            .form(&form);
+        let err = transport
+            .send_control_request("refresh", req)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Protocol, "{code}: {err}");
+        assert!(err.message.contains("request body"), "{err}");
+    }
+    assert!(seen.0.lock().unwrap().is_empty());
+
+    let req = transport
+        .control_client()
+        .post(format!("http://{origin}/token/303"))
+        .form(&form);
+    let resp = transport
+        .send_control_request("refresh", req)
+        .await
+        .unwrap();
+    assert_eq!(resp.text().await.unwrap(), "landed");
+    let seen = seen.0.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].get(http::header::CONTENT_TYPE).is_none());
+}

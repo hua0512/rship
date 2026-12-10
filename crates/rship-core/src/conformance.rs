@@ -4,15 +4,25 @@
 //! future M2 `GdriveBackend` & M3 `S3Backend`) should invoke
 //! [`run_backend_conformance`] in its test suite to verify uniform protocol
 //! compliance across all corner cases.
+//!
+//! The safety contracts the engine's delete planning depends on are separate checks, so a
+//! backend opts in once it honours them:
+//!
+//! - [`assert_missing_root_is_not_found`] (backends with real directories) and
+//!   [`assert_missing_bucket_is_not_found`] (object stores, given a backend whose bucket or
+//!   container does not exist): listing a missing root fails with `ErrorKind::NotFound`.
+//! - [`assert_dir_delete_is_non_recursive`]: `delete` on a directory with children fails
+//!   with `ErrorKind::DirectoryNotEmpty` and removes nothing.
 
 use bytes::Bytes;
 use futures::StreamExt;
 use std::sync::Arc;
 
 use crate::backend::{BackendPath, ChunkUpload, StorageBackend, UploadInit};
+use crate::backend::{EntryStream, ListOptions};
 use crate::buffer::BufferPool;
 use crate::clock::Clock;
-use crate::error::Error;
+use crate::error::{Error, ErrorKind, Result};
 use crate::path::RelPath;
 use crate::source::{ByteStream, DataSource, MemorySource, bounded_range_stream};
 use crate::state::{DstPrecondition, OperationRecord, OperationState, SourceVersion};
@@ -100,18 +110,251 @@ fn single_shot_init(op_id: &str, path: &RelPath, total_size: u64, mtime_ns: i64)
 }
 
 async fn test_list_not_found_and_empty(backend: &Arc<dyn StorageBackend>) {
+    // A missing prefix either fails with `NotFound` (the contract checked by
+    // `assert_missing_root_is_not_found`) or, on object stores and on backends not yet
+    // checked against that contract, lists as empty. It never yields entries.
     let missing = RelPath::parse("definitely/does/not/exist").unwrap();
-    let mut s = backend
-        .list_stream(&missing, true)
-        .await
-        .expect("list missing dir must succeed");
-    assert!(s.next().await.is_none());
+    match first_list_item(backend.list_stream(&missing, true).await).await {
+        ListProbe::NotFound | ListProbe::NotFoundInStream | ListProbe::Empty => {}
+        other => panic!(
+            "listing a missing prefix on `{}` must be NotFound or empty, got {other}",
+            backend.kind()
+        ),
+    }
 
     let mut root_s = backend
         .list_stream(&RelPath::root(), true)
         .await
         .expect("list empty root");
     assert!(root_s.next().await.is_none());
+}
+
+/// Outcome of listing a prefix, reduced to what the missing-root contract cares about.
+enum ListProbe {
+    /// The call itself failed with `ErrorKind::NotFound` (what the contract requires).
+    NotFound,
+    /// The call succeeded but the stream's first item was `ErrorKind::NotFound`.
+    NotFoundInStream,
+    /// The listing succeeded and yielded nothing.
+    Empty,
+    /// The listing yielded at least one entry (its path).
+    Entries(String),
+    /// The call or the first item failed with another error.
+    OtherError(String),
+}
+
+impl std::fmt::Display for ListProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("Err(NotFound) from the call"),
+            Self::NotFoundInStream => f.write_str("a stream whose first item is Err(NotFound)"),
+            Self::Empty => f.write_str("an empty listing"),
+            Self::Entries(first) => write!(f, "a listing yielding `{first}`"),
+            Self::OtherError(e) => write!(f, "another error: {e}"),
+        }
+    }
+}
+
+async fn first_list_item(res: Result<EntryStream>) -> ListProbe {
+    match res {
+        Err(e) if e.kind == ErrorKind::NotFound => ListProbe::NotFound,
+        Err(e) => ListProbe::OtherError(e.to_string()),
+        Ok(mut stream) => match stream.next().await {
+            None => ListProbe::Empty,
+            Some(Ok(entry)) => ListProbe::Entries(entry.nfc_path.as_str().to_string()),
+            Some(Err(e)) if e.kind == ErrorKind::NotFound => ListProbe::NotFoundInStream,
+            Some(Err(e)) => ListProbe::OtherError(e.to_string()),
+        },
+    }
+}
+
+fn expect_not_found(backend: &Arc<dyn StorageBackend>, what: &str, probe: ListProbe) {
+    assert!(
+        matches!(probe, ListProbe::NotFound),
+        "backend `{}`: {what} must return Err(ErrorKind::NotFound) from the call, got {probe}",
+        backend.kind()
+    );
+}
+
+/// C1 (missing root is an error): on a backend with real directories, listing a prefix
+/// that does not exist fails with [`ErrorKind::NotFound`] instead of listing as empty,
+/// through both [`StorageBackend::list_stream`] and
+/// [`StorageBackend::list_with_options`]. An existing empty directory still lists as empty.
+///
+/// Run against a fresh, empty backend whose root exists. Object stores, where a missing
+/// key prefix is legitimately empty, use [`assert_missing_bucket_is_not_found`] instead.
+pub async fn assert_missing_root_is_not_found(backend: Arc<dyn StorageBackend>) {
+    let missing = RelPath::parse("c1-missing-root").unwrap();
+    expect_not_found(
+        &backend,
+        "list_stream of a missing top-level directory",
+        first_list_item(backend.list_stream(&missing, true).await).await,
+    );
+    expect_not_found(
+        &backend,
+        "shallow list_stream of a missing top-level directory",
+        first_list_item(backend.list_stream(&missing, false).await).await,
+    );
+    expect_not_found(
+        &backend,
+        "list_with_options of a missing top-level directory",
+        first_list_item(
+            backend
+                .list_with_options(&missing, &ListOptions::recursive())
+                .await,
+        )
+        .await,
+    );
+
+    let existing = RelPath::parse("c1-exists/empty").unwrap();
+    backend
+        .mkdir(&RelPath::parse("c1-exists").unwrap())
+        .await
+        .expect("mkdir c1-exists");
+    backend
+        .mkdir(&existing)
+        .await
+        .expect("mkdir c1-exists/empty");
+    let nested_missing = RelPath::parse("c1-exists/empty/typo").unwrap();
+    expect_not_found(
+        &backend,
+        "list_stream of a missing directory inside an existing one",
+        first_list_item(backend.list_stream(&nested_missing, true).await).await,
+    );
+    expect_not_found(
+        &backend,
+        "list_with_options of a missing directory inside an existing one",
+        first_list_item(
+            backend
+                .list_with_options(&nested_missing, &ListOptions::recursive())
+                .await,
+        )
+        .await,
+    );
+    match first_list_item(backend.list_stream(&existing, true).await).await {
+        ListProbe::Empty => {}
+        other => panic!(
+            "backend `{}`: an existing empty directory must list as empty, got {other}",
+            backend.kind()
+        ),
+    }
+
+    backend
+        .delete(
+            &BackendPath::from_rel(existing).with_kind(Some(crate::types::EntryKind::Directory)),
+        )
+        .await
+        .expect("cleanup c1-exists/empty");
+    let _ = backend
+        .delete(
+            &BackendPath::from_rel(RelPath::parse("c1-exists").unwrap())
+                .with_kind(Some(crate::types::EntryKind::Directory)),
+        )
+        .await;
+}
+
+/// C1 for object stores: `backend` must be configured for a bucket or container that does
+/// not exist. Listing its root fails with [`ErrorKind::NotFound`] instead of listing as an
+/// empty bucket.
+pub async fn assert_missing_bucket_is_not_found(backend: Arc<dyn StorageBackend>) {
+    expect_not_found(
+        &backend,
+        "list_stream of the root of a missing bucket",
+        first_list_item(backend.list_stream(&RelPath::root(), true).await).await,
+    );
+    expect_not_found(
+        &backend,
+        "list_with_options of the root of a missing bucket",
+        first_list_item(
+            backend
+                .list_with_options(&RelPath::root(), &ListOptions::recursive())
+                .await,
+        )
+        .await,
+    );
+}
+
+/// C2 (`delete` is never recursive): deleting a directory that has a child fails with
+/// [`ErrorKind::DirectoryNotEmpty`] and removes nothing, whether the [`BackendPath`] says
+/// it is a directory or carries no kind; once its children are gone the same delete
+/// succeeds.
+///
+/// Children a backend hides from its own listing must also block the delete; that part is
+/// backend-specific, so each backend's own tests should add a hidden child and assert the
+/// same `DirectoryNotEmpty` outcome.
+pub async fn assert_dir_delete_is_non_recursive(
+    backend: Arc<dyn StorageBackend>,
+    clock: Arc<dyn Clock>,
+) {
+    use crate::types::EntryKind;
+    let kind = backend.kind();
+    let parent = RelPath::parse("c2-tree").unwrap();
+    let child = RelPath::parse("c2-tree/child").unwrap();
+    let file = RelPath::parse("c2-tree/child/leaf.txt").unwrap();
+    backend.mkdir(&parent).await.expect("mkdir c2-tree");
+    backend.mkdir(&child).await.expect("mkdir c2-tree/child");
+    let init = single_shot_init("op-c2-leaf", &file, 4, clock.now_unix_nanos());
+    backend
+        .put_single_shot(
+            &init,
+            Box::pin(futures::stream::once(async {
+                Ok(Bytes::from_static(b"leaf"))
+            })),
+        )
+        .await
+        .expect("put c2-tree/child/leaf.txt");
+
+    let dir_path =
+        |p: &RelPath| BackendPath::from_rel(p.clone()).with_kind(Some(EntryKind::Directory));
+    let exists = |p: RelPath| {
+        let backend = backend.clone();
+        async move {
+            backend
+                .stat(&BackendPath::from_rel(p))
+                .await
+                .expect("stat during C2 check")
+                .is_some()
+        }
+    };
+
+    for target in [
+        dir_path(&parent),
+        BackendPath::from_rel(parent.clone()),
+        dir_path(&child),
+    ] {
+        match backend.delete(&target).await {
+            Err(e) if e.kind == ErrorKind::DirectoryNotEmpty => {}
+            other => panic!(
+                "backend `{kind}`: deleting non-empty directory `{target}` (kind {:?}) must fail with DirectoryNotEmpty, got {other:?}",
+                target.kind
+            ),
+        }
+        assert!(
+            exists(file.clone()).await,
+            "backend `{kind}`: a refused directory delete removed `{file}`"
+        );
+        assert!(
+            exists(child.clone()).await && exists(parent.clone()).await,
+            "backend `{kind}`: a refused directory delete removed a directory"
+        );
+    }
+
+    backend
+        .delete(&BackendPath::from_rel(file.clone()).with_kind(Some(EntryKind::File)))
+        .await
+        .expect("delete leaf file");
+    backend
+        .delete(&dir_path(&child))
+        .await
+        .unwrap_or_else(|e| panic!("backend `{kind}`: deleting an empty directory failed: {e}"));
+    backend
+        .delete(&dir_path(&parent))
+        .await
+        .unwrap_or_else(|e| panic!("backend `{kind}`: deleting an empty directory failed: {e}"));
+    assert!(
+        !exists(parent).await,
+        "backend `{kind}`: an empty directory survived its delete"
+    );
 }
 
 async fn test_delete_not_found_idempotent(backend: &Arc<dyn StorageBackend>) {
@@ -345,7 +588,8 @@ async fn test_chunked_short_eof_aborts_cleanly(
     let caps = backend.capabilities();
     let chunk_size = match caps.chunk_alignment {
         crate::types::ChunkAlignment::Arbitrary => caps.default_chunk_size.clamp(1024, 256 * 1024),
-        crate::types::ChunkAlignment::MultipleOf { align_bytes, .. } => {
+        crate::types::ChunkAlignment::MultipleOf { align_bytes, .. }
+        | crate::types::ChunkAlignment::MultipleOfMaxParts { align_bytes, .. } => {
             let align = align_bytes.max(1);
             let target = caps.default_chunk_size.clamp(1024, 256 * 1024);
             target.div_ceil(align) * align
@@ -434,7 +678,8 @@ async fn test_special_filenames_roundtrip(
     pool: &BufferPool,
 ) {
     let kind = backend.kind();
-    let is_windows_fs = (kind == "local" || kind == "sftp") && cfg!(windows);
+    let is_windows_fs =
+        (backend.capabilities().io_profile.local_filesystem || kind == "sftp") && cfg!(windows);
     let forbids_xml_angles = is_windows_fs || kind == "onedrive" || kind == "dropbox";
 
     let mut names: Vec<&str> = vec![

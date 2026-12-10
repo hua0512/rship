@@ -1,0 +1,298 @@
+//! C1 (missing root), C2 (non-recursive delete) and listing completeness: a WebDAV
+//! listing that could not represent or reach something reports itself incomplete instead
+//! of presenting a partial view as complete.
+
+use crate::mock_server::{MockDavState, start_mock_dav};
+use futures::StreamExt;
+use rship_backends::webdav::{WebdavBackend, WebdavConfig, WebdavVendor};
+use rship_core::backend::{BackendPath, StorageBackend};
+use rship_core::clock::SystemClock;
+use rship_core::conformance::{
+    assert_dir_delete_is_non_recursive, assert_missing_root_is_not_found,
+};
+use rship_core::path::RelPath;
+use rship_core::types::EntryKind;
+use rship_core::{Error, ErrorKind};
+use rship_transport::{HttpTransport, TransportConfig};
+use std::sync::{Arc, Mutex};
+
+const ROOT: &str = "/remote.php/dav/files/alice";
+
+fn backend_at(addr: &str, path: &str, transport: TransportConfig) -> WebdavBackend {
+    let mut cfg = WebdavConfig::new("nc", format!("http://{addr}{path}"));
+    cfg.vendor = WebdavVendor::Nextcloud;
+    WebdavBackend::new(cfg, HttpTransport::new(transport).unwrap()).unwrap()
+}
+
+fn nc_backend(addr: &str) -> WebdavBackend {
+    backend_at(addr, ROOT, TransportConfig::default())
+}
+
+async fn collect(backend: &WebdavBackend, prefix: &str) -> (Vec<String>, Vec<Error>) {
+    let mut stream = backend
+        .list_stream(&RelPath::parse(prefix).unwrap(), true)
+        .await
+        .expect("listing call");
+    let mut paths = Vec::new();
+    let mut errors = Vec::new();
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(e) => paths.push(e.nfc_path.as_str().to_string()),
+            Err(e) => errors.push(e),
+        }
+    }
+    paths.sort();
+    (paths, errors)
+}
+
+fn seed(st: &Arc<Mutex<MockDavState>>, dirs: &[&str], files: &[&str]) {
+    let mut g = st.lock().unwrap();
+    for d in dirs {
+        g.dirs.insert(format!("{ROOT}/{d}"));
+    }
+    for f in files {
+        g.files.insert(format!("{ROOT}/{f}"), f.as_bytes().to_vec());
+    }
+}
+
+#[tokio::test]
+async fn webdav_meets_missing_root_and_non_recursive_delete_contracts() {
+    let (addr, st) = start_mock_dav().await;
+    let backend: Arc<dyn StorageBackend> = Arc::new(nc_backend(&addr));
+    assert_missing_root_is_not_found(backend.clone()).await;
+    assert_dir_delete_is_non_recursive(backend.clone(), SystemClock::shared()).await;
+
+    // A file path whose target is now a non-empty collection is not deleted either.
+    seed(&st, &["swapped"], &["swapped/keep.txt"]);
+    let err = backend
+        .delete(
+            &BackendPath::from_rel(RelPath::parse("swapped").unwrap())
+                .with_kind(Some(EntryKind::File)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::DirectoryNotEmpty, "{err:?}");
+    assert!(
+        st.lock()
+            .unwrap()
+            .files
+            .contains_key(&format!("{ROOT}/swapped/keep.txt"))
+    );
+
+    // A remote whose URL has a typo is NotFound from the call, never an empty tree.
+    let typo = backend_at(&addr, &format!("{ROOT}/photso"), TransportConfig::default());
+    match typo.list_stream(&RelPath::root(), true).await {
+        Err(e) => {
+            assert_eq!(e.kind, ErrorKind::NotFound, "{e:?}");
+            assert!(e.message().contains("photso"), "{e}");
+        }
+        Ok(_) => panic!("listing a missing WebDAV root must fail with NotFound"),
+    }
+}
+
+#[tokio::test]
+async fn webdav_listing_reports_vanished_and_refused_children_as_incomplete() {
+    let (addr, st) = start_mock_dav().await;
+    seed(
+        &st,
+        &["a", "a/ok", "a/gone", "a/secret"],
+        &["a/x.txt", "a/ok/y.txt", "a/gone/z.txt", "a/locked.txt"],
+    );
+    {
+        let mut g = st.lock().unwrap();
+        // Listed by its parent, deleted before its own PROPFIND.
+        g.vanish_on_depth1.insert(format!("{ROOT}/a/gone"));
+        g.refused_children
+            .insert(format!("{ROOT}/a/locked.txt"), 423);
+        g.refused_children.insert(format!("{ROOT}/a/secret"), 403);
+    }
+    let backend = nc_backend(&addr);
+
+    let (paths, errors) = collect(&backend, "a").await;
+    assert_eq!(paths, ["a/gone", "a/ok", "a/ok/y.txt", "a/x.txt"]);
+    let messages: Vec<String> = errors.iter().map(ToString::to_string).collect();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("/a/gone/") && m.contains("vanished")),
+        "{messages:#?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("no properties") && m.contains("HTTP 4")),
+        "{messages:#?}"
+    );
+    assert!(
+        messages.iter().any(|m| m.contains("1 more children")),
+        "{messages:#?}"
+    );
+
+    // A collection whose only child the server refuses to describe is still not empty.
+    seed(&st, &["b"], &["b/hidden.txt"]);
+    st.lock()
+        .unwrap()
+        .refused_children
+        .insert(format!("{ROOT}/b/hidden.txt"), 403);
+    let err = backend
+        .delete(
+            &BackendPath::from_rel(RelPath::parse("b").unwrap())
+                .with_kind(Some(EntryKind::Directory)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::DirectoryNotEmpty, "{err:?}");
+    assert!(
+        st.lock()
+            .unwrap()
+            .files
+            .contains_key(&format!("{ROOT}/b/hidden.txt"))
+    );
+
+    // A Depth: 1 reply that leaves out the listed collection itself is not trusted.
+    st.lock().unwrap().omit_self_in_depth1 = true;
+    let (_, errors) = collect(&backend, "a/ok").await;
+    assert!(
+        errors.iter().any(|e| e
+            .message()
+            .contains("did not describe the collection itself")),
+        "{errors:?}"
+    );
+}
+
+#[tokio::test]
+async fn webdav_rewritten_href_prefix_is_a_configuration_error_not_an_empty_listing() {
+    let (addr, st) = start_mock_dav().await;
+    seed(&st, &["photos"], &["photos/1.jpg", "photos/2.jpg"]);
+    // A reverse proxy serves the share under `/remote.php/dav/files/alice` but the server
+    // reports hrefs under its own prefix.
+    st.lock().unwrap().href_prefix_rewrite = Some((ROOT.into(), "/dav/files/alice".into()));
+    let backend = nc_backend(&addr);
+
+    let err = match backend.list_stream(&RelPath::root(), true).await {
+        Err(e) => e,
+        Ok(_) => panic!("hrefs outside the base path must not list as an empty tree"),
+    };
+    assert_eq!(err.kind, ErrorKind::Config, "{err:?}");
+    let msg = err.message();
+    assert!(msg.contains("/dav/files/alice/"), "{msg}");
+    assert!(msg.contains(ROOT), "{msg}");
+
+    // Same when only the children are reported under another prefix (the listed
+    // collection itself maps).
+    let rewritten_children = format!("{ROOT}/photos/");
+    st.lock().unwrap().href_prefix_rewrite = Some((rewritten_children, "/elsewhere/".into()));
+    let (paths, errors) = collect(&backend, "photos").await;
+    assert!(paths.is_empty(), "{paths:?}");
+    let messages: Vec<String> = errors.iter().map(ToString::to_string).collect();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("/elsewhere/") && m.contains("configured base path")),
+        "{messages:#?}"
+    );
+    assert!(
+        messages.iter().any(|m| m.contains("1 more hrefs")),
+        "{messages:#?}"
+    );
+}
+
+#[tokio::test]
+async fn webdav_lists_a_huge_flat_directory_by_streaming_its_propfind() {
+    let (addr, st) = start_mock_dav().await;
+    {
+        let mut g = st.lock().unwrap();
+        g.dirs.insert(format!("{ROOT}/huge"));
+        for i in 0..20_000 {
+            g.files
+                .insert(format!("{ROOT}/huge/file-{i:05}.bin"), Vec::new());
+        }
+    }
+    // The buffered control-plane body cap (here 256 KiB) no longer applies to the listing:
+    // its ~10 MB multistatus is parsed as it streams in.
+    let backend = backend_at(
+        &addr,
+        ROOT,
+        TransportConfig::default().with_max_control_response_bytes(256 * 1024),
+    );
+    let (paths, errors) = collect(&backend, "huge").await;
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(paths.len(), 20_000);
+}
+
+#[tokio::test]
+async fn webdav_listing_survives_a_reset_propfind_body_without_duplicates() {
+    let (addr, st) = start_mock_dav().await;
+    {
+        let mut g = st.lock().unwrap();
+        g.dirs.insert(format!("{ROOT}/r"));
+        for i in 0..300 {
+            g.files
+                .insert(format!("{ROOT}/r/f{i:03}.txt"), b"x".to_vec());
+        }
+        // The first Depth: 1 body is cut after ~100 responses; the retry streams it whole.
+        g.propfind_reset_once = Some((format!("{ROOT}/r"), 60_000));
+    }
+    let backend = nc_backend(&addr);
+    let (paths, errors) = collect(&backend, "r").await;
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(paths.len(), 300);
+    let mut dedup = paths.clone();
+    dedup.dedup();
+    assert_eq!(dedup.len(), 300, "entries were emitted twice");
+    let g = st.lock().unwrap();
+    assert!(g.propfind_reset_once.is_none());
+    let depth1 = g
+        .requests_seen
+        .iter()
+        .filter(|(m, p, h)| {
+            m == "PROPFIND" && p.ends_with("/r/") && h.get("depth").is_some_and(|d| d == "1")
+        })
+        .count();
+    assert_eq!(depth1, 2, "the cut body must have been retried once");
+}
+
+#[tokio::test]
+async fn webdav_delete_refuses_a_child_created_between_its_check_and_the_delete() {
+    let (addr, st) = start_mock_dav().await;
+    seed(&st, &["race"], &[]);
+    st.lock().unwrap().before_next_delete_create = Some(format!("{ROOT}/race/new.txt"));
+    let backend = nc_backend(&addr);
+
+    let err = backend
+        .delete(
+            &BackendPath::from_rel(RelPath::parse("race").unwrap())
+                .with_kind(Some(EntryKind::Directory)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::DirectoryNotEmpty, "{err:?}");
+    let g = st.lock().unwrap();
+    assert!(g.files.contains_key(&format!("{ROOT}/race/new.txt")));
+    assert!(g.dirs.contains(&format!("{ROOT}/race")));
+    // The DELETE was conditional on the collection's ETag.
+    assert!(
+        g.requests_seen
+            .iter()
+            .any(|(m, _, h)| m == "DELETE" && h.contains_key("if-match"))
+    );
+}
+
+#[tokio::test]
+async fn webdav_delete_works_on_a_server_whose_if_match_never_matches() {
+    let (addr, st) = start_mock_dav().await;
+    seed(&st, &["empty"], &["file.txt"]);
+    st.lock().unwrap().if_match_always_fails = true;
+    let backend = nc_backend(&addr);
+    backend
+        .delete(&BackendPath::from_rel(RelPath::parse("file.txt").unwrap()))
+        .await
+        .unwrap();
+    backend
+        .delete(&BackendPath::from_rel(RelPath::parse("empty").unwrap()))
+        .await
+        .unwrap();
+    let g = st.lock().unwrap();
+    assert!(!g.files.contains_key(&format!("{ROOT}/file.txt")));
+    assert!(!g.dirs.contains(&format!("{ROOT}/empty")));
+}

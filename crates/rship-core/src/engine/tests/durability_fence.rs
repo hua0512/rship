@@ -45,8 +45,12 @@ struct DeferringDst {
 
 impl DeferringDst {
     fn new(name: &str, log: &Log) -> Self {
+        Self::wrapping(ChaosBackend::parallel_s3_like(name, 64 * 1024), log)
+    }
+
+    fn wrapping(inner: ChaosBackend, log: &Log) -> Self {
         Self {
-            inner: Arc::new(ChaosBackend::parallel_s3_like(name, 64 * 1024)),
+            inner: Arc::new(inner),
             log: log.clone(),
             fail_flush: AtomicBool::new(false),
             cancel_after_writes: 0,
@@ -79,6 +83,7 @@ impl StorageBackend for DeferringDst {
         let mut caps = self.inner.capabilities();
         caps.supports_ordered_utf8_list = false;
         caps.supports_server_side_copy = false;
+        caps.io_profile = crate::types::IoProfile::LOCAL_FILESYSTEM;
         caps
     }
     fn defers_durable_writes(&self) -> bool {
@@ -150,6 +155,8 @@ struct RecordingJournal {
     inner: MemoryJournalStore,
     log: Log,
     op_paths: StdMutex<HashMap<String, RelPath>>,
+    /// Fail `list_active_operations` (the engine's crashed-operation preload).
+    fail_list_active: AtomicBool,
 }
 
 impl RecordingJournal {
@@ -158,6 +165,7 @@ impl RecordingJournal {
             inner: MemoryJournalStore::new(),
             log: log.clone(),
             op_paths: StdMutex::new(HashMap::new()),
+            fail_list_active: AtomicBool::new(false),
         }
     }
 
@@ -198,9 +206,17 @@ impl JournalStore for RecordingJournal {
         self.inner.get_operation_by_key(session_key).await
     }
     async fn list_active_operations(&self) -> Result<Vec<OperationRecord>> {
+        if self.fail_list_active.load(Ordering::SeqCst) {
+            return Err(Error::state_store(
+                "injected list_active_operations failure",
+            ));
+        }
         self.inner.list_active_operations().await
     }
     async fn delete_operation(&self, op_id: &str) -> Result<()> {
+        // Retiring an operation is a trust record too: a later run no longer reconciles
+        // (or distrusts) the file it covered.
+        self.log_commit("retire", Some(op_id), None);
         self.inner.delete_operation(op_id).await
     }
     async fn upsert_part(&self, op_id: &str, part: &CompletedPart) -> Result<()> {
@@ -275,6 +291,11 @@ fn assert_flush_before_trust(log: &Log) -> usize {
             assert!(
                 !unflushed.contains(p),
                 "event #{i}: journal record for `{p}` committed before its data was flushed:\n{events:#?}"
+            );
+        } else if let Some(p) = ev.strip_prefix("retire:") {
+            assert!(
+                !unflushed.contains(p),
+                "event #{i}: operation for `{p}` retired before its data was flushed:\n{events:#?}"
             );
         } else if ev == "job:completed"
             || ev == "job:completed_with_conflicts"
@@ -585,4 +606,176 @@ async fn d2_bisync_completed_run_flushes_before_baselines() {
     assert!(rep.is_success(), "{:?}", rep.errors);
     assert_eq!(assert_flush_before_trust(&log), 13);
     assert_eq!(count(&log, "job:completed"), 1);
+}
+
+/// Leave the state a run that crashed right after committing `path` on `dst` leaves
+/// behind: the file is in place (written by `op_id`), its operation is still
+/// `Completing`, and the write was never flushed (`write:<path>` with no later flush).
+async fn crashed_commit_left_behind(
+    src: &Arc<ChaosBackend>,
+    dst: &Arc<DeferringDst>,
+    journal: &Arc<RecordingJournal>,
+    log: &Log,
+    path: &str,
+    data: &[u8],
+) {
+    use crate::state::{DstPrecondition, OperationState, SourceVersion, compute_session_key};
+    let rel = RelPath::parse(path).unwrap();
+    let src_entry = src
+        .stat(&BackendPath::from_rel(rel.clone()))
+        .await
+        .unwrap()
+        .unwrap();
+    let op_id = format!("op-crashed-{path}");
+    let init = UploadInit {
+        op_id: op_id.clone(),
+        dst_path: rel.clone(),
+        existing_node_id: None,
+        pregenerated_id: None,
+        total_size: data.len() as u64,
+        src_mtime_ns: src_entry.mtime_ns,
+        planned_chunk_size: data.len() as u64,
+        checksums: Vec::new(),
+        precondition: DstPrecondition::Absent,
+        src_etag: None,
+    };
+    let body: ByteStream = Box::pin(futures::stream::once({
+        let data = bytes::Bytes::copy_from_slice(data);
+        async move { Ok(data) }
+    }));
+    dst.inner.put_single_shot(&init, body).await.unwrap();
+    push(log, format!("write:{path}"));
+    let op = OperationRecord {
+        op_id,
+        session_key: compute_session_key(
+            &src.endpoint_identity(),
+            path,
+            &dst.endpoint_identity(),
+            &rel,
+        ),
+        job_id: "earlier-run".into(),
+        src_endpoint: src.endpoint_identity(),
+        dst_endpoint: dst.endpoint_identity(),
+        src_raw_path: path.into(),
+        dst_raw_path: path.into(),
+        dst_nfc_path: rel,
+        src_version: SourceVersion::from_entry(&src_entry),
+        dst_precondition: DstPrecondition::Absent,
+        existing_dst_node_id: None,
+        remote_op_id: None,
+        backend_kind: "local".into(),
+        session_token: None,
+        backend_meta: String::new(),
+        planned_chunk_size: data.len() as u64,
+        confirmed_offset: 0,
+        state: OperationState::Completing,
+        created_at: 1_700_000_000,
+        updated_at: 1_700_000_000,
+        expires_at: None,
+    };
+    journal.put_operation(&op).await.unwrap();
+}
+
+/// Finding 4: after a crash, a `Completing` operation on a destination that defers
+/// durability is only trusted when a content hash shared by both sides matches. Size,
+/// mtime and identity survive a power loss that drops the data, so `reconcile_operation`
+/// alone proves nothing, and in `move` the source would be deleted next.
+#[tokio::test]
+async fn d2_reconcile_on_deferred_destination_requires_matching_content_hash() {
+    let log: Log = Arc::default();
+    let data = b"precious payload that only lives in the source now".to_vec();
+    let src = Arc::new(ChaosBackend::sequential_gdrive_like(
+        "reconcile-src",
+        256 * 1024,
+    ));
+    src.insert_file("doc.bin", data.clone(), MTIME);
+    // Like `LocalBackend`: listings carry no content checksum.
+    let dst = Arc::new(DeferringDst::wrapping(
+        ChaosBackend::parallel_s3_like("reconcile-dst", 64 * 1024).without_listing_checksums(),
+        &log,
+    ));
+    let journal = Arc::new(RecordingJournal::new(&log));
+    crashed_commit_left_behind(&src, &dst, &journal, &log, "doc.bin", &data).await;
+    // Power loss: the rename survived, the data did not.
+    dst.inner.zero_file_bytes("doc.bin");
+
+    let engine = engine_with(src.clone(), dst.clone(), journal.clone(), CancelFlag::new());
+    let cfg = EngineConfig::new("j-reconcile-move", JobMode::Move, "src", "dst");
+    let rep = engine
+        .run(&cfg, Arc::new(MemorySyncIndex::new()))
+        .await
+        .unwrap();
+
+    assert!(rep.is_success(), "{:?}", rep.errors);
+    assert_eq!(
+        dst.inner.get_file_bytes("doc.bin").as_deref(),
+        Some(data.as_slice()),
+        "the destination must hold the source bytes before the source is deleted"
+    );
+    assert_eq!(rep.sources_deleted, 1);
+    assert!(
+        journal.list_active_operations().await.unwrap().is_empty(),
+        "the crashed operation is retired once the file is re-sent"
+    );
+}
+
+/// Finding 6: retiring a leftover operation for a file the planner skipped is a trust
+/// record like any other: it may not reach the journal before the destination flush.
+#[tokio::test]
+async fn d2_retiring_a_skipped_operation_waits_for_the_destination_flush() {
+    let log: Log = Arc::default();
+    let data = b"already converged".to_vec();
+    let src = Arc::new(ChaosBackend::sequential_gdrive_like(
+        "retire-src",
+        256 * 1024,
+    ));
+    src.insert_file("same.bin", data.clone(), MTIME);
+    let dst = Arc::new(DeferringDst::new("retire-dst", &log));
+    let journal = Arc::new(RecordingJournal::new(&log));
+    crashed_commit_left_behind(&src, &dst, &journal, &log, "same.bin", &data).await;
+
+    let engine = engine_with(src, dst, journal.clone(), CancelFlag::new());
+    let cfg = EngineConfig::new("j-retire-skip", JobMode::Copy, "src", "dst");
+    let rep = engine
+        .run(&cfg, Arc::new(MemorySyncIndex::new()))
+        .await
+        .unwrap();
+
+    assert!(rep.is_success(), "{:?}", rep.errors);
+    assert_eq!(rep.files_skipped, 1, "{rep:?}");
+    assert_eq!(
+        count(&log, "retire:same.bin"),
+        1,
+        "{:?}",
+        log.lock().unwrap()
+    );
+    assert_flush_before_trust(&log);
+    assert!(journal.list_active_operations().await.unwrap().is_empty());
+}
+
+/// Finding 7: a failure loading the crashed-operation preload must not leave transfer
+/// workers or the job heartbeat running after `run` returns.
+#[tokio::test]
+async fn d2_preload_failure_leaves_no_worker_running() {
+    let log: Log = Arc::default();
+    let src = seeded_src("preload-src", 3, false);
+    let dst = Arc::new(DeferringDst::new("preload-dst", &log));
+    let journal = Arc::new(RecordingJournal::new(&log));
+    journal.fail_list_active.store(true, Ordering::SeqCst);
+    let engine = engine_with(src.clone(), dst, journal.clone(), CancelFlag::new());
+    let held_by_engine = Arc::strong_count(&src);
+
+    let cfg = EngineConfig::new("j-preload", JobMode::Copy, "src", "dst");
+    let err = engine
+        .run(&cfg, Arc::new(MemorySyncIndex::new()))
+        .await
+        .expect_err("the preload failure fails the run");
+    assert!(err.to_string().contains("list_active_operations"), "{err}");
+    assert_eq!(
+        Arc::strong_count(&src),
+        held_by_engine,
+        "every worker must be joined before `run` returns"
+    );
+    let job = journal.get_job("j-preload").await.unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Failed);
 }

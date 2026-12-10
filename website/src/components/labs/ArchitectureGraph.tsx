@@ -67,6 +67,7 @@ const COPY: Record<Locale, ArchCopy> = {
         invariants: [
           'PRAGMA mmap_size = 0 and bounded page caches (-4096 / -8192)',
           'Cross-platform advisory ProcessLock prevents concurrent state corruption',
+          'Per-job liveness locks keep gc and maintenance away from running jobs',
         ],
       },
       'rship-transport': {
@@ -76,15 +77,16 @@ const COPY: Record<Locale, ArchCopy> = {
         invariants: [
           'Data plane enforces .http1_only() + byte-progress idle stall watchdog',
           'Supports --proxy, --ca-cert, and --tpslimit uniformly',
+          'Never follows https to http; cross-origin redirects drop credentials and never resend a body',
         ],
       },
       'rship-core': {
-        layer: 'Zero-I/O Engine & Conformance Core',
+        layer: 'Engine & Conformance Core',
         summary:
-          'Pure engine kernel containing BufferPool byte semaphore, Falcon dual-lane scheduler, Three-Tree bisync planner, FilterSet, and ChaosBackend DST.',
+          'Engine kernel with no network or database I/O of its own (backends, journal and clock are injected; it only touches local files for spools, the delete spill log and memory probing): BufferPool byte semaphore, Falcon dual-lane scheduler, Three-Tree bisync planner, FilterSet, and ChaosBackend DST.',
         invariants: [
           'Anti-deadlock rule: tasks hold at most one PooledSlice at a time',
-          'Observation Completeness Gate blocks deletions on partial listing errors',
+          'A missing root is NotFound, an incomplete listing disables deletes, and directories are never deleted recursively',
         ],
       },
     },
@@ -137,6 +139,7 @@ const COPY: Record<Locale, ArchCopy> = {
         invariants: [
           '强制设置 PRAGMA mmap_size = 0，并将 SQLite 页缓存限制在可控范围（-4096 / -8192）',
           '通过跨平台建议锁 ProcessLock 防止多进程并发写坏状态库',
+          '每个作业持有存活锁，gc 与自动维护不会动到正在运行的作业',
         ],
       },
       'rship-transport': {
@@ -146,15 +149,16 @@ const COPY: Record<Locale, ArchCopy> = {
         invariants: [
           '数据面默认启用 .http1_only()，并按实际传输字节进度检测卡顿超时',
           '统一支持 --proxy、--ca-cert 与全局 --tpslimit 速率限制',
+          '不跟随 https 到 http 的重定向；跨域重定向会去掉凭据，且不会重发请求体',
         ],
       },
       'rship-core': {
-        layer: '零 I/O 核心引擎与一致性测试',
+        layer: '核心引擎与一致性测试',
         summary:
-          '不直接接触网络与磁盘的纯逻辑内核：涵盖 BufferPool 字节信号量、Falcon 双通道调度、三树双向同步规划器、FilterSet 以及 ChaosBackend 确定性测试。',
+          '自身不做网络或数据库 I/O 的引擎内核（后端、日志库和时钟都由外部注入；只在临时缓存文件、删除溢出日志和内存探测时读写本地文件）：涵盖 BufferPool 字节信号量、Falcon 双通道调度、三树双向同步规划器、FilterSet 以及 ChaosBackend 确定性测试。',
         invariants: [
           '防死锁约束：单个任务同一时间最多持有 1 块 PooledSlice 缓冲',
-          '目录完整遍历保护：任一分页列举失败即中止本次全部删除操作',
+          '根目录不存在即报 NotFound，列举不完整时不做任何删除，目录永远不会被递归删除',
         ],
       },
     },

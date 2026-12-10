@@ -3,7 +3,10 @@
 
 mod bootstrap;
 mod catch_up;
+mod coverage;
 mod stream;
+
+pub(super) use coverage::FeedCoverage;
 
 use rship_core::Result;
 use rship_core::path::RelPath;
@@ -79,6 +82,9 @@ impl GdriveBackend {
     /// directory/shortcut records, delegating the 7-step state machine to
     /// [`crate::common::delta::ensure_l1_point_op_ready`].
     pub(super) async fn ensure_l1_ready_for_point_op(&self, scope: &DeltaScope) -> Result<bool> {
+        if !self.inventory_usable().await? {
+            return Ok(false);
+        }
         let cfg = PointOpValidationConfig {
             mode: self.inner.cfg.effective_metadata_cache(),
             l1_validation_ttl: self.inner.cfg.l1_validation_ttl,
@@ -117,6 +123,28 @@ impl GdriveBackend {
             },
         )
         .await
+    }
+
+    /// Whether an item from a folder listing belongs in the inventory: not trashed (unless
+    /// listing the trash), not an export-only Workspace doc, and not a shortcut to one.
+    /// Records the target of every shortcut it admits.
+    fn admit_listed_item(&self, f: &DriveFile) -> bool {
+        if (!self.inner.cfg.trashed_only && f.trashed) || is_exportable_workspace_doc(&f.mime_type)
+        {
+            return false;
+        }
+        if f.mime_type == SHORTCUT_MIME {
+            let Some(sd) = &f.shortcut_details else {
+                return false;
+            };
+            if sd.target_mime_type != FOLDER_MIME
+                && is_exportable_workspace_doc(&sd.target_mime_type)
+            {
+                return false;
+            }
+            self.record_shortcut_target(&f.id, &sd.target_id, &sd.target_mime_type);
+        }
+        true
     }
 
     pub(super) fn drive_file_to_node(

@@ -102,6 +102,7 @@ pub(crate) struct MockCounters {
     pub(crate) list_queries: Vec<String>,
     pub(crate) list_params: Vec<HashMap<String, String>>,
     pub(crate) change_params: Vec<HashMap<String, String>>,
+    pub(crate) start_page_token_params: Vec<HashMap<String, String>>,
 }
 
 /// Deterministic async gate used by conformance tests to pause matching `files.list`
@@ -240,6 +241,9 @@ pub(crate) struct MockChangePage {
 }
 
 pub(crate) struct MockDriveState {
+    /// Shared Drive IDs `files.get` answers with a synthetic root folder (real Drive
+    /// returns the drive's root folder for `files.get(driveId)`).
+    pub(crate) shared_drive_ids: HashSet<String>,
     pub(crate) base_url: String,
     pub(crate) next_seq: u64,
     pub(crate) files: HashMap<String, MockFile>,
@@ -247,6 +251,9 @@ pub(crate) struct MockDriveState {
     pub(crate) sessions: HashMap<String, MockSession>,
     pub(crate) start_page_token: String,
     pub(crate) changes_by_token: HashMap<String, MockChangePage>,
+    /// Extra raw `changes[]` JSON entries appended to the page served for a token (for
+    /// entries `MockChangeItem` cannot express, such as `changeType: "drive"`).
+    pub(crate) raw_changes_by_token: HashMap<String, Vec<Value>>,
     pub(crate) counters: MockCounters,
     pub(crate) faults: MockFaults,
     pub(crate) fault_injector: FaultInjector,
@@ -255,6 +262,7 @@ pub(crate) struct MockDriveState {
 impl MockDriveState {
     fn new(base_url: String) -> Self {
         Self {
+            shared_drive_ids: HashSet::new(),
             base_url,
             next_seq: 1,
             files: HashMap::new(),
@@ -262,6 +270,7 @@ impl MockDriveState {
             sessions: HashMap::new(),
             start_page_token: "100".to_string(),
             changes_by_token: HashMap::new(),
+            raw_changes_by_token: HashMap::new(),
             counters: MockCounters::default(),
             faults: MockFaults::default(),
             fault_injector: FaultInjector::new(),
@@ -276,6 +285,62 @@ impl MockDriveState {
             obj["sharedWithMeTime"] = json!("2026-11-24T00:00:00.000Z");
         }
         obj
+    }
+
+    /// IDs of every descendant of `folder_id` (cycle-safe).
+    pub(crate) fn descendant_ids(&self, folder_id: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut queue: VecDeque<String> = VecDeque::from([folder_id.to_string()]);
+        while let Some(pid) = queue.pop_front() {
+            for f in self.files.values() {
+                if f.parents.iter().any(|p| p == &pid) && seen.insert(f.id.clone()) {
+                    out.push(f.id.clone());
+                    if f.mime_type == FOLDER_MIME {
+                        queue.push_back(f.id.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The registered Shared Drive `id` lives in, found by walking its parents.
+    pub(crate) fn drive_id_of(&self, id: &str) -> Option<String> {
+        let mut cur = id.to_string();
+        let mut seen: HashSet<String> = HashSet::new();
+        loop {
+            if self.shared_drive_ids.contains(&cur) {
+                return Some(cur);
+            }
+            if !seen.insert(cur.clone()) {
+                return None;
+            }
+            cur = self.files.get(&cur)?.parents.first()?.clone();
+        }
+    }
+
+    /// Synthetic folder JSON for `root`, `appDataFolder` and registered Shared Drives,
+    /// which exist on Drive without being ordinary files in this mock.
+    fn virtual_root_json(&self, id: &str) -> Option<Value> {
+        if matches!(id, "root" | "appDataFolder") {
+            return Some(json!({
+                "id": id,
+                "name": if id == "root" { "My Drive" } else { "Application Data" },
+                "mimeType": FOLDER_MIME,
+                "trashed": false,
+            }));
+        }
+        if self.shared_drive_ids.contains(id) {
+            return Some(json!({
+                "id": id,
+                "name": format!("Shared Drive {id}"),
+                "mimeType": FOLDER_MIME,
+                "trashed": false,
+                "driveId": id,
+            }));
+        }
+        None
     }
 
     fn alloc_id(&mut self, prefix: &str) -> String {
@@ -663,8 +728,9 @@ async fn handle_list_files(
                 {
                     return false;
                 }
+                // Like Drive, `name = '…'` matches case-insensitively.
                 if let Some(ref n) = name_filter
-                    && f.name != *n
+                    && f.name.to_lowercase() != n.to_lowercase()
                 {
                     return false;
                 }
@@ -812,6 +878,12 @@ async fn handle_get_file(
                 .into_response();
         }
         let corrupt_dl = is_media && std::mem::take(&mut g.faults.corrupt_download_body_once);
+        if !is_media
+            && !g.files.contains_key(&id)
+            && let Some(v) = g.virtual_root_json(&id)
+        {
+            return Json(v).into_response();
+        }
         let Some(file) = g.files.get(&id) else {
             return (
                 StatusCode::NOT_FOUND,
@@ -869,7 +941,11 @@ async fn handle_get_file(
                     .unwrap()
             }
         } else {
-            Json(file.to_json()).into_response()
+            let mut v = file.to_json();
+            if let Some(drive_id) = g.drive_id_of(&id) {
+                v["driveId"] = json!(drive_id);
+            }
+            Json(v).into_response()
         }
     };
     if let Some(f) = post
@@ -899,6 +975,16 @@ async fn handle_patch_file(
     };
     let resp = {
         let mut g = st.lock().unwrap();
+        // Like Drive, trashing a folder trashes every descendant with it.
+        if body["trashed"].as_bool() == Some(true)
+            && g.files.get(&id).is_some_and(|f| f.mime_type == FOLDER_MIME)
+        {
+            for child in g.descendant_ids(&id) {
+                if let Some(c) = g.files.get_mut(&child) {
+                    c.trashed = true;
+                }
+            }
+        }
         let Some(file) = g.files.get_mut(&id) else {
             return StatusCode::NOT_FOUND.into_response();
         };
@@ -939,6 +1025,12 @@ async fn handle_delete_file(
     };
     let resp = {
         let mut g = st.lock().unwrap();
+        // Like Drive, permanently deleting a folder deletes every descendant with it.
+        if g.files.get(&id).is_some_and(|f| f.mime_type == FOLDER_MIME) {
+            for child in g.descendant_ids(&id) {
+                g.files.remove(&child);
+            }
+        }
         if g.files.remove(&id).is_some() {
             StatusCode::NO_CONTENT.into_response()
         } else {
@@ -1418,12 +1510,14 @@ async fn handle_about(
 async fn handle_start_page_token(
     State(st): State<Arc<Mutex<MockDriveState>>>,
     headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     let mut g = st.lock().unwrap();
     if !g.check_auth(&headers) {
         return unauthorized_resp();
     }
     g.counters.start_page_token_calls += 1;
+    g.counters.start_page_token_params.push(params);
     Json(json!({ "startPageToken": g.start_page_token })).into_response()
 }
 
@@ -1463,11 +1557,12 @@ async fn handle_list_changes(
             }))
             .into_response();
         };
-        let changes_json: Vec<Value> = page
+        let mut changes_json: Vec<Value> = page
             .items
             .iter()
             .map(|c| {
                 let mut obj = json!({
+                    "changeType": "file",
                     "fileId": c.file_id,
                     "removed": c.removed,
                 });
@@ -1477,6 +1572,9 @@ async fn handle_list_changes(
                 obj
             })
             .collect();
+        if let Some(raw) = g.raw_changes_by_token.get(&tok) {
+            changes_json.extend(raw.iter().cloned());
+        }
         let mut out = json!({ "changes": changes_json });
         if let Some(np) = &page.next_page_token {
             out["nextPageToken"] = json!(np);

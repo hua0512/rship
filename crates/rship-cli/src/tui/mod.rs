@@ -483,7 +483,92 @@ impl EventSink for JsonErrorEventSink {
                 );
                 crate::errors::write_jsonl_stderr(&line);
             }
+            TransferEvent::ItemDeleted {
+                job_id,
+                path,
+                kind,
+                dry_run,
+                side,
+                ..
+            } => {
+                let line =
+                    format_delete_jsonl(&self.mode, &job_id, &path, kind, dry_run, side.as_deref());
+                crate::errors::write_jsonl_stderr(&line);
+            }
             _ => {}
+        }
+    }
+}
+
+/// One `"event": "delete"` JSONL line under `--json-progress`: a destination entry was
+/// deleted, or would be in a dry run.
+pub fn format_delete_jsonl(
+    mode: &str,
+    job_id: &str,
+    path: &str,
+    kind: rship_core::types::EntryKind,
+    dry_run: bool,
+    side: Option<&str>,
+) -> String {
+    let mut v = serde_json::json!({
+        "event": "delete",
+        "ts_unix_ms": rship_core::time::now_unix_ms(),
+        "mode": mode.to_ascii_lowercase(),
+        "job_id": job_id,
+        "path": path,
+        "kind": kind,
+        "dry_run": dry_run,
+    });
+    if let (Some(side), Some(obj)) = (side, v.as_object_mut()) {
+        obj.insert("side".into(), serde_json::Value::from(side));
+    }
+    v.to_string()
+}
+
+/// Collects the first planned transfers of a dry run for the human plan listing (the
+/// report's per-file results also hold every skipped file and are capped, so a large tree
+/// could crowd the planned transfers out), forwarding every event to `inner`.
+pub struct PlanCollectorSink {
+    inner: Option<Arc<dyn EventSink>>,
+    limit: usize,
+    transfers: Mutex<Vec<String>>,
+}
+
+impl PlanCollectorSink {
+    pub fn new(inner: Option<Arc<dyn EventSink>>, limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            limit,
+            transfers: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// The collected transfer paths, in planning order (at most `limit`).
+    pub fn transfers(&self) -> Vec<String> {
+        self.transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+impl EventSink for PlanCollectorSink {
+    fn on_event(&self, event: TransferEvent) {
+        if let TransferEvent::FileCompleted { result, .. } = &event
+            && matches!(
+                result.status,
+                FileTransferStatus::Planned
+                    | FileTransferStatus::Transferred
+                    | FileTransferStatus::ServerSideCopied
+            )
+        {
+            let mut g = self.transfers.lock().unwrap_or_else(|e| e.into_inner());
+            if g.len() < self.limit {
+                g.push(result.path.clone());
+            }
+        }
+        if let Some(inner) = &self.inner {
+            inner.on_event(event);
         }
     }
 }

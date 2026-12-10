@@ -25,6 +25,7 @@ pub mod backend;
 pub mod changes;
 pub mod config;
 pub mod error;
+pub(crate) mod names;
 pub mod query;
 pub mod rclone_import;
 

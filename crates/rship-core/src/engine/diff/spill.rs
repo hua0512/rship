@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crate::backend::BackendPath;
 use crate::error::{Error, Result};
 use crate::path::RelPath;
+use crate::private_fs::{PrivateTempDir, create_private_dir_all};
 use crate::state::{RunScratchDir, SourceVersion};
 use crate::types::{EntryKind, NodeId};
 
@@ -36,6 +37,9 @@ pub struct DeleteSpillLog {
     spill_writer: Option<BufWriter<File>>,
     spill_path: Option<PathBuf>,
     scratch_dir: Option<Arc<dyn RunScratchDir>>,
+    /// Private directory this log created for its spill file when it has no
+    /// `scratch_dir`; removed with the log (or with the reader it turns into).
+    own_dir: Option<PrivateTempDir>,
     total_count: u64,
 }
 
@@ -51,6 +55,7 @@ impl DeleteSpillLog {
             spill_writer: None,
             spill_path: None,
             scratch_dir,
+            own_dir: None,
             total_count: 0,
         }
     }
@@ -122,9 +127,29 @@ impl DeleteSpillLog {
         }
     }
 
+    /// Directory for the spill file: the run's scratch dir, else a private, uniquely named
+    /// temp dir owned by this log (never a fixed shared name: the log is read back by path
+    /// and decides what gets deleted).
+    async fn spill_dir(&mut self) -> Result<PathBuf> {
+        if let Some(s) = &self.scratch_dir {
+            return s.ensure_subdir("delete-spill").await;
+        }
+        if self.own_dir.is_none() {
+            let dir = PrivateTempDir::new("rship-delete-spill-")
+                .map_err(|e| Error::io("create private delete spill dir", e))?;
+            self.own_dir = Some(dir);
+        }
+        Ok(self
+            .own_dir
+            .as_ref()
+            .expect("created above")
+            .path()
+            .to_path_buf())
+    }
+
     async fn flush_batch_to_spill_async(&mut self, batch: Vec<DeleteTarget>) -> Result<()> {
         let spill_dir = if self.spill_writer.is_none() {
-            Some(spill_dir(self.scratch_dir.as_ref()).await?)
+            Some(self.spill_dir().await?)
         } else {
             None
         };
@@ -133,12 +158,17 @@ impl DeleteSpillLog {
         let (writer, path, write_res) = tokio::task::spawn_blocking(move || {
             let (mut writer, path) = match (existing_writer, existing_path, spill_dir) {
                 (Some(w), Some(p), _) => (w, p),
-                (_, _, dir) => match create_spill_writer(
-                    dir.unwrap_or_else(|| std::env::temp_dir().join("rship-delete-spill")),
-                ) {
+                (_, _, Some(dir)) => match create_spill_writer(dir) {
                     Ok(created) => created,
                     Err(e) => return (None, None, Err(e)),
                 },
+                (_, _, None) => {
+                    return (
+                        None,
+                        None,
+                        Err(Error::protocol("delete spill log has no spill directory")),
+                    );
+                }
             };
             for item in &batch {
                 if let Err(e) = write_delete_record(&mut writer, item) {
@@ -163,7 +193,14 @@ impl DeleteSpillLog {
             self.scratch_dir.is_none(),
             "the synchronous push is only for logs without a scratch directory"
         );
-        let (writer, path) = create_spill_writer(std::env::temp_dir().join("rship-delete-spill"))?;
+        if self.own_dir.is_none() {
+            self.own_dir = Some(
+                PrivateTempDir::new("rship-delete-spill-")
+                    .map_err(|e| Error::io("create private delete spill dir", e))?,
+            );
+        }
+        let dir = self.own_dir.as_ref().expect("created above").path();
+        let (writer, path) = create_spill_writer(dir.to_path_buf())?;
         self.spill_writer = Some(writer);
         self.spill_path = Some(path);
         Ok(())
@@ -195,6 +232,7 @@ impl DeleteSpillLog {
             ram: ram.into_iter(),
             reader,
             path,
+            own_dir: self.own_dir.take(),
         })
     }
 
@@ -207,10 +245,12 @@ impl DeleteSpillLog {
                 ram: ram.into_iter(),
                 reader: None,
                 path: None,
+                own_dir: self.own_dir.take(),
             });
         }
         let writer = self.spill_writer.take();
         let path = self.spill_path.take();
+        let own_dir = self.own_dir.take();
         let tail = std::mem::take(&mut self.ram_items);
         let (reader, path) = tokio::task::spawn_blocking(move || {
             if let Some(mut w) = writer {
@@ -248,19 +288,13 @@ impl DeleteSpillLog {
             ram: Vec::new().into_iter(),
             reader,
             path,
+            own_dir,
         })
     }
 }
 
-async fn spill_dir(scratch_dir: Option<&Arc<dyn RunScratchDir>>) -> Result<PathBuf> {
-    Ok(match scratch_dir {
-        Some(s) => s.ensure_subdir("delete-spill").await?,
-        None => std::env::temp_dir().join("rship-delete-spill"),
-    })
-}
-
 fn create_spill_writer(dir: PathBuf) -> Result<(BufWriter<File>, PathBuf)> {
-    std::fs::create_dir_all(&dir)
+    create_private_dir_all(&dir)
         .map_err(|e| Error::io(format!("create delete spill dir `{}`", dir.display()), e))?;
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let path = dir.join(format!(
@@ -269,9 +303,8 @@ fn create_spill_writer(dir: PathBuf) -> Result<(BufWriter<File>, PathBuf)> {
         SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let file = OpenOptions::new()
-        .create(true)
+        .create_new(true)
         .write(true)
-        .truncate(true)
         .open(&path)
         .map_err(|e| Error::io(format!("create delete spill log `{}`", path.display()), e))?;
     Ok((BufWriter::with_capacity(256 * 1024, file), path))
@@ -281,15 +314,19 @@ impl Drop for DeleteSpillLog {
     fn drop(&mut self) {
         let writer = self.spill_writer.take();
         let path = self.spill_path.take();
-        if let Some(p) = path {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn_blocking(move || {
-                    drop(writer);
-                    let _ = std::fs::remove_file(p);
-                });
-            } else {
+        let own_dir = self.own_dir.take();
+        if path.is_some() || own_dir.is_some() {
+            let cleanup = move || {
                 drop(writer);
-                let _ = std::fs::remove_file(p);
+                if let Some(p) = path {
+                    let _ = std::fs::remove_file(p);
+                }
+                drop(own_dir);
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(cleanup);
+            } else {
+                cleanup();
             }
         }
     }
@@ -299,6 +336,7 @@ pub struct DeleteSpillReader {
     ram: std::vec::IntoIter<DeleteTarget>,
     reader: Option<BufReader<File>>,
     path: Option<PathBuf>,
+    own_dir: Option<PrivateTempDir>,
 }
 
 impl DeleteSpillReader {
@@ -361,15 +399,19 @@ impl Drop for DeleteSpillReader {
     fn drop(&mut self) {
         let reader = self.reader.take();
         let path = self.path.take();
-        if let Some(p) = path {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn_blocking(move || {
-                    drop(reader);
-                    let _ = std::fs::remove_file(p);
-                });
-            } else {
+        let own_dir = self.own_dir.take();
+        if path.is_some() || own_dir.is_some() {
+            let cleanup = move || {
                 drop(reader);
-                let _ = std::fs::remove_file(p);
+                if let Some(p) = path {
+                    let _ = std::fs::remove_file(p);
+                }
+                drop(own_dir);
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(cleanup);
+            } else {
+                cleanup();
             }
         }
     }

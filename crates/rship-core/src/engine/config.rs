@@ -67,46 +67,6 @@ impl FromStr for DeleteMode {
 }
 
 const MAX_BACKUP_CACHED_DIRS: usize = 16_384;
-const MAX_PROTECTED_DIRS: usize = 65_536;
-
-/// Bounded ancestor tracker for directories that contain at least one filtered-out
-/// (excluded) entry. Protected directories MUST NEVER be queued or deleted so file-level
-/// filters (`--exclude "*.env"`, `--include`, `--min-size`, `--max-age`) cannot cause
-/// recursive folder deletion on local or cloud backends.
-#[derive(Debug, Default)]
-pub(crate) struct ProtectedDirs {
-    dirs: HashSet<RelPath>,
-    suppress_all: bool,
-}
-
-impl ProtectedDirs {
-    pub(crate) fn protect_ancestors(&mut self, path: &RelPath) {
-        if self.suppress_all {
-            return;
-        }
-        let mut cur = path.parent();
-        while let Some(parent) = cur {
-            if parent.is_root() {
-                break;
-            }
-            if self.dirs.contains(&parent) {
-                break;
-            }
-            if self.dirs.len() >= MAX_PROTECTED_DIRS {
-                self.dirs.clear();
-                self.suppress_all = true;
-                return;
-            }
-            cur = parent.parent();
-            self.dirs.insert(parent);
-        }
-    }
-
-    pub(crate) fn is_protected(&self, dir: &RelPath) -> bool {
-        self.suppress_all || self.dirs.contains(dir)
-    }
-}
-
 /// Destination archive target for `--backup-dir`: overwritten or deleted destination
 /// files are copied here before mutation/removal.
 #[derive(Clone)]
@@ -567,6 +527,16 @@ impl EngineConfig {
                 dst.retry_quota()
                     .unwrap_or_else(|| Arc::new(TokenBucketRetryQuota::default())),
             );
+        }
+    }
+
+    /// Give a run without a configured [`Self::scratch_dir`] its own private scratch space:
+    /// a uniquely named `0700` directory under the system temp dir, created only if the run
+    /// needs it (`--strict-source` snapshots, spilled delete logs) and removed when the run's
+    /// config is dropped. Never a fixed shared name another local user could plant.
+    pub(crate) fn ensure_run_scratch_dir(&mut self) {
+        if self.scratch_dir.is_none() {
+            self.scratch_dir = Some(Arc::new(crate::private_fs::PrivateTempScratch::new()));
         }
     }
 

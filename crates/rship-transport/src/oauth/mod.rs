@@ -133,6 +133,23 @@ where
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_else(default_bearer))
 }
 
+/// `""` (or whitespace) means "no value": some IdPs send `"refresh_token": ""` on refresh.
+fn deserialize_non_empty_string<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.filter(|s| !s.trim().is_empty()))
+}
+
+fn has_refresh_token(token: &OAuthToken) -> bool {
+    token
+        .refresh_token
+        .as_deref()
+        .is_some_and(|rt| !rt.trim().is_empty())
+}
+
 fn deserialize_null_i64<'de, D>(deserializer: D) -> std::result::Result<i64, D::Error>
 where
     D: Deserializer<'de>,
@@ -291,7 +308,8 @@ impl OAuthProvider for StaticBearerAuth {
 #[derive(Deserialize)]
 struct TokenEndpointResponse {
     access_token: String,
-    #[serde(default)]
+    /// An empty value is treated as absent, so the existing refresh token is kept.
+    #[serde(default, deserialize_with = "deserialize_non_empty_string")]
     refresh_token: Option<String>,
     #[serde(default)]
     token_type: Option<String>,
@@ -528,30 +546,21 @@ impl OAuth2TokenManager {
         // spawned task so dropping/cancelling the caller future can never strand a
         // rotated refresh token or drop `<token_file>.lock` before persistence completes.
         let inflight_guard = INFLIGHT_REFRESHES.enter();
-        let cfg = Arc::clone(&self.cfg);
-        let transport = self.transport.clone();
-        let store = Arc::clone(&self.store);
-        let clock = Arc::clone(&self.clock);
+        let deps = RefreshDeps {
+            cfg: Arc::clone(&self.cfg),
+            transport: self.transport.clone(),
+            store: Arc::clone(&self.store),
+            clock: Arc::clone(&self.clock),
+            max_retries: self.max_retries,
+            base_delay: self.base_delay,
+            max_delay: self.max_delay,
+        };
         let rejected_owned = rejected_token.map(str::to_string);
-        let max_retries = self.max_retries;
-        let base_delay = self.base_delay;
-        let max_delay = self.max_delay;
 
         let handle = tokio::spawn(async move {
             let _inflight = inflight_guard;
             let mut guard = guard;
-            let res = refresh_with_store_lock(
-                &cfg,
-                &transport,
-                &store,
-                &clock,
-                max_retries,
-                base_delay,
-                max_delay,
-                &mut guard,
-                rejected_owned.as_deref(),
-            )
-            .await;
+            let res = refresh_with_store_lock(&deps, &mut guard, rejected_owned.as_deref()).await;
             lock_guard.release().await;
             drop(guard);
             res
@@ -599,18 +608,26 @@ fn oauth_refresh_limiter_scope(cfg: &OAuth2RefreshConfig) -> LimiterScope {
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn refresh_with_store_lock(
-    cfg: &OAuth2RefreshConfig,
-    transport: &HttpTransport,
-    store: &Arc<dyn TokenStore>,
-    clock: &Arc<dyn Clock>,
+/// What the shielded refresh task owns: the manager's configuration, transport, token
+/// store, clock and retry settings.
+struct RefreshDeps {
+    cfg: Arc<OAuth2RefreshConfig>,
+    transport: HttpTransport,
+    store: Arc<dyn TokenStore>,
+    clock: Arc<dyn Clock>,
     max_retries: u32,
     base_delay: Duration,
     max_delay: Duration,
+}
+
+async fn refresh_with_store_lock(
+    deps: &RefreshDeps,
     guard: &mut CachedState,
     rejected_token: Option<&str>,
 ) -> Result<String> {
+    let cfg: &OAuth2RefreshConfig = &deps.cfg;
+    let (transport, store, clock) = (&deps.transport, &deps.store, &deps.clock);
+    let (max_retries, base_delay, max_delay) = (deps.max_retries, deps.base_delay, deps.max_delay);
     // A previous refresh could not persist its (possibly rotated) token: retry the save
     // first. While it still fails, keep using the in-memory token and do NOT adopt the
     // stale persisted record, whose refresh_token the IdP may already have revoked.
@@ -633,7 +650,20 @@ async fn refresh_with_store_lock(
     // Re-read the backing store under the cross-process lock: if another
     // process/instance already refreshed (and potentially rotated the
     // refresh_token), adopt that valid token and skip the HTTP refresh.
-    if !memory_is_authoritative && let Some(fresh) = load_token_store(store).await? {
+    if !memory_is_authoritative && let Some(mut fresh) = load_token_store(store).await? {
+        // Never trade a usable in-memory refresh token for a persisted record without one
+        // (written by an older rship, another tool, or a hand edit): the refresh token is
+        // the only credential that survives the access token's expiry.
+        if !has_refresh_token(&fresh.token)
+            && let CachedState::Loaded(Some(current)) = &*guard
+            && has_refresh_token(&current.token)
+        {
+            tracing::warn!(
+                principal = %cfg.principal,
+                "OAuth2 token store record has no refresh token; keeping the one held in memory"
+            );
+            fresh.token.refresh_token = current.token.refresh_token.clone();
+        }
         let now = clock.now_unix_secs();
         let not_rejected =
             rejected_token.is_none_or(|rejected| fresh.token.access_token != rejected);
@@ -690,6 +720,11 @@ async fn refresh_with_store_lock(
         .map(|h| format!(" ({h})"))
         .unwrap_or_default();
 
+    // This retry loop mirrors `common::http::execute_with_policy` in `rship-backends`, which
+    // this crate cannot depend on. It also differs on purpose: it sleeps on the manager's
+    // clock, runs inside the shielded task that holds the cross-process refresh lock, and
+    // treats every non-transient error as a permanent credential failure with the IdP hint.
+    // Keep its retry-quota and throttle-cooldown accounting in step with the shared loop.
     let mut attempt: u32 = 0;
     let mut had_timeout = false;
     let body = loop {

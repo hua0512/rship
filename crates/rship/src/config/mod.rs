@@ -5,13 +5,19 @@
 mod paths;
 mod profiles;
 mod remotes;
+mod values;
 
 pub use paths::{AppPaths, default_rclone_conf_path, load_config, save_config, write_private_file};
 pub use profiles::{DefaultsConfig, TransferOptions, TransferProfile};
 pub use remotes::{
-    AzureblobRemoteConfig, CryptRemoteConfig, DropboxRemoteConfig, GcsRemoteConfig,
+    AzureblobRemoteConfig, CryptKdfConfig, CryptRemoteConfig, DropboxRemoteConfig, GcsRemoteConfig,
     GdriveRemoteConfig, LocalRemoteConfig, OnedriveRemoteConfig, RemoteConfig, S3RemoteConfig,
-    SftpRemoteConfig, WebdavRemoteConfig,
+    SftpRemoteConfig, WebdavRemoteConfig, redact_url_credentials,
+};
+pub(crate) use values::parse_setting;
+pub use values::{
+    parse_baseline_mode, parse_byte_size, parse_conflict_strategy, parse_delete_mode,
+    parse_max_delete,
 };
 
 use rship_core::state::MetadataCacheMode;

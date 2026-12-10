@@ -110,12 +110,11 @@ pub(super) async fn handle_auth(
 
     let prev_cid = existing.client_id.clone();
     let oauth_creds = resolve_oauth_client_creds(
+        &mut wiz,
         args.client_id,
         args.client_secret,
         existing.client_id.as_deref(),
         existing.client_secret.as_deref(),
-        wiz.full_wizard,
-        wiz.ctx.interactive,
         &OAuthClientPrompt {
             provider_label: "Dropbox",
             client_id_prompt: "Dropbox App Key (client_id)",
@@ -130,7 +129,6 @@ pub(super) async fn handle_auth(
     let stored_csec = oauth_creds.stored_secret;
     let resolved_csec = oauth_creds.runtime_secret;
     let csec_changed = oauth_creds.secret_changed;
-    wiz.did_prompt |= oauth_creds.did_prompt;
 
     let root_path = wiz.optional_text(
         "Root folder path inside Dropbox",

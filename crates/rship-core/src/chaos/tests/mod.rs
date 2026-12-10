@@ -1,5 +1,6 @@
 mod basic;
 mod crash_sweep;
+mod delete_safety;
 mod dst;
 mod integrity;
 mod move_skips;

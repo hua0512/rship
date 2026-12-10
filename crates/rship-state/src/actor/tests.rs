@@ -203,6 +203,76 @@ async fn state_actor_applies_gdrive_change_batch_and_evicts_subtrees_atomically(
     actor.shutdown().await.unwrap();
 }
 
+/// A folder moved out of a directory that is evicted in the same batch keeps its
+/// unchanged descendants: evictions walk the parent pointers the batch establishes.
+#[tokio::test]
+async fn state_actor_eviction_spares_nodes_reparented_in_the_same_batch() {
+    let actor = StateActor::open_in_memory().unwrap();
+    let scope = DeltaScope::new("gd", "user@example.com", "root", "root");
+    let node = |id: &str, parent: &str, kind: EntryKind| DeltaNodeRecord {
+        file_id: id.into(),
+        parent_id: Some(parent.into()),
+        raw_name: id.into(),
+        nfc_name: id.into(),
+        kind,
+        size: 0,
+        mtime_ns: 100,
+        md5: None,
+        trashed: false,
+        generation: 1,
+        updated_at: 10,
+    };
+    // root/A/B/{C/deep.bin, leaf.txt} and root/T.
+    actor
+        .apply_change_batch(
+            &scope,
+            DeltaChangeBatch {
+                upserts: vec![
+                    node("A", "root", EntryKind::Directory),
+                    node("T", "root", EntryKind::Directory),
+                    node("B", "A", EntryKind::Directory),
+                    node("C", "B", EntryKind::Directory),
+                    node("deep", "C", EntryKind::File),
+                    node("leaf", "B", EntryKind::File),
+                ],
+                new_start_page_token: Some("tok-1".into()),
+                updated_at: 10,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // B moved from A to T, then A trashed: one catch-up batch.
+    actor
+        .apply_change_batch(
+            &scope,
+            DeltaChangeBatch {
+                expected_token: Some("tok-1".into()),
+                upserts: vec![node("B", "T", EntryKind::Directory)],
+                evict_subtree_root_ids: vec!["A".into()],
+                new_start_page_token: Some("tok-2".into()),
+                updated_at: 11,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut ids: Vec<String> = actor
+        .list_all_nodes(&scope)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|n| n.file_id)
+        .collect();
+    ids.sort();
+    assert_eq!(ids, vec!["B", "C", "T", "deep", "leaf"]);
+    let b = actor.get_node(&scope, "B").await.unwrap().unwrap();
+    assert_eq!(b.parent_id.as_deref(), Some("T"));
+    actor.shutdown().await.unwrap();
+}
+
 #[test]
 fn concurrent_state_actor_open_never_fails_with_busy() {
     let dir = TempDir::new().unwrap();
@@ -1929,5 +1999,338 @@ async fn perf_prune_inactive_generations_reclaims_multi_chunk_high_gen_and_inter
         0
     );
 
+    actor.shutdown().await.unwrap();
+}
+
+fn r12_baseline(pair_key: &str, name: &str) -> BaselineRecord {
+    BaselineRecord {
+        pair_key: pair_key.into(),
+        nfc_path: RelPath::parse(name).unwrap(),
+        kind: EntryKind::File,
+        size: 7,
+        src_mtime_ns: 100,
+        dst_mtime_ns: 100,
+        src_node_id: None,
+        dst_node_id: None,
+        dst_etag: None,
+        hash_kind: None,
+        hash_hex: None,
+        updated_at: 1,
+    }
+}
+
+fn r12_op(op_id: &str, job_id: &str, state: OperationState) -> OperationRecord {
+    let rel = RelPath::parse(&format!("{op_id}.bin")).unwrap();
+    let raw_key = compute_session_key("local://a", op_id, "s3://b", &rel);
+    let session_key = if state == OperationState::IntegrityFailed {
+        rship_core::state::integrity_marker_key(&raw_key)
+    } else {
+        raw_key
+    };
+    OperationRecord {
+        op_id: op_id.into(),
+        session_key,
+        job_id: job_id.into(),
+        src_endpoint: "local://a".into(),
+        dst_endpoint: "s3://b".into(),
+        src_raw_path: format!("{op_id}.bin"),
+        dst_raw_path: format!("{op_id}.bin"),
+        dst_nfc_path: rel,
+        src_version: SourceVersion {
+            node_id: None,
+            size: 10,
+            mtime_ns: 1,
+            ctime_ns: None,
+            etag: None,
+        },
+        dst_precondition: DstPrecondition::Absent,
+        existing_dst_node_id: None,
+        remote_op_id: None,
+        backend_kind: "s3".into(),
+        session_token: Some("upload-1".into()),
+        backend_meta: "{}".into(),
+        planned_chunk_size: 8,
+        confirmed_offset: 0,
+        state,
+        created_at: 1,
+        updated_at: 1,
+        expires_at: None,
+    }
+}
+
+/// Review 2026-12 finding 3: a `StateActor` must see baseline shards and operation rows that
+/// another process (here: a second actor over the same directory) created after it opened.
+#[tokio::test]
+async fn r12_actor_sees_baseline_shards_and_operations_created_by_a_peer_after_open() {
+    let dir = TempDir::new().unwrap();
+    let a = StateActor::open(dir.path()).unwrap();
+    let b = StateActor::open(dir.path()).unwrap();
+    let pair = rship_core::state::compute_pair_key("local://src", "local://dst");
+    let rel = RelPath::parse("f.txt").unwrap();
+
+    // `b` creates the pair's shard after `a` scanned `baselines/` at open.
+    b.commit_verified_transfer(None, Some(&r12_baseline(&pair, "f.txt")), "job-b", 7)
+        .await
+        .unwrap();
+    b.flush().await.unwrap();
+
+    assert!(
+        a.get_baseline(&pair, &rel).await.unwrap().is_some(),
+        "a baseline written by another process must be visible"
+    );
+    assert_eq!(
+        a.get_baselines_batch(&pair, std::slice::from_ref(&rel))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        a.next_baseline_page(&pair, None, 10).await.unwrap().len(),
+        1
+    );
+
+    // A delete issued through `a` must reach the shard instead of returning `Ok(())` untouched.
+    a.delete_baseline(&pair, &rel).await.unwrap();
+    assert!(
+        b.get_baseline(&pair, &rel).await.unwrap().is_none(),
+        "delete_baseline through a stale handle must still delete the row"
+    );
+    b.commit_verified_transfer(None, Some(&r12_baseline(&pair, "g.txt")), "job-b", 7)
+        .await
+        .unwrap();
+    a.delete_baselines_batch(&pair, &[RelPath::parse("g.txt").unwrap()])
+        .await
+        .unwrap();
+    assert!(
+        b.next_baseline_page(&pair, None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Operations and integrity markers written by a peer must be found by session key.
+    let op = r12_op("op-peer", "job-b", OperationState::Active);
+    let marker = r12_op("op-peer-marker", "job-b", OperationState::IntegrityFailed);
+    b.put_operation(&op).await.unwrap();
+    b.put_operation(&marker).await.unwrap();
+    assert!(
+        a.get_operation_by_key(&op.session_key)
+            .await
+            .unwrap()
+            .is_some(),
+        "an operation journaled by another process must not be reported missing"
+    );
+    assert!(
+        a.get_operation_by_key(&marker.session_key)
+            .await
+            .unwrap()
+            .is_some(),
+        "an integrity marker journaled by another process must not be reported missing"
+    );
+
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
+/// Review 2026-12 finding 6: `commit_verified_transfer_durable` must commit the baseline half
+/// with `synchronous = FULL` (shards run `NORMAL`, which does not fsync a WAL commit).
+#[tokio::test]
+async fn r12_durable_commit_makes_the_baseline_shard_commit_full_sync() {
+    let dir = TempDir::new().unwrap();
+    let actor = StateActor::open(dir.path()).unwrap();
+    let pair = rship_core::state::compute_pair_key("local://x", "local://y");
+
+    actor
+        .commit_verified_transfer(None, Some(&r12_baseline(&pair, "plain.txt")), "j", 1)
+        .await
+        .unwrap();
+    assert!(
+        actor.durable_baseline_commits().await.is_empty(),
+        "ordinary commits keep the shard's NORMAL durability"
+    );
+
+    actor
+        .commit_verified_transfer_durable(None, Some(&r12_baseline(&pair, "moved.txt")), "j", 1)
+        .await
+        .unwrap();
+    // `PRAGMA synchronous` 2 == FULL.
+    assert_eq!(
+        actor.durable_baseline_commits().await,
+        vec![(pair.clone(), 2)]
+    );
+    assert!(
+        actor
+            .get_baseline(&pair, &RelPath::parse("moved.txt").unwrap())
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // The shard goes back to NORMAL for later ordinary commits.
+    actor
+        .commit_verified_transfer(None, Some(&r12_baseline(&pair, "later.txt")), "j", 1)
+        .await
+        .unwrap();
+    assert_eq!(actor.durable_baseline_commits().await.len(), 1);
+    actor.shutdown().await.unwrap();
+}
+
+/// The engine looks operations up two or three times per file around its intent and commit
+/// writes, so with many transfers in flight reads are always queued among the writes. Ending a
+/// group-commit batch at the first queued read made nearly every write its own `journal.db`
+/// commit: one fsync per file whatever the concurrency. Queued among writes, reads must
+/// instead wait for the batch's commit, and then see every write queued before them.
+///
+/// An in-memory store sends every read through the actor (on disk, journal point reads use
+/// the read pool). The current-thread runtime runs the spawned callers in spawn order, so the
+/// paused actor's mailbox holds exactly `W0 R0 W1 R1 ...`, where `Ri` reads `Wi`'s operation.
+#[tokio::test]
+async fn r12_reads_queued_among_writes_wait_for_the_batch_instead_of_ending_it() {
+    const PAIRS: usize = 16;
+    let actor = Arc::new(StateActor::open_in_memory().unwrap());
+    let before = actor.write_batches().await;
+    let release = actor.pause().await;
+
+    let mut callers = Vec::new();
+    for i in 0..PAIRS {
+        let op = r12_op(&format!("op-{i}"), "job", OperationState::Active);
+        let (writer, written) = (actor.clone(), op.clone());
+        callers.push(tokio::spawn(async move {
+            writer.put_operation(&written).await.unwrap();
+            None
+        }));
+        let reader = actor.clone();
+        callers.push(tokio::spawn(async move {
+            let found = reader.get_operation_by_key(&op.session_key).await.unwrap();
+            Some(found.map(|o| o.op_id))
+        }));
+    }
+    // Every caller sends its command into the paused actor's mailbox, in spawn order.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    release.send(()).unwrap();
+
+    for (n, caller) in callers.into_iter().enumerate() {
+        if let Some(found) = caller.await.unwrap() {
+            let i = n / 2;
+            assert_eq!(
+                found,
+                Some(format!("op-{i}")),
+                "a read must see the write queued before it"
+            );
+        }
+    }
+    assert_eq!(
+        actor.write_batches().await - before,
+        1,
+        "the {PAIRS} writes must share one group commit"
+    );
+}
+
+/// Many concurrent callers, each doing read -> write -> read -> write -> read the way a
+/// transfer does, alongside callers that only read, all through the actor: every caller reads
+/// back its own writes, and the writes still share group commits. (The exact batching rule is
+/// checked deterministically above; this bound leaves room for a loaded machine.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r12_concurrent_callers_read_their_own_writes_and_share_group_commits() {
+    const WRITERS: usize = 16;
+    const READERS: usize = 16;
+    const FILES: usize = 8;
+    let actor = Arc::new(StateActor::open_in_memory().unwrap());
+    // Stands in for the commit's fsync so commands queue up behind it as they do on disk.
+    actor.set_commit_delay(Duration::from_millis(2)).await;
+    let before = actor.write_batches().await;
+
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for c in 0..READERS {
+        let (actor, done) = (actor.clone(), done.clone());
+        readers.push(tokio::spawn(async move {
+            let probe = r12_op(&format!("probe-{c}"), "job", OperationState::Active);
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let found = actor
+                    .get_operation_by_key(&probe.session_key)
+                    .await
+                    .unwrap();
+                assert!(found.is_none());
+            }
+        }));
+    }
+    let mut writers = Vec::new();
+    for c in 0..WRITERS {
+        let actor = actor.clone();
+        writers.push(tokio::spawn(async move {
+            for f in 0..FILES {
+                let op = r12_op(&format!("op-{c}-{f}"), "job", OperationState::Active);
+                let found = actor.get_operation_by_key(&op.session_key).await.unwrap();
+                assert!(found.is_none());
+                actor.put_operation(&op).await.unwrap();
+                let found = actor.get_operation_by_key(&op.session_key).await.unwrap();
+                assert_eq!(
+                    found.map(|o| o.op_id),
+                    Some(op.op_id.clone()),
+                    "a caller must read back its own write"
+                );
+                actor.delete_operation(&op.op_id).await.unwrap();
+                let found = actor.get_operation_by_key(&op.session_key).await.unwrap();
+                assert!(found.is_none(), "a caller must see its own delete");
+            }
+        }));
+    }
+    for writer in writers {
+        writer.await.unwrap();
+    }
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    for reader in readers {
+        reader.await.unwrap();
+    }
+
+    let writes = (WRITERS * FILES * 2) as u64;
+    let batches = actor.write_batches().await - before;
+    // About 16 writes per commit on an idle machine; ending batches at reads gave 4 or fewer.
+    assert!(
+        batches * 4 < writes,
+        "{writes} writes took {batches} group-commit batches"
+    );
+}
+
+/// On disk, journal point reads (`get_operation_by_key`, `get_job`, `list_parts`) are answered
+/// from committed state by the read pool, so they never wait for a commit (and its fsync) in
+/// progress: with the actor busy, a waiting read held its caller back long enough that
+/// callers stopped meeting in the same group commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r12_journal_point_reads_do_not_wait_for_a_commit_in_progress() {
+    let dir = TempDir::new().unwrap();
+    let actor = Arc::new(StateActor::open(dir.path()).unwrap());
+    let earlier = r12_op("earlier", "job", OperationState::Active);
+    actor.put_operation(&earlier).await.unwrap();
+    actor.set_commit_delay(Duration::from_millis(800)).await;
+
+    let slow = r12_op("slow", "job", OperationState::Active);
+    let writer = {
+        let (actor, slow) = (actor.clone(), slow.clone());
+        tokio::spawn(async move { actor.put_operation(&slow).await.unwrap() })
+    };
+    // Let the actor enter the slow commit.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!writer.is_finished());
+
+    let started = std::time::Instant::now();
+    let found = actor
+        .get_operation_by_key(&earlier.session_key)
+        .await
+        .unwrap();
+    assert_eq!(found.map(|o| o.op_id), Some(earlier.op_id.clone()));
+    assert!(actor.get_job("job").await.unwrap().is_none());
+    assert!(actor.list_parts(&earlier.op_id).await.unwrap().is_empty());
+    let waited = started.elapsed();
+    assert!(
+        waited < Duration::from_millis(400),
+        "journal reads waited {waited:?} for another caller's commit"
+    );
+
+    writer.await.unwrap();
+    let found = actor.get_operation_by_key(&slow.session_key).await.unwrap();
+    assert_eq!(found.map(|o| o.op_id), Some(slow.op_id.clone()));
     actor.shutdown().await.unwrap();
 }

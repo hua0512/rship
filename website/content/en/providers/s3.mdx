@@ -12,13 +12,13 @@ The `s3` backend (`backend-s3`) targets Amazon S3 and 11 S3-compatible object st
 <CodeTab label="Cloudflare R2">
 
 ```bash
+# Prompts for the secret access key (not echoed)
 rship auth s3 r2 \
   --provider r2 \
   --bucket backups \
   --region auto \
   --endpoint https://<ACCOUNT_ID>.r2.cloudflarestorage.com \
-  --access-key-id <ACCESS_KEY_ID> \
-  --secret-access-key <SECRET_ACCESS_KEY>
+  --access-key-id <ACCESS_KEY_ID>
 
 rship about r2:backups
 ```
@@ -27,14 +27,14 @@ rship about r2:backups
 <CodeTab label="AWS S3 (IAM Env / Keys)">
 
 ```bash
-# Read AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY from environment
+# Resolve credentials at run time (AWS_* env vars, ~/.aws/credentials, ECS, EC2 IMDSv2)
 rship auth s3 aws-prod \
   --provider aws \
   --bucket corp-archive \
   --region us-east-1 \
   --env-auth
 
-# Or supply explicit keys + optional STS session token
+# Or store static keys: run in a terminal and rship asks for the key ID and the secret
 rship auth s3 aws-prod --provider aws --bucket corp-archive --region us-east-1
 ```
 
@@ -42,12 +42,17 @@ rship auth s3 aws-prod --provider aws --bucket corp-archive --region us-east-1
 <CodeTab label="MinIO / Self-Hosted">
 
 ```bash
+# Secret from an environment variable (fill it from your secret store) ...
+export RSHIP_AUTH_S3_SECRET_ACCESS_KEY="$(pass show minio/secret-key)"
 rship auth s3 minio \
   --provider minio \
   --bucket media \
   --endpoint http://127.0.0.1:9000 \
-  --access-key-id minioadmin \
-  --secret-access-key minioadmin
+  --access-key-id <ACCESS_KEY_ID>
+
+# ... or from a file, or stdin with `-`
+rship auth s3 minio --provider minio --bucket media --endpoint http://127.0.0.1:9000 \
+  --access-key-id <ACCESS_KEY_ID> --secret-access-key-file ~/.config/rship/minio.key
 ```
 
 </CodeTab>
@@ -64,6 +69,8 @@ rship auth s3 oss --provider oss --bucket prod-data --region oss-cn-hangzhou --p
 </CodeTab>
 </CodeTabs>
 
+Avoid `--secret-access-key <VALUE>` and `--session-token <VALUE>` on the command line: the values end up in your shell history and are visible to other users in `ps`.
+
 ## 12 Built-In Presets
 
 Pass `--provider <preset>` to `rship auth s3`. Any preset profile can still be overridden with explicit flags such as `--region`, `--endpoint`, `--force-path-style`, or `--strict-sigv4`.
@@ -79,7 +86,7 @@ Pass `--provider <preset>` to `rship auth s3`. Any preset profile can still be o
 | `digitalocean` | DigitalOcean Spaces | `nyc3` | Virtual-hosted | `5 TiB` | `SHA256`, `MD5` |
 | `cos` | Tencent Cloud COS | `ap-guangzhou` | Virtual-hosted | `~48.8 TiB` | `SHA256`, `MD5` |
 | `tigris` | Tigris Storage | `auto` | Virtual-hosted | `5 TiB` | Endpoint `fly.storage.tigris.dev`; `CRC32C`, `SHA256`, `MD5`; `If-None-Match` & `If-Match` |
-| `scaleway` | Scaleway Object | `fr-par` | Virtual-hosted | `5 TiB` | `SHA256`, `MD5` |
+| `scaleway` | Scaleway Object | `fr-par` | Virtual-hosted | `5 TiB` | `SHA256`, `MD5`; **at most 1,000 parts** per upload (rship enlarges the part size to fit) |
 | `hetzner` | Hetzner Object | `fsn1` | Virtual-hosted | `5 TiB` | `SHA256`, `MD5` |
 | `generic` | Ceph / Garage / SeaweedFS | `us-east-1` | Path-style | `5 TiB` | `SHA256`, `MD5` (aliases: `other`, `ceph`, `seaweedfs`, `garage`) |
 
@@ -94,17 +101,33 @@ Pass `--provider <preset>` to `rship auth s3`. Any preset profile can still be o
 | `--region` | Preset default | AWS / vendor region string |
 | `--endpoint` | Preset default | Custom endpoint URL (required for `r2`, `minio`, `generic`) |
 | `--force-path-style` | Preset default | Force `endpoint/bucket/key` (`true`) or `bucket.endpoint/key` (`false`) |
-| `--env-auth` | `false` | Resolve `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` from env |
+| `--access-key-id` | Prompt | Access key ID (not secret; prompted in a terminal when no credentials are given) |
+| `--secret-access-key` | Prompt | Secret access key. Prompted without echo when omitted in a terminal; also read from `RSHIP_AUTH_S3_SECRET_ACCESS_KEY` |
+| `--secret-access-key-file` | None | Read the secret access key from a file (`-` reads stdin) |
+| `--session-token` / `--session-token-file` | None | Temporary STS session token (also read from `RSHIP_AUTH_S3_SESSION_TOKEN`) |
+| `--env-auth` | `false` | Resolve credentials at run time: `AWS_*` env vars, `~/.aws/credentials`, ECS/EKS container credentials, EC2 IMDSv2 |
+| `--aws-profile` | None | Named profile in `~/.aws/credentials` / `~/.aws/config` |
 | `--strict-sigv4` | `false` | Force full SHA-256 payload hashing even over HTTPS |
 | `--storage-class` | None | Send `x-amz-storage-class` header on object writes (e.g. `STANDARD_IA`, `GLACIER`) |
+| `--sse` / `--kms-key-id` | None | Server-side encryption: `AES256` (SSE-S3) or `aws:kms` (SSE-KMS, optional key ID or ARN) |
 
 ## Protocol Internals & Crash Resume
 
 - **Single-shot vs. parallel multipart**: Objects `<= 16 MiB` (`single_shot_max_bytes`) upload via a single `PutObject`; larger files stream through `CreateMultipartUpload` + parallel `UploadPart` workers (`--part-concurrency 4`, `16 MiB` default part size, `5 MiB` minimum, up to `10,000` parts).
-- **Paginated `ListParts` crash-resume**: Upload IDs and completed part ETag/offsets are journaled in SQLite WAL. After a crash or `SIGKILL`, `rship` paginates `ListParts` and uploads only missing parts before calling `CompleteMultipartUpload`. Run `rship gc --all` to abort stale server-side multipart uploads.
+- **Paginated `ListParts` crash-resume**: Upload IDs and completed part ETag/offsets are journaled in SQLite WAL. After a crash or `SIGKILL`, `rship` paginates `ListParts` and uploads only missing parts before calling `CompleteMultipartUpload`. `rship gc` aborts an upload rship recorded only after it has been abandoned for 30 days (`--older-than` changes that; `--all` aborts every recorded upload of jobs that are not running), and `rship gc --remote-multipart r2:backups` aborts incomplete multipart uploads found in the bucket itself (older than `7d` by default).
 - **Zero `aws-chunked` overhead**: By default (`PayloadSigningMode::Auto`), HTTPS uploads send `x-amz-content-sha256: UNSIGNED-PAYLOAD` to eliminate an extra digest pass; plain `http://` endpoints or `--strict-sigv4` automatically compute streaming SHA-256 payload digests.
-- **Server-side copy & range reads**: Same-remote transfers use `CopyObject` for objects up to `5 GiB` and switch automatically to multipart `UploadPartCopy` above `5 GiB`. `rship cat` supports HTTP `Range` byte offsets.
+- **Server-side copy & range reads**: Same-remote transfers use a single `CopyObject` for objects up to `512 MiB` (lowered to the preset's maximum part size where that is smaller) and switch automatically to parallel multipart `UploadPartCopy` above that. `rship cat` supports HTTP `Range` byte offsets; every ranged reply must carry a `Content-Range` naming exactly the requested bytes, and a different total length fails the read as "source changed".
+- **Modification times**: listed times are truncated to whole seconds to match what `HeadObject` reports (MinIO, R2 and Ceph list milliseconds). A baseline recorded with milliseconds by rship 0.1.x can cause one re-transfer of the file. AWS stamps a multipart object with the time the upload started, so after `CompleteMultipartUpload` (and after a `PutObject` that took longer than 500 ms) rship sends one `HeadObject` to record the time later listings will show; multipart uploads to AWS are no longer re-uploaded on every sync.
+- **Buckets with SSE-KMS default encryption**: their listed ETags are not MD5 hashes. rship reads the bucket's default encryption once per run (`GetBucketEncryption`) and, for KMS buckets, does not treat listed ETags as MD5. The `s3:GetEncryptionConfiguration` permission is optional: without it, rship checks one listed object with `HeadObject` instead.
+- **AWS credentials**: cached credentials from EC2 IMDS, ECS/EKS or STS stay in use until shortly before they expire when a refresh fails, so a brief metadata-service outage does not fail transfers. Requests to the link-local or loopback metadata endpoints never go through `--proxy`.
 - **rclone migration**: Existing `[remote]` sections with `type = s3` (and `provider` / `endpoint` / `access_key_id` / `secret_access_key`) import cleanly via `rship config import-rclone`.
+
+## Listing & Delete Safety
+
+- **A missing bucket is an error**: listing a bucket that does not exist fails with `NotFound` (exit code `3`) before anything is changed. A key prefix with no objects inside an existing bucket is still an empty listing.
+- **Incomplete listings disable deletes**: a `ListObjects` reply must be a complete `<ListBucketResult>`; an empty or unrelated `200` body is retried and then fails the listing, an `<Error>` document inside a `200` is treated as an error, and an entry without a valid key or size is an error rather than a 0-byte file. When a large listing is split across key ranges, a failed range fails the listing. Any of these makes `sync` skip deletes for the run.
+- **Keys that cannot be paths**: keys with a `.` or `..` segment or a NUL byte cannot be represented as a path. They are never transferred, compared or deleted, and each listing prints one warning with their count.
+- **Directory deletes are never recursive**: deleting a directory marker fails with `DirectoryNotEmpty` while any other key exists under its prefix, so the directory is kept.
 
 ## Next Steps
 

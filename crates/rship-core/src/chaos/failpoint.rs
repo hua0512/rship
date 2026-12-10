@@ -405,6 +405,33 @@ impl JournalStore for FailingJournalStore {
         .await
     }
 
+    /// Same boundary as [`Self::commit_verified_transfer`] (faults and crash steps apply
+    /// alike), with its own trace labels, forwarded to the wrapped store's durable variant.
+    async fn commit_verified_transfer_durable(
+        &self,
+        op_id: Option<&str>,
+        baseline: Option<&BaselineRecord>,
+        job_id: &str,
+        bytes_transferred: u64,
+    ) -> Result<()> {
+        let secondary = baseline.map(|_| JournalBoundary::UpsertBaseline);
+        self.run_write(
+            JournalBoundary::CommitVerifiedTransfer,
+            secondary,
+            "journal:commit_verified_transfer_durable:before",
+            "journal:commit_verified_transfer_durable:after",
+            || {
+                self.inner.commit_verified_transfer_durable(
+                    op_id,
+                    baseline,
+                    job_id,
+                    bytes_transferred,
+                )
+            },
+        )
+        .await
+    }
+
     async fn get_baseline(
         &self,
         pair_key: &str,

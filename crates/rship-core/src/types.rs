@@ -410,6 +410,15 @@ pub enum ChunkAlignment {
         align_bytes: u64,
         max_chunk_bytes: Option<u64>,
     },
+    /// Like [`Self::MultipleOf`], with a cap on the number of parts (Nextcloud chunked
+    /// upload v2 accepts chunks numbered 1 to 10,000). The planner grows the chunk size
+    /// above the default, in `align_bytes` steps up to `max_chunk_bytes`, until the file
+    /// fits in `max_parts`, and rejects a file that cannot fit before any upload starts.
+    MultipleOfMaxParts {
+        align_bytes: u64,
+        max_chunk_bytes: u64,
+        max_parts: u32,
+    },
     /// Non-final parts must satisfy `[min_bytes, max_bytes]` and total parts <= `max_parts`
     /// (AWS S3: min 5 MiB, max 5 GiB, 10,000 parts, 48.8 TiB; R2: 5 TiB + equal non-final parts).
     MinSizeWithMaxParts {
@@ -456,6 +465,78 @@ pub struct Capabilities {
     pub supports_change_feed: bool,
     pub supports_server_side_copy: bool,
     pub default_write_qps: Option<u32>,
+    /// How this backend's I/O relates to the machine rship runs on. The engine tunes
+    /// hashing order, concurrency, journaling and server-side-copy handling from these
+    /// flags, never from backend names.
+    pub io_profile: IoProfile,
+}
+
+/// Where a backend's bytes live and how reading and writing them behaves, as far as the
+/// engine needs to know (see [`Capabilities::io_profile`]). Every flag defaults to `false`,
+/// which is right for a network backend.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct IoProfile {
+    /// Paths are files on a filesystem mounted on this machine, read and written directly
+    /// with system calls (the `local` backend; a wrapper does not set it). Consequences:
+    /// computing a hash reads the whole file from disk, so a network side's hash is fetched
+    /// first; a server-side copy is a local data copy, so it is skipped under `--bwlimit` or
+    /// `--strict-source` and reported as a transfer; `stat` is a cheap system call; and a
+    /// single-shot write goes through a temporary file a crash can leave behind, so it is
+    /// journaled.
+    pub local_filesystem: bool,
+    /// `open_read` returns a [`crate::source::DataSource::LocalSeekable`] handle, cheap to
+    /// reopen for every chunk, so there is no remote reader worth sharing across chunks.
+    pub local_seekable_reads: bool,
+    /// The bytes end up on a local disk, directly or through a wrapper (`crypt` over
+    /// `local`): uploads are bounded by local disk and CPU rather than network round trips,
+    /// so they do not need extra parallel parts.
+    pub local_disk_backed: bool,
+    /// This backend encrypts content on the way in and decrypts it on the way out (`crypt`),
+    /// so transfers through it are CPU-bound at local-disk speeds.
+    pub encrypts_content: bool,
+}
+
+impl IoProfile {
+    /// A backend that is network storage (every flag `false`).
+    pub const NETWORK: Self = Self {
+        local_filesystem: false,
+        local_seekable_reads: false,
+        local_disk_backed: false,
+        encrypts_content: false,
+    };
+
+    /// A directly accessed local filesystem (the `local` backend).
+    pub const LOCAL_FILESYSTEM: Self = Self {
+        local_filesystem: true,
+        local_seekable_reads: true,
+        local_disk_backed: true,
+        encrypts_content: false,
+    };
+
+    /// Builder: set [`Self::local_seekable_reads`].
+    pub const fn with_local_seekable_reads(mut self, value: bool) -> Self {
+        self.local_seekable_reads = value;
+        self
+    }
+
+    /// Builder: set [`Self::local_disk_backed`].
+    pub const fn with_local_disk_backed(mut self, value: bool) -> Self {
+        self.local_disk_backed = value;
+        self
+    }
+
+    /// Builder: set [`Self::encrypts_content`].
+    pub const fn with_encrypts_content(mut self, value: bool) -> Self {
+        self.encrypts_content = value;
+        self
+    }
+
+    /// Builder: set [`Self::local_filesystem`].
+    pub const fn with_local_filesystem(mut self, value: bool) -> Self {
+        self.local_filesystem = value;
+        self
+    }
 }
 
 impl Default for Capabilities {
@@ -479,6 +560,7 @@ impl Default for Capabilities {
             supports_change_feed: false,
             supports_server_side_copy: false,
             default_write_qps: None,
+            io_profile: IoProfile::NETWORK,
         }
     }
 }

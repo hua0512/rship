@@ -66,6 +66,8 @@
 //! redact inline secrets automatically in `Debug`, and convert directly into [`RemoteConfig`]:
 //!
 //! ```rust
+//! # #[cfg(feature = "crypt")]
+//! # fn main() -> rship::Result<()> {
 //! use rship::prelude::*;
 //!
 //! let cfg = AppConfig::new()
@@ -78,12 +80,21 @@
 //!     )
 //!     .with_remote(
 //!         "vault",
-//!         CryptRemoteConfig::new("r2:encrypted").with_password("passphrase"),
+//!         // A new vault gets a random salt and Argon2id parameters. Persist this config
+//!         // (for example with `rship::config::save_config`): the passphrase alone cannot
+//!         // open the vault later.
+//!         CryptRemoteConfig::new("r2:encrypted")
+//!             .with_password("passphrase")
+//!             .with_kdf(CryptKdfConfig::generate()?),
 //!     );
 //!
 //! let debug_out = format!("{cfg:?}");
 //! assert!(!debug_out.contains("super-secret"));
 //! assert!(!debug_out.contains("passphrase"));
+//! # Ok(())
+//! # }
+//! # #[cfg(not(feature = "crypt"))]
+//! # fn main() {}
 //! ```
 //!
 //! ## Architecture & Feature Flags
@@ -108,7 +119,8 @@ pub mod factory;
 pub mod prelude;
 pub mod secrets;
 
-/// Re-export of the core zero-I/O engine, planner, filter, and trait contracts.
+/// Re-export of the core engine, planner, filter, and trait contracts (`rship-core`: no
+/// network or database I/O of its own; backends and the journal are injected).
 pub use rship_core as core;
 
 /// Re-export of feature-gated storage backend implementations.
@@ -123,7 +135,7 @@ pub use rship_transport as transport;
 pub use rship_state as state;
 #[cfg(feature = "sqlite")]
 pub use rship_state::{
-    InventoryPruneReport, JobPrunePolicy, MaintenancePolicy, MaintenanceReport,
+    InventoryPruneReport, JobLock, JobPrunePolicy, MaintenancePolicy, MaintenanceReport,
     OperationPrunePolicy,
 };
 
@@ -132,10 +144,11 @@ pub use rship_state::{
 pub use rship_crypto as crypto;
 
 pub use client::{
-    BisyncBuilder, ClientBuilder, ResolvedTarget, RshipClient, TransferBuilder, TransferTarget,
+    BisyncBuilder, ClientBuilder, PreparedBisync, PreparedTransfer, ResolvedTarget, RshipClient,
+    TransferBuilder, TransferTarget,
 };
 pub use config::{
-    AppConfig, AppPaths, AzureblobRemoteConfig, CryptRemoteConfig, DefaultsConfig,
+    AppConfig, AppPaths, AzureblobRemoteConfig, CryptKdfConfig, CryptRemoteConfig, DefaultsConfig,
     DropboxRemoteConfig, GcsRemoteConfig, GdriveRemoteConfig, LocalRemoteConfig,
     OnedriveRemoteConfig, RemoteConfig, RuntimeOptions, S3RemoteConfig, SftpRemoteConfig,
     TransferOptions, TransferProfile, WebdavRemoteConfig,

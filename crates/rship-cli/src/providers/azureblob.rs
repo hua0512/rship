@@ -123,7 +123,7 @@ fn cleanup_stale_endpoint(
 }
 
 pub(super) fn handle_auth(
-    args: AzureblobAuthArgs,
+    mut args: AzureblobAuthArgs,
     ctx: &mut AuthContext<'_>,
 ) -> Result<AuthOutcome> {
     let any_config_flag = args.account.is_some()
@@ -136,12 +136,19 @@ pub(super) fn handle_auth(
         || args.use_emulator
         || args.anonymous;
 
-    let mut wiz = PromptWizard::begin(args.remote, "azure", "azureblob", any_config_flag, ctx)?;
+    let mut wiz = PromptWizard::begin(
+        args.remote.take(),
+        "azure",
+        "azureblob",
+        any_config_flag,
+        ctx,
+    )?;
 
     let existing = match wiz.ctx.app_cfg.remotes.get(&wiz.remote) {
         Some(RemoteConfig::Azureblob(a)) => Some((**a).clone()),
         _ => None,
     };
+    let existing = existing.as_ref();
 
     wiz.section(
         &format!("Configure Azure Blob remote `{}`", wiz.remote),
@@ -150,97 +157,211 @@ pub(super) fn handle_auth(
         "Choose Shared Key, SAS URL, Azurite emulator, or anonymous access",
     );
 
-    let mut account = merge_optional_flag(
-        args.account.as_deref(),
-        existing.as_ref().and_then(|a| a.account.as_deref()),
-    );
-    let mut container = merge_optional_flag(
-        args.container.as_deref(),
-        existing.as_ref().and_then(|a| a.container.as_deref()),
-    );
-    let mut endpoint = merge_optional_flag(
-        args.endpoint.as_deref(),
-        existing.as_ref().and_then(|a| a.endpoint.as_deref()),
-    );
-    let mut key = merge_flag_secret(
-        args.key.clone(),
-        existing.as_ref().and_then(|a| a.key.as_deref()),
-    )?;
-    let mut sas_url = merge_flag_secret(
-        args.sas_url.clone(),
-        existing.as_ref().and_then(|a| a.sas_url.as_deref()),
-    )?;
-    let mut anonymous = if args.anonymous {
-        Some(true)
-    } else if args.key.is_some() || args.sas_url.is_some() || args.use_emulator {
-        None
-    } else {
-        existing.as_ref().and_then(|a| a.anonymous)
-    };
+    let mut auth = AzureAuthSettings::from_flags(&args, existing)?;
+    let has_auth_config = (auth.anonymous == Some(true) && auth.account.is_some())
+        || (auth.account.is_some() && auth.key.is_some())
+        || auth.sas_url.is_some();
 
-    if args.anonymous {
-        key = clear_secret_opt(key.as_deref());
-        sas_url = clear_secret_opt(sas_url.as_deref());
+    if wiz.full_wizard || (wiz.ctx.interactive && !has_auth_config) {
+        wiz.did_prompt = true;
+        auth.prompt_method(&mut wiz, &args, existing)?;
+    } else if !has_auth_config {
+        return Err(config_err(format!(
+            "Azure Blob remote `{}` requires `--account` + `--key`, `--sas-url`, `--use-emulator`, or `--anonymous --account <NAME>` (or run interactively in a terminal)",
+            wiz.remote
+        )));
     }
 
-    let mut selected_emulator = args.use_emulator;
-    let mut sas_derived_endpoint = false;
+    cleanup_stale_endpoint(
+        &mut auth.endpoint,
+        auth.account.as_deref(),
+        existing,
+        args.endpoint.is_some(),
+        auth.sas_derived_endpoint,
+        auth.selected_emulator,
+    );
 
-    if args.use_emulator {
+    let container_flag = args.container.take().filter(|v| !is_clear_flag(v));
+    auth.container = wiz.optional_text(
+        "Default container name",
+        container_flag,
+        auth.container.take(),
+        Some("Optional — leave empty to pass container per command (`remote:container/path`)"),
+    )?;
+
+    let mut prefix = args
+        .prefix
+        .take()
+        .or_else(|| existing.and_then(|a| a.prefix.clone()));
+    let mut access_tier = args
+        .access_tier
+        .take()
+        .or_else(|| existing.and_then(|a| a.access_tier.clone()));
+    if wiz.full_wizard
+        && prompt::confirm(
+            "Configure advanced options (prefix, custom endpoint, access tier)?",
+            false,
+        )?
+    {
+        prompt_advanced(&mut prefix, &mut auth.endpoint, &mut access_tier)?;
+    }
+
+    if auth.sas_url.as_deref().is_some_and(is_bare_sas_token)
+        && auth.account.is_none()
+        && auth.endpoint.is_none()
+    {
+        return Err(config_err(
+            "Azure Storage Account name (--account) or --endpoint is required when using a bare SAS token",
+        ));
+    }
+
+    let mut acfg = AzureblobRemoteConfig::new();
+    acfg.account = auth.account.clone();
+    acfg.container = auth.container;
+    acfg.prefix = prefix;
+    acfg.key = auth.key;
+    acfg.sas_url = auth.sas_url;
+    acfg.endpoint = auth.endpoint;
+    acfg.access_tier = access_tier;
+    acfg.anonymous = auth.anonymous;
+    // Keep keys the wizard never prompts for (cross-process coordination settings).
+    acfg.quota_group = existing.and_then(|a| a.quota_group.clone());
+    acfg.max_concurrent_processes = existing.and_then(|a| a.max_concurrent_processes);
+
+    let msg = format!(
+        "configured Azure Blob remote `{}` (account={}) in {}",
+        wiz.remote,
+        auth.account.as_deref().unwrap_or("sas/anonymous"),
+        wiz.ctx.paths.config_file.display()
+    );
+    wiz.finish(acfg.into(), &msg)
+}
+
+/// Account, container, endpoint and credentials of the remote while they are resolved.
+struct AzureAuthSettings {
+    account: Option<String>,
+    container: Option<String>,
+    endpoint: Option<String>,
+    key: Option<String>,
+    sas_url: Option<String>,
+    anonymous: Option<bool>,
+    /// The Azurite emulator was chosen, by flag or in the menu.
+    selected_emulator: bool,
+    /// `endpoint` was taken from a SAS URL.
+    sas_derived_endpoint: bool,
+}
+
+impl AzureAuthSettings {
+    /// Flags over the existing config, then what `--anonymous`, `--use-emulator` and
+    /// `--sas-url` imply for the other settings.
+    fn from_flags(args: &AzureblobAuthArgs, existing: Option<&AzureblobRemoteConfig>) -> Result<Self> {
+        let account = merge_optional_flag(
+            args.account.as_deref(),
+            existing.and_then(|a| a.account.as_deref()),
+        );
+        let container = merge_optional_flag(
+            args.container.as_deref(),
+            existing.and_then(|a| a.container.as_deref()),
+        );
+        let endpoint = merge_optional_flag(
+            args.endpoint.as_deref(),
+            existing.and_then(|a| a.endpoint.as_deref()),
+        );
+        let key = merge_flag_secret(args.key.clone(), existing.and_then(|a| a.key.as_deref()))?;
+        let sas_url = merge_flag_secret(
+            args.sas_url.clone(),
+            existing.and_then(|a| a.sas_url.as_deref()),
+        )?;
+        let anonymous = if args.anonymous {
+            Some(true)
+        } else if args.key.is_some() || args.sas_url.is_some() || args.use_emulator {
+            None
+        } else {
+            existing.and_then(|a| a.anonymous)
+        };
+        let mut auth = Self {
+            account,
+            container,
+            endpoint,
+            key,
+            sas_url,
+            anonymous,
+            selected_emulator: args.use_emulator,
+            sas_derived_endpoint: false,
+        };
+
+        if args.anonymous {
+            auth.key = clear_secret_opt(auth.key.as_deref());
+            auth.sas_url = clear_secret_opt(auth.sas_url.as_deref());
+        }
+        if args.use_emulator {
+            auth.apply_emulator_flag(args);
+        }
+        if let Some(ref raw_sas) = args.sas_url {
+            auth.apply_sas_url_flag(raw_sas, args);
+        } else if args.key.is_some() {
+            auth.sas_url = clear_secret_opt(auth.sas_url.as_deref());
+        }
+        Ok(auth)
+    }
+
+    /// `--use-emulator`: Azurite's well-known account, key and endpoint, except where a flag
+    /// sets them.
+    fn apply_emulator_flag(&mut self, args: &AzureblobAuthArgs) {
         if args.account.is_none() {
-            account = Some(AZURITE_ACCOUNT.to_string());
+            self.account = Some(AZURITE_ACCOUNT.to_string());
         }
         if args.key.is_none() && args.sas_url.is_none() {
-            let _ = clear_secret_opt(key.as_deref());
-            key = Some(AZURITE_KEY.to_string());
+            let _ = clear_secret_opt(self.key.as_deref());
+            self.key = Some(AZURITE_KEY.to_string());
         }
         if args.endpoint.is_none() {
-            endpoint = Some(AZURITE_ENDPOINT.to_string());
+            self.endpoint = Some(AZURITE_ENDPOINT.to_string());
         }
-        sas_url = clear_secret_opt(sas_url.as_deref());
-        anonymous = None;
+        self.sas_url = clear_secret_opt(self.sas_url.as_deref());
+        self.anonymous = None;
     }
 
-    if let Some(ref raw_sas) = args.sas_url {
+    /// `--sas-url`: a full SAS URL names the account, endpoint and container (unless a flag
+    /// sets them) and replaces any shared key.
+    fn apply_sas_url_flag(&mut self, raw_sas: &str, args: &AzureblobAuthArgs) {
         let meta = extract_sas_url_metadata(raw_sas);
         if args.account.is_none()
             && let Some(a) = meta.account
         {
-            account = Some(a);
+            self.account = Some(a);
         }
         if args.endpoint.is_none()
             && let Some(e) = meta.endpoint
         {
-            endpoint = Some(e);
-            sas_derived_endpoint = true;
+            self.endpoint = Some(e);
+            self.sas_derived_endpoint = true;
         }
         if args.container.is_none()
             && let Some(c) = meta.container
         {
-            container = Some(c);
+            self.container = Some(c);
         }
         if args.key.is_none() {
-            key = clear_secret_opt(key.as_deref());
+            self.key = clear_secret_opt(self.key.as_deref());
         }
-    } else if args.key.is_some() {
-        sas_url = clear_secret_opt(sas_url.as_deref());
     }
 
-    let has_auth_config = (anonymous == Some(true) && account.is_some())
-        || (account.is_some() && key.is_some())
-        || sas_url.is_some();
-
-    if wiz.full_wizard || (wiz.ctx.interactive && !has_auth_config) {
-        wiz.did_prompt = true;
-        let def_mode = if existing.as_ref().and_then(|a| a.anonymous) == Some(true) {
+    /// Ask for the authentication method and its settings.
+    fn prompt_method(
+        &mut self,
+        wiz: &mut PromptWizard<'_, '_>,
+        args: &AzureblobAuthArgs,
+        existing: Option<&AzureblobRemoteConfig>,
+    ) -> Result<()> {
+        let def_mode = if existing.and_then(|a| a.anonymous) == Some(true) {
             3
         } else if existing
-            .as_ref()
             .and_then(|a| a.endpoint.as_deref())
             .is_some_and(|e| e == AZURITE_ENDPOINT)
         {
             2
-        } else if sas_url.is_some() {
+        } else if self.sas_url.is_some() {
             1
         } else {
             0
@@ -257,179 +378,131 @@ pub(super) fn handle_auth(
                 .with_desc("Read-only access to public Azure Blob containers"),
         ];
         match prompt::select("Azure Blob authentication method", &mode_items, def_mode)? {
-            0 => {
-                anonymous = None;
-                sas_url = clear_secret_opt(sas_url.as_deref());
-                account =
-                    prompt::text("Azure Storage Account name", account.as_deref(), None, true)?;
-                key = wiz.prompt_secret(
-                    "Storage Account Shared Key (Base64)",
-                    key.as_deref(),
-                    true,
-                    None,
-                )?;
-            }
-            1 => {
-                anonymous = None;
-                key = clear_secret_opt(key.as_deref());
-                let has_sas = sas_url.as_deref().is_some_and(|s| !s.is_empty());
-                let sas_out = prompt::password(
-                    "SAS URL or query token",
-                    has_sas,
-                    true,
-                    Some("Full SAS URL automatically populates account, endpoint & container"),
-                )?;
-                if let prompt::SecretOutcome::Value(ref raw_sas) = sas_out {
-                    let meta = extract_sas_url_metadata(raw_sas);
-                    if let Some(a) = meta.account {
-                        account = Some(a);
-                    }
-                    if let Some(e) = meta.endpoint {
-                        endpoint = Some(e);
-                        sas_derived_endpoint = true;
-                    }
-                    if args.container.is_none()
-                        && let Some(c) = meta.container
-                    {
-                        container = Some(c);
-                    }
-                }
-                let prompt_account = should_prompt_sas_account(
-                    &sas_out,
-                    sas_url.as_deref(),
-                    account.as_deref(),
-                    endpoint.as_deref(),
-                );
-                sas_url = super::apply_secret_outcome(sas_out, sas_url.as_deref())?;
-                if prompt_account && args.account.is_none() {
-                    account = prompt::text(
-                        "Azure Storage Account name",
-                        account.as_deref(),
-                        Some("Required for bare `?sv=...` SAS tokens (leave empty only if using a custom endpoint)"),
-                        endpoint.is_none(),
-                    )?;
-                }
-            }
+            0 => self.prompt_shared_key(wiz),
+            1 => self.prompt_sas(args),
             2 => {
-                selected_emulator = true;
-                anonymous = None;
-                sas_url = clear_secret_opt(sas_url.as_deref());
-                let _ = clear_secret_opt(key.as_deref());
-                account = Some(AZURITE_ACCOUNT.to_string());
-                key = Some(AZURITE_KEY.to_string());
-                endpoint = Some(AZURITE_ENDPOINT.to_string());
-                prompt::tip(
-                    "Configured local Azurite emulator (`devstoreaccount1` @ 127.0.0.1:10000)",
-                );
+                self.choose_emulator();
+                Ok(())
             }
-            _ => {
-                anonymous = Some(true);
-                key = clear_secret_opt(key.as_deref());
-                sas_url = clear_secret_opt(sas_url.as_deref());
-                account =
-                    prompt::text("Azure Storage Account name", account.as_deref(), None, true)?;
+            _ => self.prompt_anonymous(),
+        }
+    }
+
+    fn prompt_shared_key(&mut self, wiz: &mut PromptWizard<'_, '_>) -> Result<()> {
+        self.anonymous = None;
+        self.sas_url = clear_secret_opt(self.sas_url.as_deref());
+        self.account = prompt::text("Azure Storage Account name", self.account.as_deref(), None, true)?;
+        self.key = wiz.prompt_secret(
+            "Storage Account Shared Key (Base64)",
+            self.key.as_deref(),
+            true,
+            None,
+        )?;
+        Ok(())
+    }
+
+    fn prompt_sas(&mut self, args: &AzureblobAuthArgs) -> Result<()> {
+        self.anonymous = None;
+        self.key = clear_secret_opt(self.key.as_deref());
+        let has_sas = self.sas_url.as_deref().is_some_and(|s| !s.is_empty());
+        let sas_out = prompt::password(
+            "SAS URL or query token",
+            has_sas,
+            true,
+            Some("Full SAS URL automatically populates account, endpoint & container"),
+        )?;
+        if let prompt::SecretOutcome::Value(ref raw_sas) = sas_out {
+            let meta = extract_sas_url_metadata(raw_sas);
+            if let Some(a) = meta.account {
+                self.account = Some(a);
+            }
+            if let Some(e) = meta.endpoint {
+                self.endpoint = Some(e);
+                self.sas_derived_endpoint = true;
+            }
+            if args.container.is_none()
+                && let Some(c) = meta.container
+            {
+                self.container = Some(c);
             }
         }
-    } else if !has_auth_config {
-        return Err(config_err(format!(
-            "Azure Blob remote `{}` requires `--account` + `--key`, `--sas-url`, `--use-emulator`, or `--anonymous --account <NAME>` (or run interactively in a terminal)",
-            wiz.remote
-        )));
+        let prompt_account = should_prompt_sas_account(
+            &sas_out,
+            self.sas_url.as_deref(),
+            self.account.as_deref(),
+            self.endpoint.as_deref(),
+        );
+        self.sas_url = super::apply_secret_outcome(sas_out, self.sas_url.as_deref())?;
+        if prompt_account && args.account.is_none() {
+            self.account = prompt::text(
+                "Azure Storage Account name",
+                self.account.as_deref(),
+                Some("Required for bare `?sv=...` SAS tokens (leave empty only if using a custom endpoint)"),
+                self.endpoint.is_none(),
+            )?;
+        }
+        Ok(())
     }
 
-    cleanup_stale_endpoint(
-        &mut endpoint,
-        account.as_deref(),
-        existing.as_ref(),
-        args.endpoint.is_some(),
-        sas_derived_endpoint,
-        selected_emulator,
-    );
+    fn choose_emulator(&mut self) {
+        self.selected_emulator = true;
+        self.anonymous = None;
+        self.sas_url = clear_secret_opt(self.sas_url.as_deref());
+        let _ = clear_secret_opt(self.key.as_deref());
+        self.account = Some(AZURITE_ACCOUNT.to_string());
+        self.key = Some(AZURITE_KEY.to_string());
+        self.endpoint = Some(AZURITE_ENDPOINT.to_string());
+        prompt::tip("Configured local Azurite emulator (`devstoreaccount1` @ 127.0.0.1:10000)");
+    }
 
-    let container_flag = args.container.filter(|v| !is_clear_flag(v));
-    container = wiz.optional_text(
-        "Default container name",
-        container_flag,
-        container,
-        Some("Optional — leave empty to pass container per command (`remote:container/path`)"),
+    fn prompt_anonymous(&mut self) -> Result<()> {
+        self.anonymous = Some(true);
+        self.key = clear_secret_opt(self.key.as_deref());
+        self.sas_url = clear_secret_opt(self.sas_url.as_deref());
+        self.account = prompt::text("Azure Storage Account name", self.account.as_deref(), None, true)?;
+        Ok(())
+    }
+}
+
+fn prompt_advanced(
+    prefix: &mut Option<String>,
+    endpoint: &mut Option<String>,
+    access_tier: &mut Option<String>,
+) -> Result<()> {
+    *prefix = prompt::text(
+        "Default blob prefix inside container",
+        prefix.as_deref(),
+        None,
+        false,
     )?;
-
-    let mut prefix = args
-        .prefix
-        .or_else(|| existing.as_ref().and_then(|a| a.prefix.clone()));
-    let mut access_tier = args
-        .access_tier
-        .or_else(|| existing.as_ref().and_then(|a| a.access_tier.clone()));
-    if wiz.full_wizard
-        && prompt::confirm(
-            "Configure advanced options (prefix, custom endpoint, access tier)?",
-            false,
-        )?
-    {
-        prefix = prompt::text(
-            "Default blob prefix inside container",
-            prefix.as_deref(),
-            None,
-            false,
-        )?;
-        endpoint = prompt::text(
-            "Custom Azure Blob service endpoint",
-            endpoint.as_deref(),
-            Some("Optional, e.g. https://<acct>.blob.core.chinacloudapi.cn"),
-            false,
-        )?;
-        let tier_items = [
-            SelectItem::new("Account default"),
-            SelectItem::new("Hot"),
-            SelectItem::new("Cool"),
-            SelectItem::new("Cold"),
-            SelectItem::new("Archive"),
-        ];
-        let def_tier = match access_tier.as_deref() {
-            Some(t) if t.eq_ignore_ascii_case("Hot") => 1,
-            Some(t) if t.eq_ignore_ascii_case("Cool") => 2,
-            Some(t) if t.eq_ignore_ascii_case("Cold") => 3,
-            Some(t) if t.eq_ignore_ascii_case("Archive") => 4,
-            _ => 0,
-        };
-        access_tier = match prompt::select("Blob access tier", &tier_items, def_tier)? {
-            1 => Some("Hot".to_string()),
-            2 => Some("Cool".to_string()),
-            3 => Some("Cold".to_string()),
-            4 => Some("Archive".to_string()),
-            _ => None,
-        };
-    }
-
-    if sas_url.as_deref().is_some_and(is_bare_sas_token)
-        && account.is_none()
-        && endpoint.is_none()
-    {
-        return Err(config_err(
-            "Azure Storage Account name (--account) or --endpoint is required when using a bare SAS token",
-        ));
-    }
-
-    let mut acfg = AzureblobRemoteConfig::new();
-    acfg.account = account.clone();
-    acfg.container = container;
-    acfg.prefix = prefix;
-    acfg.key = key;
-    acfg.sas_url = sas_url;
-    acfg.endpoint = endpoint;
-    acfg.access_tier = access_tier;
-    acfg.anonymous = anonymous;
-    // Keep keys the wizard never prompts for (cross-process coordination settings).
-    acfg.quota_group = existing.as_ref().and_then(|a| a.quota_group.clone());
-    acfg.max_concurrent_processes = existing.as_ref().and_then(|a| a.max_concurrent_processes);
-
-    let msg = format!(
-        "configured Azure Blob remote `{}` (account={}) in {}",
-        wiz.remote,
-        account.as_deref().unwrap_or("sas/anonymous"),
-        wiz.ctx.paths.config_file.display()
-    );
-    wiz.finish(acfg.into(), &msg)
+    *endpoint = prompt::text(
+        "Custom Azure Blob service endpoint",
+        endpoint.as_deref(),
+        Some("Optional, e.g. https://<acct>.blob.core.chinacloudapi.cn"),
+        false,
+    )?;
+    let tier_items = [
+        SelectItem::new("Account default"),
+        SelectItem::new("Hot"),
+        SelectItem::new("Cool"),
+        SelectItem::new("Cold"),
+        SelectItem::new("Archive"),
+    ];
+    let def_tier = match access_tier.as_deref() {
+        Some(t) if t.eq_ignore_ascii_case("Hot") => 1,
+        Some(t) if t.eq_ignore_ascii_case("Cool") => 2,
+        Some(t) if t.eq_ignore_ascii_case("Cold") => 3,
+        Some(t) if t.eq_ignore_ascii_case("Archive") => 4,
+        _ => 0,
+    };
+    *access_tier = match prompt::select("Blob access tier", &tier_items, def_tier)? {
+        1 => Some("Hot".to_string()),
+        2 => Some("Cool".to_string()),
+        3 => Some("Cold".to_string()),
+        4 => Some("Archive".to_string()),
+        _ => None,
+    };
+    Ok(())
 }
 
 #[async_trait]

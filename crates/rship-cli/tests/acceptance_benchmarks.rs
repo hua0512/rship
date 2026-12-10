@@ -426,6 +426,7 @@ impl StorageBackend for GeneratorBackend {
             supports_change_feed: false,
             supports_server_side_copy: false,
             default_write_qps: None,
+            io_profile: rship_core::types::IoProfile::NETWORK,
         }
     }
 
@@ -595,6 +596,7 @@ impl StorageBackend for VerifyingSinkBackend {
             supports_change_feed: false,
             supports_server_side_copy: false,
             default_write_qps: None,
+            io_profile: rship_core::types::IoProfile::NETWORK,
         }
     }
 
@@ -889,6 +891,7 @@ fn acceptance_gdrive_10gib_plan_meets_81_request_target_and_small_fast_path() {
         supports_change_feed: true,
         supports_server_side_copy: true,
         default_write_qps: Some(3),
+        io_profile: rship_core::types::IoProfile::NETWORK,
     };
 
     // 10 GiB upload: 1 session init + 80 × 128 MiB PUTs = 81 data requests (<= 81 target!).
@@ -1083,6 +1086,90 @@ fn acceptance_16_concurrent_transfers_strict_buffer_cap_and_rss_under_64mib() {
         assert!(
             peak_rss <= 64 * MIB,
             "measured Peak RSS ({:.2} MiB) exceeded 64 MiB ceiling",
+            (peak_rss as f64) / (MIB as f64)
+        );
+        eprintln!("{SUBPROCESS_MARKER}");
+    });
+}
+
+/// A warm local `sync` (second run, nothing to transfer) over 100,000 small files in
+/// 200 directories stays under 64 MiB peak RSS. The destination is larger than the
+/// pipelined path's in-memory snapshot, so it spills into the sync index mid-listing;
+/// that spill once copied a 65,536-entry map into a second buffer and peaked at ~80 MiB.
+#[test]
+fn acceptance_warm_local_sync_100k_files_stays_under_64mib_rss() {
+    if !is_isolated_subprocess() {
+        run_in_isolated_subprocess(
+            "acceptance_warm_local_sync_100k_files_stays_under_64mib_rss",
+            false,
+        );
+        return;
+    }
+
+    const DIRS: usize = 200;
+    const FILES_PER_DIR: usize = 500;
+    let tmp = TempDir::new().unwrap();
+    let src_dir = tmp.path().join("src");
+    let dst_dir = tmp.path().join("dst");
+    let mtime = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    for d in 0..DIRS {
+        for root in [&src_dir, &dst_dir] {
+            std::fs::create_dir_all(root.join(format!("d{d:03}"))).unwrap();
+        }
+        for f in 0..FILES_PER_DIR {
+            let rel = format!("d{d:03}/f{f:03}.txt");
+            let body = format!("file {rel}\n");
+            for root in [&src_dir, &dst_dir] {
+                let file = std::fs::File::create(root.join(&rel)).unwrap();
+                std::io::Write::write_all(&mut &file, body.as_bytes()).unwrap();
+                file.set_modified(mtime).unwrap();
+            }
+        }
+    }
+
+    let rt = build_lean_runtime();
+    rt.block_on(async move {
+        let state_dir = tmp.path().join("state");
+        let src = Arc::new(LocalBackend::new("src", &src_dir).unwrap());
+        let dst = Arc::new(LocalBackend::new("dst", &dst_dir).unwrap());
+        let actor = Arc::new(StateActor::open(&state_dir).unwrap());
+        let pool = BufferPool::new(16 * MIB as usize, 256 * 1024).unwrap();
+        let engine = TransferEngine::new(
+            src,
+            dst,
+            actor.clone(),
+            pool,
+            SystemClock::shared(),
+            CancelFlag::new(),
+        );
+        let run_dir = rship_state::LazyRunDir::new(state_dir.join("runs"), "warm-sync");
+        let index = Arc::new(SqliteSyncIndex::open_with_run_dir(
+            run_dir.clone(),
+            rship_state::DEFAULT_RAM_SPILL_THRESHOLD,
+        ));
+        let mut cfg = EngineConfig::new("warm-sync", JobMode::Sync, "src", "dst");
+        cfg.delete = true;
+        cfg.scratch_dir = Some(Arc::new(run_dir));
+
+        let report = engine.run(&cfg, index).await.unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.files_transferred, 0);
+        assert_eq!(report.files_skipped, (DIRS * FILES_PER_DIR) as u64);
+        assert_eq!(report.items_deleted, 0);
+        actor.flush().await.unwrap();
+
+        let peak_rss = peak_process_rss_bytes()
+            .expect("peak RSS measurement must be supported on Linux, macOS, and Windows");
+        eprintln!(
+            "[benchmark] warm_local_sync files={} alloc={} peak_rss={:.2} MiB",
+            DIRS * FILES_PER_DIR,
+            allocator_label(),
+            (peak_rss as f64) / (MIB as f64)
+        );
+        assert!(
+            peak_rss <= 64 * MIB,
+            "warm local sync of {} files: Peak RSS {:.2} MiB exceeded 64 MiB ceiling",
+            DIRS * FILES_PER_DIR,
             (peak_rss as f64) / (MIB as f64)
         );
         eprintln!("{SUBPROCESS_MARKER}");

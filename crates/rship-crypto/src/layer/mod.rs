@@ -11,7 +11,7 @@ use bytes::Bytes;
 #[cfg(test)]
 use framing::{MAX_GLOBAL_ENCRYPT_PIPELINES, encrypt_pipeline_slots};
 use framing::{
-    build_fast_encrypt_stream, ciphertext_offset_for_plaintext, ciphertext_part_len,
+    StreamSegment, build_fast_encrypt_stream, ciphertext_offset_for_plaintext, ciphertext_part_len,
     equal_ct_part_size, map_sequential_ct_offset, plaintext_offset_from_ciphertext,
     skip_ciphertext_prefix, split_ciphertext_stream, strip_inner_prefix,
 };
@@ -35,8 +35,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::OnceCell;
 
-use crate::filename::{FilenameEncryption, decrypt_rel_path, encrypt_rel_path};
+use crate::filename::{
+    FilenameEncryption, MAX_PLAINTEXT_SEGMENT_LEN, decrypt_rel_path, encrypt_rel_path,
+};
 use crate::keys::CryptoKeys;
+use crate::stream::ledger::NonceLedger;
 use crate::stream::{
     CIPHERTEXT_CHUNK_LEN, HEADER_LEN, PLAINTEXT_CHUNK_LEN, StreamHeader, ciphertext_size,
     max_plaintext_for_ciphertext, plaintext_size,
@@ -152,6 +155,73 @@ impl AbortedOps {
     }
 }
 
+/// Upload sessions whose [`NonceLedger`] is kept in memory at once.
+const MAX_LIVE_LEDGERS: usize = 1024;
+/// Evicted sessions remembered so that resuming one fails closed instead of starting a blank
+/// ledger.
+const MAX_FORGOTTEN_SESSIONS: usize = 4096;
+
+/// Nonce ledgers of the upload sessions this process has encrypted for, keyed by the
+/// session's random nonce prefix.
+#[derive(Default)]
+struct SessionLedgers {
+    live: HashMap<[u8; 16], Arc<NonceLedger>>,
+    order: VecDeque<[u8; 16]>,
+    forgotten: HashSet<[u8; 16]>,
+    forgotten_order: VecDeque<[u8; 16]>,
+}
+
+impl SessionLedgers {
+    fn insert(&mut self, prefix: [u8; 16], block_cap: usize) -> Arc<NonceLedger> {
+        let ledger = Arc::new(NonceLedger::new(block_cap));
+        if self.live.insert(prefix, ledger.clone()).is_none() {
+            self.order.push_back(prefix);
+        }
+        while self.live.len() > MAX_LIVE_LEDGERS {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            if self.live.remove(&old).is_some() && self.forgotten.insert(old) {
+                self.forgotten_order.push_back(old);
+                while self.forgotten.len() > MAX_FORGOTTEN_SESSIONS {
+                    if let Some(f) = self.forgotten_order.pop_front() {
+                        self.forgotten.remove(&f);
+                    }
+                }
+            }
+        }
+        ledger
+    }
+
+    /// Ledger of an existing session. A session this process has never seen (resumed from
+    /// the journal of another process) starts a fresh ledger; one whose ledger was evicted
+    /// fails closed so the engine restarts it with a new nonce.
+    fn get(&mut self, prefix: [u8; 16], block_cap: usize) -> Result<Arc<NonceLedger>> {
+        if let Some(l) = self.live.get(&prefix) {
+            return Ok(l.clone());
+        }
+        if self.forgotten.contains(&prefix) {
+            return Err(Error::session_expired(
+                "upload session state was evicted; restarting the upload with a fresh nonce",
+            ));
+        }
+        Ok(self.insert(prefix, block_cap))
+    }
+
+    fn remove(&mut self, prefix: &[u8; 16]) {
+        if self.live.remove(prefix).is_some() {
+            self.order.retain(|p| p != prefix);
+        }
+    }
+}
+
+fn session_nonce_prefix(nonce_prefix_hex: &str) -> Result<[u8; 16]> {
+    let raw = hex::decode(nonce_prefix_hex)
+        .map_err(|e| Error::protocol(format!("decode nonce_prefix: {e}")))?;
+    raw.try_into()
+        .map_err(|_| Error::protocol("invalid nonce_prefix length"))
+}
+
 /// Transparent STREAM OAE2 encryption wrapper around any [`StorageBackend`].
 #[derive(Clone)]
 pub struct CryptoBackend {
@@ -162,6 +232,8 @@ pub struct CryptoBackend {
     equal_parts_state: Arc<StdMutex<HashMap<String, EqualPartsCarry>>>,
     seq_align_state: Arc<StdMutex<HashMap<String, SeqAlignState>>>,
     aborted_ops: Arc<StdMutex<AbortedOps>>,
+    ledgers: Arc<StdMutex<SessionLedgers>>,
+    ledger_block_cap: usize,
 }
 
 impl CryptoBackend {
@@ -179,7 +251,27 @@ impl CryptoBackend {
             equal_parts_state: Arc::new(StdMutex::new(HashMap::new())),
             seq_align_state: Arc::new(StdMutex::new(HashMap::new())),
             aborted_ops: Arc::new(StdMutex::new(AbortedOps::default())),
+            ledgers: Arc::new(StdMutex::new(SessionLedgers::default())),
+            ledger_block_cap: NonceLedger::DEFAULT_BLOCK_CAP,
         })
+    }
+
+    #[cfg(test)]
+    fn with_ledger_block_cap(mut self, cap: usize) -> Self {
+        self.ledger_block_cap = cap;
+        self
+    }
+
+    fn session_ledger(&self, nonce_prefix: [u8; 16]) -> Result<Arc<NonceLedger>> {
+        lock_unpoisoned(&self.ledgers).get(nonce_prefix, self.ledger_block_cap)
+    }
+
+    fn drop_session_ledger(&self, op: &OperationRecord) {
+        if let Ok(meta) = serde_json::from_str::<CryptoSessionMeta>(&op.backend_meta)
+            && let Ok(prefix) = session_nonce_prefix(&meta.nonce_prefix_hex)
+        {
+            lock_unpoisoned(&self.ledgers).remove(&prefix);
+        }
     }
 
     fn is_aborted(&self, op_id: &str) -> bool {
@@ -234,6 +326,33 @@ impl CryptoBackend {
     fn to_inner_rel(&self, pt_rel: &RelPath) -> Result<RelPath> {
         let enc = encrypt_rel_path(&self.keys, self.cfg.filename_encryption, pt_rel)?;
         Ok(self.cfg.inner_prefix.join_path(&enc))
+    }
+
+    /// Reject names whose encrypted form would exceed the inner backend's 255-byte or
+    /// 255-character per-name limit, before anything reaches the backend. Only paths being
+    /// created are checked, so existing objects (which could never have been written with
+    /// such names on these backends) stay readable either way.
+    fn check_new_path(&self, pt_rel: &RelPath) -> Result<()> {
+        if self.cfg.filename_encryption != FilenameEncryption::Standard {
+            return Ok(());
+        }
+        let kind = self.inner.kind();
+        if !matches!(kind, "local" | "sftp" | "webdav" | "onedrive") {
+            return Ok(());
+        }
+        for seg in pt_rel.segments() {
+            if seg.len() > MAX_PLAINTEXT_SEGMENT_LEN {
+                return Err(Error::invalid_path(format!(
+                    "cannot create `{seg}` in encrypted remote `{}`: it is {} bytes, but with \
+                     filename encryption each file or folder name is limited to \
+                     {MAX_PLAINTEXT_SEGMENT_LEN} bytes so that its encrypted form fits the \
+                     255-character name limit of the `{kind}` backend",
+                    self.cfg.remote_name,
+                    seg.len()
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn encrypt_backend_path(&self, path: &BackendPath) -> Result<BackendPath> {
@@ -336,6 +455,624 @@ impl CryptoBackend {
     }
 }
 
+/// The error every upload step returns once `abort_upload` has run for its session.
+fn session_aborted() -> Error {
+    Error::session_expired("upload session aborted")
+}
+
+/// One plaintext chunk of a resumable session, sealed into its ciphertext stream.
+struct SealedChunk {
+    part_number: u32,
+    /// Plaintext offset and length of the chunk, and plaintext size of the whole upload.
+    offset: u64,
+    len: u64,
+    total_size: u64,
+    is_final: bool,
+    /// Ciphertext offset and length of the chunk when uploaded one-to-one (the first chunk
+    /// carries the stream header), and the ciphertext size of the whole upload.
+    ct_offset: u64,
+    ct_len: u64,
+    ct_total: u64,
+    ciphertext: ByteStream,
+}
+
+impl SealedChunk {
+    /// Plaintext offset the engine continues from once this chunk is accepted.
+    fn end_offset(&self) -> u64 {
+        self.offset + self.len
+    }
+}
+
+/// Where one sealed chunk lands among equal-sized inner parts.
+struct EqualPartSlot {
+    /// Ciphertext carried over from the previous chunk; it starts this part.
+    carry: Vec<u8>,
+    /// Inner offset of this part.
+    offset: u64,
+    /// Size of every non-final inner part.
+    part_size: u64,
+    /// Carry plus this chunk's ciphertext.
+    total_emit: u64,
+}
+
+/// Insert `part`, replacing an earlier upload of the same part number.
+fn upsert_part(parts: &mut Vec<CompletedPart>, part: CompletedPart) {
+    if let Some(existing) = parts.iter_mut().find(|p| p.part_number == part.part_number) {
+        *existing = part;
+    } else {
+        parts.push(part);
+    }
+}
+
+impl CryptoBackend {
+    /// Encrypt one chunk of a resumable session and hand it to the inner backend, checking
+    /// every block against the session's nonce `ledger` before it leaves this process.
+    async fn upload_chunk_sealed(
+        &self,
+        op: &OperationRecord,
+        chunk: ChunkUpload,
+        inner_op: OperationRecord,
+        meta: CryptoSessionMeta,
+        nonce_prefix: [u8; 16],
+        ledger: Arc<NonceLedger>,
+    ) -> Result<ChunkAck> {
+        if self.is_aborted(&op.op_id) {
+            return Err(session_aborted());
+        }
+        let sealed = self.seal_chunk(chunk, nonce_prefix, ledger)?;
+        let op_id = op.op_id.as_str();
+        if let Some(align) = meta.seq_align_bytes {
+            return self
+                .upload_seq_aligned(op_id, &inner_op, sealed, align)
+                .await;
+        }
+        if meta.equal_non_final_parts {
+            return self
+                .upload_equal_part(op_id, &inner_op, sealed, meta.plaintext_chunk_size)
+                .await;
+        }
+        self.upload_one_to_one(op_id, &inner_op, sealed).await
+    }
+
+    /// Check the chunk's plaintext geometry and start encrypting it under the session's
+    /// nonce prefix, at the block index its offset gives.
+    fn seal_chunk(
+        &self,
+        chunk: ChunkUpload,
+        nonce_prefix: [u8; 16],
+        ledger: Arc<NonceLedger>,
+    ) -> Result<SealedChunk> {
+        if chunk.offset > 0 && !chunk.offset.is_multiple_of(PLAINTEXT_CHUNK_LEN as u64) {
+            return Err(Error::invalid_geometry(format!(
+                "crypto upload_chunk offset ({}) must be a multiple of {PLAINTEXT_CHUNK_LEN}",
+                chunk.offset
+            )));
+        }
+        let end_pt = chunk
+            .offset
+            .checked_add(chunk.len)
+            .ok_or_else(|| Error::invalid_geometry("chunk offset + len overflow"))?;
+        let is_final = end_pt == chunk.total_size;
+        if !is_final && !chunk.len.is_multiple_of(PLAINTEXT_CHUNK_LEN as u64) {
+            return Err(Error::invalid_geometry(format!(
+                "non-final crypto chunk length ({}) must be a multiple of {PLAINTEXT_CHUNK_LEN}",
+                chunk.len
+            )));
+        }
+
+        let header = StreamHeader::from_nonce_prefix(nonce_prefix);
+
+        let ct_offset = ciphertext_offset_for_plaintext(chunk.offset)?;
+        let ct_len = ciphertext_part_len(chunk.offset, chunk.len, chunk.total_size)?;
+        let ct_total = ciphertext_size(chunk.total_size)?;
+        let segment = StreamSegment {
+            first_block: chunk.offset / (PLAINTEXT_CHUNK_LEN as u64),
+            pt_len: chunk.len,
+            emit_header: chunk.offset == 0,
+            is_final,
+        };
+
+        let ciphertext = build_fast_encrypt_stream(
+            chunk.body,
+            &self.keys.data_key,
+            header,
+            segment,
+            Some(ledger),
+        );
+        Ok(SealedChunk {
+            part_number: chunk.part_number,
+            offset: chunk.offset,
+            len: chunk.len,
+            total_size: chunk.total_size,
+            is_final,
+            ct_offset,
+            ct_len,
+            ct_total,
+            ciphertext,
+        })
+    }
+
+    /// Inner backends without alignment rules take each chunk's ciphertext as one chunk at
+    /// the matching ciphertext offset.
+    async fn upload_one_to_one(
+        &self,
+        op_id: &str,
+        inner_op: &OperationRecord,
+        sealed: SealedChunk,
+    ) -> Result<ChunkAck> {
+        let ack = self
+            .inner_upload_chunk_checked(
+                op_id,
+                inner_op,
+                ChunkUpload::new(
+                    sealed.part_number,
+                    sealed.ct_offset,
+                    sealed.ct_len,
+                    sealed.ct_total,
+                    sealed.ciphertext,
+                ),
+            )
+            .await?;
+
+        let completed = match ack.completed {
+            Some(e) => Some(self.decrypt_entry(e)?),
+            None => None,
+        };
+        let next_offset = ack
+            .next_offset
+            .map(|ct_off| plaintext_offset_from_ciphertext(ct_off, sealed.total_size));
+
+        Ok(ChunkAck {
+            next_offset,
+            etag: ack.etag,
+            completed,
+            checksum: ack.checksum,
+        })
+    }
+
+    /// Sequential inner sessions that only accept multiples of `align` bytes (e.g. 256 KiB
+    /// on Google Drive): send the aligned part of the carried-over and new ciphertext, and
+    /// carry the unaligned tail into the next chunk.
+    async fn upload_seq_aligned(
+        &self,
+        op_id: &str,
+        inner_op: &OperationRecord,
+        sealed: SealedChunk,
+        align: u64,
+    ) -> Result<ChunkAck> {
+        let (prev_carry, inner_offset, skip_leading_ct) = {
+            let aborted = lock_unpoisoned(&self.aborted_ops);
+            if aborted.contains(op_id) {
+                return Err(session_aborted());
+            }
+            let mut states = lock_unpoisoned(&self.seq_align_state);
+            let st = states.entry(op_id.to_string()).or_default();
+            (st.carry.clone(), st.inner_offset, st.skip_leading_ct)
+        };
+        let next_offset = sealed.end_offset();
+        let ct_after_skip = sealed
+            .ct_len
+            .checked_sub(skip_leading_ct)
+            .ok_or_else(|| Error::protocol("skip_leading_ct exceeds chunk ciphertext len"))?;
+        let enc_trimmed = skip_ciphertext_prefix(sealed.ciphertext, skip_leading_ct);
+        let avail = (prev_carry.len() as u64)
+            .checked_add(ct_after_skip)
+            .ok_or_else(|| Error::invalid_geometry("seq-align avail overflow"))?;
+
+        if sealed.is_final {
+            let tail_buf = Arc::new(StdMutex::new(Vec::new()));
+            let part_stream = split_ciphertext_stream(prev_carry, enc_trimmed, avail, tail_buf);
+            let ack = self
+                .inner_upload_chunk_checked(
+                    op_id,
+                    inner_op,
+                    ChunkUpload::new(
+                        sealed.part_number,
+                        inner_offset,
+                        avail,
+                        sealed.ct_total,
+                        part_stream,
+                    ),
+                )
+                .await?;
+            {
+                let aborted = lock_unpoisoned(&self.aborted_ops);
+                lock_unpoisoned(&self.seq_align_state).remove(op_id);
+                if aborted.contains(op_id) {
+                    return Err(session_aborted());
+                }
+            }
+            let completed = match ack.completed {
+                Some(e) => Some(self.decrypt_entry(e)?),
+                None => None,
+            };
+            return Ok(ChunkAck {
+                next_offset: Some(sealed.total_size),
+                etag: ack.etag,
+                completed,
+                checksum: ack.checksum,
+            });
+        }
+
+        if avail < align {
+            // Not even one aligned unit yet: keep it all as carry.
+            let mut carry = prev_carry;
+            let mut s = enc_trimmed;
+            while let Some(item) = s.next().await {
+                if self.is_aborted(op_id) {
+                    return Err(session_aborted());
+                }
+                carry.extend_from_slice(&item?);
+            }
+            self.store_seq_align_state(
+                op_id,
+                SeqAlignState {
+                    carry,
+                    inner_offset,
+                    skip_leading_ct: 0,
+                },
+            )?;
+            return Ok(ChunkAck {
+                next_offset: Some(next_offset),
+                etag: None,
+                completed: None,
+                checksum: None,
+            });
+        }
+
+        let emit_len = (avail / align) * align;
+        let expected_tail = (avail - emit_len) as usize;
+        let tail_buf = Arc::new(StdMutex::new(Vec::with_capacity(expected_tail)));
+        let part_stream =
+            split_ciphertext_stream(prev_carry, enc_trimmed, emit_len, tail_buf.clone());
+
+        let ack = self
+            .inner_upload_chunk_checked(
+                op_id,
+                inner_op,
+                ChunkUpload::new(
+                    sealed.part_number,
+                    inner_offset,
+                    emit_len,
+                    sealed.ct_total,
+                    part_stream,
+                ),
+            )
+            .await?;
+        let tail = std::mem::take(&mut *lock_unpoisoned(&tail_buf));
+        if tail.len() != expected_tail {
+            return Err(Error::protocol(format!(
+                "seq-align carry mismatch: got {} bytes, expected {expected_tail}",
+                tail.len()
+            )));
+        }
+
+        let expected_next_ct = inner_offset + emit_len;
+        let server_next_ct = ack.next_offset.unwrap_or(expected_next_ct);
+        if server_next_ct != expected_next_ct {
+            // The server kept a different amount: resume from the block holding its offset.
+            let (pt_off, skip_ct) = map_sequential_ct_offset(server_next_ct, sealed.total_size);
+            self.store_seq_align_state(
+                op_id,
+                SeqAlignState {
+                    carry: Vec::new(),
+                    inner_offset: server_next_ct,
+                    skip_leading_ct: skip_ct,
+                },
+            )?;
+            return Ok(ChunkAck {
+                next_offset: Some(pt_off),
+                etag: ack.etag,
+                completed: None,
+                checksum: ack.checksum,
+            });
+        }
+
+        self.store_seq_align_state(
+            op_id,
+            SeqAlignState {
+                carry: tail,
+                inner_offset: expected_next_ct,
+                skip_leading_ct: 0,
+            },
+        )?;
+        Ok(ChunkAck {
+            next_offset: Some(next_offset),
+            etag: ack.etag,
+            completed: None,
+            checksum: ack.checksum,
+        })
+    }
+
+    /// Replace `op_id`'s seq-align state, unless the session was aborted or its state
+    /// dropped meanwhile. The abort lock is held across the update, so a racing
+    /// `abort_upload` either lands first (and this fails) or clears the new state.
+    fn store_seq_align_state(&self, op_id: &str, state: SeqAlignState) -> Result<()> {
+        let aborted = lock_unpoisoned(&self.aborted_ops);
+        if aborted.contains(op_id) {
+            return Err(session_aborted());
+        }
+        let mut states = lock_unpoisoned(&self.seq_align_state);
+        let st = states.get_mut(op_id).ok_or_else(|| {
+            Error::session_expired("seq-align upload session state removed while in flight")
+        })?;
+        *st = state;
+        Ok(())
+    }
+
+    /// Inner multipart backends that need equal-sized non-final parts (e.g. R2): every
+    /// part is exactly the ciphertext of `plaintext_chunk_size`, so the 32-byte stream
+    /// header shifts a 32-byte ciphertext tail from each part into the next one.
+    async fn upload_equal_part(
+        &self,
+        op_id: &str,
+        inner_op: &OperationRecord,
+        sealed: SealedChunk,
+        plaintext_chunk_size: u64,
+    ) -> Result<ChunkAck> {
+        let ct_part_size = equal_ct_part_size(plaintext_chunk_size)?;
+        let prev_carry = {
+            let aborted = lock_unpoisoned(&self.aborted_ops);
+            if aborted.contains(op_id) {
+                return Err(session_aborted());
+            }
+            let states = lock_unpoisoned(&self.equal_parts_state);
+            let st = states.get(op_id).ok_or_else(|| {
+                Error::session_expired("missing equal-parts carry state; restarting")
+            })?;
+            if sealed.offset == 0 {
+                Vec::new()
+            } else if st.carry.len() == HEADER_LEN {
+                st.carry.clone()
+            } else {
+                return Err(Error::session_expired(
+                    "missing 32-byte equal-parts carry; restarting",
+                ));
+            }
+        };
+        let total_emit = (prev_carry.len() as u64)
+            .checked_add(sealed.ct_len)
+            .ok_or_else(|| Error::invalid_geometry("equal-part emit len overflow"))?;
+        let part_offset = u64::from(sealed.part_number.saturating_sub(1))
+            .checked_mul(ct_part_size)
+            .ok_or_else(|| Error::invalid_geometry("equal-part offset overflow"))?;
+        let next_offset = sealed.end_offset();
+        let slot = EqualPartSlot {
+            carry: prev_carry,
+            offset: part_offset,
+            part_size: ct_part_size,
+            total_emit,
+        };
+
+        if !sealed.is_final || total_emit > ct_part_size {
+            self.upload_full_equal_part(op_id, inner_op, sealed, slot)
+                .await?;
+        } else {
+            self.upload_last_equal_part(op_id, inner_op, sealed, slot)
+                .await?;
+        }
+
+        Ok(ChunkAck {
+            next_offset: Some(next_offset),
+            etag: None,
+            completed: None,
+            checksum: None,
+        })
+    }
+
+    /// Upload one full-size part and keep the ciphertext beyond it as the next part's
+    /// carry; a final chunk whose ciphertext overflows the part sends that tail as one more
+    /// (last) part.
+    async fn upload_full_equal_part(
+        &self,
+        op_id: &str,
+        inner_op: &OperationRecord,
+        sealed: SealedChunk,
+        slot: EqualPartSlot,
+    ) -> Result<()> {
+        let EqualPartSlot {
+            carry: prev_carry,
+            offset: part_offset,
+            part_size: ct_part_size,
+            total_emit,
+        } = slot;
+        let tail_buf = Arc::new(StdMutex::new(Vec::with_capacity(HEADER_LEN)));
+        let part_stream = split_ciphertext_stream(
+            prev_carry,
+            sealed.ciphertext,
+            ct_part_size,
+            tail_buf.clone(),
+        );
+        let ack = self
+            .inner_upload_chunk_checked(
+                op_id,
+                inner_op,
+                ChunkUpload::new(
+                    sealed.part_number,
+                    part_offset,
+                    ct_part_size,
+                    sealed.ct_total,
+                    part_stream,
+                ),
+            )
+            .await?;
+        let etag = ack.etag.ok_or_else(|| {
+            Error::protocol(format!(
+                "inner equal-part upload missing ETag for part {}",
+                sealed.part_number
+            ))
+        })?;
+        let tail = std::mem::take(&mut *lock_unpoisoned(&tail_buf));
+        let expected_tail = (total_emit - ct_part_size) as usize;
+        if tail.len() != expected_tail {
+            return Err(Error::protocol(format!(
+                "equal-part carry mismatch: got {} bytes, expected {expected_tail}",
+                tail.len()
+            )));
+        }
+
+        let mut new_parts = vec![CompletedPart {
+            part_number: sealed.part_number,
+            offset: part_offset,
+            length: ct_part_size,
+            etag,
+            checksum: ack.checksum,
+        }];
+
+        let next_carry = if sealed.is_final {
+            let tail_len = tail.len() as u64;
+            let tail_pn = sealed.part_number + 1;
+            let tail_offset = part_offset + ct_part_size;
+            let tail_stream: ByteStream =
+                Box::pin(futures::stream::once(async move { Ok(Bytes::from(tail)) }));
+            let tail_ack = self
+                .inner_upload_chunk_checked(
+                    op_id,
+                    inner_op,
+                    ChunkUpload::new(tail_pn, tail_offset, tail_len, sealed.ct_total, tail_stream),
+                )
+                .await?;
+            let tail_etag = tail_ack.etag.ok_or_else(|| {
+                Error::protocol(format!(
+                    "inner equal-part upload missing ETag for final tail part {tail_pn}"
+                ))
+            })?;
+            new_parts.push(CompletedPart {
+                part_number: tail_pn,
+                offset: tail_offset,
+                length: tail_len,
+                etag: tail_etag,
+                checksum: tail_ack.checksum,
+            });
+            Vec::new()
+        } else {
+            tail
+        };
+
+        self.update_equal_parts_state(op_id, |st| {
+            st.carry = next_carry;
+            for np in new_parts {
+                upsert_part(&mut st.completed_parts, np);
+            }
+        })
+    }
+
+    /// The final chunk fits in one last (short) part with its carry.
+    async fn upload_last_equal_part(
+        &self,
+        op_id: &str,
+        inner_op: &OperationRecord,
+        sealed: SealedChunk,
+        slot: EqualPartSlot,
+    ) -> Result<()> {
+        let EqualPartSlot {
+            carry: prev_carry,
+            offset: part_offset,
+            total_emit,
+            ..
+        } = slot;
+        let tail_buf = Arc::new(StdMutex::new(Vec::new()));
+        let part_stream =
+            split_ciphertext_stream(prev_carry, sealed.ciphertext, total_emit, tail_buf);
+        let ack = self
+            .inner_upload_chunk_checked(
+                op_id,
+                inner_op,
+                ChunkUpload::new(
+                    sealed.part_number,
+                    part_offset,
+                    total_emit,
+                    sealed.ct_total,
+                    part_stream,
+                ),
+            )
+            .await?;
+        let etag = ack.etag.ok_or_else(|| {
+            Error::protocol(format!(
+                "inner equal-part upload missing ETag for final part {}",
+                sealed.part_number
+            ))
+        })?;
+        let cp = CompletedPart {
+            part_number: sealed.part_number,
+            offset: part_offset,
+            length: total_emit,
+            etag,
+            checksum: ack.checksum,
+        };
+        self.update_equal_parts_state(op_id, |st| {
+            st.carry.clear();
+            upsert_part(&mut st.completed_parts, cp);
+        })
+    }
+
+    /// Apply `update` to `op_id`'s equal-parts state, unless the session was aborted or its
+    /// state dropped meanwhile. The abort lock is held across the update, so a racing
+    /// `abort_upload` either lands first (and this fails) or clears the updated state.
+    fn update_equal_parts_state(
+        &self,
+        op_id: &str,
+        update: impl FnOnce(&mut EqualPartsCarry),
+    ) -> Result<()> {
+        let aborted = lock_unpoisoned(&self.aborted_ops);
+        if aborted.contains(op_id) {
+            return Err(session_aborted());
+        }
+        let mut states = lock_unpoisoned(&self.equal_parts_state);
+        let st = states.get_mut(op_id).ok_or_else(|| {
+            Error::session_expired("equal-parts upload session state removed while in flight")
+        })?;
+        update(st);
+        Ok(())
+    }
+
+    async fn finish_upload_inner(
+        &self,
+        op: &OperationRecord,
+        parts: &[CompletedPart],
+    ) -> Result<Entry> {
+        let (inner_op, meta) = self.map_op_to_inner(op)?;
+        if self.is_aborted(&op.op_id) {
+            return Err(Error::session_expired("upload session aborted"));
+        }
+        let mapped_parts: Vec<CompletedPart> = if meta.equal_non_final_parts {
+            let mut completed_parts = {
+                let states = lock_unpoisoned(&self.equal_parts_state);
+                let st = states.get(&op.op_id).ok_or_else(|| {
+                    Error::session_expired("missing equal-parts manifest during finish_upload")
+                })?;
+                st.completed_parts.clone()
+            };
+            completed_parts.sort_by_key(|p| p.part_number);
+            completed_parts
+        } else {
+            parts
+                .iter()
+                .map(|p| {
+                    let ct_off = ciphertext_offset_for_plaintext(p.offset).unwrap_or(0);
+                    let ct_len = ciphertext_part_len(p.offset, p.length, meta.plaintext_total_size)
+                        .unwrap_or(p.length);
+                    CompletedPart {
+                        part_number: p.part_number,
+                        offset: ct_off,
+                        length: ct_len,
+                        etag: p.etag.clone(),
+                        checksum: p.checksum.clone(),
+                    }
+                })
+                .collect()
+        };
+        let entry = self.inner.finish_upload(&inner_op, &mapped_parts).await?;
+        {
+            let mut aborted = lock_unpoisoned(&self.aborted_ops);
+            aborted.clear(&op.op_id);
+            lock_unpoisoned(&self.equal_parts_state).remove(&op.op_id);
+            lock_unpoisoned(&self.seq_align_state).remove(&op.op_id);
+        }
+        self.decrypt_entry(entry)
+    }
+}
+
 #[async_trait]
 impl StorageBackend for CryptoBackend {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
@@ -372,6 +1109,11 @@ impl StorageBackend for CryptoBackend {
     fn capabilities(&self) -> Capabilities {
         let mut caps = self.inner.capabilities();
         let mut force_sequential = false;
+        // Not itself a filesystem (reads decrypt through a range reader, writes encrypt), but
+        // the bytes land wherever the inner backend puts them.
+        caps.io_profile = rship_core::types::IoProfile::NETWORK
+            .with_local_disk_backed(caps.io_profile.local_disk_backed)
+            .with_encrypts_content(true);
         caps.hashes = vec![];
         caps.supports_server_side_copy = false;
         caps.supports_range_read = true;
@@ -401,6 +1143,24 @@ impl StorageBackend for CryptoBackend {
                 ChunkAlignment::MultipleOf {
                     align_bytes: align,
                     max_chunk_bytes: adjusted_max,
+                }
+            }
+            // Sequential uploads map plaintext part N to ciphertext part N, so the inner
+            // part cap applies unchanged.
+            ChunkAlignment::MultipleOfMaxParts {
+                align_bytes: inner_align,
+                max_chunk_bytes,
+                max_parts,
+            } => {
+                let safe_ct = max_chunk_bytes.saturating_sub(inner_align.saturating_mul(2));
+                let safe_pt = (safe_ct.saturating_mul(PLAINTEXT_CHUNK_LEN as u64))
+                    / (CIPHERTEXT_CHUNK_LEN as u64);
+                let adjusted_max = ((safe_pt / align).max(1)) * align;
+                caps.default_chunk_size = caps.default_chunk_size.min(adjusted_max);
+                ChunkAlignment::MultipleOfMaxParts {
+                    align_bytes: align,
+                    max_chunk_bytes: adjusted_max,
+                    max_parts,
                 }
             }
             ChunkAlignment::MinSizeWithMaxParts {
@@ -550,6 +1310,7 @@ impl StorageBackend for CryptoBackend {
     }
 
     async fn mkdir(&self, path: &RelPath) -> Result<()> {
+        self.check_new_path(path)?;
         let enc = self.to_inner_rel(path)?;
         self.inner.mkdir(&enc).await
     }
@@ -579,6 +1340,33 @@ impl StorageBackend for CryptoBackend {
             })
             .collect();
         Ok(mapped)
+    }
+
+    async fn delete_batch_detailed(
+        &self,
+        paths: &[BackendPath],
+    ) -> Result<rship_core::backend::DeleteBatchOutcome> {
+        if paths.is_empty() {
+            return Ok(rship_core::backend::DeleteBatchOutcome::default());
+        }
+        let mut enc_paths = Vec::with_capacity(paths.len());
+        let mut map = std::collections::HashMap::with_capacity(paths.len());
+        for bp in paths {
+            let enc = self.encrypt_backend_path(bp)?;
+            map.insert(enc.nfc_path.as_str().to_string(), bp.clone());
+            enc_paths.push(enc);
+        }
+        let inner = self.inner.delete_batch_detailed(&enc_paths).await?;
+        let orig =
+            |enc_bp: BackendPath| map.get(enc_bp.nfc_path.as_str()).cloned().unwrap_or(enc_bp);
+        Ok(rship_core::backend::DeleteBatchOutcome::new(
+            inner
+                .failures
+                .into_iter()
+                .map(|(enc_bp, err)| (orig(enc_bp), err))
+                .collect(),
+            inner.already_gone.into_iter().map(orig).collect(),
+        ))
     }
 
     async fn compute_hash(&self, _path: &BackendPath, _kind: HashKind) -> Result<Option<Checksum>> {
@@ -657,7 +1445,7 @@ impl StorageBackend for CryptoBackend {
                 &enc_path,
                 entry.size,
                 ct_len,
-                self.keys.data_key,
+                self.keys.clone(),
                 &self.read_pool,
             )
             .await?;
@@ -682,24 +1470,25 @@ impl StorageBackend for CryptoBackend {
     }
 
     async fn put_single_shot(&self, init: &UploadInit, body: ByteStream) -> Result<Entry> {
+        self.check_new_path(&init.dst_path)?;
         let header = StreamHeader::generate_random();
         let ct_size = ciphertext_size(init.total_size)?;
         let inner_init = self.inner_upload_init(init, ct_size.max(1))?;
 
+        // Every attempt draws a fresh random header, so no nonce ledger is needed here.
         let enc_stream = build_fast_encrypt_stream(
             body,
-            self.keys.data_key,
+            &self.keys.data_key,
             header,
-            0,
-            init.total_size,
-            true,
-            true,
+            StreamSegment::whole(init.total_size),
+            None,
         );
         let entry = self.inner.put_single_shot(&inner_init, enc_stream).await?;
         self.decrypt_entry(entry)
     }
 
     async fn begin_upload(&self, init: &UploadInit) -> Result<UploadSessionInit> {
+        self.check_new_path(&init.dst_path)?;
         if init.total_size > 0
             && !init
                 .planned_chunk_size
@@ -738,6 +1527,7 @@ impl StorageBackend for CryptoBackend {
         let inner_init = self.inner_upload_init(init, ct_planned_chunk)?;
 
         let opened = self.inner.begin_upload(&inner_init).await?;
+        lock_unpoisoned(&self.ledgers).insert(header.nonce_prefix, self.ledger_block_cap);
         {
             let mut aborted = lock_unpoisoned(&self.aborted_ops);
             aborted.clear(&init.op_id);
@@ -850,462 +1640,24 @@ impl StorageBackend for CryptoBackend {
         if self.is_aborted(&op.op_id) {
             return Err(Error::session_expired("upload session aborted"));
         }
-        if chunk.offset > 0 && !chunk.offset.is_multiple_of(PLAINTEXT_CHUNK_LEN as u64) {
-            return Err(Error::invalid_geometry(format!(
-                "crypto upload_chunk offset ({}) must be a multiple of {PLAINTEXT_CHUNK_LEN}",
-                chunk.offset
-            )));
-        }
-        let end_pt = chunk
-            .offset
-            .checked_add(chunk.len)
-            .ok_or_else(|| Error::invalid_geometry("chunk offset + len overflow"))?;
-        let is_final = end_pt == chunk.total_size;
-        if !is_final && !chunk.len.is_multiple_of(PLAINTEXT_CHUNK_LEN as u64) {
-            return Err(Error::invalid_geometry(format!(
-                "non-final crypto chunk length ({}) must be a multiple of {PLAINTEXT_CHUNK_LEN}",
-                chunk.len
-            )));
-        }
-
-        let raw_prefix = hex::decode(&meta.nonce_prefix_hex)
-            .map_err(|e| Error::protocol(format!("decode nonce_prefix: {e}")))?;
-        let mut nonce_prefix = [0u8; 16];
-        if raw_prefix.len() != 16 {
-            return Err(Error::protocol("invalid nonce_prefix length"));
-        }
-        nonce_prefix.copy_from_slice(&raw_prefix);
-        let header = StreamHeader::from_nonce_prefix(nonce_prefix);
-
-        let ct_offset = ciphertext_offset_for_plaintext(chunk.offset)?;
-        let ct_len = ciphertext_part_len(chunk.offset, chunk.len, chunk.total_size)?;
-        let ct_total = ciphertext_size(chunk.total_size)?;
-        let start_chunk_idx = chunk.offset / (PLAINTEXT_CHUNK_LEN as u64);
-        let emit_header = chunk.offset == 0;
-
-        let enc_stream = build_fast_encrypt_stream(
-            chunk.body,
-            self.keys.data_key,
-            header,
-            start_chunk_idx,
-            chunk.len,
-            emit_header,
-            is_final,
-        );
-
-        if let Some(align) = meta.seq_align_bytes {
-            let (prev_carry, inner_offset, skip_leading_ct) = {
-                let aborted = lock_unpoisoned(&self.aborted_ops);
-                if aborted.contains(&op.op_id) {
-                    return Err(Error::session_expired("upload session aborted"));
-                }
-                let mut states = lock_unpoisoned(&self.seq_align_state);
-                let st = states.entry(op.op_id.clone()).or_default();
-                (st.carry.clone(), st.inner_offset, st.skip_leading_ct)
-            };
-            let ct_after_skip = ct_len
-                .checked_sub(skip_leading_ct)
-                .ok_or_else(|| Error::protocol("skip_leading_ct exceeds chunk ciphertext len"))?;
-            let enc_trimmed = skip_ciphertext_prefix(enc_stream, skip_leading_ct);
-            let avail = (prev_carry.len() as u64)
-                .checked_add(ct_after_skip)
-                .ok_or_else(|| Error::invalid_geometry("seq-align avail overflow"))?;
-
-            if is_final {
-                let tail_buf = Arc::new(StdMutex::new(Vec::new()));
-                let part_stream = split_ciphertext_stream(prev_carry, enc_trimmed, avail, tail_buf);
-                let ack = self
-                    .inner_upload_chunk_checked(
-                        &op.op_id,
-                        &inner_op,
-                        ChunkUpload::new(
-                            chunk.part_number,
-                            inner_offset,
-                            avail,
-                            ct_total,
-                            part_stream,
-                        ),
-                    )
-                    .await?;
-                {
-                    let aborted = lock_unpoisoned(&self.aborted_ops);
-                    lock_unpoisoned(&self.seq_align_state).remove(&op.op_id);
-                    if aborted.contains(&op.op_id) {
-                        return Err(Error::session_expired("upload session aborted"));
-                    }
-                }
-                let completed = match ack.completed {
-                    Some(e) => Some(self.decrypt_entry(e)?),
-                    None => None,
-                };
-                return Ok(ChunkAck {
-                    next_offset: Some(chunk.total_size),
-                    etag: ack.etag,
-                    completed,
-                    checksum: ack.checksum,
-                });
-            }
-
-            if avail < align {
-                let mut carry = prev_carry;
-                let mut s = enc_trimmed;
-                while let Some(item) = s.next().await {
-                    if self.is_aborted(&op.op_id) {
-                        return Err(Error::session_expired("upload session aborted"));
-                    }
-                    carry.extend_from_slice(&item?);
-                }
-                {
-                    let aborted = lock_unpoisoned(&self.aborted_ops);
-                    if aborted.contains(&op.op_id) {
-                        return Err(Error::session_expired("upload session aborted"));
-                    }
-                    let mut states = lock_unpoisoned(&self.seq_align_state);
-                    let st = states.get_mut(&op.op_id).ok_or_else(|| {
-                        Error::session_expired(
-                            "seq-align upload session state removed while in flight",
-                        )
-                    })?;
-                    st.carry = carry;
-                    st.inner_offset = inner_offset;
-                    st.skip_leading_ct = 0;
-                }
-                return Ok(ChunkAck {
-                    next_offset: Some(chunk.offset + chunk.len),
-                    etag: None,
-                    completed: None,
-                    checksum: None,
-                });
-            }
-
-            let emit_len = (avail / align) * align;
-            let expected_tail = (avail - emit_len) as usize;
-            let tail_buf = Arc::new(StdMutex::new(Vec::with_capacity(expected_tail)));
-            let part_stream =
-                split_ciphertext_stream(prev_carry, enc_trimmed, emit_len, tail_buf.clone());
-
-            let ack = self
-                .inner_upload_chunk_checked(
-                    &op.op_id,
-                    &inner_op,
-                    ChunkUpload::new(
-                        chunk.part_number,
-                        inner_offset,
-                        emit_len,
-                        ct_total,
-                        part_stream,
-                    ),
-                )
-                .await?;
-            let tail = std::mem::take(&mut *lock_unpoisoned(&tail_buf));
-            if tail.len() != expected_tail {
-                return Err(Error::protocol(format!(
-                    "seq-align carry mismatch: got {} bytes, expected {expected_tail}",
-                    tail.len()
-                )));
-            }
-
-            let expected_next_ct = inner_offset + emit_len;
-            let server_next_ct = ack.next_offset.unwrap_or(expected_next_ct);
-            if server_next_ct != expected_next_ct {
-                let (pt_off, skip_ct) = map_sequential_ct_offset(server_next_ct, chunk.total_size);
-                {
-                    let aborted = lock_unpoisoned(&self.aborted_ops);
-                    if aborted.contains(&op.op_id) {
-                        return Err(Error::session_expired("upload session aborted"));
-                    }
-                    let mut states = lock_unpoisoned(&self.seq_align_state);
-                    let st = states.get_mut(&op.op_id).ok_or_else(|| {
-                        Error::session_expired(
-                            "seq-align upload session state removed while in flight",
-                        )
-                    })?;
-                    *st = SeqAlignState {
-                        carry: Vec::new(),
-                        inner_offset: server_next_ct,
-                        skip_leading_ct: skip_ct,
-                    };
-                }
-                return Ok(ChunkAck {
-                    next_offset: Some(pt_off),
-                    etag: ack.etag,
-                    completed: None,
-                    checksum: ack.checksum,
-                });
-            }
-
-            {
-                let aborted = lock_unpoisoned(&self.aborted_ops);
-                if aborted.contains(&op.op_id) {
-                    return Err(Error::session_expired("upload session aborted"));
-                }
-                let mut states = lock_unpoisoned(&self.seq_align_state);
-                let st = states.get_mut(&op.op_id).ok_or_else(|| {
-                    Error::session_expired("seq-align upload session state removed while in flight")
-                })?;
-                *st = SeqAlignState {
-                    carry: tail,
-                    inner_offset: expected_next_ct,
-                    skip_leading_ct: 0,
-                };
-            }
-            return Ok(ChunkAck {
-                next_offset: Some(chunk.offset + chunk.len),
-                etag: ack.etag,
-                completed: None,
-                checksum: ack.checksum,
-            });
-        }
-
-        if meta.equal_non_final_parts {
-            let ct_part_size = equal_ct_part_size(meta.plaintext_chunk_size)?;
-            let prev_carry = {
-                let aborted = lock_unpoisoned(&self.aborted_ops);
-                if aborted.contains(&op.op_id) {
-                    return Err(Error::session_expired("upload session aborted"));
-                }
-                let states = lock_unpoisoned(&self.equal_parts_state);
-                let st = states.get(&op.op_id).ok_or_else(|| {
-                    Error::session_expired("missing equal-parts carry state; restarting")
-                })?;
-                if chunk.offset == 0 {
-                    Vec::new()
-                } else if st.carry.len() == HEADER_LEN {
-                    st.carry.clone()
-                } else {
-                    return Err(Error::session_expired(
-                        "missing 32-byte equal-parts carry; restarting",
-                    ));
-                }
-            };
-            let total_emit = (prev_carry.len() as u64)
-                .checked_add(ct_len)
-                .ok_or_else(|| Error::invalid_geometry("equal-part emit len overflow"))?;
-            let part_offset = u64::from(chunk.part_number.saturating_sub(1))
-                .checked_mul(ct_part_size)
-                .ok_or_else(|| Error::invalid_geometry("equal-part offset overflow"))?;
-
-            if !is_final || total_emit > ct_part_size {
-                let tail_buf = Arc::new(StdMutex::new(Vec::with_capacity(HEADER_LEN)));
-                let part_stream =
-                    split_ciphertext_stream(prev_carry, enc_stream, ct_part_size, tail_buf.clone());
-                let ack = self
-                    .inner_upload_chunk_checked(
-                        &op.op_id,
-                        &inner_op,
-                        ChunkUpload::new(
-                            chunk.part_number,
-                            part_offset,
-                            ct_part_size,
-                            ct_total,
-                            part_stream,
-                        ),
-                    )
-                    .await?;
-                let etag = ack.etag.ok_or_else(|| {
-                    Error::protocol(format!(
-                        "inner equal-part upload missing ETag for part {}",
-                        chunk.part_number
-                    ))
-                })?;
-                let tail = std::mem::take(&mut *lock_unpoisoned(&tail_buf));
-                let expected_tail = (total_emit - ct_part_size) as usize;
-                if tail.len() != expected_tail {
-                    return Err(Error::protocol(format!(
-                        "equal-part carry mismatch: got {} bytes, expected {expected_tail}",
-                        tail.len()
-                    )));
-                }
-
-                let mut new_parts = vec![CompletedPart {
-                    part_number: chunk.part_number,
-                    offset: part_offset,
-                    length: ct_part_size,
-                    etag,
-                    checksum: ack.checksum,
-                }];
-
-                let next_carry = if is_final {
-                    let tail_len = tail.len() as u64;
-                    let tail_pn = chunk.part_number + 1;
-                    let tail_offset = part_offset + ct_part_size;
-                    let tail_stream: ByteStream =
-                        Box::pin(futures::stream::once(async move { Ok(Bytes::from(tail)) }));
-                    let tail_ack = self
-                        .inner_upload_chunk_checked(
-                            &op.op_id,
-                            &inner_op,
-                            ChunkUpload::new(tail_pn, tail_offset, tail_len, ct_total, tail_stream),
-                        )
-                        .await?;
-                    let tail_etag = tail_ack.etag.ok_or_else(|| {
-                        Error::protocol(format!(
-                            "inner equal-part upload missing ETag for final tail part {tail_pn}"
-                        ))
-                    })?;
-                    new_parts.push(CompletedPart {
-                        part_number: tail_pn,
-                        offset: tail_offset,
-                        length: tail_len,
-                        etag: tail_etag,
-                        checksum: tail_ack.checksum,
-                    });
-                    Vec::new()
-                } else {
-                    tail
-                };
-
-                {
-                    let aborted = lock_unpoisoned(&self.aborted_ops);
-                    if aborted.contains(&op.op_id) {
-                        return Err(Error::session_expired("upload session aborted"));
-                    }
-                    let mut states = lock_unpoisoned(&self.equal_parts_state);
-                    let st = states.get_mut(&op.op_id).ok_or_else(|| {
-                        Error::session_expired(
-                            "equal-parts upload session state removed while in flight",
-                        )
-                    })?;
-                    st.carry = next_carry;
-                    for np in new_parts {
-                        if let Some(existing) = st
-                            .completed_parts
-                            .iter_mut()
-                            .find(|p| p.part_number == np.part_number)
-                        {
-                            *existing = np;
-                        } else {
-                            st.completed_parts.push(np);
-                        }
-                    }
-                }
-            } else {
-                let tail_buf = Arc::new(StdMutex::new(Vec::new()));
-                let part_stream =
-                    split_ciphertext_stream(prev_carry, enc_stream, total_emit, tail_buf);
-                let ack = self
-                    .inner_upload_chunk_checked(
-                        &op.op_id,
-                        &inner_op,
-                        ChunkUpload::new(
-                            chunk.part_number,
-                            part_offset,
-                            total_emit,
-                            ct_total,
-                            part_stream,
-                        ),
-                    )
-                    .await?;
-                let etag = ack.etag.ok_or_else(|| {
-                    Error::protocol(format!(
-                        "inner equal-part upload missing ETag for final part {}",
-                        chunk.part_number
-                    ))
-                })?;
-                let cp = CompletedPart {
-                    part_number: chunk.part_number,
-                    offset: part_offset,
-                    length: total_emit,
-                    etag,
-                    checksum: ack.checksum,
-                };
-                let aborted = lock_unpoisoned(&self.aborted_ops);
-                if aborted.contains(&op.op_id) {
-                    return Err(Error::session_expired("upload session aborted"));
-                }
-                let mut states = lock_unpoisoned(&self.equal_parts_state);
-                let st = states.get_mut(&op.op_id).ok_or_else(|| {
-                    Error::session_expired(
-                        "equal-parts upload session state removed while in flight",
-                    )
-                })?;
-                st.carry.clear();
-                if let Some(existing) = st
-                    .completed_parts
-                    .iter_mut()
-                    .find(|p| p.part_number == cp.part_number)
-                {
-                    *existing = cp;
-                } else {
-                    st.completed_parts.push(cp);
-                }
-            }
-
-            return Ok(ChunkAck {
-                next_offset: Some(chunk.offset + chunk.len),
-                etag: None,
-                completed: None,
-                checksum: None,
-            });
-        }
-
+        let nonce_prefix = session_nonce_prefix(&meta.nonce_prefix_hex)?;
+        let ledger = self.session_ledger(nonce_prefix)?;
+        let first_block = chunk.offset / (PLAINTEXT_CHUNK_LEN as u64);
+        let blocks = chunk.len.div_ceil(PLAINTEXT_CHUNK_LEN as u64).max(1);
         let ack = self
-            .inner_upload_chunk_checked(
-                &op.op_id,
-                &inner_op,
-                ChunkUpload::new(chunk.part_number, ct_offset, ct_len, ct_total, enc_stream),
-            )
+            .upload_chunk_sealed(op, chunk, inner_op, meta, nonce_prefix, ledger.clone())
             .await?;
-
-        let completed = match ack.completed {
-            Some(e) => Some(self.decrypt_entry(e)?),
-            None => None,
-        };
-        let next_offset = ack
-            .next_offset
-            .map(|ct_off| plaintext_offset_from_ciphertext(ct_off, chunk.total_size));
-
-        Ok(ChunkAck {
-            next_offset,
-            etag: ack.etag,
-            completed,
-            checksum: ack.checksum,
-        })
+        ledger.ack(first_block..first_block.saturating_add(blocks));
+        Ok(ack)
     }
 
     async fn finish_upload(&self, op: &OperationRecord, parts: &[CompletedPart]) -> Result<Entry> {
-        let (inner_op, meta) = self.map_op_to_inner(op)?;
-        if self.is_aborted(&op.op_id) {
-            return Err(Error::session_expired("upload session aborted"));
-        }
-        let mapped_parts: Vec<CompletedPart> = if meta.equal_non_final_parts {
-            let mut completed_parts = {
-                let states = lock_unpoisoned(&self.equal_parts_state);
-                let st = states.get(&op.op_id).ok_or_else(|| {
-                    Error::session_expired("missing equal-parts manifest during finish_upload")
-                })?;
-                st.completed_parts.clone()
-            };
-            completed_parts.sort_by_key(|p| p.part_number);
-            completed_parts
-        } else {
-            parts
-                .iter()
-                .map(|p| {
-                    let ct_off = ciphertext_offset_for_plaintext(p.offset).unwrap_or(0);
-                    let ct_len = ciphertext_part_len(p.offset, p.length, meta.plaintext_total_size)
-                        .unwrap_or(p.length);
-                    CompletedPart {
-                        part_number: p.part_number,
-                        offset: ct_off,
-                        length: ct_len,
-                        etag: p.etag.clone(),
-                        checksum: p.checksum.clone(),
-                    }
-                })
-                .collect()
-        };
-        let entry = self.inner.finish_upload(&inner_op, &mapped_parts).await?;
-        {
-            let mut aborted = lock_unpoisoned(&self.aborted_ops);
-            aborted.clear(&op.op_id);
-            lock_unpoisoned(&self.equal_parts_state).remove(&op.op_id);
-            lock_unpoisoned(&self.seq_align_state).remove(&op.op_id);
-        }
-        self.decrypt_entry(entry)
+        let entry = self.finish_upload_inner(op, parts).await?;
+        self.drop_session_ledger(op);
+        Ok(entry)
     }
-
     async fn abort_upload(&self, op: &OperationRecord) -> Result<()> {
+        self.drop_session_ledger(op);
         {
             let mut aborted = lock_unpoisoned(&self.aborted_ops);
             aborted.mark_aborted(&op.op_id);
@@ -1364,12 +1716,10 @@ impl StorageBackend for CryptoBackend {
                 "invalid rename target name `{new_name}`"
             )));
         }
+        let new_rel = RelPath::parse(new_name)?;
+        self.check_new_path(&new_rel)?;
         let enc_path = self.encrypt_backend_path(path)?;
-        let enc_new_rel = encrypt_rel_path(
-            &self.keys,
-            self.cfg.filename_encryption,
-            &RelPath::parse(new_name)?,
-        )?;
+        let enc_new_rel = encrypt_rel_path(&self.keys, self.cfg.filename_encryption, &new_rel)?;
         let entry = self.inner.rename(&enc_path, enc_new_rel.as_str()).await?;
         self.decrypt_entry(entry)
     }

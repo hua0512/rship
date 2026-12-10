@@ -482,6 +482,7 @@ async fn gdrive_shared_drive_sets_corpora_and_drive_id_params() {
             },
         );
         g.start_page_token = "sd-tok-1".into();
+        g.shared_drive_ids.insert("0ASharedDrive42".into());
         g.changes_by_token.insert(
             "sd-tok-1".into(),
             MockChangePage {
@@ -3400,16 +3401,17 @@ async fn gdrive_prefix_over_8_hop_shortcut_chain_returns_empty() {
 
     backend.bootstrap_inventory().await.unwrap();
 
-    let entries: Vec<_> = backend
+    // An unresolvable prefix (shortcut chain over 8 hops) is `NotFound`, never a listing.
+    match backend
         .list_stream(&RelPath::parse("deep_sc.txt").unwrap(), false)
         .await
-        .unwrap()
-        .collect::<Vec<_>>()
-        .await;
-    assert!(
-        entries.is_empty(),
-        "prefix listing of >8-hop shortcut chain must return empty, got {entries:?}"
-    );
+    {
+        Err(e) => assert_eq!(e.kind, rship_core::ErrorKind::NotFound, "{e}"),
+        Ok(s) => {
+            let entries: Vec<_> = s.collect().await;
+            panic!("prefix listing of >8-hop shortcut chain must be NotFound, got {entries:?}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -4368,6 +4370,7 @@ async fn phase3_shared_drive_distinct_root_folders_and_views_isolate_inventory_s
     {
         let mut g = srv.state.lock().unwrap();
         g.start_page_token = "tok-iso-0".into();
+        g.shared_drive_ids.insert("drive-shared-1".into());
         for (id, name, parent, mime) in [
             ("sub_a", "team_a", "drive-shared-1", FOLDER_MIME),
             ("sub_b", "team_b", "drive-shared-1", FOLDER_MIME),

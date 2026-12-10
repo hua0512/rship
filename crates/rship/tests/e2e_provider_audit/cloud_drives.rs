@@ -4762,6 +4762,28 @@ async fn tier2_dropbox_delete_batch_async_job_polling_and_root_delete_blocked() 
     let check_calls = Arc::new(AtomicUsize::new(0));
     let check_c = check_calls.clone();
     let srv = MockHttpServer::start_with_handler(move |req| {
+        // `delete_batch` looks every path up first so folders keep the non-recursive
+        // delete contract; both paths here are files.
+        if req.path == "/api/2/files/get_metadata" && req.method == "POST" {
+            let path = req.body_json().unwrap()["path"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            return MockAction::Respond(MockResponse::json(
+                200,
+                &serde_json::json!({
+                    ".tag": "file",
+                    "id": format!("id:{path}"),
+                    "name": path.trim_start_matches('/'),
+                    "path_lower": path,
+                    "path_display": path,
+                    "size": 1,
+                    "rev": "015f00000001",
+                    "server_modified": "2026-01-01T00:00:00Z",
+                    "client_modified": "2026-01-01T00:00:00Z"
+                }),
+            ));
+        }
         if req.path == "/api/2/files/delete_batch" && req.method == "POST" {
             return MockAction::Respond(MockResponse::json(
                 200,

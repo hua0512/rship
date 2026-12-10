@@ -142,7 +142,7 @@ axum.workspace = true
 hex.workspace = true
 md-5.workspace = true
 rand.workspace = true
-rship-core = { version = "0.1.1", path = "../rship-core", features = ["test-utils"] }
+rship-core = { version = "0.1.2", path = "../rship-core", features = ["test-utils"] }
 rship-state.workspace = true
 sha2.workspace = true
 tempfile.workspace = true

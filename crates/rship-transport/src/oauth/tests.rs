@@ -1503,3 +1503,167 @@ async fn phase6_repeated_refresh_drains_share_one_budget_and_announce_the_wait()
     drop(again);
     clear_notice_hook();
 }
+
+// --- Review 2026-12: token persistence edge cases -------------------------------------
+
+/// Mock token endpoint: accepts only `expected_rt`, answers with a fresh access token and
+/// the given raw `refresh_token` JSON value (e.g. `""` or `null`), recording every
+/// refresh token it was sent.
+async fn spawn_token_endpoint(
+    expected_rt: &'static str,
+    returned_rt: serde_json::Value,
+) -> (std::net::SocketAddr, Arc<StdMutex<Vec<String>>>) {
+    let sent: Arc<StdMutex<Vec<String>>> = Arc::default();
+    let sent_c = sent.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = Router::new().route(
+        "/token",
+        post(move |Form(params): Form<HashMap<String, String>>| {
+            let sent_c = sent_c.clone();
+            let calls = calls.clone();
+            let returned_rt = returned_rt.clone();
+            async move {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let rt = params.get("refresh_token").cloned().unwrap_or_default();
+                sent_c.lock().unwrap().push(rt.clone());
+                if rt != expected_rt {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "error": "invalid_grant" })),
+                    );
+                }
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "access_token": format!("acc-{n}"),
+                        "refresh_token": returned_rt,
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                    })),
+                )
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (addr, sent)
+}
+
+fn expired_token(access: &str, refresh: Option<&str>) -> OAuthToken {
+    OAuthToken {
+        access_token: access.into(),
+        refresh_token: refresh.map(str::to_string),
+        token_type: "Bearer".into(),
+        expires_at_unix_secs: 1_699_999_000,
+        scope: None,
+    }
+}
+
+/// Finding 8a: a refresh response carrying `"refresh_token": ""` must keep the existing
+/// refresh token instead of persisting the empty string (which would make the next
+/// refresh fail permanently).
+#[tokio::test]
+async fn oauth2_empty_refresh_token_in_refresh_response_keeps_existing_token() {
+    let (addr, sent) = spawn_token_endpoint("rt-0", serde_json::json!("")).await;
+    let store = Arc::new(InMemoryTokenStore::new(Some(expired_token(
+        "acc-0",
+        Some("rt-0"),
+    ))));
+    let clock = Arc::new(VirtualClock::new(1_700_000_000));
+    let mgr = OAuth2TokenManager::new(
+        make_refresh_cfg(format!("http://{addr}/token")),
+        HttpTransport::new(TransportConfig::default()).unwrap(),
+        store.clone(),
+        clock.clone(),
+    )
+    .unwrap();
+
+    assert_eq!(mgr.access_token().await.unwrap(), "acc-1");
+    let persisted = store.load().unwrap().unwrap();
+    assert_eq!(persisted.refresh_token.as_deref(), Some("rt-0"));
+
+    clock.advance(std::time::Duration::from_secs(7200));
+    assert_eq!(mgr.access_token().await.unwrap(), "acc-2");
+    assert_eq!(*sent.lock().unwrap(), vec!["rt-0", "rt-0"]);
+}
+
+/// Finding 8b: the re-read under the refresh lock must not let a persisted record without
+/// a refresh token replace a usable one held in memory.
+#[tokio::test]
+async fn oauth2_disk_record_without_refresh_token_does_not_replace_memory() {
+    let (addr, sent) = spawn_token_endpoint("rt-0", serde_json::Value::Null).await;
+    let store = Arc::new(InMemoryTokenStore::new(Some(expired_token(
+        "acc-0",
+        Some("rt-0"),
+    ))));
+    let clock = Arc::new(VirtualClock::new(1_700_000_000));
+    let mgr = OAuth2TokenManager::new(
+        make_refresh_cfg(format!("http://{addr}/token")),
+        HttpTransport::new(TransportConfig::default()).unwrap(),
+        store.clone(),
+        clock.clone(),
+    )
+    .unwrap();
+    assert_eq!(mgr.access_token().await.unwrap(), "acc-1");
+
+    // Something (an older rship, another tool, a manual edit) rewrites the record without
+    // a refresh token. The in-memory refresh token is still the only usable credential.
+    store
+        .save(&expired_token("acc-1", None))
+        .expect("overwrite token record");
+    let refreshed = mgr.force_refresh("acc-1").await;
+    assert_eq!(refreshed.unwrap(), "acc-2");
+    assert_eq!(*sent.lock().unwrap(), vec!["rt-0", "rt-0"]);
+    let persisted = store.load().unwrap().unwrap();
+    assert_eq!(persisted.refresh_token.as_deref(), Some("rt-0"));
+}
+
+/// Finding 8d: temp files abandoned by a killed writer contain tokens; a later save sweeps
+/// stale ones (and only stale ones belonging to this token file).
+#[test]
+fn file_token_store_sweeps_stale_temp_files_but_keeps_fresh_and_foreign_ones() {
+    let tmp = TempDirGuard::new("sweep");
+    let tok_path = tmp.path().join("token.json");
+    let stale = tmp.path().join(".token.json.4242.7.tmp");
+    let fresh = tmp.path().join(".token.json.4243.1.tmp");
+    let foreign = tmp.path().join(".other.json.4242.7.tmp");
+    for p in [&stale, &fresh, &foreign] {
+        std::fs::write(
+            p,
+            br#"{"access_token":"leaked","refresh_token":"leaked-rt"}"#,
+        )
+        .unwrap();
+    }
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 3600);
+    for p in [&stale, &foreign] {
+        std::fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+
+    let store = FileTokenStore::new(&tok_path);
+    store.save(&expired_token("acc", Some("rt"))).unwrap();
+
+    assert!(
+        !stale.exists(),
+        "stale temp file with token material must be swept"
+    );
+    assert!(
+        fresh.exists(),
+        "a fresh temp file may belong to a live writer"
+    );
+    assert!(
+        foreign.exists(),
+        "temp files of other token files are not ours to sweep"
+    );
+    assert_eq!(
+        store.load().unwrap().unwrap().refresh_token.as_deref(),
+        Some("rt")
+    );
+}

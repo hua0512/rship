@@ -58,6 +58,7 @@ async fn crypto_over_equal_non_final_parts_backend_succeeds_and_decrypts_bit_exa
                 supports_change_feed: false,
                 supports_server_side_copy: false,
                 default_write_qps: None,
+                io_profile: rship_core::types::IoProfile::NETWORK,
             }
         }
         async fn stat(&self, path: &BackendPath) -> Result<Option<Entry>> {
@@ -358,6 +359,7 @@ async fn crypto_over_gdrive_256k_aligned_sequential_backend_streams_and_resumes_
                 supports_change_feed: false,
                 supports_server_side_copy: false,
                 default_write_qps: None,
+                io_profile: rship_core::types::IoProfile::NETWORK,
             }
         }
         async fn stat(&self, path: &BackendPath) -> Result<Option<Entry>> {
@@ -722,6 +724,7 @@ impl StorageBackend for ConfigurableSeqAlignMock {
             supports_change_feed: false,
             supports_server_side_copy: false,
             default_write_qps: None,
+            io_profile: rship_core::types::IoProfile::NETWORK,
         }
     }
     async fn stat(&self, path: &BackendPath) -> Result<Option<Entry>> {
@@ -892,7 +895,7 @@ impl StorageBackend for ConfigurableSeqAlignMock {
     }
 }
 
-fn make_op_record(
+pub(super) fn make_op_record(
     op_id: &str,
     rel: RelPath,
     total_size: u64,
@@ -1207,6 +1210,7 @@ async fn crypto_equal_non_final_parts_query_upload_aligns_and_clamps_confirmed_o
                 supports_change_feed: false,
                 supports_server_side_copy: false,
                 default_write_qps: None,
+                io_profile: rship_core::types::IoProfile::NETWORK,
             }
         }
         async fn stat(&self, path: &BackendPath) -> Result<Option<Entry>> {
@@ -1500,6 +1504,7 @@ async fn crypto_equal_non_final_parts_finish_upload_retains_manifest_on_retryabl
                 supports_change_feed: false,
                 supports_server_side_copy: false,
                 default_write_qps: None,
+                io_profile: rship_core::types::IoProfile::NETWORK,
             }
         }
         async fn stat(&self, path: &BackendPath) -> Result<Option<Entry>> {
@@ -1774,6 +1779,7 @@ async fn crypto_equal_non_final_parts_finish_upload_retains_manifest_on_retryabl
                 supports_change_feed: false,
                 supports_server_side_copy: false,
                 default_write_qps: None,
+                io_profile: rship_core::types::IoProfile::NETWORK,
             }
         }
         async fn stat(&self, _path: &BackendPath) -> Result<Option<Entry>> {
@@ -1979,6 +1985,7 @@ async fn crypto_abort_upload_prevents_inflight_upload_chunk_zombie_state() {
                 supports_change_feed: false,
                 supports_server_side_copy: false,
                 default_write_qps: None,
+                io_profile: rship_core::types::IoProfile::NETWORK,
             }
         }
         async fn stat(&self, _path: &BackendPath) -> Result<Option<Entry>> {
@@ -2342,6 +2349,7 @@ async fn crypto_minmax_parts_capabilities_and_roundtrip_respect_ciphertext_expan
                 supports_change_feed: false,
                 supports_server_side_copy: false,
                 default_write_qps: None,
+                io_profile: rship_core::types::IoProfile::NETWORK,
             }
         }
         async fn stat(&self, path: &BackendPath) -> Result<Option<Entry>> {
@@ -2822,5 +2830,116 @@ async fn crypto_minmax_parts_capabilities_and_roundtrip_respect_ciphertext_expan
             .map(|i| ((i * 23 + 1) % 251) as u8)
             .collect();
         run_manual_multipart(&crypto, &format!("neq_{label}.bin"), &payload, max_bytes).await;
+    }
+}
+
+#[test]
+fn crypto_keeps_the_inner_part_cap_of_a_part_capped_sequential_backend() {
+    use rship_core::types::ChunkAlignment;
+
+    /// A local backend that advertises Nextcloud's chunk numbering limit.
+    struct PartCapped(LocalBackend);
+
+    #[async_trait]
+    impl StorageBackend for PartCapped {
+        fn name(&self) -> &str {
+            "nc-like"
+        }
+        fn kind(&self) -> &'static str {
+            "webdav"
+        }
+        fn endpoint_identity(&self) -> String {
+            "webdav://nc-like".into()
+        }
+        fn capabilities(&self) -> Capabilities {
+            let mut caps = self.0.capabilities();
+            caps.upload_topology = rship_core::types::UploadTopology::Sequential;
+            caps.chunk_alignment = ChunkAlignment::MultipleOfMaxParts {
+                align_bytes: 1,
+                max_chunk_bytes: 100 * 1024 * 1024,
+                max_parts: 10_000,
+            };
+            caps.default_chunk_size = 10 * 1024 * 1024;
+            caps
+        }
+        async fn stat(&self, path: &BackendPath) -> Result<Option<Entry>> {
+            self.0.stat(path).await
+        }
+        async fn list_stream(&self, prefix: &RelPath, recursive: bool) -> Result<EntryStream> {
+            self.0.list_stream(prefix, recursive).await
+        }
+        async fn mkdir(&self, path: &RelPath) -> Result<()> {
+            self.0.mkdir(path).await
+        }
+        async fn delete(&self, path: &BackendPath) -> Result<()> {
+            self.0.delete(path).await
+        }
+        async fn compute_hash(
+            &self,
+            path: &BackendPath,
+            kind: HashKind,
+        ) -> Result<Option<Checksum>> {
+            self.0.compute_hash(path, kind).await
+        }
+        async fn open_read(
+            &self,
+            path: &BackendPath,
+            range: Option<ByteRange>,
+        ) -> Result<DataSource> {
+            self.0.open_read(path, range).await
+        }
+        async fn put_single_shot(&self, init: &UploadInit, body: ByteStream) -> Result<Entry> {
+            self.0.put_single_shot(init, body).await
+        }
+        async fn begin_upload(&self, init: &UploadInit) -> Result<UploadSessionInit> {
+            self.0.begin_upload(init).await
+        }
+        async fn query_upload(&self, op: &OperationRecord) -> Result<UploadProgress> {
+            self.0.query_upload(op).await
+        }
+        async fn upload_chunk(&self, op: &OperationRecord, chunk: ChunkUpload) -> Result<ChunkAck> {
+            self.0.upload_chunk(op, chunk).await
+        }
+        async fn finish_upload(
+            &self,
+            op: &OperationRecord,
+            parts: &[CompletedPart],
+        ) -> Result<Entry> {
+            self.0.finish_upload(op, parts).await
+        }
+        async fn abort_upload(&self, op: &OperationRecord) -> Result<()> {
+            self.0.abort_upload(op).await
+        }
+        async fn reconcile_operation(&self, op: &OperationRecord) -> Result<ReconcileOutcome> {
+            self.0.reconcile_operation(op).await
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let inner = Arc::new(PartCapped(LocalBackend::new("nc", tmp.path()).unwrap()));
+    let keys = MasterKey::from_bytes([0x42u8; 32]).derive_subkeys();
+    let crypto = CryptoBackend::new(inner, CryptoConfig::new("nc-crypt"), keys).unwrap();
+    let caps = crypto.capabilities();
+    let ChunkAlignment::MultipleOfMaxParts {
+        align_bytes,
+        max_chunk_bytes,
+        max_parts,
+    } = caps.chunk_alignment
+    else {
+        panic!(
+            "crypt must keep the part cap, got {:?}",
+            caps.chunk_alignment
+        );
+    };
+    assert_eq!(max_parts, 10_000);
+    assert_eq!(align_bytes, PLAINTEXT_CHUNK_LEN as u64);
+    assert!(max_chunk_bytes <= 100 * 1024 * 1024);
+    assert_eq!(max_chunk_bytes % align_bytes, 0);
+    // A 120 GiB file is planned within the cap instead of failing at chunk 10,001.
+    match rship_core::chunking::plan_upload(120 << 30, &caps, None).unwrap() {
+        rship_core::chunking::UploadPlan::Resumable { total_parts, .. } => {
+            assert!(total_parts <= 10_000, "{total_parts}");
+        }
+        other => panic!("{other:?}"),
     }
 }

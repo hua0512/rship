@@ -2,18 +2,24 @@
 //! reconciled `MKCOL`/`DELETE`/`COPY`/`MOVE`, and RFC 4331 storage quota (`about`).
 
 use bytes::Bytes;
+use futures::StreamExt;
 use http::{HeaderMap, HeaderName, HeaderValue};
-use rship_core::backend::{BackendPath, EntryStream, ListOptions, StorageBackend, UploadInit};
+use rship_core::backend::{
+    BackendPath, DirPruner, EntryStream, ListOptions, StorageBackend, UploadInit,
+};
 use rship_core::path::RelPath;
 use rship_core::state::DstPrecondition;
 use rship_core::types::{Entry, EntryKind, StorageQuota};
 use rship_core::{Error, ErrorKind, Result};
 use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::mpsc;
 
-use crate::common::http::{HttpResponse, ReconcileAction};
+use crate::common::http::{HttpResponse, ReconcileAction, StreamedResponse};
 use crate::common::lock_unpoisoned;
-use crate::webdav::xml::{DavPropItem, PROPFIND_ALL_BODY, PROPFIND_QUOTA_BODY};
+use crate::webdav::xml::{
+    DavPropItem, DavResponse, MultistatusParser, PROPFIND_ALL_BODY, PROPFIND_QUOTA_BODY,
+};
 
 use super::{METHOD_COPY, METHOD_MOVE, WebdavBackend, dav_mutation_policy_decision};
 
@@ -30,6 +36,285 @@ fn is_strict_descendant(parent: &RelPath, child: &RelPath) -> bool {
             .as_str()
             .strip_prefix(parent.as_str())
             .is_some_and(|rest| rest.starts_with('/'))
+    }
+}
+
+/// What a delete learned about its target from a `Depth: 1` `PROPFIND`.
+struct DeleteProbe {
+    has_children: bool,
+    is_collection: bool,
+    /// Strong ETag to send as `If-Match` (weak ETags never match `If-Match`).
+    etag: Option<String>,
+}
+
+enum DirOutcome {
+    /// The collection was listed (or reported as unreadable); queue these subcollections.
+    Continue(Vec<BfsDir>),
+    /// The consumer dropped the stream, or an error ended the walk.
+    Stop,
+}
+
+/// State shared by the listing tasks of one `list_with_options` call.
+struct ListCtx {
+    backend: WebdavBackend,
+    tx: mpsc::Sender<Result<Entry>>,
+    base_depth: usize,
+    max_depth: Option<usize>,
+    pruner: Option<DirPruner>,
+}
+
+/// Error a [`DirSink`] returns when the listing's consumer dropped the stream.
+fn consumer_gone() -> Error {
+    Error::cancelled("WebDAV listing consumer dropped the stream")
+}
+
+impl ListCtx {
+    async fn list_dir(&self, dir: BfsDir) -> DirOutcome {
+        let url = self.backend.dir_url_for_rel(&dir.raw_rel);
+        let sink = DirSink {
+            ctx: self,
+            url: url.clone(),
+            dir,
+            state: StdMutex::new(SinkState::default()),
+        };
+        let res = self
+            .backend
+            .propfind_streaming(&url, "1", |streamed| sink.consume(streamed))
+            .await;
+        let send = |item| async { self.tx.send(item).await.is_ok() };
+        match res {
+            Ok(Some(())) => {
+                DirOutcome::Continue(std::mem::take(&mut lock_unpoisoned(&sink.state).subdirs))
+            }
+            Ok(None) => {
+                // Its parent listed it, so it existed: the listing is incomplete, not shorter.
+                let err = Error::not_found(format!(
+                    "WebDAV collection `{url}` vanished while it was being listed; the listing is incomplete"
+                ));
+                if send(Err(err)).await {
+                    DirOutcome::Continue(Vec::new())
+                } else {
+                    DirOutcome::Stop
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Cancelled && self.tx.is_closed() => DirOutcome::Stop,
+            Err(e) => {
+                let _ = send(Err(e)).await;
+                DirOutcome::Stop
+            }
+        }
+    }
+}
+
+/// Progress of one collection's listing, kept across the retries of its `PROPFIND`.
+#[derive(Default)]
+struct SinkState {
+    /// Responses already processed (emitted) by an earlier attempt.
+    emitted: u64,
+    /// Digest of the hrefs of those responses, in order.
+    emitted_digest: u64,
+    /// Digest of the hrefs seen by the current attempt so far.
+    attempt_digest: u64,
+    /// The multistatus described the listed collection itself.
+    self_seen: bool,
+    /// Hrefs that did not map under the base path or lay outside the collection.
+    unmapped: u64,
+    /// Children whose properties the server refused.
+    refused: u64,
+    subdirs: Vec<BfsDir>,
+}
+
+fn chain_digest(prev: u64, href: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    prev.hash(&mut h);
+    href.hash(&mut h);
+    h.finish()
+}
+
+/// Turns one collection's streamed `Depth: 1` multistatus into listing items.
+///
+/// [`WebdavBackend::propfind_streaming`] re-runs [`Self::consume`] from the start of a
+/// fresh response when the body fails in a retryable way. Responses an earlier attempt
+/// already emitted are skipped by position, after checking that the new response repeats
+/// them (same hrefs in the same order, compared by a running digest, so memory stays
+/// constant). If it does not, the listing of this collection fails instead of emitting
+/// duplicates or gaps.
+struct DirSink<'a> {
+    ctx: &'a ListCtx,
+    url: String,
+    dir: BfsDir,
+    state: StdMutex<SinkState>,
+}
+
+impl DirSink<'_> {
+    async fn consume(&self, streamed: StreamedResponse) -> Result<()> {
+        lock_unpoisoned(&self.state).attempt_digest = 0;
+        let mut parser = MultistatusParser::new();
+        let mut body = streamed.body;
+        let mut index = 0u64;
+        loop {
+            // A body error (stall, reset) is returned as is: if retryable, the whole
+            // request runs again and this attempt's responses are skipped by position.
+            let done = match body.next().await {
+                Some(chunk) => {
+                    parser.feed(&chunk?)?;
+                    false
+                }
+                None => {
+                    parser.finish()?;
+                    true
+                }
+            };
+            while let Some(resp) = parser.next_response() {
+                self.accept(index, resp).await?;
+                index += 1;
+            }
+            if done {
+                break;
+            }
+        }
+        self.finish(index).await
+    }
+
+    async fn accept(&self, index: u64, resp: DavResponse) -> Result<()> {
+        {
+            let mut st = lock_unpoisoned(&self.state);
+            st.attempt_digest = chain_digest(st.attempt_digest, &resp.item.href);
+            if index < st.emitted {
+                if index + 1 == st.emitted && st.attempt_digest != st.emitted_digest {
+                    return Err(self.changed_on_retry());
+                }
+                return Ok(());
+            }
+        }
+        self.process(resp).await?;
+        let mut st = lock_unpoisoned(&self.state);
+        st.emitted = index + 1;
+        st.emitted_digest = st.attempt_digest;
+        Ok(())
+    }
+
+    fn changed_on_retry(&self) -> Error {
+        Error::protocol(format!(
+            "WebDAV listing of `{}` changed while its PROPFIND was retried; the listing is incomplete",
+            self.url
+        ))
+    }
+
+    async fn send(&self, item: Result<Entry>) -> Result<()> {
+        self.ctx.tx.send(item).await.map_err(|_| consumer_gone())
+    }
+
+    async fn process(&self, resp: DavResponse) -> Result<()> {
+        let dir = &self.dir;
+        let href = resp.item.href.as_str();
+        let mapped = self.ctx.backend.href_to_rel(href);
+        let (raw_rel, nfc_rel) = match mapped {
+            Some((_, ref rel)) if *rel == dir.nfc_rel => {
+                lock_unpoisoned(&self.state).self_seen = true;
+                return Ok(());
+            }
+            Some((raw, rel)) if is_strict_descendant(&dir.nfc_rel, &rel) => (raw, rel),
+            other => {
+                let first = {
+                    let mut st = lock_unpoisoned(&self.state);
+                    st.unmapped += 1;
+                    st.unmapped == 1
+                };
+                if first {
+                    let msg = if other.is_some() {
+                        format!(
+                            "WebDAV href `{href}` in the listing of `{}` lies outside that collection; the listing is incomplete",
+                            self.url
+                        )
+                    } else {
+                        format!(
+                            "WebDAV href `{href}` in the listing of `{}` is not a path under the configured base path `{}`; \
+                             a reverse proxy that rewrites the path prefix, or a remote URL whose case or Unicode spelling \
+                             differs from the server's own, causes this. The listing is incomplete",
+                            self.url,
+                            self.ctx.backend.decoded_base_path()
+                        )
+                    };
+                    self.send(Err(Error::protocol(msg))).await?;
+                }
+                return Ok(());
+            }
+        };
+        if !resp.is_ok() {
+            let first = {
+                let mut st = lock_unpoisoned(&self.state);
+                st.refused += 1;
+                st.refused == 1
+            };
+            if first {
+                let status = resp
+                    .failed_status
+                    .map_or_else(|| "no status".to_string(), |c| format!("HTTP {c}"));
+                self.send(Err(Error::protocol(format!(
+                    "WebDAV server returned no properties for `{href}` ({status}); the listing is incomplete"
+                ))))
+                .await?;
+            }
+            return Ok(());
+        }
+        let rel_depth = nfc_rel
+            .segments()
+            .count()
+            .saturating_sub(self.ctx.base_depth);
+        if self.ctx.max_depth.is_some_and(|limit| rel_depth > limit) {
+            return Ok(());
+        }
+        let is_dir = resp.item.is_collection;
+        if is_dir && self.ctx.pruner.as_ref().is_some_and(|p| p(&nfc_rel)) {
+            return Ok(());
+        }
+        let bp = BackendPath::new(&raw_rel, nfc_rel.clone(), None);
+        self.send(Ok(dav_item_entry(&bp, resp.item))).await?;
+        if is_dir && self.ctx.max_depth.is_none_or(|limit| rel_depth < limit) {
+            lock_unpoisoned(&self.state)
+                .subdirs
+                .push(BfsDir { raw_rel, nfc_rel });
+        }
+        Ok(())
+    }
+
+    /// End of a complete multistatus document of `count` responses.
+    async fn finish(&self, count: u64) -> Result<()> {
+        let (self_seen, unmapped, refused) = {
+            let st = lock_unpoisoned(&self.state);
+            if count < st.emitted {
+                return Err(self.changed_on_retry());
+            }
+            (st.self_seen, st.unmapped, st.refused)
+        };
+        if !self_seen {
+            self.send(Err(Error::protocol(format!(
+                "WebDAV PROPFIND of `{}` did not describe the collection itself (expected under the base path `{}`); \
+                 the listing is incomplete",
+                self.url,
+                self.ctx.backend.decoded_base_path()
+            ))))
+            .await?;
+        }
+        if unmapped > 1 {
+            self.send(Err(Error::protocol(format!(
+                "{} more hrefs in the listing of `{}` could not be mapped into it",
+                unmapped - 1,
+                self.url
+            ))))
+            .await?;
+        }
+        if refused > 1 {
+            self.send(Err(Error::protocol(format!(
+                "the WebDAV server returned no properties for {} more children of `{}`",
+                refused - 1,
+                self.url
+            ))))
+            .await?;
+        }
+        Ok(())
     }
 }
 
@@ -53,21 +338,43 @@ impl WebdavBackend {
         Ok(Some(dav_item_entry(path, first)))
     }
 
+    /// List `prefix` breadth-first, up to 8 collections at a time.
+    ///
+    /// - A `Depth: 0` probe checks the start collection first: a missing root or prefix
+    ///   component fails this call with `NotFound` (C1); a response that does not describe
+    ///   the requested collection (a reverse proxy rewriting the path prefix, a base URL
+    ///   spelled differently from the server's hrefs) is a configuration error naming the
+    ///   href and the expected base. A start path that is not a collection lists as empty.
+    /// - Each collection's `Depth: 1` multistatus is parsed as it streams in and its
+    ///   entries are emitted response by response, so memory does not grow with the
+    ///   directory's size.
+    /// - Anything the server returned that the listing cannot represent becomes an `Err`
+    ///   item (listing incomplete), never a silent skip: a collection that vanished after
+    ///   its parent listed it, a multistatus that omits the collection itself, an href
+    ///   that does not map under the base path or lies outside the listed collection, and
+    ///   a child whose properties were refused (`403`, `423`, ...).
     pub(super) async fn list_with_options_impl(
         &self,
         prefix: &RelPath,
         options: &ListOptions,
     ) -> Result<EntryStream> {
+        if !self.probe_listing_root(prefix).await? {
+            return Ok(Box::pin(futures::stream::empty()));
+        }
         let effective_max_depth = options.effective_max_depth();
         if effective_max_depth == Some(0) {
             return Ok(Box::pin(futures::stream::empty()));
         }
 
         let (tx, rx) = mpsc::channel::<Result<Entry>>(256);
-        let backend = self.clone();
+        let ctx = Arc::new(ListCtx {
+            backend: self.clone(),
+            tx,
+            base_depth: prefix.segments().count(),
+            max_depth: effective_max_depth,
+            pruner: options.dir_pruner().cloned(),
+        });
         let start_rel = prefix.clone();
-        let base_depth = prefix.segments().count();
-        let pruner = options.dir_pruner().cloned();
 
         tokio::spawn(async move {
             const MAX_LIST_CONCURRENCY: usize = 8;
@@ -80,12 +387,10 @@ impl WebdavBackend {
                 raw_rel: start_rel.as_str().to_string(),
                 nfc_rel: start_rel,
             });
-
-            type DavDirResult = (BfsDir, Result<Option<Vec<DavPropItem>>>);
-            let mut in_flight: tokio::task::JoinSet<DavDirResult> = tokio::task::JoinSet::new();
+            let mut in_flight: tokio::task::JoinSet<DirOutcome> = tokio::task::JoinSet::new();
 
             loop {
-                if tx.is_closed() {
+                if ctx.tx.is_closed() {
                     in_flight.abort_all();
                     return;
                 }
@@ -93,20 +398,27 @@ impl WebdavBackend {
                     let Some(dir) = queue.pop_front() else {
                         break;
                     };
-                    let b = backend.clone();
-                    in_flight.spawn(async move {
-                        let url = b.dir_url_for_rel(&dir.raw_rel);
-                        let res = b.propfind(&url, "1", PROPFIND_ALL_BODY, true).await;
-                        (dir, res)
-                    });
+                    let ctx = Arc::clone(&ctx);
+                    in_flight.spawn(async move { ctx.list_dir(dir).await });
                 }
                 let Some(joined) = in_flight.join_next().await else {
                     break;
                 };
-                let (dir, res) = match joined {
-                    Ok(v) => v,
+                match joined {
+                    Ok(DirOutcome::Continue(subdirs)) => {
+                        for dir in subdirs {
+                            if visited.insert(dir.nfc_rel.clone()) {
+                                queue.push_back(dir);
+                            }
+                        }
+                    }
+                    Ok(DirOutcome::Stop) => {
+                        in_flight.abort_all();
+                        return;
+                    }
                     Err(e) => {
-                        let _ = tx
+                        let _ = ctx
+                            .tx
                             .send(Err(Error::protocol(format!(
                                 "WebDAV list task failed: {e}"
                             ))))
@@ -114,49 +426,59 @@ impl WebdavBackend {
                         in_flight.abort_all();
                         return;
                     }
-                };
-                let items = match res {
-                    Ok(Some(items)) => items,
-                    Ok(None) => continue,
-                    Err(e) => {
-                        let _ = tx.send(Err(e)).await;
-                        in_flight.abort_all();
-                        return;
-                    }
-                };
-
-                for item in items {
-                    let Some((raw_rel, nfc_rel)) = backend.href_to_rel(&item.href) else {
-                        continue;
-                    };
-                    if nfc_rel == dir.nfc_rel || !is_strict_descendant(&dir.nfc_rel, &nfc_rel) {
-                        continue;
-                    }
-                    let rel_depth = nfc_rel.segments().count().saturating_sub(base_depth);
-                    if effective_max_depth.is_some_and(|limit| rel_depth > limit) {
-                        continue;
-                    }
-                    let is_dir = item.is_collection;
-                    if is_dir && pruner.as_ref().is_some_and(|p| p(&nfc_rel)) {
-                        continue;
-                    }
-                    let bp = BackendPath::new(&raw_rel, nfc_rel.clone(), None);
-                    let entry = dav_item_entry(&bp, item);
-                    if tx.send(Ok(entry)).await.is_err() {
-                        in_flight.abort_all();
-                        return;
-                    }
-                    if is_dir
-                        && effective_max_depth.is_none_or(|limit| rel_depth < limit)
-                        && visited.insert(nfc_rel.clone())
-                    {
-                        queue.push_back(BfsDir { raw_rel, nfc_rel });
-                    }
                 }
             }
         });
 
         Ok(crate::common::rx_to_entry_stream(rx))
+    }
+
+    /// C1 probe of a listing's start collection (`Depth: 0`). `Ok(true)` when it is a
+    /// collection, `Ok(false)` when it is a file; `NotFound` when it does not exist.
+    async fn probe_listing_root(&self, prefix: &RelPath) -> Result<bool> {
+        let url = self.dir_url_for_rel(prefix.as_str());
+        let not_found = || {
+            Error::not_found(if prefix.is_root() {
+                format!("WebDAV root `{url}` does not exist")
+            } else {
+                format!("WebDAV collection `{url}` does not exist")
+            })
+        };
+        let Some(responses) = self.propfind_responses(&url, "0").await? else {
+            return Err(not_found());
+        };
+        let mut other_href = None;
+        for resp in responses {
+            match self.href_to_rel(&resp.item.href) {
+                Some((_, rel)) if rel == *prefix => {
+                    if resp.is_ok() {
+                        return Ok(resp.item.is_collection);
+                    }
+                    return Err(match resp.failed_status {
+                        Some(404 | 410) => not_found(),
+                        Some(code @ (401 | 403)) => Error::permission_denied(format!(
+                            "WebDAV server refused the properties of `{url}` (HTTP {code})"
+                        )),
+                        code => Error::protocol(format!(
+                            "WebDAV server returned no properties for `{url}` (status {code:?})"
+                        )),
+                    });
+                }
+                _ => {
+                    other_href.get_or_insert(resp.item.href);
+                }
+            }
+        }
+        Err(Error::config(match other_href {
+            Some(href) => format!(
+                "WebDAV PROPFIND of `{url}` answered for `{href}`, which is not that collection \
+                 under the configured base path `{}`. A reverse proxy that rewrites the path \
+                 prefix, or a remote URL whose case or Unicode spelling differs from the \
+                 server's own, causes this; set the remote's `url` to the path the server reports",
+                self.decoded_base_path()
+            ),
+            None => format!("WebDAV PROPFIND of `{url}` returned an empty multistatus"),
+        }))
     }
 
     pub(super) async fn mkdir_impl(&self, path: &RelPath) -> Result<()> {
@@ -187,45 +509,176 @@ impl WebdavBackend {
         Ok(())
     }
 
+    /// Delete one file or one empty collection, never recursively (C2).
+    ///
+    /// RFC 4918 `DELETE` of a collection removes everything below it, with no emptiness
+    /// check. So every delete first runs a `Depth: 1` `PROPFIND` of the target, whatever
+    /// `path.kind` says: two or more `<response>` elements mean the target has children,
+    /// counted before any listing filter (refused, unmappable or hidden entries all count),
+    /// and the delete fails with `DirectoryNotEmpty`.
+    ///
+    /// The `DELETE` then carries `If-Match` with the strong ETag that probe returned, so a
+    /// target that changed in between (a child added to a collection whose ETag reflects
+    /// its members, as on Nextcloud/ownCloud and Apache `mod_dav_fs`; a file replaced by a
+    /// directory) fails with `412` and is probed again. Residual window: on a server whose
+    /// collections have no ETag, or an ETag that ignores children, a child created between
+    /// the probe and the `DELETE` (one round trip) is deleted with the collection.
     pub(super) async fn delete_impl(&self, path: &BackendPath) -> Result<()> {
         if path.nfc_path.is_root() {
             return Ok(());
         }
         let raw_rel = path.raw_path();
-        let is_known_dir = path.kind == Some(EntryKind::Directory)
+        // A server whose `If-Match` rejects the ETag its own PROPFIND reported would fail
+        // every conditional delete: after a 412 on an unchanged ETag, go unconditional.
+        let mut rejected_etag: Option<String> = None;
+        let mut conditional = true;
+        for _ in 0..4 {
+            let Some(probe) = self.delete_probe(path).await? else {
+                self.forget_known_dirs(&path.nfc_path);
+                return Ok(());
+            };
+            let url = if probe.is_collection {
+                self.dir_url_for_rel(raw_rel)
+            } else {
+                self.url_for_rel(raw_rel)
+            };
+            if probe.has_children {
+                return Err(Error::directory_not_empty(format!(
+                    "WebDAV collection `{url}` is not empty"
+                )));
+            }
+            if rejected_etag.is_some() && rejected_etag == probe.etag {
+                conditional = false;
+            }
+            let if_match = probe.etag.clone().filter(|_| conditional);
+            match self
+                .delete_reconciled_if_match("DELETE", &url, if_match.as_deref())
+                .await
+            {
+                Ok(()) => {
+                    self.forget_known_dirs(&path.nfc_path);
+                    return Ok(());
+                }
+                Err(e)
+                    if if_match.is_some()
+                        && e.kind == ErrorKind::PreconditionFailed
+                        && e.message().contains("HTTP 412") =>
+                {
+                    rejected_etag = probe.etag;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::precondition_failed(format!(
+            "WebDAV `{}` kept changing while it was being deleted",
+            self.url_for_rel(raw_rel)
+        )))
+    }
+
+    fn forget_known_dirs(&self, rel: &RelPath) {
+        let mut dirs = lock_unpoisoned(&self.inner.known_dirs);
+        let target = rel.as_str();
+        let prefix = format!("{target}/");
+        dirs.retain(|d| d != target && !d.starts_with(&prefix));
+    }
+
+    /// `Depth: 1` probe before a delete. `None` when the target does not exist.
+    async fn delete_probe(&self, path: &BackendPath) -> Result<Option<DeleteProbe>> {
+        let raw_rel = path.raw_path();
+        let prefer_dir = path.kind == Some(EntryKind::Directory)
             || lock_unpoisoned(&self.inner.known_dirs).contains(path.nfc_path.as_str());
-        let url = if is_known_dir {
+        let first_url = if prefer_dir {
             self.dir_url_for_rel(raw_rel)
         } else {
             self.url_for_rel(raw_rel)
         };
-        if let Err(err) = self.delete_reconciled("DELETE", &url).await {
-            if !is_known_dir
-                && err.kind == ErrorKind::PreconditionFailed
-                && err.message().contains("HTTP 409")
+        let res = match self.delete_probe_at(&first_url, path).await {
+            // Strict servers (nginx) answer `409` for a collection addressed without its
+            // trailing slash.
+            Err(e)
+                if !prefer_dir
+                    && e.kind == ErrorKind::PreconditionFailed
+                    && e.message().contains("HTTP 409") =>
             {
-                let dir_url = self.dir_url_for_rel(raw_rel);
-                if self
-                    .propfind(&dir_url, "0", PROPFIND_ALL_BODY, true)
-                    .await?
-                    .and_then(|v| v.into_iter().next())
-                    .is_some_and(|item| item.is_collection)
-                {
-                    self.delete_reconciled("DELETE", &dir_url).await?;
-                } else {
-                    return Err(err);
-                }
-            } else {
-                return Err(err);
+                self.delete_probe_at(&self.dir_url_for_rel(raw_rel), path)
+                    .await
             }
+            other => other,
+        }?;
+        Ok(res)
+    }
+
+    async fn delete_probe_at(&self, url: &str, path: &BackendPath) -> Result<Option<DeleteProbe>> {
+        let probe = self
+            .propfind_streaming(url, "1", |streamed| async move {
+                let mut parser = MultistatusParser::new();
+                let mut body = streamed.body;
+                let mut count = 0usize;
+                let mut first: Option<DavResponse> = None;
+                loop {
+                    let done = match body.next().await {
+                        Some(chunk) => {
+                            parser.feed(&chunk?)?;
+                            false
+                        }
+                        None => {
+                            parser.finish()?;
+                            true
+                        }
+                    };
+                    while let Some(resp) = parser.next_response() {
+                        count += 1;
+                        first.get_or_insert(resp);
+                    }
+                    // A second response is a child: no need to read the rest.
+                    if done || count >= 2 {
+                        break;
+                    }
+                }
+                Ok((count, first))
+            })
+            .await?;
+        let Some((count, first)) = probe else {
+            return Ok(None);
+        };
+        if count >= 2 {
+            return Ok(Some(DeleteProbe {
+                has_children: true,
+                is_collection: true,
+                etag: None,
+            }));
         }
+        let Some(only) = first else {
+            return Err(Error::protocol(format!(
+                "WebDAV PROPFIND of `{url}` returned an empty multistatus; refusing to delete what cannot be checked"
+            )));
+        };
+        // The one response must describe the target itself: a multistatus that omitted
+        // it and listed a single child would otherwise look empty.
+        if self
+            .href_to_rel(&only.item.href)
+            .is_none_or(|(_, rel)| rel != path.nfc_path)
         {
-            let mut dirs = lock_unpoisoned(&self.inner.known_dirs);
-            let target = path.nfc_path.as_str();
-            let prefix = format!("{target}/");
-            dirs.retain(|d| d != target && !d.starts_with(&prefix));
+            return Err(Error::protocol(format!(
+                "WebDAV PROPFIND of `{url}` described `{}` instead of the target (base path `{}`); \
+                 refusing to delete what cannot be checked",
+                only.item.href,
+                self.decoded_base_path()
+            )));
         }
-        Ok(())
+        let ok = only.is_ok();
+        Ok(Some(DeleteProbe {
+            has_children: false,
+            is_collection: if ok {
+                only.item.is_collection
+            } else {
+                url.ends_with('/')
+            },
+            etag: only
+                .item
+                .etag
+                .filter(|e| ok && !e.starts_with("W/") && !e.is_empty()),
+        }))
     }
 
     pub(super) fn can_server_side_copy_from_impl(&self, src_endpoint: &str) -> bool {

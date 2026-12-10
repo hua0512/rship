@@ -1,4 +1,6 @@
-use super::listing::{AncestorNode, BoundedDirTracker, MAX_SHORTCUT_RESOLVE_CONCURRENCY};
+use super::listing::{
+    AncestorNode, BoundedDirTracker, ListBounds, MAX_SHORTCUT_RESOLVE_CONCURRENCY,
+};
 use super::*;
 use crate::gdrive::auth::StaticBearerAuth;
 use crate::gdrive::config::GdriveConfig;
@@ -363,10 +365,11 @@ async fn list_stream_resolves_file_shortcuts_concurrently_with_dedup_and_cache()
         "root".into(),
         String::new(),
         RelPath::root(),
-        0,
-        None,
-        true,
-        None,
+        ListBounds {
+            base_depth: 0,
+            max_depth: None,
+            pruner: None,
+        },
     );
     let mut by_path: HashMap<String, Entry> = HashMap::new();
     while let Some(item) = tokio::time::timeout(Duration::from_secs(5), stream.next())
@@ -723,7 +726,8 @@ async fn list_stream_tolerates_broken_403_shortcuts_and_follows_chains_and_max_d
     let backend = test_backend(format!("http://{addr}/drive/v3"));
 
     // Recursive listing tolerates 403 broken file & folder shortcuts, resolves shortcut
-    // chains, and emits both `real_dir/child.txt` AND `fast_link/child.txt`.
+    // chains, and emits both `real_dir/child.txt` AND `fast_link/child.txt`. A broken
+    // folder shortcut is skipped as a single entry, never listed as an empty directory.
     let mut stream = backend.list_stream(&RelPath::root(), true).await.unwrap();
     let mut entries = Vec::new();
     while let Some(item) = stream.next().await {
@@ -737,7 +741,6 @@ async fn list_stream_tolerates_broken_403_shortcuts_and_follows_chains_and_max_d
     assert_eq!(
         paths,
         vec![
-            "broken_dir_link",
             "chained_dir",
             "chained_dir/deep.txt",
             "chained_file.bin",

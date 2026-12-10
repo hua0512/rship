@@ -119,6 +119,49 @@ async fn local_backend_passes_rclone_conformance_suite() {
     rship_core::conformance::run_backend_conformance(backend, SystemClock::shared()).await;
 }
 
+/// C1 (a missing root or sub-path lists as `NotFound`) and C2 (`delete` on a directory is
+/// non-recursive, including for children the walker hides).
+#[tokio::test]
+async fn local_backend_honours_missing_root_and_non_recursive_delete_contracts() {
+    let tmp = TempDir::new().unwrap();
+    let backend: Arc<dyn StorageBackend> =
+        Arc::new(LocalBackend::new("local-c1c2", tmp.path()).unwrap());
+    rship_core::conformance::assert_missing_root_is_not_found(backend.clone()).await;
+    rship_core::conformance::assert_dir_delete_is_non_recursive(
+        backend.clone(),
+        SystemClock::shared(),
+    )
+    .await;
+
+    // A root directory that does not exist at all.
+    let gone = LocalBackend::new("local-gone", tmp.path().join("unmounted")).unwrap();
+    let err = match gone.list_stream(&RelPath::root(), true).await {
+        Err(e) => e,
+        Ok(_) => panic!("listing a missing local root must fail"),
+    };
+    assert_eq!(err.kind, rship_core::ErrorKind::NotFound);
+
+    // A staging file the walker hides still blocks the directory delete.
+    let dir = tmp.path().join("staging-only");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{PART_FILE_PREFIX}op-1")), b"partial").unwrap();
+    let mut listed = backend
+        .list_stream(&RelPath::parse("staging-only").unwrap(), true)
+        .await
+        .unwrap();
+    assert!(listed.next().await.is_none(), "staging files are hidden");
+    drop(listed);
+    let err = backend
+        .delete(
+            &BackendPath::from_rel(RelPath::parse("staging-only").unwrap())
+                .with_kind(Some(rship_core::types::EntryKind::Directory)),
+        )
+        .await
+        .expect_err("a hidden staging file blocks the directory delete");
+    assert_eq!(err.kind, rship_core::ErrorKind::DirectoryNotEmpty);
+    assert!(dir.join(format!("{PART_FILE_PREFIX}op-1")).exists());
+}
+
 #[tokio::test]
 async fn local_parallel_parts_crash_resume_and_power_loss_crc_detection() {
     let tmp = TempDir::new().unwrap();
@@ -500,7 +543,7 @@ async fn windows_safe_bidirectional_and_reserved_names_roundtrip() {
         "trailing ",
         "literal^5E",
     ] {
-        let enc = encode_local_segment(EncodingMode::WindowsSafe, reserved);
+        let enc = encode_local_segment(EncodingMode::WindowsSafe, reserved).unwrap();
         let dec = decode_local_rel_path(EncodingMode::WindowsSafe, &enc).unwrap();
         assert_eq!(
             dec, reserved,
@@ -1250,4 +1293,286 @@ async fn compute_hash_supports_sha1_ignores_blake3_and_rejects_fifo_nonblocking(
             rship_core::error::ErrorKind::InvalidPath
         );
     }
+}
+
+/// A staging path that is not valid UTF-8 (here because the root is not) must survive the
+/// round trip through the operation's session token, or a resumed upload looks expired and
+/// starts over, and a cleanup misses the staging file.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn chunked_upload_under_a_non_utf8_root_resumes_and_finishes() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"root-\xff-latin1"));
+    std::fs::create_dir_all(&root).unwrap();
+    let dst = LocalBackend::new("dst", &root)
+        .unwrap()
+        .with_chunking(64 * 1024, 64 * 1024);
+    let total = 128 * 1024u64;
+    let data: Vec<u8> = (0..total as usize).map(|i| (i % 253) as u8).collect();
+    let rel = RelPath::parse("deep/file.bin").unwrap();
+    let init = UploadInit {
+        op_id: "op-non-utf8".into(),
+        dst_path: rel.clone(),
+        existing_node_id: None,
+        pregenerated_id: None,
+        total_size: total,
+        src_mtime_ns: 1_700_000_000_000_000_000,
+        planned_chunk_size: 64 * 1024,
+        checksums: vec![],
+        precondition: rship_core::state::DstPrecondition::Absent,
+        src_etag: None,
+    };
+    let opened = dst.begin_upload(&init).await.unwrap();
+    let op = OperationRecord {
+        op_id: init.op_id.clone(),
+        session_key: "sk-non-utf8".into(),
+        job_id: "j-non-utf8".into(),
+        src_endpoint: "test://src".into(),
+        dst_endpoint: dst.endpoint_identity(),
+        src_raw_path: "file.bin".into(),
+        dst_raw_path: rel.as_str().into(),
+        dst_nfc_path: rel.clone(),
+        src_version: rship_core::state::SourceVersion {
+            node_id: None,
+            size: total,
+            mtime_ns: init.src_mtime_ns,
+            ctime_ns: None,
+            etag: None,
+        },
+        dst_precondition: rship_core::state::DstPrecondition::Absent,
+        existing_dst_node_id: None,
+        remote_op_id: opened.remote_op_id,
+        backend_kind: "local".into(),
+        session_token: Some(opened.session_token.clone()),
+        backend_meta: opened.backend_meta,
+        planned_chunk_size: 64 * 1024,
+        confirmed_offset: 0,
+        state: rship_core::state::OperationState::Active,
+        created_at: 0,
+        updated_at: 0,
+        expires_at: None,
+    };
+    let mut parts = Vec::new();
+    for pn in [1u32, 2] {
+        let off = u64::from(pn - 1) * 64 * 1024;
+        let slice = Bytes::copy_from_slice(&data[off as usize..(off + 64 * 1024) as usize]);
+        let ack = dst
+            .upload_chunk(
+                &op,
+                ChunkUpload::new(
+                    pn,
+                    off,
+                    64 * 1024,
+                    total,
+                    Box::pin(futures::stream::once(async move { Ok(slice) })),
+                ),
+            )
+            .await
+            .unwrap();
+        parts.push(rship_core::backend::CompletedPart {
+            part_number: pn,
+            offset: off,
+            length: 64 * 1024,
+            etag: ack.etag.unwrap_or_default(),
+            checksum: ack.checksum,
+        });
+        // A resumed run asks what is already there.
+        match dst.query_upload(&op).await.unwrap() {
+            UploadProgress::CompletedParts(done) => assert_eq!(done.len(), pn as usize),
+            other => panic!("after part {pn} the upload must resume, got {other:?}"),
+        }
+    }
+    dst.finish_upload(&op, &parts).await.unwrap();
+    assert_eq!(std::fs::read(root.join("deep/file.bin")).unwrap(), data);
+    let leftovers: Vec<_> = std::fs::read_dir(root.join("deep"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| n != "file.bin")
+        .collect();
+    assert!(leftovers.is_empty(), "staging left behind: {leftovers:?}");
+
+    // An aborted upload removes its staging file through the token too.
+    let init2 = UploadInit {
+        op_id: "op-non-utf8-abort".into(),
+        dst_path: RelPath::parse("deep/other.bin").unwrap(),
+        ..init
+    };
+    let opened2 = dst.begin_upload(&init2).await.unwrap();
+    let mut op2 = op.clone();
+    op2.op_id = init2.op_id.clone();
+    op2.dst_nfc_path = init2.dst_path.clone();
+    op2.dst_raw_path = init2.dst_path.as_str().into();
+    op2.session_token = Some(opened2.session_token);
+    dst.abort_upload(&op2).await.unwrap();
+    let leftovers: Vec<_> = std::fs::read_dir(root.join("deep"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| n != "file.bin")
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "abort left staging behind: {leftovers:?}"
+    );
+}
+
+#[test]
+fn staging_path_tokens_round_trip_and_reject_malformed_hex() {
+    use super::super::upload::{staging_path_from_token, staging_path_to_token};
+
+    let plain = Path::new("/data/dst/.rship.part.op-1");
+    assert_eq!(staging_path_to_token(plain), "/data/dst/.rship.part.op-1");
+    assert_eq!(staging_path_from_token("/data/dst/.rship.part.op-1"), plain);
+
+    // A path that happens to start with the escape prefix is escaped, not misread.
+    let tricky = Path::new("rship-raw-path-hex:00");
+    let token = staging_path_to_token(tricky);
+    assert_ne!(token, "rship-raw-path-hex:00");
+    assert_eq!(staging_path_from_token(&token), tricky);
+
+    for bad in [
+        "rship-raw-path-hex:",
+        "rship-raw-path-hex:zz",
+        "rship-raw-path-hex:abc",
+    ] {
+        assert_eq!(staging_path_from_token(bad), Path::new(bad));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = Path::new(std::ffi::OsStr::from_bytes(b"/r\xff\xfe/.rship.part.op"));
+        let token = staging_path_to_token(raw);
+        assert!(token.is_ascii());
+        assert_eq!(staging_path_from_token(&token), raw);
+    }
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn unix_names_holding_a_backslash_or_its_stand_in_round_trip() {
+    use rship_core::ErrorKind;
+    use rship_core::state::DstPrecondition;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir_all(root.join("special/back")).unwrap();
+    std::fs::write(root.join("special/back\\slash.txt"), b"one name").unwrap();
+    std::fs::write(root.join("special/back/slash.txt"), b"nested").unwrap();
+    std::fs::write(root.join("lit\u{FF3C}eral.txt"), b"stand-in").unwrap();
+    std::fs::write(root.join("caf\u{e9}.txt\\"), b"trailing backslash").unwrap();
+    let backend = LocalBackend::new("bs", &root).unwrap();
+
+    let mut listed: Vec<String> = backend
+        .list_stream(&RelPath::root(), true)
+        .await
+        .unwrap()
+        .map(|r| {
+            let e = r.unwrap();
+            assert_eq!(e.raw_path, None, "{e:?}");
+            e.nfc_path.as_str().to_string()
+        })
+        .collect()
+        .await;
+    listed.sort();
+    assert_eq!(
+        listed,
+        [
+            "caf\u{e9}.txt\u{FF3C}",
+            "lit\u{201B}\u{FF3C}eral.txt",
+            "special",
+            "special/back",
+            "special/back/slash.txt",
+            "special/back\u{FF3C}slash.txt",
+        ]
+    );
+
+    let read = |path: &'static str| {
+        let backend = &backend;
+        async move {
+            let bp = BackendPath::from_rel(RelPath::parse(path).unwrap());
+            let size = backend.stat(&bp).await.unwrap().unwrap().size as usize;
+            let DataSource::LocalSeekable(src) = backend.open_read(&bp, None).await.unwrap() else {
+                panic!("expected LocalSeekable");
+            };
+            let mut buf = vec![0u8; size];
+            assert_eq!(src.read_at(0, &mut buf).await.unwrap(), size);
+            buf
+        }
+    };
+    assert_eq!(read("special/back\u{FF3C}slash.txt").await, b"one name");
+    assert_eq!(read("special/back/slash.txt").await, b"nested");
+    assert_eq!(read("lit\u{201B}\u{FF3C}eral.txt").await, b"stand-in");
+
+    let put = |path: &'static str, data: &'static [u8]| {
+        let backend = &backend;
+        async move {
+            let init = UploadInit {
+                op_id: format!("op-bs-{}", data.len()),
+                dst_path: RelPath::parse(path).unwrap(),
+                existing_node_id: None,
+                pregenerated_id: None,
+                total_size: data.len() as u64,
+                src_mtime_ns: 1_700_000_000_000_000_000,
+                planned_chunk_size: data.len() as u64,
+                checksums: vec![],
+                precondition: DstPrecondition::Any,
+                src_etag: None,
+            };
+            backend
+                .put_single_shot(
+                    &init,
+                    Box::pin(futures::stream::once(async move {
+                        Ok(Bytes::from_static(data))
+                    })),
+                )
+                .await
+        }
+    };
+    let written = put("new\u{FF3C}dir/x\u{201B}\u{FF3C}y.txt", b"written")
+        .await
+        .unwrap();
+    assert_eq!(
+        written.nfc_path.as_str(),
+        "new\u{FF3C}dir/x\u{201B}\u{FF3C}y.txt"
+    );
+    assert_eq!(written.raw_path, None);
+    assert_eq!(
+        std::fs::read(root.join("new\\dir/x\u{FF3C}y.txt")).unwrap(),
+        b"written"
+    );
+    // `café.txt` is a new name, not another spelling of `café.txt\`.
+    put("caf\u{e9}.txt", b"plain").await.unwrap();
+    assert_eq!(std::fs::read(root.join("caf\u{e9}.txt")).unwrap(), b"plain");
+    assert_eq!(
+        std::fs::read(root.join("caf\u{e9}.txt\\")).unwrap(),
+        b"trailing backslash"
+    );
+    // A segment that encodes no name is refused, not written under another name.
+    let err = put("bad\u{201B}\u{201B}", b"x").await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::InvalidPath);
+
+    let bp = BackendPath::from_rel(RelPath::parse("special/back\u{FF3C}slash.txt").unwrap());
+    let err = backend.rename(&bp, "a\u{201B}\u{201B}").await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::InvalidPath);
+    let renamed = backend.rename(&bp, "re\u{FF3C}named.txt").await.unwrap();
+    assert_eq!(renamed.nfc_path.as_str(), "special/re\u{FF3C}named.txt");
+    assert_eq!(
+        std::fs::read(root.join("special/re\\named.txt")).unwrap(),
+        b"one name"
+    );
+    assert!(!root.join("special/back\\slash.txt").exists());
+
+    backend
+        .delete(&BackendPath::from_entry(&renamed))
+        .await
+        .unwrap();
+    assert!(!root.join("special/re\\named.txt").exists());
+    assert_eq!(
+        std::fs::read(root.join("special/back/slash.txt")).unwrap(),
+        b"nested"
+    );
 }

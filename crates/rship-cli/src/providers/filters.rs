@@ -7,7 +7,9 @@ use rship_core::filter::{
 };
 use rship_core::path::RelPath;
 
-use crate::cli::{FilterArgs, parse_byte_size};
+use rship::config::parse_byte_size;
+
+use crate::cli::FilterArgs;
 
 /// Build [`FilterOptions`] by layering explicit CLI [`FilterArgs`] on top of an effective
 /// [`TransferProfile`] (`[defaults]` + optional `--profile`).

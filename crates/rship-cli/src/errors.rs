@@ -350,6 +350,40 @@ pub fn format_notice_message(notice: &rship_core::notice::Notice) -> String {
             "finishing an in-flight OAuth token refresh before exit (up to {}s)",
             timeout.as_secs()
         ),
+        rship_core::notice::Notice::LegacyCryptKdf {
+            remote,
+            shared_salt,
+        } => {
+            let salt = if *shared_salt {
+                "a salt shared by every such vault"
+            } else {
+                "a user-chosen salt"
+            };
+            format!(
+                "encrypted remote `{remote}` uses the legacy rship 0.1 key derivation ({salt}, \
+                 19 MiB Argon2id), which makes its passphrase cheaper to attack offline. To migrate, \
+                 create a new vault with `rship auth crypt <NEW> --target <NEW-LOCATION>` and copy \
+                 the data across with `rship copy {remote}: <NEW>:`"
+            )
+        }
+        rship_core::notice::Notice::PlaintextCredentials {
+            remote,
+            scheme,
+            host,
+        } => format!(
+            "remote `{remote}` sends its {scheme} credentials to `{host}` over plain http://, \
+             where anyone on the network path can read them; use an https:// URL"
+        ),
+        rship_core::notice::Notice::HighDeleteRatio {
+            planned_file_deletes,
+            observed_files,
+            dry_run,
+            ..
+        } => rship_core::engine::high_delete_warning_message(
+            *planned_file_deletes,
+            *observed_files,
+            *dry_run,
+        ),
         other => format!("runtime notice: {other:?}"),
     }
 }
@@ -387,6 +421,48 @@ pub fn format_notice_jsonl(notice: &rship_core::notice::Notice) -> String {
             "kind": "refresh_drain",
             "waited_ms": u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
             "timeout_ms": u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            "message": message,
+        })
+        .to_string(),
+        rship_core::notice::Notice::LegacyCryptKdf {
+            remote,
+            shared_salt,
+        } => serde_json::json!({
+            "event": "notice",
+            "ts_unix_ms": ts_unix_ms,
+            "kind": "legacy_crypt_kdf",
+            "remote": remote,
+            "shared_salt": shared_salt,
+            "message": message,
+        })
+        .to_string(),
+        rship_core::notice::Notice::PlaintextCredentials {
+            remote,
+            scheme,
+            host,
+        } => serde_json::json!({
+            "event": "notice",
+            "ts_unix_ms": ts_unix_ms,
+            "kind": "plaintext_credentials",
+            "remote": remote,
+            "scheme": scheme,
+            "host": host,
+            "message": message,
+        })
+        .to_string(),
+        rship_core::notice::Notice::HighDeleteRatio {
+            job_id,
+            planned_file_deletes,
+            observed_files,
+            dry_run,
+        } => serde_json::json!({
+            "event": "notice",
+            "ts_unix_ms": ts_unix_ms,
+            "kind": "high_delete",
+            "job_id": job_id,
+            "planned_file_deletes": planned_file_deletes,
+            "observed_files": observed_files,
+            "dry_run": dry_run,
             "message": message,
         })
         .to_string(),
@@ -449,6 +525,26 @@ mod tests {
         assert_eq!(v["waited_ms"], 1000);
         assert_eq!(v["timeout_ms"], 10_000);
     }
+
+    #[test]
+    fn plaintext_credentials_notice_formats_as_plain_line_and_jsonl() {
+        let notice = rship_core::notice::Notice::PlaintextCredentials {
+            remote: "nas".to_string(),
+            scheme: "Basic".to_string(),
+            host: "nas.example".to_string(),
+        };
+        let plain = format_notice_message(&notice);
+        assert!(
+            plain.contains("`nas`") && plain.contains("Basic") && plain.contains("https://"),
+            "{plain}"
+        );
+        let v: serde_json::Value = serde_json::from_str(&format_notice_jsonl(&notice)).unwrap();
+        assert_eq!(v["event"], "notice");
+        assert_eq!(v["kind"], "plaintext_credentials");
+        assert_eq!(v["remote"], "nas");
+        assert_eq!(v["scheme"], "Basic");
+        assert_eq!(v["host"], "nas.example");
+    }
     use std::time::Duration;
 
     #[test]
@@ -500,6 +596,11 @@ mod tests {
                 EXIT_CONFLICT,
             ),
             (
+                Error::directory_not_empty("rmdir `photos`"),
+                ErrorCategory::Conflict,
+                EXIT_CONFLICT,
+            ),
+            (
                 Error::cancelled("SIGINT"),
                 ErrorCategory::Cancelled,
                 EXIT_CANCELLED,
@@ -507,8 +608,10 @@ mod tests {
         ];
 
         for (core_err, expected_cat, expected_exit) in cases {
+            let kind = core_err.kind;
             let wrapped = anyhow::Error::new(core_err).context("operation failed");
             let classified = classify_anyhow_error(&wrapped);
+            assert_eq!(classified.kind, kind);
             assert_eq!(classified.category, expected_cat);
             assert_eq!(classified.exit_code, expected_exit);
             let json = format_fatal_error_json("moveto", &classified);

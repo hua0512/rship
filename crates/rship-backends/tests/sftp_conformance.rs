@@ -5,7 +5,9 @@ use bytes::Bytes;
 use futures::StreamExt;
 use rand::SeedableRng;
 use rship_backends::sftp::{HostKeyPolicy, SftpAuth, SftpBackend, SftpConfig};
-use rship_core::backend::{BackendPath, ChunkUpload, StorageBackend, UploadInit, UploadProgress};
+use rship_core::backend::{
+    BackendPath, ChunkUpload, ReconcileOutcome, StorageBackend, UploadInit, UploadProgress,
+};
 use rship_core::clock::SystemClock;
 use rship_core::conformance::run_backend_conformance;
 use rship_core::path::RelPath;
@@ -631,7 +633,6 @@ async fn sftp_pipelined_multi_mib_fragmented_upload_and_range_download_roundtrip
 /// file cannot be told apart from a commit, so the engine must transfer again.
 #[tokio::test]
 async fn sftp_reconcile_never_accepts_an_older_same_size_file() {
-    use rship_core::backend::ReconcileOutcome;
     use rship_core::state::{OperationRecord, OperationState, SourceVersion};
     let tmp = TempDir::new().unwrap();
     let port = start_test_sftp_server(tmp.path()).await;
@@ -772,6 +773,19 @@ struct VirtualFsState {
     drop_after_reads: Option<usize>,
     reads_seen: usize,
     drop_next_lstat_paths: HashSet<String>,
+    /// Directories whose `opendir` fails with `NoSuchFile` although their parent lists
+    /// them (deleted between the two requests).
+    vanish_on_opendir: HashSet<String>,
+    /// Entries per `READDIR` reply (`None`: the whole directory in one reply).
+    readdir_batch: Option<usize>,
+    /// Delay before every `READDIR` reply.
+    readdir_delay: Duration,
+    /// When set, every `READDIR` reply after the first waits for a permit.
+    readdir_gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// Fail every `rename` from this 1-based number on with `ConnectionLost`, as if the
+    /// connection (or the client) died there.
+    fail_renames_from: Option<usize>,
+    renames_seen: usize,
 }
 
 impl VirtualFsState {
@@ -1074,8 +1088,8 @@ enum VirtualHandle {
         path: String,
     },
     Dir {
-        entries: Vec<SftpDirFile>,
-        sent: bool,
+        entries: std::collections::VecDeque<SftpDirFile>,
+        replies: usize,
     },
 }
 
@@ -1315,14 +1329,16 @@ impl russh_sftp::server::Handler for VirtualSftpHandler {
         let mut fs = self.fs.lock().unwrap();
         fs.requested_paths.push(raw.clone());
         let abs = fs.normalize(&raw);
-        if !matches!(fs.nodes.get(&abs), Some(VirtualNode::Dir { .. })) {
+        if !matches!(fs.nodes.get(&abs), Some(VirtualNode::Dir { .. }))
+            || fs.vanish_on_opendir.contains(&abs)
+        {
             return Err(StatusCode::NoSuchFile);
         }
-        let mut entries = Vec::new();
+        let mut entries = std::collections::VecDeque::new();
         for (p, node) in &fs.nodes {
             if VirtualFsState::parent_of(p) == Some(abs.as_str()) {
                 let name = p.rsplit('/').next().unwrap_or("").to_string();
-                entries.push(SftpDirFile::new(name, node.to_attrs()));
+                entries.push_back(SftpDirFile::new(name, node.to_attrs()));
             }
         }
         drop(fs);
@@ -1331,7 +1347,7 @@ impl russh_sftp::server::Handler for VirtualSftpHandler {
             hid.clone(),
             VirtualHandle::Dir {
                 entries,
-                sent: false,
+                replies: 0,
             },
         );
         Ok(Handle {
@@ -1342,16 +1358,35 @@ impl russh_sftp::server::Handler for VirtualSftpHandler {
 
     async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
         let key = String::from_utf8_lossy(handle.as_bytes()).into_owned();
-        let Some(VirtualHandle::Dir { entries, sent }) = self.handles.get_mut(&key) else {
+        let (batch, delay, gate) = {
+            let fs = self.fs.lock().unwrap();
+            (fs.readdir_batch, fs.readdir_delay, fs.readdir_gate.clone())
+        };
+        let replies = match self.handles.get(&key) {
+            Some(VirtualHandle::Dir { entries, replies }) => {
+                if entries.is_empty() {
+                    return Err(StatusCode::Eof);
+                }
+                *replies
+            }
+            _ => return Err(StatusCode::BadMessage),
+        };
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        if replies > 0
+            && let Some(gate) = gate
+        {
+            gate.acquire().await.unwrap().forget();
+        }
+        let Some(VirtualHandle::Dir { entries, replies }) = self.handles.get_mut(&key) else {
             return Err(StatusCode::BadMessage);
         };
-        if *sent || entries.is_empty() {
-            return Err(StatusCode::Eof);
-        }
-        *sent = true;
+        let n = batch.unwrap_or(usize::MAX).min(entries.len());
+        *replies += 1;
         Ok(Name {
             id,
-            files: std::mem::take(entries),
+            files: entries.drain(..n).collect(),
         })
     }
 
@@ -1396,6 +1431,15 @@ impl russh_sftp::server::Handler for VirtualSftpHandler {
         let abs = fs.normalize(&raw);
         match fs.nodes.get(&abs) {
             Some(VirtualNode::Dir { .. }) => {
+                // Like every real server: `rmdir` refuses a directory that has children
+                // (OpenSSH reports `SSH_FX_FAILURE`).
+                if fs
+                    .nodes
+                    .keys()
+                    .any(|p| VirtualFsState::parent_of(p) == Some(abs.as_str()))
+                {
+                    return Err(StatusCode::Failure);
+                }
                 fs.nodes.remove(&abs);
                 Ok(ok_status(id))
             }
@@ -1412,6 +1456,15 @@ impl russh_sftp::server::Handler for VirtualSftpHandler {
     ) -> Result<Status, Self::Error> {
         let o_raw = oldpath.to_string();
         let n_raw = newpath.to_string();
+        let should_drop = {
+            let mut fs = self.fs.lock().unwrap();
+            fs.renames_seen += 1;
+            fs.fail_renames_from.is_some_and(|n| fs.renames_seen >= n)
+        };
+        if should_drop {
+            self.kill_conn_if_armed().await;
+            return Err(StatusCode::ConnectionLost);
+        }
         let mut fs = self.fs.lock().unwrap();
         let o = fs.normalize(&o_raw);
         let n = fs.normalize(&n_raw);
@@ -1757,7 +1810,8 @@ async fn sftp_list_preserves_nfd_subtrees_unix_backslash_and_max_depth_zero() {
         "expected 2 top-level dirs: {depth1_entries:?}"
     );
 
-    // Recursive listing preserves NFD subtree and `\` in raw_path while escaping `\` in RelPath.
+    // Recursive listing preserves the NFD subtree in raw_path, and lists names holding `\`
+    // under their encoded segments (`\` as `\u{FF3C}`), which address them again.
     let mut s_all = backend.list_stream(&RelPath::root(), true).await.unwrap();
     let mut all = Vec::new();
     while let Some(e) = s_all.next().await {
@@ -1769,12 +1823,9 @@ async fn sftp_list_preserves_nfd_subtrees_unix_backslash_and_max_depth_zero() {
         .expect("NFD file inside NFD dir must be listed with raw NFD path");
     let bs_entry = all
         .iter()
-        .find(|e| e.raw_path.as_deref() == Some(bs_file))
-        .expect("backslash file must be listed with literal `\\` raw_path");
-    assert_eq!(
-        bs_entry.nfc_path.as_str(),
-        "dir\u{FF3C}sub/file\u{FF3C}name.txt"
-    );
+        .find(|e| e.nfc_path.as_str() == "dir\u{FF3C}sub/file\u{FF3C}name.txt")
+        .unwrap_or_else(|| panic!("backslash file `{bs_file}` must be listed encoded: {all:?}"));
+    assert_eq!(bs_entry.raw_path, None);
 
     // Round-trip read both via entry's BackendPath.
     for (entry, expected) in [
@@ -1807,6 +1858,96 @@ async fn sftp_list_preserves_nfd_subtrees_unix_backslash_and_max_depth_zero() {
         };
         assert_eq!(data_bytes, expected);
     }
+}
+
+#[tokio::test]
+async fn sftp_names_holding_a_backslash_or_its_stand_in_round_trip() {
+    let fs = Arc::new(StdMutex::new(VirtualFsState::new_rooted()));
+    fs.lock()
+        .unwrap()
+        .seed_file("/lit\u{FF3C}eral.txt", b"literal", 1_700_000_000);
+    let port = start_virtual_sftp_server(
+        Arc::clone(&fs),
+        vec![ed25519_host_key(4)],
+        VirtualSftpOpts::default(),
+    )
+    .await;
+    let mut cfg = SftpConfig::new(
+        "bs",
+        "127.0.0.1",
+        "tester",
+        SftpAuth::Password("sftp-pass".into()),
+    );
+    cfg.port = port;
+    cfg.host_key_policy = HostKeyPolicy::Insecure;
+    cfg.root_path = "/".into();
+    let backend = SftpBackend::new(cfg).unwrap();
+
+    let put = |path: &str, data: &'static [u8]| {
+        let init = UploadInit {
+            op_id: format!("op-bs-{}", data.len()),
+            dst_path: RelPath::parse(path).unwrap(),
+            existing_node_id: None,
+            pregenerated_id: None,
+            total_size: data.len() as u64,
+            src_mtime_ns: 1_710_000_000_000_000_000,
+            planned_chunk_size: data.len() as u64,
+            checksums: vec![],
+            precondition: DstPrecondition::Any,
+            src_etag: None,
+        };
+        let backend = backend.clone();
+        async move {
+            backend
+                .put_single_shot(
+                    &init,
+                    Box::pin(futures::stream::iter([Ok(Bytes::from_static(data))])),
+                )
+                .await
+        }
+    };
+    // `＼` stands for `\` in a name, and `‛＼` for a literal `＼`.
+    put("dir\u{FF3C}x/back\u{FF3C}slash.txt", b"backslash")
+        .await
+        .unwrap();
+    put("a\u{201B}\u{FF3C}b.txt", b"stand-in").await.unwrap();
+    assert_eq!(
+        file_data(&fs, "/dir\\x/back\\slash.txt").as_deref(),
+        Some(b"backslash".as_slice())
+    );
+    assert_eq!(
+        file_data(&fs, "/a\u{FF3C}b.txt").as_deref(),
+        Some(b"stand-in".as_slice())
+    );
+    // A segment that encodes no name is refused, not written under another name.
+    let err = put("a\u{201B}\u{201B}", b"x").await.unwrap_err();
+    assert_eq!(err.kind, rship_core::ErrorKind::InvalidPath);
+
+    let mut stream = backend.list_stream(&RelPath::root(), true).await.unwrap();
+    let mut listed = Vec::new();
+    while let Some(e) = stream.next().await {
+        let e = e.unwrap();
+        assert_eq!(e.raw_path, None, "{e:?}");
+        listed.push(e.nfc_path.as_str().to_string());
+    }
+    listed.sort();
+    assert_eq!(
+        listed,
+        [
+            "a\u{201B}\u{FF3C}b.txt",
+            "dir\u{FF3C}x",
+            "dir\u{FF3C}x/back\u{FF3C}slash.txt",
+            "lit\u{201B}\u{FF3C}eral.txt",
+        ]
+    );
+
+    let literal = BackendPath::from_rel(RelPath::parse("lit\u{201B}\u{FF3C}eral.txt").unwrap());
+    assert_eq!(backend.stat(&literal).await.unwrap().unwrap().size, 7);
+    let backslash =
+        BackendPath::from_rel(RelPath::parse("dir\u{FF3C}x/back\u{FF3C}slash.txt").unwrap());
+    backend.delete(&backslash).await.unwrap();
+    assert_eq!(file_data(&fs, "/dir\\x/back\\slash.txt"), None);
+    assert!(backend.stat(&backslash).await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -2058,7 +2199,7 @@ async fn sftp_query_upload_ignores_sparse_remote_len_and_begin_truncates() {
         // Simulate a 1 MiB sparse staging file left by out-of-order pipelined writes
         // before durable checkpoint advanced past offset 0.
         g.seed_file(
-            "/.rship.part.op-sparse.target.bin",
+            "/.rship.part.op-sparse",
             &vec![0u8; 1024 * 1024],
             1_700_000_000,
         );
@@ -2101,7 +2242,7 @@ async fn sftp_query_upload_ignores_sparse_remote_len_and_begin_truncates() {
         existing_dst_node_id: None,
         remote_op_id: Some("op-sparse".into()),
         backend_kind: "sftp".into(),
-        session_token: Some("/.rship.part.op-sparse.target.bin".into()),
+        session_token: Some("/.rship.part.op-sparse".into()),
         backend_meta: "/target.bin".into(),
         planned_chunk_size: 64 * 1024,
         confirmed_offset: 0,
@@ -2133,7 +2274,7 @@ async fn sftp_query_upload_ignores_sparse_remote_len_and_begin_truncates() {
         .lock()
         .unwrap()
         .nodes
-        .get("/.rship.part.op-sparse.target.bin")
+        .get("/.rship.part.op-sparse")
         .unwrap()
         .clone()
     else {
@@ -3177,5 +3318,457 @@ async fn sftp_upload_chunk_mid_write_nosuchfile_returns_session_expired() {
         err.kind(),
         rship_core::ErrorKind::SessionExpired,
         "mid-write StatusCode::NoSuchFile must map to SessionExpired, got: {err:?}"
+    );
+}
+
+// ============================================================================
+// Listing and delete contracts (C1/C2), incremental READDIR, staging names, and the
+// non-atomic overwrite fallback's crash recovery.
+// ============================================================================
+
+fn virtual_backend(port: u16, name: &str) -> SftpBackend {
+    let mut cfg = SftpConfig::new(
+        name,
+        "127.0.0.1",
+        "tester",
+        SftpAuth::Password("sftp-pass".into()),
+    );
+    cfg.port = port;
+    cfg.host_key_policy = HostKeyPolicy::Insecure;
+    cfg.root_path = "/".into();
+    SftpBackend::new(cfg).unwrap()
+}
+
+async fn collect_listing(
+    backend: &SftpBackend,
+    prefix: &str,
+    recursive: bool,
+) -> (Vec<String>, Vec<rship_core::Error>) {
+    let mut stream = backend
+        .list_stream(&RelPath::parse(prefix).unwrap(), recursive)
+        .await
+        .expect("listing call");
+    let mut paths = Vec::new();
+    let mut errors = Vec::new();
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(e) => paths.push(e.nfc_path.as_str().to_string()),
+            Err(e) => errors.push(e),
+        }
+    }
+    paths.sort();
+    (paths, errors)
+}
+
+#[tokio::test]
+async fn sftp_meets_missing_root_and_non_recursive_delete_contracts() {
+    use rship_core::conformance::{
+        assert_dir_delete_is_non_recursive, assert_missing_root_is_not_found,
+    };
+    use rship_core::types::EntryKind;
+
+    let tmp = TempDir::new().unwrap();
+    let port = start_test_sftp_server(tmp.path()).await;
+    let backend: Arc<dyn StorageBackend> = Arc::new(make_sftp_backend(port));
+    assert_missing_root_is_not_found(backend.clone()).await;
+    assert_dir_delete_is_non_recursive(backend.clone(), SystemClock::shared()).await;
+
+    // Children the listing hides (staging files, an interrupted overwrite's backup) still
+    // block a directory delete.
+    let dir_bp = BackendPath::from_rel(RelPath::parse("hidden-child").unwrap())
+        .with_kind(Some(EntryKind::Directory));
+    let dir = tmp.path().join("hidden-child");
+    fs::create_dir_all(&dir).unwrap();
+    for hidden in [".rship.part.op-x", ".rship.bak.op-y"] {
+        fs::write(dir.join(hidden), b"previous version").unwrap();
+        let err = backend.delete(&dir_bp).await.unwrap_err();
+        assert_eq!(
+            err.kind(),
+            rship_core::ErrorKind::DirectoryNotEmpty,
+            "{hidden}: {err:?}"
+        );
+        assert!(dir.join(hidden).exists(), "{hidden} was removed");
+        fs::remove_file(dir.join(hidden)).unwrap();
+    }
+    backend.delete(&dir_bp).await.unwrap();
+    assert!(!dir.exists());
+
+    // A configured root that does not exist (a typo in the remote's path) is NotFound from
+    // the call, never an empty tree a sync would mirror as "delete everything".
+    let mut cfg = SftpConfig::new(
+        "typo-root",
+        "127.0.0.1",
+        "tester",
+        SftpAuth::Password("sftp-pass".into()),
+    );
+    cfg.port = port;
+    cfg.host_key_policy = HostKeyPolicy::Insecure;
+    cfg.root_path = "photso".into();
+    let typo = SftpBackend::new(cfg).unwrap();
+    match typo.list_stream(&RelPath::root(), true).await {
+        Err(e) => {
+            assert_eq!(e.kind(), rship_core::ErrorKind::NotFound, "{e:?}");
+            assert!(e.message().contains("photso"), "{e}");
+        }
+        Ok(_) => panic!("listing a missing SFTP root must fail with NotFound"),
+    }
+}
+
+#[tokio::test]
+async fn sftp_listing_reports_what_it_cannot_reach_or_represent_as_incomplete() {
+    let fs = Arc::new(StdMutex::new(VirtualFsState::new_rooted()));
+    {
+        let mut g = fs.lock().unwrap();
+        g.seed_dir("/a");
+        g.seed_file("/a/x.txt", b"x", 1_700_000_000);
+        g.seed_dir("/a/ok");
+        g.seed_file("/a/ok/y.txt", b"y", 1_700_000_000);
+        // Listed by its parent, then deleted before the walker opens it.
+        g.seed_dir("/a/gone");
+        g.seed_file("/a/gone/z.txt", b"z", 1_700_000_000);
+        g.vanish_on_opendir.insert("/a/gone".into());
+        // A name that was not UTF-8 on the server (decoded lossily by the SFTP client).
+        g.seed_file("/a/bad\u{FFFD}name.txt", b"?", 1_700_000_000);
+        // In-flight staging stays hidden; an interrupted overwrite's backup does not.
+        g.seed_file("/a/.rship.part.op-live", b"partial", 1_700_000_000);
+        g.seed_file("/a/.rship.bak.op-crashed", b"previous", 1_700_000_000);
+    }
+    let port = start_virtual_sftp_server(
+        Arc::clone(&fs),
+        vec![ed25519_host_key(21)],
+        VirtualSftpOpts::default(),
+    )
+    .await;
+    let backend = virtual_backend(port, "incomplete");
+
+    let (paths, errors) = collect_listing(&backend, "a", true).await;
+    assert_eq!(paths, ["a/gone", "a/ok", "a/ok/y.txt", "a/x.txt"]);
+    let messages: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+    assert_eq!(errors.len(), 3, "{messages:#?}");
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("/a/gone") && m.contains("incomplete")),
+        "{messages:#?}"
+    );
+    assert!(
+        messages.iter().any(|m| m.contains("not valid UTF-8")),
+        "{messages:#?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains(".rship.bak.op-crashed") && m.contains("interrupted")),
+        "{messages:#?}"
+    );
+
+    // A missing directory below an existing one is NotFound from the call (C1).
+    match backend
+        .list_stream(&RelPath::parse("a/photso").unwrap(), true)
+        .await
+    {
+        Err(e) => assert_eq!(e.kind(), rship_core::ErrorKind::NotFound, "{e:?}"),
+        Ok(_) => panic!("listing a missing SFTP directory must fail with NotFound"),
+    }
+}
+
+#[tokio::test]
+async fn sftp_listing_reads_directories_incrementally_with_a_per_request_idle_bound() {
+    let fs = Arc::new(StdMutex::new(VirtualFsState::new_rooted()));
+    {
+        let mut g = fs.lock().unwrap();
+        g.seed_dir("/big");
+        for i in 0..50 {
+            g.seed_file(&format!("/big/f{i:03}.bin"), b"data", 1_700_000_000);
+        }
+        // Five replies of 10 entries, 400 ms each: 2 s in total, but no single request
+        // waits longer than the 1 s `io_timeout`.
+        g.readdir_batch = Some(10);
+        g.readdir_delay = Duration::from_millis(400);
+    }
+    let port = start_virtual_sftp_server(
+        Arc::clone(&fs),
+        vec![ed25519_host_key(22)],
+        VirtualSftpOpts::default(),
+    )
+    .await;
+    let mut cfg = SftpConfig::new(
+        "slow-readdir",
+        "127.0.0.1",
+        "tester",
+        SftpAuth::Password("sftp-pass".into()),
+    );
+    cfg.port = port;
+    cfg.host_key_policy = HostKeyPolicy::Insecure;
+    cfg.root_path = "/".into();
+    cfg.io_timeout = Duration::from_secs(1);
+    let backend = SftpBackend::new(cfg).unwrap();
+
+    let (paths, errors) = collect_listing(&backend, "big", true).await;
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(paths.len(), 50);
+
+    // Entries are emitted as each READDIR reply arrives: the first batch reaches the
+    // consumer while the server still withholds the rest of the directory.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    {
+        let mut g = fs.lock().unwrap();
+        g.readdir_delay = Duration::ZERO;
+        g.readdir_batch = Some(2);
+        g.readdir_gate = Some(Arc::clone(&gate));
+    }
+    let mut stream = backend
+        .list_stream(&RelPath::parse("big").unwrap(), false)
+        .await
+        .unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("the first READDIR batch must be emitted before the directory is fully read")
+        .expect("an item")
+        .expect("an entry");
+    assert!(first.nfc_path.as_str().starts_with("big/f"));
+    gate.add_permits(1_000);
+    let mut count = 1;
+    while let Some(item) = stream.next().await {
+        item.unwrap();
+        count += 1;
+    }
+    assert_eq!(count, 50);
+}
+
+#[tokio::test]
+async fn sftp_uploads_a_file_whose_name_is_near_name_max() {
+    let tmp = TempDir::new().unwrap();
+    let port = start_test_sftp_server(tmp.path()).await;
+    let backend = make_sftp_backend(port);
+    // 244 bytes: the old staging name `.rship.part.<op_id>.<name>` exceeded 255.
+    let name = format!("{}.bin", "n".repeat(240));
+    let init = UploadInit {
+        op_id: "op-sftp-long-name-0123456789".into(),
+        dst_path: RelPath::parse(&format!("long/{name}")).unwrap(),
+        existing_node_id: None,
+        pregenerated_id: None,
+        total_size: 5,
+        src_mtime_ns: 1_700_000_000_000_000_000,
+        planned_chunk_size: 64 * 1024,
+        checksums: vec![],
+        precondition: DstPrecondition::Any,
+        src_etag: None,
+    };
+    backend
+        .put_single_shot(
+            &init,
+            Box::pin(futures::stream::once(async {
+                Ok(Bytes::from_static(b"hello"))
+            })),
+        )
+        .await
+        .expect("a 244-byte file name must upload");
+    assert_eq!(
+        fs::read(tmp.path().join("long").join(&name)).unwrap(),
+        b"hello"
+    );
+    let leftovers: Vec<_> = fs::read_dir(tmp.path().join("long"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| n.to_string_lossy().starts_with(".rship."))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+fn single_shot_op(backend: &SftpBackend, init: &UploadInit) -> OperationRecord {
+    OperationRecord {
+        op_id: init.op_id.clone(),
+        session_key: "sk-bak".into(),
+        job_id: "j".into(),
+        src_endpoint: "src".into(),
+        dst_endpoint: backend.endpoint_identity(),
+        src_raw_path: init.dst_path.as_str().into(),
+        dst_raw_path: init.dst_path.as_str().into(),
+        dst_nfc_path: init.dst_path.clone(),
+        src_version: SourceVersion {
+            node_id: None,
+            size: init.total_size,
+            mtime_ns: init.src_mtime_ns,
+            ctime_ns: None,
+            etag: None,
+        },
+        dst_precondition: init.precondition.clone(),
+        existing_dst_node_id: None,
+        remote_op_id: None,
+        backend_kind: "sftp".into(),
+        session_token: None,
+        backend_meta: String::new(),
+        planned_chunk_size: init.total_size,
+        confirmed_offset: 0,
+        state: OperationState::Completing,
+        created_at: 0,
+        updated_at: 0,
+        expires_at: None,
+    }
+}
+
+fn file_data(fs: &Arc<StdMutex<VirtualFsState>>, path: &str) -> Option<Vec<u8>> {
+    match fs.lock().unwrap().nodes.get(path) {
+        Some(VirtualNode::File { data, .. }) => Some(data.clone()),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn sftp_overwrite_fallback_interrupted_between_renames_is_recovered() {
+    let fs = Arc::new(StdMutex::new(VirtualFsState::new_rooted()));
+    {
+        let mut g = fs.lock().unwrap();
+        g.posix_rename_unsupported = true;
+        g.rename_rejects_existing = true;
+        g.seed_file("/doc.txt", b"old", 1_700_000_000);
+    }
+    let port = start_virtual_sftp_server(
+        Arc::clone(&fs),
+        vec![ed25519_host_key(23)],
+        VirtualSftpOpts::default(),
+    )
+    .await;
+    let backend = virtual_backend(port, "bak-recover");
+    let existing = DstPrecondition::Existing {
+        node_id: None,
+        etag: None,
+        mtime_ns: 1_700_000_000_000_000_000,
+        size: 3,
+    };
+    let init = UploadInit {
+        op_id: "op-crash".into(),
+        dst_path: RelPath::parse("doc.txt").unwrap(),
+        existing_node_id: None,
+        pregenerated_id: None,
+        total_size: 4,
+        src_mtime_ns: 1_700_000_500_000_000_000,
+        planned_chunk_size: 4,
+        checksums: vec![],
+        precondition: existing.clone(),
+        src_etag: None,
+    };
+    let body = || -> rship_core::source::ByteStream {
+        Box::pin(futures::stream::once(async {
+            Ok(Bytes::from_static(b"new!"))
+        }))
+    };
+    let crash = |fs: &Arc<StdMutex<VirtualFsState>>| {
+        let mut g = fs.lock().unwrap();
+        g.renames_seen = 0;
+        // Rename 1 (part -> final) is refused, rename 2 moves `doc.txt` to its backup, and
+        // the connection dies at rename 3 (part -> final) and stays dead for the rollback.
+        g.fail_renames_from = Some(3);
+    };
+    let heal = |fs: &Arc<StdMutex<VirtualFsState>>| fs.lock().unwrap().fail_renames_from = None;
+
+    // 1. Crash between the renames: the destination name is gone, the previous version
+    //    lives only in the backup.
+    crash(&fs);
+    backend.put_single_shot(&init, body()).await.unwrap_err();
+    heal(&fs);
+    assert_eq!(file_data(&fs, "/doc.txt"), None);
+    assert_eq!(
+        file_data(&fs, "/.rship.bak.op-crash").as_deref(),
+        Some(&b"old"[..])
+    );
+    // The listing does not present that state as complete.
+    let (_, errors) = collect_listing(&backend, "", true).await;
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.message().contains(".rship.bak.op-crash")),
+        "{errors:?}"
+    );
+
+    // Reconcile restores the previous version and reports the operation as not committed;
+    // abort then drops the staged file. Nothing is left behind.
+    let op = single_shot_op(&backend, &init);
+    assert!(matches!(
+        backend.reconcile_operation(&op).await.unwrap(),
+        ReconcileOutcome::NotCommitted
+    ));
+    assert_eq!(file_data(&fs, "/doc.txt").as_deref(), Some(&b"old"[..]));
+    assert_eq!(file_data(&fs, "/.rship.bak.op-crash"), None);
+    backend.abort_upload(&op).await.unwrap();
+    assert!(
+        !fs.lock()
+            .unwrap()
+            .nodes
+            .keys()
+            .any(|k| k.contains(".rship.")),
+        "{:?}",
+        fs.lock().unwrap().nodes.keys().collect::<Vec<_>>()
+    );
+
+    // 2. Crash again, then retry the same operation without a reconcile: its `Existing`
+    //    precondition first restores the destination from the backup, then publishes.
+    crash(&fs);
+    backend.put_single_shot(&init, body()).await.unwrap_err();
+    heal(&fs);
+    assert_eq!(file_data(&fs, "/doc.txt"), None);
+    backend.put_single_shot(&init, body()).await.unwrap();
+    assert_eq!(file_data(&fs, "/doc.txt").as_deref(), Some(&b"new!"[..]));
+    assert!(
+        !fs.lock()
+            .unwrap()
+            .nodes
+            .keys()
+            .any(|k| k.contains(".rship."))
+    );
+
+    // 3. Same with an `Any` precondition: the retry publishes onto the missing name and the
+    //    superseded backup is removed.
+    fs.lock()
+        .unwrap()
+        .seed_file("/doc.txt", b"old", 1_700_000_000);
+    let any = UploadInit {
+        op_id: "op-crash-any".into(),
+        precondition: DstPrecondition::Any,
+        ..init.clone()
+    };
+    crash(&fs);
+    backend.put_single_shot(&any, body()).await.unwrap_err();
+    heal(&fs);
+    assert_eq!(
+        file_data(&fs, "/.rship.bak.op-crash-any").as_deref(),
+        Some(&b"old"[..])
+    );
+    backend.put_single_shot(&any, body()).await.unwrap();
+    assert_eq!(file_data(&fs, "/doc.txt").as_deref(), Some(&b"new!"[..]));
+    assert!(
+        !fs.lock()
+            .unwrap()
+            .nodes
+            .keys()
+            .any(|k| k.contains(".rship."))
+    );
+
+    // 4. Abort alone (no reconcile) also restores a moved-aside destination.
+    fs.lock()
+        .unwrap()
+        .seed_file("/doc.txt", b"old", 1_700_000_000);
+    let abort_init = UploadInit {
+        op_id: "op-crash-abort".into(),
+        ..init.clone()
+    };
+    crash(&fs);
+    backend
+        .put_single_shot(&abort_init, body())
+        .await
+        .unwrap_err();
+    heal(&fs);
+    backend
+        .abort_upload(&single_shot_op(&backend, &abort_init))
+        .await
+        .unwrap();
+    assert_eq!(file_data(&fs, "/doc.txt").as_deref(), Some(&b"old"[..]));
+    assert!(
+        !fs.lock()
+            .unwrap()
+            .nodes
+            .keys()
+            .any(|k| k.contains(".rship."))
     );
 }

@@ -4,7 +4,7 @@ description: config.toml 字段说明、状态目录结构、环境变量、Proc
 section: core
 ---
 
-需要确认当前生效的配置或作业状态时，可以随时运行 `rship config path`、`rship config show`（敏感字段默认脱敏为 `***REDACTED***`，加 `--show-secrets` 可显示明文）和 `rship status`。
+需要确认当前生效的配置或作业状态时，可以随时运行 `rship config path`、`rship config show`（敏感字段默认脱敏，包括 URL 中内嵌的账号密码，加 `--show-secrets` 可显示明文）和 `rship status`。
 
 ## `config.toml` 结构
 
@@ -51,6 +51,15 @@ type = "crypt"
 remote = "r2:encrypted-vault"
 password = "keyring://rship/crypt.vault.password"
 filename_encryption = "standard"
+
+# 新建加密库时由 `rship auth crypt` 写入。请务必备份：
+# 没有这一段，仅凭口令无法打开加密库。
+[remotes.vault.kdf]
+algorithm = "argon2id"
+salt = "<32 个十六进制字符，每个加密库各不相同>"
+memory_kib = 32768
+iterations = 3
+parallelism = 1
 ```
 
 `[remotes.<alias>]` 支持的 `type` 包括 `"local"`、`"gdrive"`、`"s3"`、`"onedrive"`、`"webdav"`、`"sftp"`、`"dropbox"`、`"gcs"`、`"azureblob"` 和 `"crypt"`。
@@ -68,8 +77,11 @@ filename_encryption = "standard"
 | `inventory/<scope>.db` | 按作用域惰性分片的 `WAL + NORMAL` schema v3 SQLite 增量索引（`scope_meta` + `delta_nodes`），由独立的 `rship-inventory-actor` 线程管理（可用 `rship gc --prune-inventory` 清理孤立、闲置或遗留 v1 分片）。 |
 | `cooldowns/<hash>.json` | 按 `(quota_group, plane)` 聚合的跨进程 429/限流冷却标记（上限 `30s`、下限 `1s`；仅在 `state_dir` 已存在时写入）。 |
 | `locks/` 与 `locks/slots/` | 目标端 `ProcessLock` 与 Google Drive `mkdir` 慢路径 `FileScopeLocker` 互斥锁文件（`<sha256>.lock`），以及 `locks/slots/` 下的可选 `max_concurrent_processes` 进程槽位锁。 |
+| `locks/jobs/` 与 `locks/baselines/` | 运行作业的进程持有的存活锁（让 `rship gc` 和 `rship status` 能分辨作业是在运行还是已经退出），以及进程正在使用的基线分片上的共享租约。 |
 | `runs/` | 单次任务生成的临时目录 `run-<job_id>/`（`SqliteSyncIndex`）、`sqlite-tmp/`、`s3-spool/` 及 `--strict-source` 私有文件快照，任务结束后自动清理。 |
 | `tokens/` | OAuth 2.0 访问与刷新令牌 JSON（`<remote>.json`、`<remote>.dropbox.json`、`<remote>.gcs.json`、`<remote>.onedrive.json`）、同目录 `<token_file>.lock` 刷新锁，以及解出的服务账号密钥文件（权限 `0600`）。 |
+
+在 Unix 系统上，rship 创建的状态目录及其中的每个目录、数据库、令牌和临时缓存文件从一开始就只对所有者开放（目录 `0700`，文件 `0600`），包括进程槽位锁、冷却标记和 S3 上传缓存目录。已经存在的目录和文件（例如 rship 0.1.x 创建的）保持原有权限，可以用 `chmod -R go-rwx <state_dir>` 收紧。
 
 ## 环境变量
 
@@ -86,11 +98,63 @@ filename_encryption = "standard"
 | `RSHIP_METADATA_CACHE` | `--metadata-cache <MODE>` | 覆盖支持增量游标后端的元数据缓存模式（`auto`、`sparse`、`full`、`off`） |
 | `RSHIP_DRIVE_STOP_ON_UPLOAD_LIMIT` | `--drive-stop-on-upload-limit` | 触发 Google Drive 每日 750 GiB 上限时立即返回 `QuotaExceeded` |
 | `RSHIP_LOW_LEVEL_RETRIES` | `--low-level-retries <N>` | 单次云端 HTTP 请求的底层重试上限 |
+| `RSHIP_NON_INTERACTIVE` | `--non-interactive` | 不弹出交互提示；缺少必需参数时直接报错 |
+| `RSHIP_LOG_FILE` | `--log-file <PATH>` | 将诊断日志追加写入文件 |
+| `RSHIP_DUMP` | `--dump headers` | 记录已脱敏的 HTTP 头 |
+| `RSHIP_AUTH_<PROVIDER>_<FLAG>` | `rship auth` 的密钥参数 | 例如 `RSHIP_AUTH_S3_SECRET_ACCESS_KEY`，详见[`rship auth` 中的密钥](/guide/cli-reference#secrets-in-rship-auth) |
+| `RSHIP_CRYPT_PASSWORD` | — | 配置中没有保存口令的 `crypt` 远程所使用的口令 |
 | `NO_COLOR` / `CLICOLOR_FORCE` | — | 控制终端彩色输出（`TERM=dumb` 同样会关闭色彩） |
 
 ## 常见问题排查
 
-### 1. `ProcessLock`、范围锁与进程槽位冲突
+### 1. 路径“不存在”（退出码 `3`）
+
+**现象**：`sync`、`copy`、`move` 或 `bisync` 以 `NotFound` 错误失败，错误信息中指出了某个根目录、路径、存储桶或容器。
+
+列举一个不存在的路径会报错，而不是返回空列表。因此拼写错误（`nas:photso`）、没有挂载的磁盘或不存在的存储桶，不会再被当成空的源端，从而清空目标端。此时没有任何改动。请改正路径、挂载磁盘或创建目录后重新运行。`sync`、`copy` 和 `move` 会自动创建不存在的目标端；`bisync` 永远不会创建缺失的一端，并会在错误中指明是哪一端。
+
+### 2. 删除被跳过
+
+**现象**：出现一条警告，说明因为源端扫描或传输出错，跳过了目标端的删除。
+
+只要有任何一次列举失败或报告自身不完整（某一页请求失败、遍历途中目录消失、后端无法表示的条目、WebDAV 中属性被拒绝的条目、残留的 SFTP `.rship.bak.*` 文件），本次运行会照常传输能传的文件，但不会删除任何东西。请查看警告上方的错误，修复原因后重新运行。如果是 `bisync`，则会在改动任何一端之前停止。
+
+目标端的目录也可能是被有意保留的：目录永远不会被递归删除，因此仍包含被排除的子目录、列举时看不到的文件（Google 原生文档、OneNote 笔记本、Dropbox Paper 文件）或删除失败的文件的目录都会被保留。
+
+### 3. 源目录为空导致 `sync` 删除了全部文件
+
+**存在**但为空的源目录是合法的源：`sync` 会删除目标端的全部文件。当即将删除超过一半的目标端文件时，它会在第一次删除之前打印一条警告（`sync will delete 4 of 4 observed destination files (100.0% > 50%)`），但不会停止。可以先用 `--dry-run` 查看它将删除的每个路径。请在定时任务里加上 `--max-delete 100` 或 `--max-delete 25%`（也可以在 `[defaults]` 或某个 profile 中设置 `max_delete`），让这种运行直接中止。
+
+### 4. `bisync` 报错
+
+- **某一端“不存在”**：bisync 没有做任何改动。请创建目录或改正路径。
+- **“filter rules changed”**（退出码 `2`）：自上次运行以来，你修改了 `--exclude`、`--filter-from` 等过滤参数。先用 `--dry-run` 确认，然后带 `--resync` 运行一次。
+- **某个文件出现前置条件错误**：bisync 运行期间，另一端的同一路径上出现了新文件。下一次运行会看到两个版本，并按冲突处理。
+- **某一端看起来是空的**：空端保护拒绝了这次运行。请确认磁盘或远端已挂载且可访问；只有确实是有意清空该端时，才传入 `--force-empty-side`。
+- **“merged like --resync”**：这不是错误。该路径对还没有完成过双向同步，因此两端被合并，且没有删除任何文件；详见[首次运行与 `--resync`](/guide/bisync#first-run-and---resync)。
+
+### 5. 加密库相关的警告与错误
+
+- **提示加密库使用 rship 0.1 的密钥派生方式**：该加密库没有 `kdf` 条目。它仍然可以打开，方便时按 [rship 0.1 创建的加密库](/guide/encryption#rship-01-创建的加密库) 中的步骤迁移即可。
+- **提示 salt 短于 8 字节**：rship 0.1 会忽略这样的 salt。从该远程的配置中删掉 `salt` 这一行，加密库就能像以前一样打开。
+- **提示名称超过 127 字节**（退出码 `7`）：启用文件名加密时，本地、SFTP、WebDAV 和 OneDrive 加密库中的名称最长 127 字节。请缩短名称，或把加密库放在其他后端上。
+- **丢失了 `[remotes.<name>.kdf]` 条目**：本版本创建的加密库仅凭口令无法打开，请从备份中恢复该条目。
+
+### 6. 长时间传输、超时与超大响应
+
+- 单个上传或下载请求没有固定的时长上限，只有在 `--stall-timeout` 时间内没有任何字节传输时才会失败。如仍想限制时长，可设置 `--data-total-timeout`（例如 `12h`）。
+- 服务端提交大文件或执行服务端拷贝耗时较长：调高 `--finalize-timeout` 或 `--long-control-timeout`（默认都是 `5m`）。调高 `--control-timeout` 或 `--stall-timeout` 时，这两项也会随之提高。
+- “control-plane response body exceeded cap”：服务商返回的响应超过了 `--max-control-response`（默认 `16M`），请调高该值。WebDAV 目录列举为流式解析，不再受此限制。
+- 较低的 `--bwlimit` 不会再导致上传被误判为“停滞”；如果仍然看到停滞，说明网络或服务端确实停止了发送。
+
+### 7. 各存储服务的特有提示
+
+- **WebDAV 配置错误，提示某个 href 与基础路径不符**：服务端返回的路径前缀、大小写或 Unicode 写法与你配置的 `--url` 不同（例如反向代理改写了路径）。请改用服务端实际返回的 URL。
+- **WebDAV 提示凭据通过 `http://` 发送**：你的密码或令牌在每次请求中都以明文传输。请改用 `https://`。
+- **OneDrive / SharePoint 上的 Word、Excel 或 PowerPoint 文件出现完整性错误**：文档库在上传时改写了文件。参见 [OneDrive 页面](/providers/onedrive)中的 `accept_rewritten_office_uploads`。
+- **Nextcloud 在上传开始前拒绝超过约 976 GiB 的文件**：分块上传最多 10,000 块，每块最大 100 MiB。
+
+### 8. `ProcessLock`、范围锁与进程槽位冲突
 
 **报错**：`another rship process already holds exclusive lock ...` 或 `timed out after 300s waiting for ...`（退出码 `9`）
 
@@ -101,7 +165,7 @@ filename_encryption = "standard"
 - 首次 `Ctrl+C` / `SIGTERM` 触发协作式取消（退出码 `130` / `143`）；若命令在 `2s` 内无法停止（例如阻塞在无人读取的管道写入上），进程仍会退出；第二次信号立即退出。管道接 `head`（`rship ls -R | head`）时会静默以退出码 `0` 结束。
 - 先用 `rship status` 确认是否有任务正在运行。**仅当**外部调度器能严格保证对同一目标串行操作时，才可使用 `--no-lock` 跳过目标互斥锁。
 
-### 2. 企业代理与自签名 TLS 证书
+### 9. 企业代理与自签名 TLS 证书
 
 **现象**：经过公司代理或启用 HTTPS 审计的防火墙时，报 TLS 证书校验失败或连接超时。
 
@@ -111,34 +175,59 @@ rship --proxy http://proxy.corp.internal:8080 \
   config test r2
 ```
 
-如果需要通过 SOCKS5 代理在远端解析 DNS，请使用 `socks5h://127.0.0.1:1080`。
+如果需要通过 SOCKS5 代理在远端解析 DNS，请使用 `socks5h://127.0.0.1:1080`。访问 AWS 实例与容器元数据服务的请求永远不会经过代理。
 
-### 3. Google Drive 7 天令牌失效或 750 GiB/日配额上限
+### 10. Google Drive 7 天令牌失效或 750 GiB/日配额上限
 
 - **7 天后报 `invalid_grant`**：处于 **Testing（测试）** 状态的 Google Cloud 外部应用，其桌面端刷新令牌会在 7 天后过期。建议将 OAuth 应用发布为 *In production*（个人账号）或设为 *Internal*（Workspace 组织内），或在共享云端硬盘场景下改用服务账号；详见 [Google Drive OAuth 2.0 配置](/providers/gdrive#oauth-20-setup)。
 - **750 GiB/日上传上限**：开启 `--drive-stop-on-upload-limit`，遇到 `403 userRateLimitExceeded` 时立即返回 `QuotaExceeded`，避免陷入指数退避不断空等。
 
-### 4. 清理未完成的分片上传与本地残留文件
+### 11. 清理未完成的分片上传与本地残留文件
 
-任务中断后，`rship` 会保留未完成的分片上传会话和临时文件，以便后续通过 `rship resume <job_id>` 接着传。如果你决定放弃旧任务，想中止远端残留的分片上传并清理本地 `.rship.part.*` 临时文件：
+任务中断后，`rship` 会保留未完成的分片上传或续传会话，以便后续通过 `rship resume <job_id>` 接着传。进程已退出的作业在 `rship status` 中显示为 `interrupted`。普通的 `rship gc`（以及自动维护）只会清理闲置满 30 天的会话，并在服务商一侧中止它；其他进程正在运行的作业永远不会被动到。
 
 ```bash
-# 先查看当前活动或已暂停的作业
+# 先查看作业（interrupted 状态的作业可以续传）
 rship status
 
-# 清理 journal.db 中已放弃的会话（--prune-inventory 清理孤立/闲置/遗留 v1 目录分片；--all 清理全部活动会话）
+# 预览，不改动任何文件
+rship gc --dry-run
+
+# 清理闲置满 30 天（或 --older-than 指定时长）的会话、旧作业记录和过期锁文件
 rship gc
-rship gc --prune-inventory
+rship gc --older-than 7d
+
+# 清理所有不打算再续传的会话（正在运行的作业仍会被跳过）
 rship gc --all
+
+# 清理闲置或孤立的元数据缓存分片，以及 90 天未使用的路径对基线
+rship gc --prune-inventory
+rship gc --prune-baselines --older-than 90d
 ```
 
-### 5. 容器或远程服务器里没有系统密钥环
+rship 0.1.x 启动的作业不持有存活锁：即使它们还在运行，`rship status` 也会显示为 `interrupted`，`rship gc --all` 也无法保护它们。请等它们结束后再清理。
+
+### 12. 容器或远程服务器里没有系统密钥环
 
 Docker 和精简 Linux 服务器通常没有运行 D-Bus Secret Service。不要在容器内直接跑 `rship auth keyring-migrate`，而是先在本地电脑完成授权，再用 `rship auth export <remote>` 和 `rship auth import` 把凭据包导过去。具体步骤见 [VPS、Docker 与密钥环](/guide/deployment)。
 
-### 6. Windows 长路径（`> 260` 字符）与特殊文件名
+### 13. Windows 长路径（`> 260` 字符）与特殊文件名
 
 在 Windows 上，`rship` 会先经过双向可逆的 `EncodingLayer` 编码，再自动为本地路径补上 `\\?\` 或 `\\?\UNC\` 长路径前缀。深层嵌套目录以及末尾带点号或空格的文件名，无需修改系统注册表就能正常读写。
+
+<span id="14-symlinks-were-not-copied" className="block scroll-mt-24" aria-hidden="true" />
+
+### 14. 符号链接没有被复制
+
+**现象**：摘要中出现 `1 symlink not followed`，并提示 `▲ 1 symlink skipped: links are not followed; pass -L/--copy-links to copy what they point to`。
+
+默认情况下，`rship` 不会跟随本地源端中的符号链接，而是跳过它们，并在 `symlinks_skipped`（`--json`）中单独计数，与未变化的文件分开。如需复制链接指向的文件和目录，请加 `-L` / `--copy-links`。
+
+### 15. 目标端的文件名发生了变化
+
+`rship` 写入的所有路径都采用 Unicode NFC 形式。源端以 NFD 形式保存的名称（macOS 上很常见，例如 `é` 被存成 `e` 加一个组合重音符）到了目标端会变成同一名称的 NFC 写法。比较时两种写法被视为同一个文件，所以之后的 `sync` 和 `bisync` 不会重复传输，也不会产生第二份副本。如果源端有两个名称只在规范化形式上不同，会被报告为冲突（退出码 `2`），两者都不会被传输。
+
+在 Unix 本地目录或 SFTP 服务器上，文件名中的反斜杠属于名称本身；在 Unix 本地目录、SFTP 和 Google Drive 之间传输时会原样保留。`--include` / `--exclude` 规则看到的是把反斜杠换成 `＼`（U+FF3C）后的名称。在 S3、GCS、Azure Blob 和 WebDAV 上，名称以 `＼` 保存，回到 Unix 本地目录时恢复为反斜杠。
 
 ## 提交 Issue
 

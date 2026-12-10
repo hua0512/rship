@@ -29,27 +29,27 @@ const COPY: Record<Locale, TranslatorCopy> = {
       import: {
         label: 'Config Import',
         upgrade:
-          'Imports 8 cloud backends directly, decrypts AES-256-CTR obscured passwords, writes 0600 permissions, and optionally locks tokens in OS Keyring.',
+          'Imports remotes for all 8 cloud providers, decrypts AES-256-CTR obscured passwords, writes 0600 permissions, and optionally locks tokens in OS Keyring.',
       },
       copy: {
         label: 'Cloud Copy',
         upgrade:
-          'Falcon dual-lane scheduler separates small files ([S]) from multi-part streams ([L]) under a strict <= 64 MiB BufferPool with SQLite WAL resume.',
+          'Falcon dual-lane scheduler separates small files ([S]) from multi-part streams ([L]) under a bounded BufferPool (16 MiB by default) with SQLite WAL resume.',
       },
       sync: {
         label: 'Safe Mirror Sync',
         upgrade:
-          'Observation Completeness Gate strictly aborts ALL destination deletions if any remote listing page fails, preventing accidental wipes on flaky networks.',
+          'A missing source path fails the run before anything changes, and a failed or incomplete listing turns off all deletes for the run. An existing but empty source still deletes everything, so keep --max-delete.',
       },
       bisync: {
         label: 'Two-Way Bisync',
         upgrade:
-          'Three-Tree bisync defaults to keep-both conflict preservation with explicit NFC/case collision detection — zero silent overwrites.',
+          'Three-Tree bisync keeps both versions on conflict by default, flags NFC/case collisions, and merges without deleting on a pair\'s first run.',
       },
       crypt: {
         label: 'Encrypted Vault',
         upgrade:
-          'STREAM OAE2 (64 KiB XChaCha20-Poly1305) hits 1,214 MiB/s local throughput at 52.9 MiB RSS (4.07× faster than rclone) and supports byte-range HTTP reads without downloading the full archive.',
+          'Client-side STREAM OAE2 (64 KiB XChaCha20-Poly1305): 1,214 MiB/s local throughput at 52.9 MiB RSS in the rship 0.1.0 benchmark, with byte-range reads that skip the rest of the archive. The provider still sees sizes and tree shape.',
       },
     },
   },
@@ -63,27 +63,27 @@ const COPY: Record<Locale, TranslatorCopy> = {
       import: {
         label: '导入配置',
         upgrade:
-          '直接解析 8 种云存储后端配置，自动解密 AES-256-CTR 混淆密码并以 0600 权限写入，还可选把密钥迁入系统密钥环。',
+          '直接导入全部 8 个云存储服务的配置，自动解密 AES-256-CTR 混淆密码并以 0600 权限写入，还可选把密钥迁入系统密钥环。',
       },
       copy: {
         label: '并发拷贝',
         upgrade:
-          'Falcon 双通道调度自动将小文件与大文件分流，缓冲池硬上限控制在 64 MiB RSS 以内，并自带 SQLite WAL 断点续传。',
+          'Falcon 双通道调度自动将小文件与大文件分流，传输缓冲池有上限（默认 16 MiB），并自带 SQLite WAL 断点续传。',
       },
       sync: {
         label: '安全镜像同步',
         upgrade:
-          '目录完整遍历保护会在任意一页目录拉取失败时中止全部删除操作，避免网络抖动引发误删。',
+          '源路径不存在时任务在改动任何东西之前失败；列举失败或不完整时本次不做任何删除。存在但为空的源目录仍会删除目标端全部文件，所以请保留 --max-delete。',
       },
       bisync: {
         label: '双向同步',
         upgrade:
-          '三树双向同步默认采用 keep-both 策略保留冲突副本，并主动检出 NFC 与大小写路径冲突，不会静默覆盖文件。',
+          '三树双向同步默认采用 keep-both 策略保留冲突副本，主动检出 NFC 与大小写路径冲突，并且同一路径对的首次运行只合并、不删除。',
       },
       crypt: {
         label: '加密库',
         upgrade:
-          'STREAM OAE2（64 KiB XChaCha20-Poly1305）本地写入可达 1,214 MiB/s、峰值内存仅 52.9 MiB（比 rclone 快 4.07 倍），并支持通过 HTTP Range 按偏移量随机解密，无需下载整包。',
+          '客户端 STREAM OAE2 加密（64 KiB XChaCha20-Poly1305）：在 rship 0.1.0 基准中本地写入 1,214 MiB/s、峰值内存 52.9 MiB，并支持按字节区间读取，无需下载整包。服务商仍能看到文件大小和目录结构。',
       },
     },
   },

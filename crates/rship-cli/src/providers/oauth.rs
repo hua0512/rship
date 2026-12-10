@@ -34,21 +34,20 @@ pub(super) struct ResolvedOAuthClientCreds {
     pub stored_secret: Option<String>,
     pub runtime_secret: Option<String>,
     pub secret_changed: bool,
-    pub did_prompt: bool,
 }
 
 /// Resolve OAuth2 `client_id` and `client_secret` across CLI flags, interactive wizard prompts,
 /// and existing stored (or `keyring://`-backed) values with in-place keyring rotation.
-#[allow(clippy::too_many_arguments)]
+/// Marks `wiz` as prompted when it asked for either value.
 pub(super) fn resolve_oauth_client_creds(
+    wiz: &mut PromptWizard<'_, '_>,
     arg_client_id: Option<String>,
     arg_client_secret: Option<String>,
     existing_client_id: Option<&str>,
     existing_client_secret: Option<&str>,
-    full_wizard: bool,
-    interactive: bool,
     spec: &OAuthClientPrompt<'_>,
 ) -> Result<ResolvedOAuthClientCreds> {
+    let (full_wizard, interactive) = (wiz.full_wizard, wiz.ctx.interactive);
     let mut did_prompt = false;
     let mut secret_changed = false;
 
@@ -136,12 +135,12 @@ pub(super) fn resolve_oauth_client_creds(
         }
     };
 
+    wiz.did_prompt |= did_prompt;
     Ok(ResolvedOAuthClientCreds {
         client_id,
         stored_secret,
         runtime_secret,
         secret_changed,
-        did_prompt,
     })
 }
 

@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::private_fs::create_private_dir_all;
+
 /// Default timeout for waiting on cross-process scope locks (`300s`).
 pub const DEFAULT_SCOPE_LOCK_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -84,6 +86,20 @@ impl ProcessLock {
                 format!("open lock file `{}`", path.display()),
                 err,
             )),
+        }
+    }
+
+    /// Like [`Self::try_acquire_file_once`], but reports a transient Windows delete-pending
+    /// `PermissionDenied` (a lock file being unlinked by a sweep) as
+    /// [`TryAcquireOutcome::Busy`] so polling callers retry instead of failing.
+    pub(crate) fn try_acquire_file_once_retrying_delete_pending(
+        path: &Path,
+    ) -> Result<TryAcquireOutcome> {
+        match Self::try_acquire_file_once_internal(path)? {
+            TryAcquireInternal::Acquired(lock) => Ok(TryAcquireOutcome::Acquired(lock)),
+            TryAcquireInternal::Busy => Ok(TryAcquireOutcome::Busy),
+            #[cfg(windows)]
+            TryAcquireInternal::OpenPermissionDenied(_) => Ok(TryAcquireOutcome::Busy),
         }
     }
 
@@ -344,7 +360,7 @@ pub fn scope_lock_file_path(lock_dir: &Path, scope_key: &str) -> PathBuf {
 }
 
 fn scope_lock_path(lock_dir: &Path, scope_key: &str) -> Result<PathBuf> {
-    std::fs::create_dir_all(lock_dir)
+    create_private_dir_all(lock_dir)
         .map_err(|e| Error::io(format!("create lock dir `{}`", lock_dir.display()), e))?;
     Ok(scope_lock_file_path(lock_dir, scope_key))
 }
@@ -516,7 +532,7 @@ fn ensure_lock_parent_dir(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent)
+        create_private_dir_all(parent)
             .map_err(|e| Error::io(format!("create lock dir `{}`", parent.display()), e))?;
     }
     Ok(())
@@ -624,6 +640,31 @@ pub fn sweep_stale_locks(lock_dir: &Path, max_age: Duration) -> usize {
     swept
 }
 
+fn lock_tree_dirs(locks_dir: &Path) -> [PathBuf; 3] {
+    [
+        locks_dir.to_path_buf(),
+        locks_dir.join(crate::liveness::JOB_LOCKS_SUBDIR),
+        locks_dir.join(crate::liveness::BASELINE_LEASES_SUBDIR),
+    ]
+}
+
+/// [`sweep_stale_locks`] over `<state_dir>/locks/` and its job-lock and baseline-lease
+/// subdirectories (see [`crate::liveness`]).
+pub fn sweep_stale_lock_tree(locks_dir: &Path, max_age: Duration) -> usize {
+    lock_tree_dirs(locks_dir)
+        .iter()
+        .map(|dir| sweep_stale_locks(dir, max_age))
+        .sum()
+}
+
+/// [`count_stale_locks`] over the same directories as [`sweep_stale_lock_tree`].
+pub fn count_stale_lock_tree(locks_dir: &Path, max_age: Duration) -> usize {
+    lock_tree_dirs(locks_dir)
+        .iter()
+        .map(|dir| count_stale_locks(dir, max_age))
+        .sum()
+}
+
 fn backoff_acquire_retry(attempt: usize) {
     if attempt == 0 {
         std::thread::yield_now();
@@ -656,7 +697,7 @@ fn async_poll_delay_with_jitter(attempt: u32, clock: &dyn Clock) -> Duration {
 }
 
 #[cfg(unix)]
-fn verify_locked_file_matches_path(file: &File, path: &Path) -> Result<bool> {
+pub(crate) fn verify_locked_file_matches_path(file: &File, path: &Path) -> Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let fd_meta = file
         .metadata()
@@ -672,7 +713,7 @@ fn verify_locked_file_matches_path(file: &File, path: &Path) -> Result<bool> {
 }
 
 #[cfg(windows)]
-fn verify_locked_file_matches_path(file: &File, path: &Path) -> Result<bool> {
+pub(crate) fn verify_locked_file_matches_path(file: &File, path: &Path) -> Result<bool> {
     use std::os::windows::fs::MetadataExt;
     let fd_meta = file
         .metadata()
@@ -732,7 +773,7 @@ fn verify_locked_file_matches_path(file: &File, path: &Path) -> Result<bool> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn verify_locked_file_matches_path(_file: &File, path: &Path) -> Result<bool> {
+pub(crate) fn verify_locked_file_matches_path(_file: &File, path: &Path) -> Result<bool> {
     Ok(path.exists())
 }
 

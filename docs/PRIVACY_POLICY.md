@@ -20,7 +20,7 @@ When a user authorizes `rship` to access Google Drive or Google Cloud Storage vi
 - No human (other than the user on their own local machine) can read or access user data.
 
 ## 4. Data Retention & Deletion
-- Because `rship` stores all configuration (`config.toml`), SQLite resume journals (`state.db`), and OAuth tokens locally on the user's machine, the user retains 100% control over retention and deletion.
+- Because `rship` stores all configuration (`config.toml`), SQLite resume journals (`journal.db` and baseline files), and OAuth tokens locally on the user's machine, the user retains 100% control over retention and deletion.
 - Users may revoke `rship`'s access at any time from their [Google Account Third-Party Connections](https://myaccount.google.com/permissions) page and delete local credentials with `rship config rm <remote>` or by deleting the local `rship` config/state directories (printed by `rship config path`).
 
 ## 5. Contact

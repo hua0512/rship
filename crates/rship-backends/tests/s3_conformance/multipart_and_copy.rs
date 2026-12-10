@@ -332,7 +332,9 @@ async fn s3_reconciles_ambiguous_commit_pins_range_reads_and_aborts_gc() {
         .await
         .err()
         .expect("version-pinned range read must reject ETag mutation");
-    assert_eq!(pinned_err.kind, ErrorKind::PreconditionFailed);
+    // A replaced source is reported as source-mutated (like GCS), so the engine aborts the
+    // destination session instead of treating it as a permanent precondition failure.
+    assert_eq!(pinned_err.kind, ErrorKind::SourceMutated);
 
     // Test Multipart GC (`list_multipart_uploads` + `abort_multipart_by_id`).
     let orphan_init = UploadInit {

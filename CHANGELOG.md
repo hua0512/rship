@@ -4,6 +4,156 @@ All notable changes to `rship` are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-10
+
+This release fixes the findings of the December 2026 code review. Most changes make `sync`, `bisync` and the backends refuse to act on information they do not have. Read **Upgrade notes** first if you use encrypted vaults, `bisync`, Google Drive, or `rship gc`.
+
+### Upgrade notes
+
+- **New encrypted vaults need their config entry backed up.** `rship auth crypt` now gives every new passphrase vault a random salt and records it, with the Argon2id settings, under `[remotes.<name>.kdf]`. The passphrase alone no longer opens such a vault: back up that entry or run `rship auth export <name>`. Vaults created by rship 0.1.x keep opening as before and print a warning with migration steps each run; see the [encryption guide](https://hua0512.github.io/rship/guide/encryption#vaults-created-by-rship-01).
+- **A legacy `salt` shorter than 8 bytes is now an error.** rship 0.1 silently ignored such salts; delete the `salt` line and the vault opens as before.
+- **A source path that does not exist now fails the run** (exit code `3`) on every backend instead of being treated as an empty source. Create the directory first if a script relied on the old behaviour.
+- **The first `bisync` of a pair merges instead of deleting.** A pair with no completed bisync on record (for example after months of one-way `copy`) is merged like `--resync`: nothing is deleted on either side. The output says so. Pairs that already completed a bisync are not affected.
+- **Google Drive names:** items whose names contain `/`, `\` or NUL, or are `.` or `..`, used to be left out of listings and now appear under encoded names (`／`, `＼`, `␀`, `．`). Names that already contained one of those stand-in characters are now quoted with `‛`, so they get a new local name. Expect a one-time copy of such files (and, with `sync`, removal of the copy under the old name).
+- **S3 on MinIO, R2 and Ceph:** listed modification times are now whole seconds. Files whose baseline was recorded with milliseconds may be transferred once more.
+- **`rship gc` keeps resumable uploads longer.** Without `--all` it removes a resumable upload session only when it has been abandoned for 30 days (`--older-than` changes this), no longer as soon as a locally recorded expiry passes. Removed sessions are now always aborted on the provider.
+- **Jobs started by rship 0.1.x hold no liveness lock.** While such a job is still running, `rship status` shows it as `interrupted` and `rship gc` cannot tell it is running: let it finish before running `rship gc --all`.
+- **State directory permissions:** new state directories and databases are created owner-only on Unix (`0700`/`0600`). Existing ones keep their mode; run `chmod -R go-rwx` on your state directory to tighten them.
+- **No more 6-hour limit per request.** A single upload or download request is no longer cut off after 6 hours. Set `--data-total-timeout 6h` (or `data_total_timeout = "6h"`) to keep a cap.
+- **WebDAV behind a path-rewriting reverse proxy:** a base URL whose path the server answers under a different prefix, case or Unicode spelling is now a configuration error naming both paths, instead of a listing that silently skips entries. Use the URL the server reports.
+- **`--json` consumers:** `files_skipped` now counts unchanged files only. Symlinks skipped because links are not followed are counted in the new `symlinks_skipped`. The `high_delete_warning` text now reads `sync will delete …` (or `would delete` in a dry run) instead of `sync deleted …`.
+- **Installers:** from the next release, `install.sh` and `install.ps1` also verify the build-provenance attestation when the GitHub CLI is installed and logged in. v0.1.0 and v0.1.1 have no attestations; for them only the checksum is checked.
+- **Unix file names holding `\` (local and SFTP):** a destination that earlier received `back\slash.txt` as the file `slash.txt` in a directory `back` gets the correctly named `back\slash.txt` on the next `sync`, which also removes the wrongly created `back/slash.txt` and, once empty, `back` (unless the source has a real `back/slash.txt`). Local and SFTP names that hold `＼` itself are now listed as `‛＼`, so copies of them on other backends are made once more under their correct name and `sync` removes the old ones.
+
+### Added
+
+- `rship gc --prune-baselines --older-than <DUR>` removes the per-pair baseline shards (and bisync state) not used for that long; pairs in use are kept. `rship gc` and `rship status` report how many baseline shards there are and their size. After pruning, the next `bisync` of that pair is a first-run merge.
+- `rship status` shows a job whose process died as `interrupted`, with a resume hint. `--json` reports `status: "interrupted"` and a `running` field per job.
+- `bisync --json` reports `implicit_resync` when a first run was merged like `--resync`.
+- Every secret flag of `rship auth` (`--password`, `--client-secret`, `--secret-access-key`, `--session-token`, `--access-token`, `--bearer-token`, `--key`, `--sas-url`, `--key-passphrase`, `--key-hex`) also reads an environment variable `RSHIP_AUTH_<PROVIDER>_<FLAG>` (for example `RSHIP_AUTH_S3_SECRET_ACCESS_KEY`) and a `--<flag>-file PATH` option (`-` reads stdin). Without any of them, a terminal still prompts without echo. `rship auth import` reads the bundle from `RSHIP_AUTH_BUNDLE`.
+- `rship auth crypt --kdf-memory <SIZE>` and `--kdf-iterations <N>` choose stronger key derivation for a new vault; `--legacy-kdf` re-attaches a vault created by rship 0.1.
+- Transport settings, as flags and as `[defaults]` / `[profiles.<name>]` keys: `--long-control-timeout` / `long_control_timeout` (default `5m`), `--finalize-timeout` / `finalize_timeout` (default `5m`), `--data-total-timeout` / `data_total_timeout` (default off) and `--max-control-response` / `max_control_response` (default `16M`).
+- OneDrive remote setting `accept_rewritten_office_uploads` for SharePoint and OneDrive for Business libraries that write metadata into Word, Excel and PowerPoint files on upload. Such uploads are accepted with a warning and their content counts as unverified; because the stored file differs, later syncs may upload them again. Not allowed with `drive_type = "personal"`.
+- Installers: `--require-attestation` / `RSHIP_REQUIRE_ATTESTATION=1` fails unless build provenance is verified; `--no-attestation` / `RSHIP_NO_ATTESTATION=1` skips that check and keeps the checksum check.
+- Dry runs list what they would do, marked as not performed:
+  - `sync`, `copy` and `move --dry-run` list the planned transfers and deletions, 50 of each, then `… and N more`.
+  - `bisync --dry-run` lists copies in each direction, deletes on each side and how each conflict would be resolved.
+  - `delete --dry-run` and `purge --dry-run` list the paths they would remove.
+- New `--json` fields, in dry and real runs (no field is renamed or removed):
+  - `sync`, `copy` and `move`: `files_deleted`, `dirs_deleted`, `deleted_items` (each with `path` and `kind`), `deleted_items_truncated`, `deletes_already_gone`, `symlinks_skipped` and `dry_run`.
+  - `bisync`: `dry_run`, `actions` (each with `action`, `path`, and `kind` or `detail` where they apply) and `actions_truncated`.
+  - `delete` and `purge`: `deleted_items`, `deleted_items_truncated` and `dry_run`.
+- `--json-progress` emits one `{"event":"delete",…}` line per deletion (real or, in a dry run, planned) and a `{"event":"notice","kind":"high_delete",…}` line before the first one.
+- A CI test now holds a warm local `sync` of 100,000 files to 64 MiB peak RSS (`acceptance_warm_local_sync_100k_files_stays_under_64mib_rss`), alongside the existing memory tests.
+- Releases (from the next tag) carry build-provenance attestations for every archive, `SHA256SUMS.txt` and the rendered Homebrew and Scoop manifests (`rship.rb`, `rship.json`).
+- Rust SDK: `TransferBuilder::prepare` and `BisyncBuilder::prepare` resolve the targets and take the destination or pair lock without starting the run; the returned `PreparedTransfer` / `PreparedBisync` starts it with `run()`.
+- Rust SDK: `TransferBuilder::buffer_pool`, `job_specs`, `source_entry`, `job_options_json`, `resume_cursor` and `destination_lock` (the CLI's advisory destination lock, off by default), and `RshipClient::transfer` / `transfer_file` for a mode chosen at run time.
+- Rust SDK: `BisyncBuilder::buffer_pool`, `job_specs`, `pair_lock` (on by default) and `max_delete_limits`, which can also remove the default 50% delete cap.
+- Rust SDK: `TransferBuilder` / `BisyncBuilder` `profile`, `use_config_defaults` and `copy_links`, and `TransferBuilder::max_delete_limits`; `rship::config::parse_byte_size`, `parse_max_delete`, `parse_delete_mode`, `parse_baseline_mode` and `parse_conflict_strategy`, the parsers the CLI uses for these settings.
+
+### Changed
+
+- **One-way `sync`, `copy` and `move`:**
+  - Listing a path that does not exist is an error on every backend: a typo in a source path (`rship sync nas:photso backup`), a missing bucket or container, or a missing SFTP or WebDAV directory fails the run before anything is changed. A missing destination is still created.
+  - A listing that could not reach or represent everything reports itself incomplete, and the run then deletes nothing. This now covers WebDAV entries outside the base path or with refused properties, SFTP and WebDAV directories that vanish during the walk, a Google Drive folder below a shortcut that answers 403 or 404, a failed S3 sub-prefix listing, and a non-listing body returned with HTTP 200 by S3, Azure Blob or GCS.
+  - Directory deletes are never recursive on any backend. A destination directory that still holds something (an excluded subtree, a file the listing hides such as native Google Docs, a file whose delete failed) is kept, without failing the run. `--delete-empty-src-dirs` follows the same rule.
+  - `--min-size`, `--max-size`, `--min-age` and `--max-age` no longer make the destination copy of a filtered-out source file deletable: a file that exists on the source but fails a size or age rule is left alone on both sides.
+  - Names that differ only in Unicode normalization (NFC/NFD twins) block both sides on every planning path.
+  - `--force-type-replace` checks the source again and removes the replaced directory's contents explicitly before replacing it. The replacement owns the whole subtree: the delete phase leaves it alone, each removed entry is reported once, and the run completes in every `--delete-mode`. With `--backup-dir`, the directory's files are archived first; if one cannot be archived, that transfer fails and the directory is kept.
+  - A planned deletion whose target is already gone (someone else removed it after the listing) is not an error and is not counted as deleted by the run; the summary shows `N already gone` and `--json` counts it in `deletes_already_gone`. rship can tell with `--backup-dir` or on a destination that reports it (local, and `crypt` over local); elsewhere, without `--backup-dir`, such a file is still counted as deleted.
+  - The summary counts files and directories deleted apart (`2 files deleted · 1 dir deleted`) and symlinks that were not followed apart from unchanged files (`1 symlink not followed`), with a hint to pass `-L`/`--copy-links`.
+  - The high-delete warning (`sync will delete 4 of 4 observed destination files (100.0% > 50%)`) is printed before the first delete instead of after the run, and also in dry runs (`would delete`). The policy is unchanged: `sync` still goes ahead unless `--max-delete` stops it.
+  - `move` to a local destination with `--fsync batch`: a file left over from an interrupted run is trusted only if a content hash both sides compute matches; otherwise it is sent again.
+  - A dry run reports each file it would transfer with the status `planned` instead of `transferred`, in `--json` (`files[].status`) and in progress events (`FileTransferStatus::Planned` for SDK users).
+- **`bisync`:**
+  - If either side cannot be listed completely, including a missing root, bisync stops before changing anything on either side and does not create the missing directory, also on a first run. The error names the side.
+  - An interrupted `--resync` (explicit or implicit) is redone on the next run. An explicit `--resync` no longer discards all baselines of the pair first.
+  - A path that matches a size or age filter on only one side is left alone on both sides.
+  - Creating a file on a side that cannot do conditional writes first checks the target again; if something appeared there since the listing, that file fails with a precondition error and is resolved as a conflict on the next run.
+  - A directory is deleted only when its baseline is a directory, and never recursively.
+  - Every copied file is made durable before its baseline is recorded, in every `--fsync` mode.
+  - Deletes are no longer refused as "modified concurrently" on S3-compatible providers whose listings report sub-second timestamps.
+- **State and maintenance:** each running job holds a liveness lock. `rship gc`, including `--all`, skips jobs another process is running and lists them. Automatic maintenance removes a paused or interrupted job's resumable upload session only once it is abandoned (30 days), and prunes failed, paused and interrupted job records after 90 days. `rship gc --dry-run` no longer creates or changes any file.
+- **`rship status`** only reads the journal. It no longer creates the state directory, migrates the schema or checkpoints the journal; with no state directory it lists no jobs.
+- **Transport:** `--control-timeout` and `--stall-timeout` now also raise the slow-operation and finalize timeouts, which are never shorter than them.
+- **Google Drive:** a root inside a shared drive uses that drive's change log, whether or not `shared_drive_id` is set. A root no change log covers (a folder shared with you from someone else's drive, or a folder outside the configured shared drive) never uses the cached inventory, and an inventory an earlier version built for it is cleared with a warning. Name lookups are case-sensitive.
+- **WebDAV:** listings are streamed, so a large directory is no longer limited by the 16 MiB response cap. On Nextcloud the chunk size grows so an upload fits in 10,000 chunks; files over about 976 GiB are refused before the upload starts.
+- **SFTP:** staging and backup files are named `.rship.part.<op_id>` and `.rship.bak.<op_id>`. Directories are read incrementally, and `io_timeout` applies to each request instead of the whole directory.
+- **Local:** `--fsync batch` flushes every filesystem the run wrote to under the destination, and deletes and renames are made durable too.
+- **S3, GCS and Azure Blob:** keys that cannot be represented as paths are skipped with one warning and a count per listing, instead of silently.
+- **Rust SDK:** `TransferBuilder` and `BisyncBuilder` apply every `[defaults]` setting they have an option for, with the profile chosen by `profile(name)` over it, to the options the caller leaves unset, as the `DefaultsConfig` docs said they did; before, they read only `transfers`, `part_concurrency`, a few switches and `include` / `exclude`. The client-wide settings (`max_buffer_mem`, `proxy`, `ca_cert`, the timeouts, `max_control_response`, `tpslimit`, `low_level_retries`) are now documented as CLI-only.
+- `rship purge` deletes the directories of one depth eight at a time (deepest first), not one after another. Each directory delete still fails if anything remains inside. On Google Drive this shortens a purge of a deep tree several times over.
+- Benchmarks: the Google Drive comparison was re-measured with rship 0.1.2 against rclone v1.76.1 (same OAuth client and account); the benchmark page has the new table next to the 0.1.0 figures.
+
+### Fixed
+
+- `--max-buffer-mem` now bounds cached and in-use buffers together; before, the total could reach about twice the setting.
+- A warm `sync` of a large tree no longer goes over 64 MiB: the in-memory destination snapshot is capped at 28,672 entries and moved to disk in batches. On 100,000 local files, peak RSS fell from 76–80 MiB to 48–54 MiB.
+- A low `--bwlimit` with many streams no longer makes healthy uploads fail as "stalled".
+- S3 on AWS: multipart uploads were re-uploaded on every sync because the recorded time never matched the listing. rship now asks for the stored time (one extra HEAD after a multipart upload or a slow PUT).
+- S3 buckets with default SSE-KMS encryption: listed ETags are no longer treated as MD5 checksums (one `GetBucketEncryption` per run; the `s3:GetEncryptionConfiguration` permission is optional).
+- Scaleway uploads are planned within its 1,000-part limit.
+- S3, GCS and Azure Blob ranged reads check `Content-Range`; a GCS upload whose session is gone only adopts an object carrying this operation's id and size.
+- AWS credentials from the metadata service stay in use during brief outages of that service, and metadata requests no longer go through `--proxy`.
+- Google Drive: a folder moved out of a parent that was trashed in the same change batch keeps its contents in the cache (before, `sync` could delete the destination copies of its files). Shared-drive change entries no longer stop every catch-up. A local `Docs/` no longer matches a remote `docs/`.
+- Folder deletes on Google Drive, OneDrive and Dropbox check for children first, including ones their listings hide (native Google Docs, OneNote notebooks, Dropbox Paper files).
+- SFTP: files with names longer than about 205 bytes can be uploaded again. An overwrite interrupted on a server without `posix-rename@openssh.com` is recovered, and a leftover backup is reported instead of ignored. New host keys are appended to `known_hosts` in place under a lock, so concurrent writers no longer lose lines.
+- OAuth: an empty refresh token in a response no longer replaces a valid one; the token directory is synced after a token is saved; leftover temporary token files are removed.
+- `bisync --dry-run` counts the copies a conflict resolution would make (`a→b` / `b→a` in the summary, `copied_a_to_b` / `copied_b_to_a` in `--json`), as the real run does; before, they were reported as 0.
+- Local backend: a written file whose modification time cannot be set now produces a warning; uploads under a directory whose name is not valid UTF-8 resume correctly.
+- Local backend on Unix and SFTP: a `\` in a file name is part of the name, no longer a path separator. `back\slash.txt` used to be copied as `back/slash.txt`, and next to a real `back/slash.txt` it was reported as a `UnicodeNfcCollision` conflict. As on Google Drive, such a name appears in paths with `＼` for `\` (and `‛＼` for a literal `＼`), which is also the spelling `--include`, `--exclude` and other path filters match.
+- A destination listing that fails part-way (other than a destination folder that does not exist yet) now fails the run without transferring files whose destination state it never saw. Before, `copy`, `move` and `sync` treated the files the listing missed as absent and transferred them all again, overwriting what was there (deletes were already skipped).
+- `sync --delete-during` no longer deletes anything once every transfer worker has stopped; the run ends with the worker error, as with `--delete-after`. Before, the deletes still ran, and folders holding files not yet handed to the workers were not protected.
+- Downloads into a local folder no longer grow in memory with `--part-concurrency`: each file writer reuses four 256 KiB buffers, so its writer thread no longer frees, and then keeps, memory the network side allocated. A 2.5 GiB download at 8 parts peaked at about 150 MiB before.
+- Reading a large file out of a vault into a local folder stays under 64 MiB on a busy or small machine (it reached 120 MiB on one core), for the same reason.
+
+### Security
+
+- Redirects: `https` to `http` is refused; a redirect to another origin is followed without credential headers and without `Referer`; a request body is never sent again to another origin.
+- Encrypted vaults: per-vault random salt and recorded Argon2id parameters (default 32 MiB, 3 passes, 1 lane). A retried chunk whose source changed fails instead of being encrypted again under the same nonce. Names longer than 127 bytes are refused up front on local, SFTP, WebDAV and OneDrive vaults instead of failing later. Fewer copies of key material are left in memory.
+- `rship config show` and `config list` mask credentials embedded in URLs (`https://user:pass@host`).
+- Plaintext spool files (`rcat` input, `--strict-source` snapshots) are created `0600`.
+- More directories are created owner-only (`0700`) on Unix from the moment they are made: process slot locks (`locks/slots`), shared cooldowns, OAuth token directories, the S3 upload spool (`runs/s3-spool`) and source spool directories. An existing token directory is no longer re-chmod-ed.
+- Without a configured scratch directory, `--strict-source` snapshots and spilled delete logs go to a new, uniquely named owner-only temporary directory per run, removed when the run ends, instead of fixed names under the shared temporary directory that another local user could create first.
+- WebDAV prints a notice when Basic or Bearer credentials are sent over plain `http://` (loopback addresses excepted).
+- Local backend: the check that stops writes from following a symlink out of the destination now re-validates cached directories by identity.
+- Release pipeline: workflows run with least privilege and actions pinned to commit SHAs; Docker base images are pinned by digest; `install.sh` runs nothing if its download is cut off.
+
+### Breaking changes for Rust SDK users
+
+- `rship_transport::DEFAULT_DATA_TOTAL_TIMEOUT` is removed; `TransportConfig::data_total_timeout` defaults to `None`. `long_control_timeout` is never shorter than `control_timeout`, and `data_finalize_timeout` never shorter than `data_stall_timeout`.
+- `OperationPrunePolicy::expiry_grace` is replaced by `abandoned_after` (default 30 days).
+- `JobPrunePolicy` has a new public field `abandoned_after: Option<Duration>` (default 90 days); struct literals must set it or use `..Default::default()`.
+- `MasterKey::from_passphrase` is deprecated: use `from_passphrase_argon2id` (with `generate_salt()` and `Argon2idParams`) for new vaults or `from_passphrase_legacy` for rship 0.1 vaults. It now rejects salts shorter than 8 bytes.
+- A `CryptRemoteConfig` without a `kdf` record is a legacy vault. Code that creates a new vault should call `.with_kdf(CryptKdfConfig::generate()?)` and persist the resulting config.
+- `DiffItem::Blocked` is a new variant of an exhaustive enum: `match` statements on `DiffItem` need an arm for it.
+- New variants of `#[non_exhaustive]` enums, which compile unchanged but can now occur: `ErrorKind::DirectoryNotEmpty` (deleting a non-empty directory), `ChunkAlignment::MultipleOfMaxParts`, `Notice::LegacyCryptKdf`, `Notice::PlaintextCredentials`, `Notice::HighDeleteRatio` (sent before the first delete of a run that would delete more than half of the observed destination files) and `TransferEvent::ItemDeleted` (one per deleted or, in a dry run, planned delete).
+- `Capabilities` has a new public field `io_profile: IoProfile` that says how the engine may treat a backend (`local_filesystem`, `local_seekable_reads`, `local_disk_backed`, `encrypts_content`). The engine now reads it instead of checking backend names. Struct literals of `Capabilities` must set it or use `..Default::default()`; a third-party backend that stores files on a local disk should set the matching flags.
+- `RunReport::files_skipped` counts unchanged files only; the new `symlinks_skipped` counts symlinks that were not followed. `RunReport` also gains `files_deleted`, `dirs_deleted`, `deleted_items: Vec<DeletedEntry>` (capped at `MAX_REPORT_DELETED`) and `deleted_items_truncated`.
+- `BisyncReport` gains `actions: Vec<BisyncActionRecord>` (each with a `BisyncActionKind`, at most 10,000), `actions_truncated` and `actions_total`; a dry run records the actions the real run would perform.
+- Without an embedder-configured scratch directory, the engine puts `--strict-source` snapshots and spilled delete logs in a private, uniquely named temporary directory per run.
+- `RshipClient` transfers and bisync runs put those files in the job's run directory instead, like the CLI: `<state_dir>/runs/run-<job>/` (or `<ephemeral_index_dir>/rship-runs/run-<job>/`), the directory their spilled sync index already uses. Ephemeral clients without an index directory still use a private temporary directory.
+- `StorageBackend` contract for third-party backends: listing a missing root (or a missing bucket or container) must fail from the call with `ErrorKind::NotFound`; `delete` on a directory must fail with `ErrorKind::DirectoryNotEmpty` while anything is inside, including entries the listing hides; anything a listing cannot read or represent must be an `Err` item, never skipped. The conformance checks `assert_missing_root_is_not_found`, `assert_missing_bucket_is_not_found` and `assert_dir_delete_is_non_recursive` test this. See [`docs/ADDING_A_PROVIDER.md`](docs/ADDING_A_PROVIDER.md).
+- New optional `StorageBackend::delete_batch_detailed`, returning a `DeleteBatchOutcome` with the failures and the paths that were already gone. The default calls `delete_batch` and reports nothing as gone; the local backend and crypt override it. `RunReport` gains `deletes_already_gone`.
+- `ClientBuilder::ephemeral_index_dir(dir)` now spills into `dir/rship-runs/`, and maintenance only sweeps that subdirectory, never `dir` itself.
+- `RshipClient::bisync` takes the same per-pair lock as the CLI and fails with `ErrorKind::LockBusy` while it is held. A bisync whose listing fails now returns `Err` instead of `Ok` with errors in the report.
+- New: `RshipClient::acquire_job_lock`, `rship::JobLock`, `CryptKdfConfig::generate` / `generate_with`, `StateActor::prune_baselines`, `rship_state::JournalInspector`, `DeletedEntry`, `MAX_REPORT_DELETED`, `IoProfile`, `BisyncActionKind`, `BisyncActionRecord`, `DeleteBatchOutcome`, and `rship_core::private_fs` (`create_private_dir_all`, `create_private_dir`, `PrivateTempDir`, `PrivateTempScratch`) for creating owner-only directories.
+- An embedded transfer or bisync may now behave differently when the client's config file has `[defaults]`: settings such as `max_delete`, `bwlimit`, `fsync`, `chunk_size`, `delete_mode`, `backup_dir`, `no_lock` (`no_lock = false` turns `destination_lock` on), the size and age filters and `conflict_strategy` now apply to every option the builder leaves unset, and an invalid value fails `prepare` / `run` with `ErrorKind::Config`. An option set on the builder, or on `ClientBuilder` for `copy_links` and `fsync_mode`, still wins; `use_config_defaults(false)` restores the old behaviour for the settings the builders used to ignore.
+
+### Known limitations
+
+- The cloud-provider fixes above are verified against mock servers only, not against the live services.
+- Folder deletes on Google Drive, OneDrive, Dropbox and WebDAV check for children and then delete, because those APIs have no non-recursive delete. Something created in the folder between the two requests is deleted with it. On WebDAV servers whose collection ETags change when a member is added (for example Nextcloud and Apache `mod_dav_fs`) the delete is conditional, so such a change makes it fail and check again instead.
+- Resuming an encrypted upload from another process relies on the source file's version stamp (inode, size, modification and change time) to detect changes. On filesystems with coarse timestamps a change within the same tick can go unnoticed.
+- Ciphertext is not bound to its path: a storage provider can swap two files of the same vault without detection. See [what the storage provider can see and do](https://hua0512.github.io/rship/guide/encryption#what-the-storage-provider-can-see-and-do).
+- Jobs started by rship 0.1.x hold no liveness lock (see Upgrade notes).
+- Peak memory stays under 64 MiB in the workloads the memory tests cover, not in every workload. The first `bisync` of a 100,000-file pair measured up to 66 MiB; `rship purge` holds its whole listing in memory; and the Google Drive change catch-up memory test, run by hand, depends on the machine: 57.75 MiB when first recorded on a smaller machine, 67–68 MiB with v0.1.1 and 64–66 MiB with this release on a 16-core machine (release build, `mimalloc`). Peak memory also depends on path length, `--max-buffer-mem`, the number of runtime threads and SQLite caches.
+- Opening a passphrase vault derives its key with 32 MiB of memory by default (peak 46 MiB measured on a 200 MB vault copy). A vault created with `--kdf-memory 64M` or more takes rship's peak memory above 64 MiB.
+- Copying many small files to a physical disk is limited by journal flushes: with the default `--fsync batch`, each copied file is recorded in the journal, and journal commits are fully synchronous. Concurrent transfers share commits, so a higher `--transfers` helps. A cold `copy` of 10,000 one-byte files, local to local on ext4 on an NVMe SSD, release build, took about 3.5 s and about 5,100 journal fsyncs at `--transfers 4`, about 1.1 s and about 1,300 fsyncs at `--transfers 16`, and about 0.5–0.6 s with `--fsync never` (the same as v0.1.1 in the same session). The benchmark figures were measured on an NVMe SSD (local) and with local files on a RAM-backed `tmpfs` (Google Drive), so neither predicts a cold small-file copy to a slower disk.
+- The release workflow, attestation verification in the installers and the `install.ps1` changes have not run yet; the next tagged release is their first run.
+- Windows and macOS builds of these changes were only cross-linted, and only for the crates without C dependencies; CI is their first full build and test on those platforms.
+- A backslash in a file name is kept exactly only between Unix local directories, SFTP and Google Drive. On S3, GCS, Azure Blob and WebDAV such a name is stored with `＼` (U+FF3C) in place of the backslash and comes back as a backslash on a Unix local directory. An SFTP server running on Windows treats the backslash as a path separator.
+
 ## [0.1.1] - 2026-12-03
 
 > This 0.1.1 release supersedes the artifacts first published under the `v0.1.1` tag on 2026-12-02, consolidating the provider-agnostic caching/coordination stack, review fixes, and hot-path performance optimizations into `v0.1.1`. Legacy v1 `inventory/*.db` shards are upgraded or pruned automatically.

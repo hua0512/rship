@@ -12,6 +12,7 @@ use rship_core::backend::{
     BackendPath, ChunkAck, ChunkUpload, CompletedPart, EntryStream, ListOptions, ReconcileOutcome,
     StorageBackend, UploadInit, UploadProgress, UploadSessionInit,
 };
+use rship_core::notice::Notice;
 use rship_core::path::RelPath;
 use rship_core::source::{ByteStream, DataSource};
 use rship_core::state::OperationRecord;
@@ -20,10 +21,7 @@ use rship_core::types::{
     UploadTopology,
 };
 use rship_core::{Error, ErrorKind, Result, RetryClass};
-use rship_transport::{
-    HttpDumpMode, HttpTransport, LimiterScope, ScopedLimiter, format_redacted_headers,
-    map_reqwest_error, parse_retry_after, redact_url_for_dump,
-};
+use rship_transport::{HttpTransport, LimiterScope, ScopedLimiter, parse_retry_after};
 use std::collections::HashSet;
 use std::future::Future;
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
@@ -33,15 +31,17 @@ use url::Url;
 
 use crate::common::http::{
     HttpResponse, Idempotency, PolicyDecision, ReconcileAction, RetryPolicyConfig,
-    execute_with_policy, execute_with_reconcile_policy, sensitive_header_value,
+    StreamedResponse, execute_streaming_with_policy, execute_with_policy,
+    execute_with_reconcile_policy, sensitive_header_value,
 };
 use crate::common::lock_unpoisoned;
 use crate::webdav::config::{
     DEFAULT_WEBDAV_CHUNK_SIZE, DEFAULT_WEBDAV_SINGLE_SHOT_MAX, MAX_NEXTCLOUD_CHUNK_BYTES,
-    WebdavAuth, WebdavConfig,
+    MAX_NEXTCLOUD_PARTS, WebdavAuth, WebdavChunkNaming, WebdavConfig,
 };
 use crate::webdav::xml::{
-    DavPropItem, PROPFIND_ALL_BODY, parse_multistatus, parse_multistatus_statuses,
+    DavPropItem, DavResponse, PROPFIND_ALL_BODY, parse_multistatus, parse_multistatus_responses,
+    parse_multistatus_statuses,
 };
 
 pub(super) const MAX_WEBDAV_REDIRECTS: usize = 5;
@@ -76,6 +76,41 @@ pub struct WebdavBackend {
     inner: Arc<WebdavInner>,
 }
 
+/// The notice to show when `cfg` sends Basic or Bearer credentials over plain `http://` to
+/// a host that is not loopback, where anyone on the network path can read them.
+fn plaintext_credentials_notice(cfg: &WebdavConfig, url: &Url) -> Option<Notice> {
+    let scheme = match &cfg.auth {
+        WebdavAuth::None => return None,
+        WebdavAuth::Basic { .. } => "Basic",
+        WebdavAuth::Bearer { .. } => "Bearer",
+    };
+    if !url.scheme().eq_ignore_ascii_case("http") {
+        return None;
+    }
+    let loopback = match url.host()? {
+        url::Host::Domain(name) => {
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            name == "localhost" || name.ends_with(".localhost")
+        }
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+    };
+    (!loopback).then(|| Notice::PlaintextCredentials {
+        remote: cfg.remote_name.clone(),
+        scheme: scheme.to_string(),
+        host: url.host_str().unwrap_or_default().to_string(),
+    })
+}
+
+/// Emit `notice` the first time `remote` produces it in this process.
+fn emit_notice_once_per_remote(notice: &Notice, remote: &str) {
+    static NOTED: LazyLock<StdMutex<HashSet<String>>> =
+        LazyLock::new(|| StdMutex::new(HashSet::new()));
+    if lock_unpoisoned(&NOTED).insert(remote.to_string()) {
+        rship_core::notice::emit_notice(notice);
+    }
+}
+
 impl WebdavBackend {
     pub fn new(cfg: WebdavConfig, transport: HttpTransport) -> Result<Self> {
         let raw_base = cfg.normalized_base_url();
@@ -86,6 +121,9 @@ impl WebdavBackend {
         let base_url = parsed.as_str().trim_end_matches('/').to_string();
         let base_path = parsed.path().trim_end_matches('/').to_string();
         let chunked_root = cfg.resolve_chunked_upload_root();
+        if let Some(notice) = plaintext_credentials_notice(&cfg, &parsed) {
+            emit_notice_once_per_remote(&notice, &cfg.remote_name);
+        }
 
         let auth_header = match &cfg.auth {
             WebdavAuth::None => None,
@@ -220,6 +258,16 @@ impl WebdavBackend {
         Some((rel_raw.to_string(), rel))
     }
 
+    /// The configured base path, percent-decoded, for messages.
+    fn decoded_base_path(&self) -> String {
+        let decoded = percent_decode_path(&self.inner.base_path);
+        if decoded.is_empty() {
+            "/".to_string()
+        } else {
+            decoded
+        }
+    }
+
     fn apply_auth(&self, headers: &mut HeaderMap) {
         if let Some(auth) = &self.inner.auth_header {
             headers.insert(http::header::AUTHORIZATION, auth.clone());
@@ -264,233 +312,14 @@ impl WebdavBackend {
             .body(body)
     }
 
+    /// Send a data-plane request built on the no-redirect data client. The transport runs
+    /// it on that client in every `--dump` mode.
     pub(super) async fn send_no_redirect_data_request(
         &self,
         context: &str,
         req: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response> {
-        if self.inner.transport.config().dump_mode == HttpDumpMode::None {
-            return self.inner.transport.send_data_request(context, req).await;
-        }
-        let watchdog = self.inner.transport.data_watchdog();
-        let built = req.build().map_err(|e| map_reqwest_error(context, e))?;
-        dump_webdav_request(context, &built);
-        let started = std::time::Instant::now();
-        let res = watchdog
-            .run(async {
-                self.inner
-                    .no_redirect_data
-                    .execute(built)
-                    .await
-                    .map_err(|e| map_reqwest_error(context, e))
-            })
-            .await;
-        match res {
-            Ok(resp) => {
-                dump_webdav_response(context, &resp, started.elapsed());
-                Ok(resp)
-            }
-            Err(err) => {
-                dump_webdav_error(context, &err, started.elapsed());
-                Err(err)
-            }
-        }
-    }
-
-    async fn execute_no_redirect_control_with_dump<
-        T,
-        BuildFn,
-        ClassifyFn,
-        ReconcileFn,
-        ReconcileFut,
-    >(
-        &self,
-        context: &str,
-        policy_cfg: &RetryPolicyConfig,
-        idempotency: Idempotency,
-        mut build_req: BuildFn,
-        mut classify: ClassifyFn,
-        mut reconcile: ReconcileFn,
-    ) -> Result<T>
-    where
-        BuildFn: FnMut() -> reqwest::RequestBuilder,
-        ClassifyFn: FnMut(HttpResponse) -> PolicyDecision<T>,
-        ReconcileFn: FnMut(Error) -> ReconcileFut,
-        ReconcileFut: Future<Output = Result<ReconcileAction<T>>>,
-    {
-        let limiter = &self.inner.control_limiter;
-        let mut attempt = 0u32;
-        let mut had_timeout = false;
-
-        loop {
-            limiter.acquire_send_permit().await;
-            if policy_cfg.is_write {
-                limiter.acquire_write_permit().await;
-            }
-
-            let mut req = build_req();
-            if let Some(t) = policy_cfg.request_timeout {
-                req = req.timeout(t);
-            }
-            let step_res: Result<HttpResponse> = match req.build() {
-                Ok(built) => {
-                    dump_webdav_request(context, &built);
-                    let started = std::time::Instant::now();
-                    match self.inner.no_redirect_control.execute(built).await {
-                        Ok(resp) => {
-                            dump_webdav_response(context, &resp, started.elapsed());
-                            let status = resp.status();
-                            let headers = resp.headers().clone();
-                            let body = if policy_cfg.skip_response_body {
-                                Ok(Bytes::new())
-                            } else {
-                                self.inner.transport.read_control_body(resp).await
-                            };
-                            body.map(|b| HttpResponse {
-                                status,
-                                headers,
-                                body: b,
-                            })
-                        }
-                        Err(e) => {
-                            let mapped = map_reqwest_error(context, e);
-                            dump_webdav_error(context, &mapped, started.elapsed());
-                            Err(mapped)
-                        }
-                    }
-                }
-                Err(e) => Err(map_reqwest_error(context, e)),
-            };
-
-            let (err, must_reconcile, retry_after) = match step_res {
-                Ok(response) => {
-                    let status = response.status;
-                    let header_retry_after = parse_retry_after(&response.headers);
-                    match classify(response) {
-                        PolicyDecision::Ok(val) => {
-                            limiter.record_success(attempt > 0, had_timeout);
-                            return Ok(val);
-                        }
-                        PolicyDecision::AuthRefresh => {
-                            return Err(Error::permission_denied(format!(
-                                "{context}: HTTP {} authentication failed",
-                                status.as_u16()
-                            )));
-                        }
-                        PolicyDecision::Fail(err) => return Err(err),
-                        PolicyDecision::Reconcile(err) => {
-                            let ra = err.retry_after.or(header_retry_after);
-                            if err.is_throttled() {
-                                limiter.record_throttle();
-                            }
-                            (err, true, ra)
-                        }
-                        PolicyDecision::Retry(err) => {
-                            let ra = err.retry_after.or(header_retry_after);
-                            if err.is_throttled() {
-                                limiter.record_throttle();
-                            }
-                            let rejected_unprocessed = status == StatusCode::TOO_MANY_REQUESTS;
-                            (
-                                err,
-                                idempotency == Idempotency::NonIdempotent && !rejected_unprocessed,
-                                ra,
-                            )
-                        }
-                    }
-                }
-                Err(err) => {
-                    if !err.is_retryable() {
-                        return Err(err);
-                    }
-                    let ra = err.retry_after;
-                    if err.is_throttled() {
-                        limiter.record_throttle();
-                    }
-                    (err, idempotency == Idempotency::NonIdempotent, ra)
-                }
-            };
-
-            let is_timeout = err.kind == ErrorKind::Timeout;
-            let is_throttled = err.is_throttled();
-            let err_for_exhausted = if must_reconcile {
-                match reconcile(err).await {
-                    Ok(ReconcileAction::Resolved(val)) => {
-                        limiter.record_success(attempt > 0, had_timeout);
-                        return Ok(val);
-                    }
-                    Ok(ReconcileAction::Fail(e)) => {
-                        if is_throttled {
-                            let local_pause = retry_after
-                                .unwrap_or(Duration::ZERO)
-                                .min(policy_cfg.max_delay);
-                            let shared_window = retry_after
-                                .unwrap_or(Duration::ZERO)
-                                .max(rship_transport::MIN_SHARED_THROTTLE_COOLDOWN)
-                                .min(policy_cfg.max_delay);
-                            limiter.record_throttle_cooldown(local_pause, shared_window);
-                        }
-                        return Err(e.with_retries_exhausted());
-                    }
-                    Err(e) => {
-                        if is_throttled {
-                            let local_pause = retry_after
-                                .unwrap_or(Duration::ZERO)
-                                .min(policy_cfg.max_delay);
-                            let shared_window = retry_after
-                                .unwrap_or(Duration::ZERO)
-                                .max(rship_transport::MIN_SHARED_THROTTLE_COOLDOWN)
-                                .min(policy_cfg.max_delay);
-                            limiter.record_throttle_cooldown(local_pause, shared_window);
-                        }
-                        return Err(e.with_retries_exhausted());
-                    }
-                    Ok(ReconcileAction::Retry(e)) => match (e.retry_after, retry_after) {
-                        (None, Some(ra)) => e.with_retry_after(ra),
-                        _ => e,
-                    },
-                }
-            } else {
-                err
-            };
-
-            if attempt < policy_cfg.max_retries && limiter.try_acquire_retry_quota(is_timeout) {
-                if is_timeout {
-                    had_timeout = true;
-                }
-                attempt += 1;
-                let delay = limiter.backoff_delay(
-                    attempt,
-                    policy_cfg.base_delay,
-                    policy_cfg.max_delay,
-                    retry_after,
-                );
-                if is_throttled {
-                    let local_pause = retry_after
-                        .unwrap_or(Duration::ZERO)
-                        .min(policy_cfg.max_delay);
-                    let signal = retry_after.unwrap_or(delay);
-                    let shared_window = signal
-                        .max(rship_transport::MIN_SHARED_THROTTLE_COOLDOWN)
-                        .min(policy_cfg.max_delay);
-                    limiter.record_throttle_cooldown(local_pause, shared_window);
-                }
-                limiter.sleep(delay).await;
-                continue;
-            }
-
-            if is_throttled {
-                let local_pause = retry_after
-                    .unwrap_or(Duration::ZERO)
-                    .min(policy_cfg.max_delay);
-                let shared_window = retry_after
-                    .unwrap_or(Duration::ZERO)
-                    .max(rship_transport::MIN_SHARED_THROTTLE_COOLDOWN)
-                    .min(policy_cfg.max_delay);
-                limiter.record_throttle_cooldown(local_pause, shared_window);
-            }
-            return Err(err_for_exhausted.with_retries_exhausted());
-        }
+        self.inner.transport.send_data_request(context, req).await
     }
 
     async fn control_idempotent_request(
@@ -503,70 +332,39 @@ impl WebdavBackend {
         allowed_status: Option<StatusCode>,
     ) -> Result<(StatusCode, HeaderMap, Bytes)> {
         let policy_cfg = self.control_retry_config(false);
-        let use_dump_path = self.inner.transport.config().dump_mode != HttpDumpMode::None;
         let mut active_url = url.to_string();
         for hop in 0..=MAX_WEBDAV_REDIRECTS {
             let redirect_slot: Arc<StdMutex<Option<Result<String>>>> =
                 Arc::new(StdMutex::new(None));
-            let res = if use_dump_path {
-                self.execute_no_redirect_control_with_dump(
-                    context,
-                    &policy_cfg,
-                    Idempotency::Idempotent,
-                    || {
-                        self.build_control_request(
-                            method.clone(),
-                            &active_url,
-                            &extra_headers,
-                            body.clone(),
-                        )
-                    },
-                    |resp: HttpResponse| {
-                        if is_method_preserving_redirect(resp.status) {
-                            let redir =
-                                resolve_same_origin_redirect(context, &active_url, &resp.headers);
-                            *lock_unpoisoned(&redirect_slot) = Some(redir);
-                            return PolicyDecision::Fail(Error::protocol("WebDAV redirect"));
-                        }
-                        if resp.status.is_success() || allowed_status == Some(resp.status) {
-                            return PolicyDecision::Ok((resp.status, resp.headers, resp.body));
-                        }
-                        dav_error_decision(context, resp.status, &resp.headers, &resp.body, false)
-                    },
-                    |err| async move { Ok(ReconcileAction::Retry(err)) },
-                )
-                .await
-            } else {
-                execute_with_policy(
-                    &self.inner.transport,
-                    &self.inner.control_limiter,
-                    context,
-                    &policy_cfg,
-                    Idempotency::Idempotent,
-                    || {
-                        let req = self.build_control_request(
-                            method.clone(),
-                            &active_url,
-                            &extra_headers,
-                            body.clone(),
-                        );
-                        async move { Ok(req) }
-                    },
-                    |resp: HttpResponse| {
-                        if is_method_preserving_redirect(resp.status) {
-                            let redir =
-                                resolve_same_origin_redirect(context, &active_url, &resp.headers);
-                            *lock_unpoisoned(&redirect_slot) = Some(redir);
-                            return PolicyDecision::Fail(Error::protocol("WebDAV redirect"));
-                        }
-                        if resp.status.is_success() || allowed_status == Some(resp.status) {
-                            return PolicyDecision::Ok((resp.status, resp.headers, resp.body));
-                        }
-                        dav_error_decision(context, resp.status, &resp.headers, &resp.body, false)
-                    },
-                )
-                .await
-            };
+            let res = execute_with_policy(
+                &self.inner.transport,
+                &self.inner.control_limiter,
+                context,
+                &policy_cfg,
+                Idempotency::Idempotent,
+                || {
+                    let req = self.build_control_request(
+                        method.clone(),
+                        &active_url,
+                        &extra_headers,
+                        body.clone(),
+                    );
+                    async move { Ok(req) }
+                },
+                |resp: HttpResponse| {
+                    if is_method_preserving_redirect(resp.status) {
+                        let redir =
+                            resolve_same_origin_redirect(context, &active_url, &resp.headers);
+                        *lock_unpoisoned(&redirect_slot) = Some(redir);
+                        return PolicyDecision::Fail(Error::protocol("WebDAV redirect"));
+                    }
+                    if resp.status.is_success() || allowed_status == Some(resp.status) {
+                        return PolicyDecision::Ok((resp.status, resp.headers, resp.body));
+                    }
+                    dav_error_decision(context, resp.status, &resp.headers, &resp.body, false)
+                },
+            )
+            .await;
 
             if let Some(redir) = lock_unpoisoned(&redirect_slot).take() {
                 if hop == MAX_WEBDAV_REDIRECTS {
@@ -597,53 +395,32 @@ impl WebdavBackend {
         ReconcileFn: FnMut(Error, String) -> ReconcileFut,
         ReconcileFut: Future<Output = Result<ReconcileAction<T>>>,
     {
-        let use_dump_path = self.inner.transport.config().dump_mode != HttpDumpMode::None;
         let mut active_url = url.to_string();
         for hop in 0..=MAX_WEBDAV_REDIRECTS {
             let redirect_slot: Arc<StdMutex<Option<Result<String>>>> =
                 Arc::new(StdMutex::new(None));
-            let res = if use_dump_path {
-                self.execute_no_redirect_control_with_dump(
-                    context,
-                    policy_cfg,
-                    Idempotency::NonIdempotent,
-                    || build_req(&active_url),
-                    |resp: HttpResponse| {
-                        if is_method_preserving_redirect(resp.status) {
-                            let redir =
-                                resolve_same_origin_redirect(context, &active_url, &resp.headers);
-                            *lock_unpoisoned(&redirect_slot) = Some(redir);
-                            return PolicyDecision::Fail(Error::protocol("WebDAV redirect"));
-                        }
-                        classify(resp)
-                    },
-                    |err| reconcile(err, active_url.clone()),
-                )
-                .await
-            } else {
-                execute_with_reconcile_policy(
-                    &self.inner.transport,
-                    &self.inner.control_limiter,
-                    context,
-                    policy_cfg,
-                    Idempotency::NonIdempotent,
-                    || {
-                        let req = build_req(&active_url);
-                        async move { Ok(req) }
-                    },
-                    |resp: HttpResponse| {
-                        if is_method_preserving_redirect(resp.status) {
-                            let redir =
-                                resolve_same_origin_redirect(context, &active_url, &resp.headers);
-                            *lock_unpoisoned(&redirect_slot) = Some(redir);
-                            return PolicyDecision::Fail(Error::protocol("WebDAV redirect"));
-                        }
-                        classify(resp)
-                    },
-                    |err| reconcile(err, active_url.clone()),
-                )
-                .await
-            };
+            let res = execute_with_reconcile_policy(
+                &self.inner.transport,
+                &self.inner.control_limiter,
+                context,
+                policy_cfg,
+                Idempotency::NonIdempotent,
+                || {
+                    let req = build_req(&active_url);
+                    async move { Ok(req) }
+                },
+                |resp: HttpResponse| {
+                    if is_method_preserving_redirect(resp.status) {
+                        let redir =
+                            resolve_same_origin_redirect(context, &active_url, &resp.headers);
+                        *lock_unpoisoned(&redirect_slot) = Some(redir);
+                        return PolicyDecision::Fail(Error::protocol("WebDAV redirect"));
+                    }
+                    classify(resp)
+                },
+                |err| reconcile(err, active_url.clone()),
+            )
+            .await;
 
             if let Some(redir) = lock_unpoisoned(&redirect_slot).take() {
                 if hop == MAX_WEBDAV_REDIRECTS {
@@ -718,15 +495,33 @@ impl WebdavBackend {
     }
 
     async fn delete_reconciled(&self, context: &str, url: &str) -> Result<()> {
+        self.delete_reconciled_if_match(context, url, None).await
+    }
+
+    /// `DELETE url`, conditional on `If-Match: <if_match>` when given (a `412` then
+    /// surfaces as `PreconditionFailed` mentioning `HTTP 412`).
+    async fn delete_reconciled_if_match(
+        &self,
+        context: &str,
+        url: &str,
+        if_match: Option<&str>,
+    ) -> Result<()> {
         let policy_cfg = self.control_retry_config(false);
-        let empty_headers = HeaderMap::new();
+        let mut headers = HeaderMap::new();
+        if let Some(etag) = if_match {
+            headers.insert(
+                http::header::IF_MATCH,
+                HeaderValue::from_str(etag)
+                    .map_err(|e| Error::protocol(format!("invalid If-Match ETag `{etag}`: {e}")))?,
+            );
+        }
 
         self.execute_reconcile_control(
             context,
             url,
             &policy_cfg,
             |active_url| {
-                self.build_control_request(Method::DELETE, active_url, &empty_headers, Bytes::new())
+                self.build_control_request(Method::DELETE, active_url, &headers, Bytes::new())
             },
             |resp: HttpResponse| {
                 if resp.status == StatusCode::NOT_FOUND || resp.status == StatusCode::GONE {
@@ -765,6 +560,22 @@ impl WebdavBackend {
         body: &'static str,
         allow_404: bool,
     ) -> Result<Option<Vec<DavPropItem>>> {
+        let resp_body = self.propfind_body(url, depth, body, allow_404).await?;
+        resp_body.map(|b| parse_multistatus(&b)).transpose()
+    }
+
+    /// Buffered `PROPFIND` returning one [`DavResponse`] per `<response>`, the ones whose
+    /// properties the server refused included, or `None` on `404`.
+    async fn propfind_responses(&self, url: &str, depth: &str) -> Result<Option<Vec<DavResponse>>> {
+        let resp_body = self
+            .propfind_body(url, depth, PROPFIND_ALL_BODY, true)
+            .await?;
+        resp_body
+            .map(|b| parse_multistatus_responses(&b))
+            .transpose()
+    }
+
+    fn propfind_headers(depth: &str) -> Result<HeaderMap> {
         let mut headers = HeaderMap::new();
         headers.insert(
             HeaderName::from_static("depth"),
@@ -775,52 +586,99 @@ impl WebdavBackend {
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/xml; charset=utf-8"),
         );
+        Ok(headers)
+    }
 
+    async fn propfind_body(
+        &self,
+        url: &str,
+        depth: &str,
+        body: &'static str,
+        allow_404: bool,
+    ) -> Result<Option<Bytes>> {
         let (status, _, resp_body) = self
             .control_idempotent_request(
                 "PROPFIND",
                 METHOD_PROPFIND.clone(),
                 url,
-                headers,
+                Self::propfind_headers(depth)?,
                 Bytes::from_static(body.as_bytes()),
                 allow_404.then_some(StatusCode::NOT_FOUND),
             )
             .await?;
-        if status == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        let items = parse_multistatus(&resp_body)?;
-        Ok(Some(items))
+        Ok((status != StatusCode::NOT_FOUND).then_some(resp_body))
     }
-}
 
-pub(super) fn dump_webdav_request(context: &str, req: &reqwest::Request) {
-    let safe_url = redact_url_for_dump(req.url().as_str());
-    let hdrs = format_redacted_headers(req.headers());
-    tracing::info!(
-        target: "rship::http_dump",
-        ">>> HTTP REQUEST [{context}] {} {safe_url}\n{hdrs}",
-        req.method()
-    );
-}
+    /// `PROPFIND` of every property in [`PROPFIND_ALL_BODY`] whose multistatus body is
+    /// handed to `consume` as a stream, for listings too large to buffer. `Ok(None)` on
+    /// `404`. Same-origin redirects are followed as in [`Self::control_idempotent_request`].
+    ///
+    /// `consume` must be restartable: a retryable failure while the body streams (a stall
+    /// or a reset) re-sends the request and runs `consume` again from the start.
+    async fn propfind_streaming<T, ConsumeFn, ConsumeFut>(
+        &self,
+        url: &str,
+        depth: &str,
+        consume: ConsumeFn,
+    ) -> Result<Option<T>>
+    where
+        ConsumeFn: Fn(StreamedResponse) -> ConsumeFut,
+        ConsumeFut: Future<Output = Result<T>>,
+    {
+        let headers = Self::propfind_headers(depth)?;
+        let policy_cfg = self.control_retry_config(false);
+        let consume = &consume;
+        let mut active_url = url.to_string();
+        for hop in 0..=MAX_WEBDAV_REDIRECTS {
+            let redirect_slot: Arc<StdMutex<Option<Result<String>>>> =
+                Arc::new(StdMutex::new(None));
+            let res = execute_streaming_with_policy(
+                &self.inner.transport,
+                &self.inner.control_limiter,
+                "PROPFIND",
+                &policy_cfg,
+                || {
+                    let req = self.build_control_request(
+                        METHOD_PROPFIND.clone(),
+                        &active_url,
+                        &headers,
+                        Bytes::from_static(PROPFIND_ALL_BODY.as_bytes()),
+                    );
+                    async move { Ok(req) }
+                },
+                |status, _| status.is_success(),
+                |resp: HttpResponse| {
+                    if is_method_preserving_redirect(resp.status) {
+                        let redir =
+                            resolve_same_origin_redirect("PROPFIND", &active_url, &resp.headers);
+                        *lock_unpoisoned(&redirect_slot) = Some(redir);
+                        return PolicyDecision::Fail(Error::protocol("WebDAV redirect"));
+                    }
+                    if resp.status == StatusCode::NOT_FOUND {
+                        return PolicyDecision::Ok(None);
+                    }
+                    dav_error_decision("PROPFIND", resp.status, &resp.headers, &resp.body, false)
+                },
+                |streamed| {
+                    let fut = consume(streamed);
+                    async move { fut.await.map(Some) }
+                },
+            )
+            .await;
 
-pub(super) fn dump_webdav_response(context: &str, resp: &reqwest::Response, elapsed: Duration) {
-    let hdrs = format_redacted_headers(resp.headers());
-    tracing::info!(
-        target: "rship::http_dump",
-        "<<< HTTP RESPONSE [{context}] {:?} {} ({}ms)\n{hdrs}",
-        resp.version(),
-        resp.status(),
-        elapsed.as_millis()
-    );
-}
-
-pub(super) fn dump_webdav_error(context: &str, err: &Error, elapsed: Duration) {
-    tracing::info!(
-        target: "rship::http_dump",
-        "<<< HTTP ERROR [{context}] ({}ms): {err}",
-        elapsed.as_millis()
-    );
+            if let Some(redir) = lock_unpoisoned(&redirect_slot).take() {
+                if hop == MAX_WEBDAV_REDIRECTS {
+                    return Err(Error::protocol(format!(
+                        "PROPFIND: exceeded {MAX_WEBDAV_REDIRECTS} redirects"
+                    )));
+                }
+                active_url = redir?;
+                continue;
+            }
+            return res;
+        }
+        unreachable!("loop returns on final hop or success/error")
+    }
 }
 
 fn apply_proxy_and_ca(
@@ -1124,9 +982,21 @@ impl StorageBackend for WebdavBackend {
             mtime_granularity: Duration::from_secs(1),
             can_set_mtime: self.inner.cfg.vendor.supports_oc_mtime(),
             upload_topology: UploadTopology::Sequential,
-            chunk_alignment: ChunkAlignment::MultipleOf {
-                align_bytes: 1,
-                max_chunk_bytes: supports_chunked.then_some(MAX_NEXTCLOUD_CHUNK_BYTES),
+            chunk_alignment: if supports_chunked
+                && self.inner.cfg.vendor.chunk_naming() == WebdavChunkNaming::NumericPart
+            {
+                // Nextcloud numbers chunks 1..=10,000: the planner grows the chunk size for
+                // large files and rejects a file that cannot fit before uploading anything.
+                ChunkAlignment::MultipleOfMaxParts {
+                    align_bytes: 1,
+                    max_chunk_bytes: MAX_NEXTCLOUD_CHUNK_BYTES,
+                    max_parts: MAX_NEXTCLOUD_PARTS,
+                }
+            } else {
+                ChunkAlignment::MultipleOf {
+                    align_bytes: 1,
+                    max_chunk_bytes: supports_chunked.then_some(MAX_NEXTCLOUD_CHUNK_BYTES),
+                }
             },
             single_shot_max_bytes: single_shot_max,
             default_chunk_size: default_chunk,
@@ -1141,6 +1011,7 @@ impl StorageBackend for WebdavBackend {
             supports_change_feed: false,
             supports_server_side_copy: true,
             default_write_qps: None,
+            io_profile: rship_core::types::IoProfile::NETWORK,
         }
     }
 
@@ -1253,6 +1124,68 @@ mod tests {
     }
 
     #[test]
+    fn plain_http_credentials_are_noticed_once_per_remote_and_loopback_is_exempt() {
+        let basic = || WebdavAuth::Basic {
+            username: "u".into(),
+            password: "p".into(),
+        };
+        let notice = |url: &str, auth: WebdavAuth| {
+            let mut cfg = WebdavConfig::new("dav-plain", url);
+            cfg.auth = auth;
+            plaintext_credentials_notice(&cfg, &Url::parse(url).unwrap())
+        };
+        let expect = |scheme: &str, host: &str| {
+            Some(Notice::PlaintextCredentials {
+                remote: "dav-plain".into(),
+                scheme: scheme.into(),
+                host: host.into(),
+            })
+        };
+        assert_eq!(
+            notice("http://nas.example/dav", basic()),
+            expect("Basic", "nas.example")
+        );
+        assert_eq!(
+            notice(
+                "http://192.168.1.5:8080/dav",
+                WebdavAuth::Bearer { token: "t".into() }
+            ),
+            expect("Bearer", "192.168.1.5")
+        );
+        for quiet in [
+            "https://nas.example/dav",
+            "http://localhost:8080/dav",
+            "http://dav.localhost/dav",
+            "http://127.0.0.1:8080/dav",
+            "http://[::1]:8080/dav",
+        ] {
+            assert_eq!(notice(quiet, basic()), None, "{quiet}");
+        }
+        assert_eq!(notice("http://nas.example/dav", WebdavAuth::None), None);
+
+        // Opening the same remote again (another job in this process) stays quiet.
+        let seen: Arc<StdMutex<Vec<Notice>>> = Arc::default();
+        let sink = Arc::clone(&seen);
+        rship_core::notice::set_notice_hook(Arc::new(move |n| {
+            lock_unpoisoned(&sink).push(n.clone());
+        }));
+        let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+        for _ in 0..2 {
+            let mut cfg = WebdavConfig::new("dav-plain-once", "http://nas.example/dav");
+            cfg.auth = basic();
+            WebdavBackend::new(cfg, transport.clone()).unwrap();
+        }
+        rship_core::notice::clear_notice_hook();
+        let ours = lock_unpoisoned(&seen)
+            .iter()
+            .filter(|n| {
+                matches!(n, Notice::PlaintextCredentials { remote, .. } if remote == "dav-plain-once")
+            })
+            .count();
+        assert_eq!(ours, 1);
+    }
+
+    #[test]
     fn basic_and_bearer_auth_headers_are_marked_sensitive() {
         let transport = HttpTransport::new(TransportConfig::default()).unwrap();
 
@@ -1356,6 +1289,53 @@ mod tests {
         assert_eq!(locked.kind, ErrorKind::LockBusy);
         assert_eq!(locked.retry, RetryClass::Retryable);
         assert!(locked.is_retryable());
+    }
+
+    #[test]
+    fn nextcloud_chunk_plan_fits_the_10000_chunk_limit_or_is_rejected_up_front() {
+        use crate::webdav::config::WebdavVendor;
+        use rship_core::chunking::{UploadPlan, plan_upload};
+        const GIB: u64 = 1 << 30;
+
+        let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+        let mut cfg = WebdavConfig::new("nc", "https://cloud.example.com/remote.php/dav/files/a");
+        cfg.vendor = WebdavVendor::Nextcloud;
+        let nc = WebdavBackend::new(cfg, transport.clone()).unwrap();
+        let caps = nc.capabilities();
+
+        // 120 GiB at the 10 MiB default chunk would be 12,288 chunks: it used to fail at
+        // chunk 10,001 after sending ~97.7 GiB, on every retry.
+        match plan_upload(120 * GIB, &caps, None).unwrap() {
+            UploadPlan::Resumable {
+                chunk_size,
+                total_parts,
+                ..
+            } => {
+                assert!(total_parts <= MAX_NEXTCLOUD_PARTS, "{total_parts}");
+                assert!(chunk_size <= MAX_NEXTCLOUD_CHUNK_BYTES);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Small files keep the configured chunk size.
+        match plan_upload(GIB, &caps, None).unwrap() {
+            UploadPlan::Resumable { chunk_size, .. } => {
+                assert_eq!(chunk_size, DEFAULT_WEBDAV_CHUNK_SIZE);
+            }
+            other => panic!("{other:?}"),
+        }
+        // More than 10,000 x 100 MiB cannot be uploaded at all: rejected before any request.
+        let err = plan_upload(1024 * GIB, &caps, None).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidGeometry, "{err:?}");
+        assert!(err.message().contains("10000 chunks"), "{err}");
+
+        // Byte-range chunk naming (ownCloud and others) has no chunk-count limit.
+        let mut oc = WebdavConfig::new("oc", "https://oc.example.com/remote.php/dav/files/a");
+        oc.vendor = WebdavVendor::Owncloud;
+        let oc = WebdavBackend::new(oc, transport).unwrap();
+        assert!(matches!(
+            oc.capabilities().chunk_alignment,
+            ChunkAlignment::MultipleOf { .. }
+        ));
     }
 
     #[test]

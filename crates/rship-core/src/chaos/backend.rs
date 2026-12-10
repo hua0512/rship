@@ -9,8 +9,8 @@ use std::time::Duration;
 use super::faults::{ChaosOp, InjectedFault, chaos_checksum_mismatch};
 use super::{FailpointCoordinator, FaultSchedule};
 use crate::backend::{
-    BackendPath, ChunkAck, ChunkUpload, CompletedPart, EntryStream, ReconcileOutcome,
-    StorageBackend, UploadInit, UploadProgress, UploadSessionInit,
+    BackendPath, ChunkAck, ChunkUpload, CompletedPart, DeleteBatchOutcome, EntryStream,
+    ReconcileOutcome, StorageBackend, UploadInit, UploadProgress, UploadSessionInit,
 };
 use crate::error::{Error, Result};
 use crate::path::RelPath;
@@ -52,6 +52,34 @@ struct ChaosInner {
     upload_chunk_calls: u64,
     finish_upload_calls: u64,
     bytes_uploaded: u64,
+    /// Every path passed to `delete`, in call order.
+    delete_log: Vec<String>,
+    /// Path prefixes whose entries exist but are hidden from listings (like
+    /// `LocalBackend`'s `.rship.part.*` staging files).
+    hidden_from_listing: Vec<String>,
+    /// Paths listed once more and then removed, as if another process deleted them right
+    /// after that listing ([`ChaosBackend::remove_after_next_listing`]).
+    remove_after_listing: Vec<String>,
+}
+
+impl ChaosInner {
+    /// Remove the entries of `listed` armed by [`ChaosBackend::remove_after_next_listing`].
+    fn remove_listed(&mut self, listed: &[Entry]) {
+        if self.remove_after_listing.is_empty() {
+            return;
+        }
+        let hit: Vec<String> = listed
+            .iter()
+            .map(|e| e.nfc_path.as_str().to_string())
+            .filter(|p| self.remove_after_listing.contains(p))
+            .collect();
+        if hit.is_empty() {
+            return;
+        }
+        self.remove_after_listing.retain(|p| !hit.contains(p));
+        self.items
+            .retain(|i| !hit.iter().any(|p| p == i.entry.nfc_path.as_str()));
+    }
 }
 
 /// `(gated destination path, semaphore)` for [`ChaosBackend::set_put_gate`].
@@ -87,6 +115,9 @@ impl ChaosBackend {
                 upload_chunk_calls: 0,
                 finish_upload_calls: 0,
                 bytes_uploaded: 0,
+                delete_log: Vec::new(),
+                hidden_from_listing: Vec::new(),
+                remove_after_listing: Vec::new(),
             })),
             hide_checksums: false,
             crc32c_checksums: false,
@@ -159,6 +190,7 @@ impl ChaosBackend {
                 supports_change_feed: true,
                 supports_server_side_copy: true,
                 default_write_qps: None,
+                io_profile: crate::types::IoProfile::NETWORK.with_local_seekable_reads(true),
             },
         )
     }
@@ -191,6 +223,7 @@ impl ChaosBackend {
                 supports_change_feed: false,
                 supports_server_side_copy: true,
                 default_write_qps: None,
+                io_profile: crate::types::IoProfile::NETWORK.with_local_seekable_reads(true),
             },
         )
     }
@@ -312,6 +345,105 @@ impl ChaosBackend {
             .filter(|i| i.entry.kind == EntryKind::File)
             .count()
     }
+
+    /// Insert an explicit directory entry (like `mkdir`, without failpoints or faults).
+    pub fn insert_dir(&self, path: &str) {
+        let mut g = self.inner.lock().unwrap();
+        let nfc_path = RelPath::parse(path).unwrap();
+        if g.items
+            .iter()
+            .any(|i| i.entry.nfc_path == nfc_path && i.entry.kind == EntryKind::Directory)
+        {
+            return;
+        }
+        let id = g.next_id;
+        g.next_id += 1;
+        g.items.push(StoredItem {
+            entry: Entry {
+                node_id: Some(NodeId(format!("d-{id}"))),
+                parent_id: None,
+                raw_path: crate::types::raw_path_override(&nfc_path, path),
+                nfc_path,
+                kind: EntryKind::Directory,
+                size: 0,
+                mtime_ns: 0,
+                ctime_ns: None,
+                etag: None,
+                checksum: None,
+            },
+            data: Vec::new(),
+            op_id: None,
+        });
+    }
+
+    /// Whether an entry of `kind` exists at `nfc_path`.
+    pub fn has_entry(&self, nfc_path: &str, kind: EntryKind) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .items
+            .iter()
+            .any(|i| i.entry.nfc_path.as_str() == nfc_path && i.entry.kind == kind)
+    }
+
+    /// Every path `delete` was called with so far, in call order.
+    pub fn delete_log(&self) -> Vec<String> {
+        self.inner.lock().unwrap().delete_log.clone()
+    }
+
+    /// Hide every entry at or under `prefix` from `list_stream` / `list_ordered_page`
+    /// while keeping it stored (`stat`, `delete` and directory emptiness still see it),
+    /// like `LocalBackend` hides its `.rship.part.*` staging files.
+    pub fn hide_from_listing(&self, prefix: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .hidden_from_listing
+            .push(prefix.to_string());
+    }
+
+    /// The next listing that includes `nfc_path` still lists it, then the entry is removed,
+    /// as if another process deleted it right after that listing (so a run plans for an
+    /// entry that is gone by the time it acts on it).
+    pub fn remove_after_next_listing(&self, nfc_path: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .remove_after_listing
+            .push(nfc_path.to_string());
+    }
+
+    /// Replace the stored bytes of the file at `nfc_path` with zeros of the same length
+    /// while keeping its listed metadata (size, mtime, node id, advertised checksum) and
+    /// the operation that committed it, like a power loss after a non-durable write.
+    pub fn zero_file_bytes(&self, nfc_path: &str) {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(item) = g
+            .items
+            .iter_mut()
+            .find(|i| i.entry.nfc_path.as_str() == nfc_path && i.entry.kind == EntryKind::File)
+        {
+            item.data.iter_mut().for_each(|b| *b = 0);
+        }
+    }
+}
+
+/// Whether `path` lies strictly below directory `dir` (`dir` itself excluded).
+fn is_under(path: &RelPath, dir: &RelPath) -> bool {
+    (dir.is_root() && !path.is_root())
+        || path
+            .as_str()
+            .strip_prefix(dir.as_str())
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn is_hidden(hidden: &[String], path: &RelPath) -> bool {
+    hidden.iter().any(|h| {
+        let p = path.as_str();
+        p == h
+            || p.strip_prefix(h.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
 }
 
 #[async_trait]
@@ -353,15 +485,36 @@ impl StorageBackend for ChaosBackend {
             .map(|i| self.present(i.entry.clone())))
     }
 
-    async fn list_stream(&self, _prefix: &RelPath, _recursive: bool) -> Result<EntryStream> {
+    /// Directory semantics (C1): a non-root `prefix` exists when an entry sits at it or
+    /// under it; a missing one fails with `NotFound`. (`list_ordered_page` keeps object-store
+    /// semantics, where a missing key prefix is simply empty.)
+    async fn list_stream(&self, prefix: &RelPath, recursive: bool) -> Result<EntryStream> {
         let (mut items, inject_err, random_err) = {
             let mut g = self.inner.lock().unwrap();
+            let rnd = g.faults.next_fault(ChaosOp::List);
+            if !prefix.is_root()
+                && !g
+                    .items
+                    .iter()
+                    .any(|i| i.entry.nfc_path == *prefix || is_under(&i.entry.nfc_path, prefix))
+            {
+                return Err(Error::not_found(format!(
+                    "chaos `{}`: directory `{prefix}` does not exist",
+                    self.name
+                )));
+            }
+            let base_depth = prefix.segments().count();
             let list: Vec<Entry> = g
                 .items
                 .iter()
+                .filter(|i| {
+                    (prefix.is_root() || is_under(&i.entry.nfc_path, prefix))
+                        && (recursive || i.entry.nfc_path.segments().count() <= base_depth + 1)
+                        && !is_hidden(&g.hidden_from_listing, &i.entry.nfc_path)
+                })
                 .map(|i| self.present(i.entry.clone()))
                 .collect();
-            let rnd = g.faults.next_fault(ChaosOp::List);
+            g.remove_listed(&list);
             (list, g.faults.inject_list_error, rnd)
         };
         if self.caps.supports_ordered_utf8_list {
@@ -407,7 +560,9 @@ impl StorageBackend for ChaosBackend {
                 let under_prefix = pfx.is_empty()
                     || s == pfx
                     || s.strip_prefix(pfx).is_some_and(|r| r.starts_with('/'));
-                under_prefix && after.is_none_or(|a| s > a)
+                under_prefix
+                    && after.is_none_or(|a| s > a)
+                    && !is_hidden(&g.hidden_from_listing, &i.entry.nfc_path)
             })
             .map(|i| self.present(i.entry.clone()))
             .collect();
@@ -417,6 +572,7 @@ impl StorageBackend for ChaosBackend {
         if is_truncated {
             items.truncate(limit);
         }
+        g.remove_listed(&items);
         let last_wire_key = items.last().map(|e| e.nfc_path.as_str().to_string());
         let next_cursor = if is_truncated {
             last_wire_key.clone()
@@ -464,6 +620,33 @@ impl StorageBackend for ChaosBackend {
         Ok(())
     }
 
+    /// Like a local filesystem, the in-memory store knows whether each path existed.
+    async fn delete_batch_detailed(&self, paths: &[BackendPath]) -> Result<DeleteBatchOutcome> {
+        use futures::StreamExt;
+        let results: Vec<(BackendPath, bool, Result<()>)> =
+            futures::stream::iter(paths.iter().cloned())
+                .map(|bp| async move {
+                    let present = self.inner.lock().unwrap().items.iter().any(|i| {
+                        i.entry.raw_path() == bp.raw_path() || i.entry.nfc_path == bp.nfc_path
+                    });
+                    let res = self.delete(&bp).await;
+                    (bp, present, res)
+                })
+                .buffer_unordered(16)
+                .collect()
+                .await;
+        let mut failures = Vec::new();
+        let mut already_gone = Vec::new();
+        for (bp, present, res) in results {
+            match res {
+                Ok(()) if present => {}
+                Ok(()) => already_gone.push(bp),
+                Err(e) => failures.push((bp, e)),
+            }
+        }
+        Ok(DeleteBatchOutcome::new(failures, already_gone))
+    }
+
     async fn delete(&self, path: &BackendPath) -> Result<()> {
         let gate = self.delete_gate.lock().unwrap().clone();
         let _permit = match gate {
@@ -475,6 +658,7 @@ impl StorageBackend for ChaosBackend {
             None => None,
         };
         let mut g = self.inner.lock().unwrap();
+        g.delete_log.push(path.nfc_path.as_str().to_string());
         let fp = g.failpoints.clone();
         if let Some(ref c) = fp {
             c.check_not_crashed()?;
@@ -486,6 +670,25 @@ impl StorageBackend for ChaosBackend {
             return Err(Error::permission_denied(format!(
                 "injected delete failure for `{}`",
                 path.nfc_path
+            )));
+        }
+        // C2: a directory is only removed when it has no child at all (hidden ones too).
+        let matches = |i: &StoredItem| {
+            i.entry.raw_path() == path.raw_path() || i.entry.nfc_path == path.nfc_path
+        };
+        let has_children = !path.nfc_path.is_root()
+            && g.items
+                .iter()
+                .any(|i| is_under(&i.entry.nfc_path, &path.nfc_path));
+        let targets_dir = path.kind == Some(EntryKind::Directory)
+            || g.items
+                .iter()
+                .any(|i| i.entry.kind == EntryKind::Directory && matches(i))
+            || !g.items.iter().any(matches);
+        if targets_dir && has_children {
+            return Err(Error::directory_not_empty(format!(
+                "chaos `{}`: directory `{}` is not empty",
+                self.name, path.nfc_path
             )));
         }
         if let Some(ref c) = fp {

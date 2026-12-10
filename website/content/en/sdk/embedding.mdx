@@ -7,7 +7,7 @@ section: sdk
 Replace `rclone` in high-throughput automated upload pipelines using either the **standalone CLI** or the ergonomic top-level **`rship` Rust SDK crate** (zero `anyhow` in public library APIs, `#![warn(missing_docs)]`, lean `default = ["local"]` feature graph).
 
 <Callout type="info" title="How rship Compares to Apache OpenDAL & object_store">
-Libraries such as `Apache OpenDAL` and `object_store` excel as low-level unified object-access primitives (`read`, `write`, `list`). **`rship` is a full transfer & synchronization engine** built on top of 10 drivers: out of the box it provides SQLite WAL crash resumption, bounded `<= 64 MiB` `BufferPool` backpressure, Falcon dual-lane scheduling, Three-Tree `bisync`, CUBIC rate limiting, and multi-account quota failover (`FailoverPool`).
+Libraries such as `Apache OpenDAL` and `object_store` excel as low-level unified object-access primitives (`read`, `write`, `list`). **`rship` is a full transfer & synchronization engine** built on top of 10 drivers: out of the box it provides SQLite WAL crash resumption, bounded `BufferPool` backpressure, Falcon dual-lane scheduling, Three-Tree `bisync`, CUBIC rate limiting, and multi-account quota failover (`FailoverPool`).
 </Callout>
 
 ## Option A: Ergonomic Rust SDK (`rship` Crate — Recommended)
@@ -21,13 +21,13 @@ The workspace targets **Rust `1.100+`** (`edition = "2024"`). Pin a release tag 
 ```toml
 [dependencies]
 # Default: lightweight local-only SDK (zero HTTP, zero SQLite, zero keyring):
-rship = { git = "https://github.com/hua0512/rship", tag = "v0.1.1" }
+rship = { git = "https://github.com/hua0512/rship", tag = "v0.1.2" }
 
 # Production Local + Google Drive + durable SQLite crash-resumption:
-rship = { git = "https://github.com/hua0512/rship", tag = "v0.1.1", features = ["gdrive", "sqlite"] }
+rship = { git = "https://github.com/hua0512/rship", tag = "v0.1.2", features = ["gdrive", "sqlite"] }
 
 # All 10 backends + SQLite + OS Keyring:
-rship = { git = "https://github.com/hua0512/rship", tag = "v0.1.1", features = ["all-backends", "sqlite", "keyring"] }
+rship = { git = "https://github.com/hua0512/rship", tag = "v0.1.2", features = ["all-backends", "sqlite", "keyring"] }
 ```
 
 ### 2. `RshipClient`: `rclone.conf`, Direct-Stat `move_files`, Push Events & Graceful Shutdown
@@ -93,7 +93,17 @@ All declarative `*RemoteConfig` types (`S3RemoteConfig`, `GdriveRemoteConfig`, `
 ```rust
 use rship::prelude::*;
 
-pub async fn sync_encrypted_to_r2() -> Result<RunReport> {
+/// Run once, when the vault is created: a new passphrase vault gets a random salt and
+/// Argon2id parameters. Persist them with the rest of your configuration; the passphrase
+/// alone cannot open the vault later, so losing this record loses the data.
+pub fn create_vault_record() -> Result<CryptKdfConfig> {
+    CryptKdfConfig::generate()
+}
+
+pub async fn sync_encrypted_to_r2(
+    vault_kdf: CryptKdfConfig, // the record saved by `create_vault_record`
+    passphrase: String,        // from your secret store, not from source code
+) -> Result<RunReport> {
     let client = RshipClient::builder()
         .ephemeral()
         .remote(
@@ -106,7 +116,8 @@ pub async fn sync_encrypted_to_r2() -> Result<RunReport> {
         .remote(
             "vault",
             CryptRemoteConfig::new("r2:encrypted")
-                .with_password("strong-passphrase"),
+                .with_password(passphrase)
+                .with_kdf(vault_kdf),
         )
         .build()?;
 
@@ -123,7 +134,10 @@ pub async fn sync_encrypted_to_r2() -> Result<RunReport> {
 }
 ```
 
+`CryptKdfConfig` serializes like the `[remotes.<name>.kdf]` table of `config.toml`; with a config file, `rship::config::save_config` writes it for you. A `CryptRemoteConfig` without a `kdf` record is treated as a vault created by rship 0.1 (legacy key derivation, with a warning).
+
 - **Lazy `HttpTransport` & `StateActor`**: Local filesystem and SFTP targets skip TLS root-cert loading and HTTP pool allocation completely; read-only operations (`stat`, `list`, `resolve_any`) never open `journal.db` or spawn the background SQLite thread until a transfer, `bisync`, or GDrive `changes.list` operation actually needs durable state.
+- **Same locks as the CLI**: transfers and `bisync` hold their job's liveness lock for the whole run, so `rship gc` in another process skips them, and `client.bisync(..)` takes the per-pair lock, failing with `ErrorKind::LockBusy` while a CLI or another client runs the same pair.
 
 ### 4. Multi-Account 750 GiB/day Quota Failover (`FailoverPool`)
 
@@ -177,14 +191,17 @@ pub async fn upload_with_account_failover(
 
 ### 5. Ephemeral Zero-Disk Mode & Low-Level Composition
 
-- `RshipClient::ephemeral()` runs completely in memory (`MemoryJournalStore` + `MemorySyncIndex` + in-memory `rclone.conf` credentials) with zero SQLite or config writes on disk.
+- `RshipClient::ephemeral()` runs completely in memory (`MemoryJournalStore` + `MemorySyncIndex` + in-memory `rclone.conf` credentials) with zero SQLite or config writes on disk. `.ephemeral_index_dir(dir)` lets large runs spill their sync index into `dir/rship-runs/`; rship only ever cleans up that subdirectory, never `dir` itself.
 - `client.resolve_any(target).await?` resolves either a directory prefix or a single file into a `ResolvedTarget` (`backend`, `prefix`, `single_file`).
 - Underlying crates remain re-exported via `rship::core`, `rship::backends`, `rship::transport`, `rship::state`, and `rship::crypto` for custom `StorageBackend`, `JournalStore`, `EventSink`, or deterministic `VirtualClock` + `ChaosBackend` testing.
 
 ### 6. Event & Error Contracts
 
-- **`TransferEvent`** (`#[non_exhaustive]`): Emits a strictly monotonic `seq >= 1` per job; `JobStarted` is always `seq == 1` and `JobFinished` is guaranteed terminal (even on cancellation or fatal error), alongside `PhaseChanged`, `FileStarted`, `FileCompleted`, and `ConflictDetected`.
-- **`RetryClass` & `ErrorKind`** (`#[non_exhaustive]`): Errors classify cleanly into `RetryClass` (`Retryable`, `Throttled`, `Permanent`, `SessionExpired`, `SourceMutated`, `Cancelled`) and structured `ErrorKind` variants (`QuotaExceeded`, `RateLimited`, `Conflict`, `SourceMutated`, `Cancelled`, etc.) so callers never need to pattern-match error strings.
+- **`TransferEvent`** (`#[non_exhaustive]`): Emits a strictly monotonic `seq >= 1` per job; `JobStarted` is always `seq == 1` and `JobFinished` is guaranteed terminal (even on cancellation or fatal error), alongside `PhaseChanged`, `FileStarted`, `FileCompleted`, `ConflictDetected` and `ItemDeleted` (one per deleted entry, or per planned delete when `dry_run` is `true`; for `bisync`, `side` is `"a"` or `"b"`).
+- **`RetryClass` & `ErrorKind`** (`#[non_exhaustive]`): Errors classify cleanly into `RetryClass` (`Retryable`, `Throttled`, `Permanent`, `SessionExpired`, `SourceMutated`, `Cancelled`) and structured `ErrorKind` variants (`QuotaExceeded`, `RateLimited`, `Conflict`, `NotFound`, `DirectoryNotEmpty`, `SourceMutated`, `Cancelled`, etc.) so callers never need to pattern-match error strings. A source path that does not exist is `NotFound`, raised before anything changes; keep a wildcard arm, because new variants can be added.
+- **Deletions in the report**: `RunReport` counts `files_deleted` and `dirs_deleted` and names each deletion in `deleted_items` (`DeletedEntry` with `path` and `kind`), up to `MAX_REPORT_DELETED` (10,000) entries; past that the counts stay exact and `deleted_items_truncated` is set. A planned delete whose target was already gone is counted in `deletes_already_gone` instead, where the run can tell (with a backup dir, or when the backend implements `delete_batch_detailed`). `files_skipped` counts unchanged files only; `symlinks_skipped` counts symlinks that were not followed. A run about to delete more than half of the destination files it observed sets `high_delete_warning` and emits `Notice::HighDeleteRatio` before the first delete, in dry runs too; it does not stop the run (set `max_delete` for that). `BisyncReport::actions` lists each copy, delete and conflict resolution as a `BisyncActionRecord`, capped, with `actions_truncated` and `actions_total`.
+- **Private scratch space**: without a scratch directory of your own, the engine puts `strict_source` snapshots and spilled delete logs in a new, uniquely named owner-only temporary directory for each run and removes it when the run ends.
+- **Custom backends**: a `StorageBackend` you register yourself must follow the listing and delete contracts in [Adding a New Provider](/architecture/adding-a-provider) (missing root is `NotFound`, incomplete listings report `Err` items, directory deletes are never recursive), or the engine's delete safety does not hold for it.
 
 ## Option B: Production CLI Subprocess (Headless / Docker)
 
@@ -199,4 +216,5 @@ rship --config /app/config/rship.toml --state-dir /app/state \
 - **Zero directory scan on `--files-from` + `--no-traverse`**: Directly `stat`s only listed relative paths, skipping sibling actively-written files and avoiding remote list API calls.
 - **Fast-fail on 750 GiB/day cap**: `--drive-stop-on-upload-limit` converts `403 userRateLimitExceeded` on upload endpoints into permanent `QuotaExceeded` (`"error_kind": "quota_exceeded"`), while `403 rateLimitExceeded` QPS bursts still retry with CUBIC backoff.
 - **Structured telemetry**: `--json-progress --stats 1s` emits JSONL lifecycle events to `stderr`, while `--json` writes one final per-file attributed JSON report to `stdout`.
-- **Cross-restart resume**: Active `session_uri` and `confirmed_offset` persist in `journal.db`; re-running after `SIGKILL`/`SIGTERM` resumes via `308` / `ListParts` with zero duplicates.
+- **Cross-restart resume**: Active `session_uri` and `confirmed_offset` persist in `journal.db`; re-running after `SIGKILL`/`SIGTERM` resumes via `308` / `ListParts` instead of starting over, and ambiguous commits are reconciled before a retry.
+- **Secrets**: run `rship auth` with `RSHIP_AUTH_<PROVIDER>_<FLAG>` environment variables or `--<flag>-file` options rather than secret flag values; see [Secrets in `rship auth`](/guide/cli-reference#secrets-in-rship-auth).

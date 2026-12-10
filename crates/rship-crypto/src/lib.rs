@@ -12,6 +12,11 @@
 //!   compatible with resumable & parallel multipart backends.
 //! - Optional deterministic SIV-style encrypted filenames (`base32` lowercase,
 //!   cross-OS & case-insensitive safe).
+//!
+//! The storage provider never sees plaintext contents, names, or keys, but it does learn
+//! metadata (exact sizes, name lengths, which names are equal, tree shape, timestamps), and
+//! ciphertext is not bound to its path: a provider can swap, roll back, or move whole files
+//! without detection. See the encryption guide's threat model.
 
 #![forbid(unsafe_code)]
 
@@ -23,7 +28,7 @@ pub(crate) mod prop_test;
 pub mod stream;
 
 pub use filename::{FilenameEncryption, decrypt_rel_path, encrypt_rel_path};
-pub use keys::{CryptoKeys, MasterKey};
+pub use keys::{Argon2idParams, CryptoKeys, MIN_SALT_LEN, MasterKey, generate_salt};
 pub use layer::{CryptoBackend, CryptoConfig};
 pub use stream::{
     CIPHERTEXT_CHUNK_LEN, HEADER_LEN, PLAINTEXT_CHUNK_LEN, StreamCipher, StreamHeader, TAG_LEN,

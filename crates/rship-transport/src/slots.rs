@@ -86,7 +86,9 @@ pub fn try_acquire_process_slot_once(
         )));
     }
     let slots_dir = state_dir.join("locks").join("slots");
-    std::fs::create_dir_all(&slots_dir).map_err(|e| {
+    // Possibly the first to create `<state_dir>` and `locks/`: owner-only, like the rest of
+    // the state directory.
+    rship_core::private_fs::create_private_dir_all(&slots_dir).map_err(|e| {
         Error::io(
             format!("create process slot lock dir `{}`", slots_dir.display()),
             e,

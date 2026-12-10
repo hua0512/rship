@@ -10,9 +10,13 @@
 mod baselines;
 mod delta;
 mod prune;
+mod read_pool;
 #[cfg(test)]
 mod tests;
 mod worker;
+
+pub(crate) use prune::preview_prune_jobs;
+pub(crate) use worker::{query_active_ops, query_job, query_jobs};
 
 use async_trait::async_trait;
 use rship_core::backend::CompletedPart;
@@ -26,16 +30,20 @@ use rship_core::state::{
 };
 use rship_core::{Error, Result};
 use rusqlite::Connection;
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, mpsc as std_mpsc};
 use std::time::Duration;
 use tokio::sync::oneshot;
 
-use crate::maintenance::{InventoryPruneReport, JobPrunePolicy, OperationPrunePolicy};
+use crate::liveness::PairLease;
+use crate::maintenance::{
+    BaselinePruneReport, InventoryPruneReport, JobPrunePolicy, JobPruneReport, OperationPrunePolicy,
+};
+use crate::private_fs::{create_private_dir_all, precreate_private_db_file};
 use crate::schema::{configure_baseline_db, configure_journal_db};
 use delta::{InvCmd, InventoryActorState, inventory_actor_loop};
+use read_pool::JournalReadPool;
 
 pub(super) const MAX_GROUP_COMMIT_BATCH: usize = 2048;
 const ACTOR_CHANNEL_CAPACITY: usize = 4096;
@@ -49,6 +57,60 @@ enum ActorScopeLocker {
 
 pub(super) enum Cmd {
     Write(Box<WriteCmd>, oneshot::Sender<Result<()>>),
+    /// A plain read. It does not end a group-commit batch: queued behind a write, it is
+    /// answered once that batch has committed (see `worker::actor_loop`).
+    Read(ReadCmd),
+    /// Takes the pair's baseline lease, so it stays a batch barrier like the commands below.
+    GetBisyncState(String, oneshot::Sender<Result<Option<BisyncPairState>>>),
+    Flush(oneshot::Sender<Result<()>>),
+    PruneJobs {
+        policy: JobPrunePolicy,
+        now_unix_secs: i64,
+        dry_run: bool,
+        ignore_op_ids: Vec<String>,
+        reply: oneshot::Sender<Result<JobPruneReport>>,
+    },
+    PruneExpiredOperations {
+        policy: OperationPrunePolicy,
+        now_unix_secs: i64,
+        reply: oneshot::Sender<Result<usize>>,
+    },
+    PruneBaselines {
+        older_than: Duration,
+        now_unix_secs: i64,
+        dry_run: bool,
+        reply: oneshot::Sender<Result<BaselinePruneReport>>,
+    },
+    /// Close cached baseline shard connections and drop every pair lease (the client went
+    /// idle). Fire-and-forget.
+    ReleaseIdleBaselines,
+    VacuumJournal {
+        force: bool,
+        reply: oneshot::Sender<Result<bool>>,
+    },
+    #[cfg(test)]
+    JournalSynchronousMode(oneshot::Sender<Result<i64>>),
+    #[cfg(test)]
+    DurableBaselineCommits(oneshot::Sender<Vec<(String, i64)>>),
+    /// Number of write batches executed so far (each is one `journal.db` commit at most).
+    #[cfg(test)]
+    WriteBatches(oneshot::Sender<u64>),
+    /// Sleep this long in every write batch, standing in for a slow `fsync`.
+    #[cfg(test)]
+    SetCommitDelay(Duration, oneshot::Sender<()>),
+    /// Acknowledge, then stop taking commands until `release` receives (or is dropped), so a
+    /// test can queue an exact sequence of commands.
+    #[cfg(test)]
+    Pause {
+        paused: oneshot::Sender<()>,
+        release: std_mpsc::Receiver<()>,
+    },
+    Shutdown(oneshot::Sender<Result<()>>),
+}
+
+/// Read-only queries: they change no state other than opening (and leasing) a baseline
+/// shard connection, which any later write to that pair would do as well.
+pub(super) enum ReadCmd {
     GetJob(String, oneshot::Sender<Result<Option<JobRecord>>>),
     ListJobs(usize, oneshot::Sender<Result<Vec<JobRecord>>>),
     GetOpByKey(String, oneshot::Sender<Result<Option<OperationRecord>>>),
@@ -70,27 +132,6 @@ pub(super) enum Cmd {
         usize,
         oneshot::Sender<Result<Vec<BaselineRecord>>>,
     ),
-    GetBisyncState(String, oneshot::Sender<Result<Option<BisyncPairState>>>),
-    Flush(oneshot::Sender<Result<()>>),
-    PruneJobs {
-        policy: JobPrunePolicy,
-        now_unix_secs: i64,
-        dry_run: bool,
-        ignore_op_ids: Vec<String>,
-        reply: oneshot::Sender<Result<usize>>,
-    },
-    PruneExpiredOperations {
-        policy: OperationPrunePolicy,
-        now_unix_secs: i64,
-        reply: oneshot::Sender<Result<usize>>,
-    },
-    VacuumJournal {
-        force: bool,
-        reply: oneshot::Sender<Result<bool>>,
-    },
-    #[cfg(test)]
-    JournalSynchronousMode(oneshot::Sender<Result<i64>>),
-    Shutdown(oneshot::Sender<Result<()>>),
 }
 
 pub(super) enum WriteCmd {
@@ -103,71 +144,14 @@ pub(super) enum WriteCmd {
         baseline: Option<Box<BaselineRecord>>,
         job_id: String,
         bytes_transferred: u64,
+        /// Make the baseline half durable (`synchronous = FULL` for its shard commit) before
+        /// replying; the journal half is always `FULL`.
+        durable: bool,
     },
     DeleteBaseline(String, RelPath),
     DeleteBaselinesBatch(String, Vec<RelPath>),
     DeletePairBaselines(String),
     UpsertBisyncState(Box<BisyncPairState>),
-}
-
-#[derive(Default)]
-pub(super) struct ActiveOpIndex {
-    op_to_key: HashMap<String, String>,
-    key_counts: HashMap<String, usize>,
-}
-
-impl ActiveOpIndex {
-    fn from_conn(conn: &Connection) -> Result<Self> {
-        let mut idx = Self::default();
-        let mut stmt = conn
-            .prepare("SELECT op_id, session_key FROM operations")
-            .map_err(|e| Error::state_store(format!("preload active ops: {e}")))?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(|e| Error::state_store(format!("query active ops: {e}")))?;
-        for r in rows {
-            let (op_id, key) = r.map_err(|e| Error::state_store(format!("read active op: {e}")))?;
-            idx.insert(op_id, key);
-        }
-        Ok(idx)
-    }
-
-    pub(super) fn insert(&mut self, op_id: String, session_key: String) {
-        if let Some(old_key) = self.op_to_key.insert(op_id, session_key.clone()) {
-            if old_key == session_key {
-                return;
-            }
-            self.dec_key(&old_key);
-        }
-        *self.key_counts.entry(session_key).or_insert(0) += 1;
-    }
-
-    pub(super) fn remove(&mut self, op_id: &str) {
-        if let Some(old_key) = self.op_to_key.remove(op_id) {
-            self.dec_key(&old_key);
-        }
-    }
-
-    fn dec_key(&mut self, key: &str) {
-        if let Some(cnt) = self.key_counts.get_mut(key) {
-            if *cnt <= 1 {
-                self.key_counts.remove(key);
-            } else {
-                *cnt -= 1;
-            }
-        }
-    }
-
-    fn contains_key(&self, session_key: &str) -> bool {
-        self.key_counts.contains_key(session_key)
-    }
-}
-
-pub(super) enum OpIndexDelta {
-    Put(String, String),
-    Remove(String),
 }
 
 pub(super) enum StorageMode {
@@ -193,34 +177,102 @@ pub(super) struct ActorState {
     pub(super) storage: StorageMode,
     pub(super) journal: Connection,
     pub(super) baselines: HashMap<String, ShardEntry>,
+    /// Positive-only cache of shard stems known to exist. A miss is never authoritative on
+    /// disk: other processes create shards in the same directory at any time.
     pub(super) known_baseline_pairs: Arc<RwLock<HashSet<String>>>,
+    /// Shared leases (`locks/baselines/<stem>.lock`) on every pair used since the client last
+    /// went idle; `rship gc --prune-baselines` skips leased pairs.
+    pub(super) pair_leases: HashMap<String, PairLease>,
     pub(super) tick: u64,
+    /// `(shard stem, PRAGMA synchronous)` observed at each durable baseline commit.
+    #[cfg(test)]
+    pub(super) durable_baseline_commits: Vec<(String, i64)>,
+    #[cfg(test)]
+    pub(super) write_batches: u64,
+    #[cfg(test)]
+    pub(super) commit_delay: Duration,
 }
 
 impl ActorState {
+    pub(super) fn new(storage: StorageMode, journal: Connection) -> Self {
+        Self {
+            storage,
+            journal,
+            baselines: HashMap::new(),
+            known_baseline_pairs: Arc::new(RwLock::new(HashSet::new())),
+            pair_leases: HashMap::new(),
+            tick: 0,
+            #[cfg(test)]
+            durable_baseline_commits: Vec::new(),
+            #[cfg(test)]
+            write_batches: 0,
+            #[cfg(test)]
+            commit_delay: Duration::ZERO,
+        }
+    }
+
     fn next_tick(&mut self) -> u64 {
         self.tick = self.tick.wrapping_add(1);
         self.tick
     }
 
-    fn baseline_path(&self, pair_key: &str) -> Option<PathBuf> {
+    pub(super) fn state_dir(&self) -> Option<&Path> {
         match &self.storage {
-            StorageMode::Disk(root) => Some(root.join("baselines").join(shard_filename(pair_key))),
+            StorageMode::Disk(root) => Some(root.as_path()),
             StorageMode::Memory => None,
         }
+    }
+
+    fn baseline_path(&self, pair_key: &str) -> Option<PathBuf> {
+        self.state_dir()
+            .map(|root| root.join("baselines").join(shard_filename(pair_key)))
+    }
+
+    /// Hold a shared lease on `pair_key` (see [`crate::liveness`]) so `rship gc
+    /// --prune-baselines` leaves it alone while this process may still use it.
+    pub(super) fn ensure_pair_lease(&mut self, pair_key: &str) {
+        let Some(root) = self.state_dir() else {
+            return;
+        };
+        let stem = shard_stem(pair_key);
+        if self.pair_leases.contains_key(&stem) {
+            return;
+        }
+        if let Some(lease) = crate::liveness::acquire_pair_lease(root, &stem) {
+            self.pair_leases.insert(stem, lease);
+        }
+    }
+
+    /// Close every cached shard connection and drop every pair lease.
+    pub(super) fn release_idle_baselines(&mut self) {
+        for (_, entry) in self.baselines.drain() {
+            let _ = checkpoint_wal(&entry.conn);
+        }
+        self.pair_leases.clear();
     }
 
     pub(super) fn get_baseline_conn_existing(
         &mut self,
         pair_key: &str,
     ) -> Result<Option<&mut Connection>> {
+        let path = self.baseline_path(pair_key);
         if self.baselines.contains_key(pair_key) {
+            // Another process may have deleted the shard (`bisync --resync`, `rship gc
+            // --prune-baselines`); never keep serving an unlinked file.
+            if path.as_ref().is_some_and(|p| !p.exists()) {
+                self.baselines.remove(pair_key);
+                if let Ok(mut known) = self.known_baseline_pairs.write() {
+                    known.remove(&shard_stem(pair_key));
+                }
+                return Ok(None);
+            }
+            self.ensure_pair_lease(pair_key);
             let t = self.next_tick();
             let entry = self.baselines.get_mut(pair_key).unwrap();
             entry.last_used = t;
             return Ok(Some(&mut entry.conn));
         }
-        let Some(path) = self.baseline_path(pair_key) else {
+        let Some(path) = path else {
             return Ok(None);
         };
         if !path.exists() {
@@ -230,6 +282,7 @@ impl ActorState {
     }
 
     pub(super) fn open_baseline_conn(&mut self, pair_key: &str) -> Result<&mut Connection> {
+        self.ensure_pair_lease(pair_key);
         if self.baselines.contains_key(pair_key) {
             let t = self.next_tick();
             let entry = self.baselines.get_mut(pair_key).unwrap();
@@ -246,10 +299,12 @@ impl ActorState {
         let conn = match self.baseline_path(pair_key) {
             Some(path) => {
                 if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| {
+                    create_private_dir_all(parent).map_err(|e| {
                         Error::io(format!("create baselines dir `{}`", parent.display()), e)
                     })?;
                 }
+                touch_last_used(&path);
+                precreate_private_db_file(&path);
                 let c = Connection::open(&path).map_err(|e| {
                     Error::state_store(format!("open baseline db `{}`: {e}", path.display()))
                 })?;
@@ -301,6 +356,15 @@ impl ActorState {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+}
+
+/// Record a use of an existing baseline shard in its mtime, which `rship gc
+/// --prune-baselines --older-than` reads as the pair's last-use time (plain reads would not
+/// otherwise change it). Best effort.
+fn touch_last_used(path: &Path) {
+    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = f.set_modified(std::time::SystemTime::now());
     }
 }
 
@@ -365,49 +429,25 @@ pub(crate) fn remove_sqlite_files(db_path: &Path) -> Result<()> {
         .map_err(|(p, e)| Error::io(format!("remove sqlite file `{}`", p.display()), e))
 }
 
-fn shard_stem(key: &str) -> String {
-    if !key.is_empty()
-        && key.len() <= 64
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        key.to_string()
-    } else {
-        let mut h = Sha256::new();
-        h.update(key.as_bytes());
-        hex::encode(h.finalize())
-    }
+pub(super) fn shard_stem(key: &str) -> String {
+    crate::liveness::safe_file_stem(key)
 }
 
 fn shard_filename(key: &str) -> String {
     format!("{}.db", shard_stem(key))
 }
 
-fn scan_existing_baseline_stems(state_dir: &Path) -> HashSet<String> {
-    let mut set = HashSet::new();
-    let dir = state_dir.join("baselines");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return set;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_file()
-            && path.extension().and_then(|e| e.to_str()) == Some("db")
-            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-        {
-            set.insert(stem.to_string());
-        }
-    }
-    set
-}
-
 #[derive(Clone)]
 pub struct StateActor {
     tx: std_mpsc::SyncSender<Cmd>,
     inv_tx: std_mpsc::SyncSender<InvCmd>,
-    active_ops: Arc<RwLock<ActiveOpIndex>>,
+    /// Positive-only cache of baseline shard stems known to exist (see [`ActorState`]).
     known_baseline_pairs: Arc<RwLock<HashSet<String>>>,
+    /// `<state_dir>/baselines` for on-disk stores; `None` in memory.
+    baselines_dir: Option<PathBuf>,
+    /// Read-only `journal.db` connections answering point reads on the calling task (on-disk
+    /// stores only; see [`JournalReadPool`]).
+    journal_reads: Option<Arc<JournalReadPool>>,
     scope_locker: ActorScopeLocker,
     join_handle: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
     inv_join_handle: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
@@ -419,28 +459,20 @@ impl StateActor {
     /// `<state_dir>/inventory/<scope>.db` (served on a dedicated worker thread so heavy
     /// inventory bootstraps never cause head-of-line blocking on `journal.db`).
     pub fn open(state_dir: &Path) -> Result<Self> {
-        std::fs::create_dir_all(state_dir)
+        create_private_dir_all(state_dir)
             .map_err(|e| Error::io(format!("create state dir `{}`", state_dir.display()), e))?;
         let journal_path = state_dir.join("journal.db");
+        precreate_private_db_file(&journal_path);
         let journal = Connection::open(&journal_path)
             .map_err(|e| Error::state_store(format!("open `{}`: {e}", journal_path.display())))?;
         configure_journal_db(&journal)?;
-        let active_ops = Arc::new(RwLock::new(ActiveOpIndex::from_conn(&journal)?));
-        let active_ops_thread = active_ops.clone();
-        let known_baseline_pairs = Arc::new(RwLock::new(scan_existing_baseline_stems(state_dir)));
-
-        let state = ActorState {
-            storage: StorageMode::Disk(state_dir.to_path_buf()),
-            journal,
-            baselines: HashMap::new(),
-            known_baseline_pairs: known_baseline_pairs.clone(),
-            tick: 0,
-        };
+        let state = ActorState::new(StorageMode::Disk(state_dir.to_path_buf()), journal);
+        let known_baseline_pairs = state.known_baseline_pairs.clone();
 
         let (tx, rx) = std_mpsc::sync_channel::<Cmd>(ACTOR_CHANNEL_CAPACITY);
         let handle = std::thread::Builder::new()
             .name("rship-state-actor".into())
-            .spawn(move || worker::actor_loop(state, rx, active_ops_thread))
+            .spawn(move || worker::actor_loop(state, rx))
             .map_err(|e| Error::io("spawn state actor thread", e))?;
 
         let inv_state = InventoryActorState::new(StorageMode::Disk(state_dir.to_path_buf()));
@@ -453,8 +485,9 @@ impl StateActor {
         Ok(Self {
             tx,
             inv_tx,
-            active_ops,
             known_baseline_pairs,
+            baselines_dir: Some(state_dir.join("baselines")),
+            journal_reads: Some(Arc::new(JournalReadPool::new(journal_path))),
             scope_locker: ActorScopeLocker::Disk(crate::lock::FileScopeLocker::new(state_dir)),
             join_handle: Arc::new(std::sync::Mutex::new(Some(handle))),
             inv_join_handle: Arc::new(std::sync::Mutex::new(Some(inv_handle))),
@@ -465,22 +498,13 @@ impl StateActor {
         let journal = Connection::open_in_memory()
             .map_err(|e| Error::state_store(format!("open in-memory journal sqlite: {e}")))?;
         configure_journal_db(&journal)?;
-        let active_ops = Arc::new(RwLock::new(ActiveOpIndex::default()));
-        let active_ops_thread = active_ops.clone();
-        let known_baseline_pairs = Arc::new(RwLock::new(HashSet::new()));
-
-        let state = ActorState {
-            storage: StorageMode::Memory,
-            journal,
-            baselines: HashMap::new(),
-            known_baseline_pairs: known_baseline_pairs.clone(),
-            tick: 0,
-        };
+        let state = ActorState::new(StorageMode::Memory, journal);
+        let known_baseline_pairs = state.known_baseline_pairs.clone();
 
         let (tx, rx) = std_mpsc::sync_channel::<Cmd>(ACTOR_CHANNEL_CAPACITY);
         let handle = std::thread::Builder::new()
             .name("rship-state-actor-mem".into())
-            .spawn(move || worker::actor_loop(state, rx, active_ops_thread))
+            .spawn(move || worker::actor_loop(state, rx))
             .map_err(|e| Error::io("spawn mem state actor thread", e))?;
 
         let inv_state = InventoryActorState::new(StorageMode::Memory);
@@ -493,8 +517,9 @@ impl StateActor {
         Ok(Self {
             tx,
             inv_tx,
-            active_ops,
             known_baseline_pairs,
+            baselines_dir: None,
+            journal_reads: None,
             scope_locker: ActorScopeLocker::Memory(InProcessScopeLocker::new()),
             join_handle: Arc::new(std::sync::Mutex::new(Some(handle))),
             inv_join_handle: Arc::new(std::sync::Mutex::new(Some(inv_handle))),
@@ -517,12 +542,29 @@ impl StateActor {
         self
     }
 
+    /// Whether `pair_key` has a baseline shard. The in-process cache only answers "yes": a
+    /// miss falls through to the filesystem because other processes share the directory.
     fn has_baseline_shard(&self, pair_key: &str) -> bool {
         let stem = shard_stem(pair_key);
-        self.known_baseline_pairs
+        if self
+            .known_baseline_pairs
             .read()
             .map(|set| set.contains(&stem))
-            .unwrap_or(true)
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        match &self.baselines_dir {
+            // In-memory stores are private to this process, so the cache is authoritative.
+            None => false,
+            Some(dir) => {
+                let exists = dir.join(format!("{stem}.db")).exists();
+                if exists && let Ok(mut known) = self.known_baseline_pairs.write() {
+                    known.insert(stem);
+                }
+                exists
+            }
+        }
     }
 
     /// Wait until all preceding queued writes have been committed to SQLite and
@@ -546,6 +588,9 @@ impl StateActor {
     }
 
     /// Prune old rows from `journal.db`'s `jobs` table according to `policy`.
+    ///
+    /// Never removes a job that still has rows in `operations` or whose liveness lock
+    /// (`<state_dir>/locks/jobs/<job>.lock`) is held by a running process.
     pub async fn prune_jobs(&self, policy: &JobPrunePolicy, now_unix_secs: i64) -> Result<usize> {
         self.prune_jobs_with_dry_run(policy, now_unix_secs, false)
             .await
@@ -573,6 +618,21 @@ impl StateActor {
         dry_run: bool,
         ignore_op_ids: Vec<String>,
     ) -> Result<usize> {
+        Ok(self
+            .prune_jobs_report(policy, now_unix_secs, dry_run, ignore_op_ids)
+            .await?
+            .pruned)
+    }
+
+    /// Same as [`Self::prune_jobs_preview`], also reporting the matching jobs that were kept
+    /// because a process is running them.
+    pub async fn prune_jobs_report(
+        &self,
+        policy: &JobPrunePolicy,
+        now_unix_secs: i64,
+        dry_run: bool,
+        ignore_op_ids: Vec<String>,
+    ) -> Result<JobPruneReport> {
         let (otx, orx) = oneshot::channel();
         self.tx
             .send(Cmd::PruneJobs {
@@ -587,12 +647,13 @@ impl StateActor {
             .map_err(|_| Error::state_store("state actor dropped reply"))?
     }
 
-    /// Provider-agnostically prune dead rows from `journal.db`'s `operations` table:
-    /// expired `Active` upload sessions (`expires_at <= now - grace`), stale `Intent` rows
-    /// without a remote session token, and stale `Aborted`/`Expired`/`Verified` rows.
+    /// Provider-agnostically prune dead rows from `journal.db`'s `operations` table: stale
+    /// `Intent` rows without a remote session token, stale `Aborted`/`Expired`/`Verified` rows,
+    /// and abandoned expiring `Active` sessions (see [`OperationPrunePolicy`]).
     ///
-    /// Never removes `IntegrityFailed`, `Completing`, `NeedsReconciliation`, or non-expiring
-    /// `Active` rows (`expires_at IS NULL`).
+    /// Never removes rows of a running job, `IntegrityFailed`, `Completing`,
+    /// `NeedsReconciliation`, or non-expiring `Active` rows (`expires_at IS NULL`), and never
+    /// treats a locally stamped `expires_at` alone as proof that a session is gone.
     pub async fn prune_expired_operations(
         &self,
         policy: &OperationPrunePolicy,
@@ -608,6 +669,36 @@ impl StateActor {
             .map_err(|_| Error::state_store("state actor stopped"))?;
         orx.await
             .map_err(|_| Error::state_store("state actor dropped reply"))?
+    }
+
+    /// Remove baseline shards (`<state_dir>/baselines/<pair>.db`) and their `bisync_state`
+    /// rows whose last use is older than `older_than`, skipping pairs leased by a process
+    /// that is using them. `dry_run` only reports. See [`BaselinePruneReport`].
+    pub async fn prune_baselines(
+        &self,
+        older_than: Duration,
+        now_unix_secs: i64,
+        dry_run: bool,
+    ) -> Result<BaselinePruneReport> {
+        let (otx, orx) = oneshot::channel();
+        self.tx
+            .send(Cmd::PruneBaselines {
+                older_than,
+                now_unix_secs,
+                dry_run,
+                reply: otx,
+            })
+            .map_err(|_| Error::state_store("state actor stopped"))?;
+        orx.await
+            .map_err(|_| Error::state_store("state actor dropped reply"))?
+    }
+
+    /// Close cached baseline shard connections and release this process's baseline pair
+    /// leases. Call when no job is running on this actor (the SDK client does this when its
+    /// last job finishes) so `rship gc --prune-baselines` may prune the pairs again.
+    /// Non-blocking and best effort.
+    pub fn release_idle_baselines(&self) {
+        let _ = self.tx.try_send(Cmd::ReleaseIdleBaselines);
     }
 
     /// Run `VACUUM` + WAL truncate on `journal.db` when fragmented (`>= 30%` free pages and
@@ -661,6 +752,46 @@ impl StateActor {
     }
 
     #[cfg(test)]
+    pub(crate) async fn durable_baseline_commits(&self) -> Vec<(String, i64)> {
+        let (otx, orx) = oneshot::channel();
+        self.tx
+            .send(Cmd::DurableBaselineCommits(otx))
+            .expect("state actor running");
+        orx.await.expect("state actor reply")
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn write_batches(&self) -> u64 {
+        let (otx, orx) = oneshot::channel();
+        self.tx
+            .send(Cmd::WriteBatches(otx))
+            .expect("state actor running");
+        orx.await.expect("state actor reply")
+    }
+
+    /// Pause the actor (see [`Cmd::Pause`]); it resumes when the returned sender sends or
+    /// is dropped.
+    #[cfg(test)]
+    pub(crate) async fn pause(&self) -> std_mpsc::Sender<()> {
+        let (release_tx, release) = std_mpsc::channel();
+        let (paused, paused_rx) = oneshot::channel();
+        self.tx
+            .send(Cmd::Pause { paused, release })
+            .expect("state actor running");
+        paused_rx.await.expect("state actor reply");
+        release_tx
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn set_commit_delay(&self, delay: Duration) {
+        let (otx, orx) = oneshot::channel();
+        self.tx
+            .send(Cmd::SetCommitDelay(delay, otx))
+            .expect("state actor running");
+        orx.await.expect("state actor reply")
+    }
+
+    #[cfg(test)]
     pub(crate) async fn journal_synchronous_mode(&self) -> Result<i64> {
         let (otx, orx) = oneshot::channel();
         self.tx
@@ -672,6 +803,9 @@ impl StateActor {
 
     /// Gracefully flush WAL checkpoints and join the background SQLite thread.
     pub async fn shutdown(&self) -> Result<()> {
+        if let Some(reads) = &self.journal_reads {
+            reads.close();
+        }
         let (otx, orx) = oneshot::channel();
         let mut flush_res = Ok(());
         if self.tx.send(Cmd::Shutdown(otx)).is_ok()
@@ -733,6 +867,30 @@ impl StateActor {
         flush_res
     }
 
+    /// Answer a point read of `journal.db` from the read pool, if it can. A pooled read
+    /// completes without awaiting anything, so it spends a unit of Tokio's cooperative budget:
+    /// a task doing nothing but reads still yields now and then.
+    async fn pooled_read<T>(
+        &self,
+        read: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> Option<T> {
+        let pool = self.journal_reads.as_ref()?;
+        tokio::task::consume_budget().await;
+        pool.try_read(read)
+    }
+
+    async fn send_read<T>(
+        &self,
+        read: impl FnOnce(oneshot::Sender<Result<T>>) -> ReadCmd,
+    ) -> Result<T> {
+        let (otx, orx) = oneshot::channel();
+        self.tx
+            .send(Cmd::Read(read(otx)))
+            .map_err(|_| Error::state_store("state actor stopped"))?;
+        orx.await
+            .map_err(|_| Error::state_store("state actor dropped reply"))?
+    }
+
     async fn send_write(&self, w: WriteCmd) -> Result<()> {
         let (otx, orx) = oneshot::channel();
         self.tx
@@ -751,21 +909,15 @@ impl JournalStore for StateActor {
     }
 
     async fn get_job(&self, job_id: &str) -> Result<Option<JobRecord>> {
-        let (otx, orx) = oneshot::channel();
-        self.tx
-            .send(Cmd::GetJob(job_id.to_string(), otx))
-            .map_err(|_| Error::state_store("state actor stopped"))?;
-        orx.await
-            .map_err(|_| Error::state_store("state actor dropped reply"))?
+        if let Some(job) = self.pooled_read(|c| worker::select_job(c, job_id)).await {
+            return Ok(job);
+        }
+        self.send_read(|otx| ReadCmd::GetJob(job_id.to_string(), otx))
+            .await
     }
 
     async fn list_jobs(&self, limit: usize) -> Result<Vec<JobRecord>> {
-        let (otx, orx) = oneshot::channel();
-        self.tx
-            .send(Cmd::ListJobs(limit, otx))
-            .map_err(|_| Error::state_store("state actor stopped"))?;
-        orx.await
-            .map_err(|_| Error::state_store("state actor dropped reply"))?
+        self.send_read(|otx| ReadCmd::ListJobs(limit, otx)).await
     }
 
     async fn put_operation(&self, op: &OperationRecord) -> Result<()> {
@@ -774,26 +926,20 @@ impl JournalStore for StateActor {
     }
 
     async fn get_operation_by_key(&self, session_key: &str) -> Result<Option<OperationRecord>> {
-        if let Ok(idx) = self.active_ops.read()
-            && !idx.contains_key(session_key)
+        // Always ask the database: other processes journal operations (and integrity markers)
+        // into the same `journal.db`, so no in-process index can answer "absent".
+        if let Some(op) = self
+            .pooled_read(|c| worker::select_op_by_key(c, session_key))
+            .await
         {
-            return Ok(None);
+            return Ok(op);
         }
-        let (otx, orx) = oneshot::channel();
-        self.tx
-            .send(Cmd::GetOpByKey(session_key.to_string(), otx))
-            .map_err(|_| Error::state_store("state actor stopped"))?;
-        orx.await
-            .map_err(|_| Error::state_store("state actor dropped reply"))?
+        self.send_read(|otx| ReadCmd::GetOpByKey(session_key.to_string(), otx))
+            .await
     }
 
     async fn list_active_operations(&self) -> Result<Vec<OperationRecord>> {
-        let (otx, orx) = oneshot::channel();
-        self.tx
-            .send(Cmd::ListActiveOps(otx))
-            .map_err(|_| Error::state_store("state actor stopped"))?;
-        orx.await
-            .map_err(|_| Error::state_store("state actor dropped reply"))?
+        self.send_read(ReadCmd::ListActiveOps).await
     }
 
     async fn delete_operation(&self, op_id: &str) -> Result<()> {
@@ -807,12 +953,11 @@ impl JournalStore for StateActor {
     }
 
     async fn list_parts(&self, op_id: &str) -> Result<Vec<CompletedPart>> {
-        let (otx, orx) = oneshot::channel();
-        self.tx
-            .send(Cmd::ListParts(op_id.to_string(), otx))
-            .map_err(|_| Error::state_store("state actor stopped"))?;
-        orx.await
-            .map_err(|_| Error::state_store("state actor dropped reply"))?
+        if let Some(parts) = self.pooled_read(|c| worker::select_parts(c, op_id)).await {
+            return Ok(parts);
+        }
+        self.send_read(|otx| ReadCmd::ListParts(op_id.to_string(), otx))
+            .await
     }
 
     async fn commit_verified_transfer(
@@ -827,6 +972,27 @@ impl JournalStore for StateActor {
             baseline: baseline.map(|b| Box::new(b.clone())),
             job_id: job_id.to_string(),
             bytes_transferred,
+            durable: false,
+        })
+        .await
+    }
+
+    /// Commits the baseline half with `PRAGMA synchronous = FULL` (baseline shards normally
+    /// run `NORMAL`, which does not fsync the WAL on commit), then the journal half (always
+    /// `FULL`), and replies only after both are on disk.
+    async fn commit_verified_transfer_durable(
+        &self,
+        op_id: Option<&str>,
+        baseline: Option<&BaselineRecord>,
+        job_id: &str,
+        bytes_transferred: u64,
+    ) -> Result<()> {
+        self.send_write(WriteCmd::CommitVerifiedTransfer {
+            op_id: op_id.map(str::to_string),
+            baseline: baseline.map(|b| Box::new(b.clone())),
+            job_id: job_id.to_string(),
+            bytes_transferred,
+            durable: true,
         })
         .await
     }
@@ -839,16 +1005,8 @@ impl JournalStore for StateActor {
         if !self.has_baseline_shard(pair_key) {
             return Ok(None);
         }
-        let (otx, orx) = oneshot::channel();
-        self.tx
-            .send(Cmd::GetBaseline(
-                pair_key.to_string(),
-                nfc_path.clone(),
-                otx,
-            ))
-            .map_err(|_| Error::state_store("state actor stopped"))?;
-        orx.await
-            .map_err(|_| Error::state_store("state actor dropped reply"))?
+        self.send_read(|otx| ReadCmd::GetBaseline(pair_key.to_string(), nfc_path.clone(), otx))
+            .await
     }
 
     async fn get_baselines_batch(
@@ -859,16 +1017,10 @@ impl JournalStore for StateActor {
         if nfc_paths.is_empty() || !self.has_baseline_shard(pair_key) {
             return Ok(HashMap::new());
         }
-        let (otx, orx) = oneshot::channel();
-        self.tx
-            .send(Cmd::GetBaselinesBatch(
-                pair_key.to_string(),
-                nfc_paths.to_vec(),
-                otx,
-            ))
-            .map_err(|_| Error::state_store("state actor stopped"))?;
-        orx.await
-            .map_err(|_| Error::state_store("state actor dropped reply"))?
+        self.send_read(|otx| {
+            ReadCmd::GetBaselinesBatch(pair_key.to_string(), nfc_paths.to_vec(), otx)
+        })
+        .await
     }
 
     async fn delete_baseline(&self, pair_key: &str, nfc_path: &RelPath) -> Result<()> {
@@ -907,17 +1059,15 @@ impl JournalStore for StateActor {
         if limit == 0 || !self.has_baseline_shard(pair_key) {
             return Ok(Vec::new());
         }
-        let (otx, orx) = oneshot::channel();
-        self.tx
-            .send(Cmd::NextBaselinePage(
+        self.send_read(|otx| {
+            ReadCmd::NextBaselinePage(
                 pair_key.to_string(),
                 after_nfc_path.map(str::to_string),
                 limit,
                 otx,
-            ))
-            .map_err(|_| Error::state_store("state actor stopped"))?;
-        orx.await
-            .map_err(|_| Error::state_store("state actor dropped reply"))?
+            )
+        })
+        .await
     }
 
     async fn get_bisync_state(&self, pair_key: &str) -> Result<Option<BisyncPairState>> {

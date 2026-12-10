@@ -17,6 +17,7 @@ use crate::engine::{FileTransferResult, TransferErrorInfo};
 use crate::error::{Error, Result};
 use crate::source::ByteStream;
 use crate::state::{JobMode, SyncConflict};
+use crate::types::EntryKind;
 
 /// Coarse lifecycle phase of a transfer/sync job for structured progress consumers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +139,17 @@ pub enum TransferEvent {
         job_id: String,
         error: TransferErrorInfo,
     },
+    /// One destination entry was deleted, or would be in a dry run (`dry_run`). For
+    /// `bisync`, `side` names the side (`"a"` or `"b"`) it was deleted from.
+    ItemDeleted {
+        seq: u64,
+        job_id: String,
+        path: String,
+        kind: EntryKind,
+        dry_run: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        side: Option<String>,
+    },
     JobFinished {
         seq: u64,
         job_id: String,
@@ -162,6 +174,7 @@ impl TransferEvent {
             | Self::FileCompleted { seq, .. }
             | Self::ConflictDetected { seq, .. }
             | Self::ErrorOccurred { seq, .. }
+            | Self::ItemDeleted { seq, .. }
             | Self::JobFinished { seq, .. } => *seq,
         }
     }
@@ -175,6 +188,7 @@ impl TransferEvent {
             | Self::FileCompleted { job_id, .. }
             | Self::ConflictDetected { job_id, .. }
             | Self::ErrorOccurred { job_id, .. }
+            | Self::ItemDeleted { job_id, .. }
             | Self::JobFinished { job_id, .. } => job_id,
         }
     }
@@ -418,6 +432,26 @@ impl JobEventEmitter {
                 seq,
                 job_id: self.job_id.to_string(),
                 error,
+            });
+        }
+    }
+
+    pub(crate) fn emit_item_deleted(
+        &self,
+        path: &str,
+        kind: EntryKind,
+        dry_run: bool,
+        side: Option<&str>,
+    ) {
+        if self.sink.is_some() {
+            let seq = self.next_seq();
+            self.emit(TransferEvent::ItemDeleted {
+                seq,
+                job_id: self.job_id.to_string(),
+                path: path.to_string(),
+                kind,
+                dry_run,
+                side: side.map(str::to_string),
             });
         }
     }

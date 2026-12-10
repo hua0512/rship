@@ -60,28 +60,84 @@ pub(crate) fn import_rclone_conf_in_memory(
     import_rclone_conf_inner(app_cfg, raw, overwrite, CredentialTarget::InMemory(creds))
 }
 
-#[allow(unused_mut, unused_variables)]
 fn import_rclone_conf_inner(
     app_cfg: &mut AppConfig,
     raw: &str,
     overwrite: bool,
-    mut target: CredentialTarget<'_>,
+    target: CredentialTarget<'_>,
 ) -> Result<RcloneImportSummary> {
     rship_core::rclone_ini::ensure_unencrypted_rclone_conf(raw)?;
-    let mut summary = RcloneImportSummary::default();
-    let existing_names: HashSet<String> = app_cfg.remotes.keys().cloned().collect();
-    let mut candidates: Vec<(String, RemoteConfig, String)> = Vec::new();
-    let dry_run = matches!(target, CredentialTarget::DryRun);
+    // `mut` is unused when no backend feature adds remotes below.
+    #[allow(unused_mut)]
+    let mut import = RcloneImport {
+        existing_names: app_cfg.remotes.keys().cloned().collect(),
+        overwrite,
+        target,
+        summary: RcloneImportSummary::default(),
+        candidates: Vec::new(),
+    };
 
     #[cfg(feature = "gdrive")]
-    {
+    import.add_gdrive(raw)?;
+    #[cfg(feature = "s3")]
+    import.add_s3(raw)?;
+    #[cfg(feature = "onedrive")]
+    import.add_onedrive(raw)?;
+    #[cfg(feature = "webdav")]
+    import.add_webdav(raw)?;
+    #[cfg(feature = "sftp")]
+    import.add_sftp(raw)?;
+    #[cfg(feature = "dropbox")]
+    import.add_dropbox(raw)?;
+    #[cfg(feature = "gcs")]
+    import.add_gcs(raw)?;
+    #[cfg(feature = "azureblob")]
+    import.add_azureblob(raw)?;
+
+    Ok(import.finish(app_cfg))
+}
+
+/// One `rclone.conf` import: the remotes parsed so far (with their descriptions), where
+/// their credentials go, and the summary being built.
+struct RcloneImport<'a> {
+    /// Remote names the config had before the import.
+    #[cfg_attr(
+        not(any(
+            feature = "gdrive",
+            feature = "onedrive",
+            feature = "dropbox",
+            feature = "gcs"
+        )),
+        allow(dead_code)
+    )]
+    existing_names: HashSet<String>,
+    overwrite: bool,
+    target: CredentialTarget<'a>,
+    summary: RcloneImportSummary,
+    candidates: Vec<(String, RemoteConfig, String)>,
+}
+
+impl RcloneImport<'_> {
+    /// Whether the remote `name` will be imported, so its credentials are worth storing.
+    #[cfg(any(
+        feature = "gdrive",
+        feature = "onedrive",
+        feature = "dropbox",
+        feature = "gcs"
+    ))]
+    fn will_import(&self, name: &str) -> bool {
+        is_valid_remote_name(name) && (!self.existing_names.contains(name) || self.overwrite)
+    }
+
+    #[cfg(feature = "gdrive")]
+    fn add_gdrive(&mut self, raw: &str) -> Result<()> {
         use rship_backends::gdrive::{FileTokenStore, TokenStore, parse_rclone_conf};
         let rep = parse_rclone_conf(raw)?;
-        summary.warnings.extend(rep.warnings);
+        self.summary.warnings.extend(rep.warnings);
         for gd in rep.gdrive_remotes {
             let mut sa_file = gd.service_account_file.clone();
-            if is_valid_remote_name(&gd.name) && (!existing_names.contains(&gd.name) || overwrite) {
-                match &mut target {
+            if self.will_import(&gd.name) {
+                match &mut self.target {
                     CredentialTarget::PersistToDisk(paths) => {
                         if let Some(tok) = &gd.token {
                             FileTokenStore::new(paths.token_file_for(&gd.name)).save(tok)?;
@@ -129,14 +185,16 @@ fn import_rclone_conf_inner(
                 stop_on_upload_limit: gd.stop_on_upload_limit,
                 ..Default::default()
             };
-            candidates.push((gd.name, RemoteConfig::Gdrive(Box::new(cfg)), desc));
+            self.candidates
+                .push((gd.name, RemoteConfig::Gdrive(Box::new(cfg)), desc));
         }
+        Ok(())
     }
 
     #[cfg(feature = "s3")]
-    {
+    fn add_s3(&mut self, raw: &str) -> Result<()> {
         let rep = rship_backends::s3::parse_rclone_s3_conf(raw)?;
-        summary.warnings.extend(rep.warnings);
+        self.summary.warnings.extend(rep.warnings);
         for s3 in rep.s3_remotes {
             let desc = format!(
                 "s3 remote `{}` (provider={})",
@@ -159,23 +217,24 @@ fn import_rclone_conf_inner(
                 send_upload_checksum: s3.disable_checksum.map(|disabled| !disabled),
                 ..Default::default()
             };
-            candidates.push((s3.name, RemoteConfig::S3(Box::new(cfg)), desc));
+            self.candidates
+                .push((s3.name, RemoteConfig::S3(Box::new(cfg)), desc));
         }
+        Ok(())
     }
 
     #[cfg(feature = "onedrive")]
-    {
+    fn add_onedrive(&mut self, raw: &str) -> Result<()> {
         use rship_backends::onedrive::{
             FileOnedriveTokenStore, OnedriveTokenStore, try_parse_rclone_onedrive_conf,
         };
         let rep = try_parse_rclone_onedrive_conf(raw)?;
-        summary.warnings.extend(rep.warnings);
+        self.summary.warnings.extend(rep.warnings);
         for od in rep.remotes {
-            if is_valid_remote_name(&od.name)
-                && (!existing_names.contains(&od.name) || overwrite)
+            if self.will_import(&od.name)
                 && let Some(tok) = &od.token
             {
-                match &mut target {
+                match &mut self.target {
                     CredentialTarget::PersistToDisk(paths) => {
                         FileOnedriveTokenStore::new(paths.onedrive_token_file_for(&od.name))
                             .save(tok)?;
@@ -201,14 +260,16 @@ fn import_rclone_conf_inner(
                 scope: od.scope,
                 ..Default::default()
             };
-            candidates.push((od.name, RemoteConfig::Onedrive(Box::new(cfg)), desc));
+            self.candidates
+                .push((od.name, RemoteConfig::Onedrive(Box::new(cfg)), desc));
         }
+        Ok(())
     }
 
     #[cfg(feature = "webdav")]
-    {
+    fn add_webdav(&mut self, raw: &str) -> Result<()> {
         let rep = rship_backends::webdav::try_parse_rclone_webdav_conf(raw)?;
-        summary.warnings.extend(rep.warnings);
+        self.summary.warnings.extend(rep.warnings);
         for dav in rep.remotes {
             let desc = format!(
                 "webdav remote `{}` (vendor={})",
@@ -226,14 +287,16 @@ fn import_rclone_conf_inner(
                 chunked_upload_root: None,
                 ..Default::default()
             };
-            candidates.push((dav.name, RemoteConfig::Webdav(Box::new(cfg)), desc));
+            self.candidates
+                .push((dav.name, RemoteConfig::Webdav(Box::new(cfg)), desc));
         }
+        Ok(())
     }
 
     #[cfg(feature = "sftp")]
-    {
+    fn add_sftp(&mut self, raw: &str) -> Result<()> {
         let rep = rship_backends::sftp::try_parse_rclone_sftp_conf(raw)?;
-        summary.warnings.extend(rep.warnings);
+        self.summary.warnings.extend(rep.warnings);
         for sf in rep.remotes {
             let desc = format!(
                 "sftp remote `{}` ({}@{}:{})",
@@ -250,23 +313,24 @@ fn import_rclone_conf_inner(
                 known_hosts_path: sf.known_hosts_file,
                 ..Default::default()
             };
-            candidates.push((sf.name, RemoteConfig::Sftp(Box::new(cfg)), desc));
+            self.candidates
+                .push((sf.name, RemoteConfig::Sftp(Box::new(cfg)), desc));
         }
+        Ok(())
     }
 
     #[cfg(feature = "dropbox")]
-    {
+    fn add_dropbox(&mut self, raw: &str) -> Result<()> {
         use rship_backends::dropbox::{
             DropboxTokenStore, FileDropboxTokenStore, try_parse_rclone_dropbox_conf,
         };
         let rep = try_parse_rclone_dropbox_conf(raw)?;
-        summary.warnings.extend(rep.warnings);
+        self.summary.warnings.extend(rep.warnings);
         for dbx in rep.remotes {
-            if is_valid_remote_name(&dbx.name)
-                && (!existing_names.contains(&dbx.name) || overwrite)
+            if self.will_import(&dbx.name)
                 && let Some(tok) = &dbx.token
             {
-                match &mut target {
+                match &mut self.target {
                     CredentialTarget::PersistToDisk(paths) => {
                         FileDropboxTokenStore::new(paths.dropbox_token_file_for(&dbx.name))
                             .save(tok)?;
@@ -290,20 +354,21 @@ fn import_rclone_conf_inner(
                 shared_folders: dbx.shared_folders.then_some(true),
                 ..Default::default()
             };
-            candidates.push((dbx.name, RemoteConfig::Dropbox(Box::new(cfg)), desc));
+            self.candidates
+                .push((dbx.name, RemoteConfig::Dropbox(Box::new(cfg)), desc));
         }
+        Ok(())
     }
 
     #[cfg(feature = "gcs")]
-    {
+    fn add_gcs(&mut self, raw: &str) -> Result<()> {
         use rship_backends::gcs::{FileGcsTokenStore, GcsTokenStore, parse_rclone_gcs_conf};
         let rep = parse_rclone_gcs_conf(raw)?;
-        summary.warnings.extend(rep.warnings);
+        self.summary.warnings.extend(rep.warnings);
         for gcs in rep.remotes {
             let mut sa_file = gcs.service_account_file.clone();
-            if is_valid_remote_name(&gcs.name) && (!existing_names.contains(&gcs.name) || overwrite)
-            {
-                match &mut target {
+            if self.will_import(&gcs.name) {
+                match &mut self.target {
                     CredentialTarget::PersistToDisk(paths) => {
                         if let Some(tok) = &gcs.token {
                             FileGcsTokenStore::new(paths.gcs_token_file_for(&gcs.name))
@@ -348,14 +413,16 @@ fn import_rclone_conf_inner(
                 token_url: gcs.token_url,
                 ..Default::default()
             };
-            candidates.push((gcs.name, RemoteConfig::Gcs(Box::new(cfg)), desc));
+            self.candidates
+                .push((gcs.name, RemoteConfig::Gcs(Box::new(cfg)), desc));
         }
+        Ok(())
     }
 
     #[cfg(feature = "azureblob")]
-    {
+    fn add_azureblob(&mut self, raw: &str) -> Result<()> {
         let rep = rship_backends::azureblob::parse_rclone_azureblob_conf(raw)?;
-        summary.warnings.extend(rep.warnings);
+        self.summary.warnings.extend(rep.warnings);
         for az in rep.remotes {
             let desc = format!("azureblob remote `{}`", az.name);
             let cfg = crate::config::AzureblobRemoteConfig {
@@ -368,28 +435,34 @@ fn import_rclone_conf_inner(
                 anonymous: az.anonymous.then_some(true),
                 ..Default::default()
             };
-            candidates.push((az.name, RemoteConfig::Azureblob(Box::new(cfg)), desc));
+            self.candidates
+                .push((az.name, RemoteConfig::Azureblob(Box::new(cfg)), desc));
         }
+        Ok(())
     }
 
-    for (name, rcfg, desc) in candidates {
-        if !is_valid_remote_name(&name) {
-            summary.warnings.push(format!(
-                "skipping remote `{name}`: invalid remote name (must be >= 2 chars, [A-Za-z0-9_-])"
-            ));
-            continue;
+    /// Add each valid parsed remote to `app_cfg` (only report it on a dry run), keeping
+    /// remotes the config already has unless `overwrite` is set.
+    fn finish(mut self, app_cfg: &mut AppConfig) -> RcloneImportSummary {
+        let dry_run = matches!(self.target, CredentialTarget::DryRun);
+        for (name, rcfg, desc) in self.candidates {
+            if !is_valid_remote_name(&name) {
+                self.summary.warnings.push(format!(
+                    "skipping remote `{name}`: invalid remote name (must be >= 2 chars, [A-Za-z0-9_-])"
+                ));
+                continue;
+            }
+            if app_cfg.remotes.contains_key(&name) && !self.overwrite {
+                self.summary.skipped_existing.push(name);
+                continue;
+            }
+            if !dry_run {
+                app_cfg.remotes.insert(name.clone(), rcfg);
+            }
+            self.summary.imported.push((name, desc));
         }
-        if app_cfg.remotes.contains_key(&name) && !overwrite {
-            summary.skipped_existing.push(name);
-            continue;
-        }
-        if !dry_run {
-            app_cfg.remotes.insert(name.clone(), rcfg);
-        }
-        summary.imported.push((name, desc));
+        self.summary
     }
-
-    Ok(summary)
 }
 
 #[cfg(test)]

@@ -32,34 +32,31 @@ use rship_core::source::{ByteStream, DataSource, RemoteRangeReadable};
 use rship_core::state::{DstPrecondition, OperationRecord};
 use rship_core::types::{ByteRange, Checksum, Entry, EntryKind, HashKind, raw_path_override};
 use rship_core::{Error, ErrorKind, Result};
-use rship_transport::{HttpDumpMode, map_reqwest_error};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use crate::common::http::{
     HttpResponse, PolicyDecision, ReconcileAction, percent_encode_segment,
-    send_watched_sized_upload_with_capture, watch_sized_upload_stream,
+    send_watched_sized_upload_with_capture,
 };
 use crate::common::reconcile::{PreOpState, judge_reconciled_object};
 use crate::common::{
     StreamingDigest, StreamingHashStream, StreamingMd5, StrictBodyStream, VerifyingDownloadStream,
     checksum_mismatch_error, lock_unpoisoned,
 };
-use crate::webdav::config::WebdavChunkNaming;
+use crate::webdav::config::{MAX_NEXTCLOUD_PARTS, WebdavChunkNaming};
 use crate::webdav::xml::PROPFIND_ALL_BODY;
 
 use super::{
     MAX_WEBDAV_REDIRECTS, METHOD_MOVE, WebdavBackend, classify_dav_status,
-    dav_mutation_policy_decision, dump_webdav_error, dump_webdav_request, dump_webdav_response,
-    is_method_preserving_redirect, resolve_same_origin_redirect,
+    dav_mutation_policy_decision, is_method_preserving_redirect, resolve_same_origin_redirect,
 };
 
 const X_HASH: &str = "x-hash";
 const X_HASH_MD5: &str = "x-hash-md5";
 const OC_CHECKSUM: &str = "oc-checksum";
 const X_OC_MTIME: &str = "x-oc-mtime";
-const MAX_NEXTCLOUD_PARTS: u32 = 10_000;
 
 /// Pure-Rust RFC 3174 streaming SHA-1 hasher returning 40-char lowercase hex.
 #[derive(Clone)]
@@ -480,52 +477,15 @@ impl WebdavBackend {
                 md5_slot.clone(),
             ));
         }
-        let resp = if self.inner.transport.config().dump_mode == HttpDumpMode::None {
-            send_watched_sized_upload_with_capture(
-                &self.inner.transport,
-                params.context,
-                req,
-                strict,
-                params.expected_len,
-                captured_err,
-            )
-            .await?
-        } else {
-            let watchdog = self.inner.transport.data_watchdog();
-            let watched = watch_sized_upload_stream(&watchdog, strict, params.expected_len);
-            let built = req
-                .body(reqwest::Body::wrap_stream(watched))
-                .build()
-                .map_err(|e| map_reqwest_error(params.context, e))?;
-            dump_webdav_request(params.context, &built);
-            let started = std::time::Instant::now();
-            let res = watchdog
-                .run(async {
-                    self.inner
-                        .no_redirect_data
-                        .execute(built)
-                        .await
-                        .map_err(|e| map_reqwest_error(params.context, e))
-                })
-                .await;
-            let resp = match res {
-                Ok(r) => {
-                    dump_webdav_response(params.context, &r, started.elapsed());
-                    r
-                }
-                Err(e) => {
-                    dump_webdav_error(params.context, &e, started.elapsed());
-                    if let Some(root) = lock_unpoisoned(&captured_err).take() {
-                        return Err(root);
-                    }
-                    return Err(e);
-                }
-            };
-            if let Some(root) = lock_unpoisoned(&captured_err).take() {
-                return Err(root);
-            }
-            resp
-        };
+        let resp = send_watched_sized_upload_with_capture(
+            &self.inner.transport,
+            params.context,
+            req,
+            strict,
+            params.expected_len,
+            captured_err,
+        )
+        .await?;
 
         let status = resp.status();
         if status.is_redirection() {

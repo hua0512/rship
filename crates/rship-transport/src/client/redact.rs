@@ -157,20 +157,13 @@ pub fn format_redacted_headers(headers: &HeaderMap) -> String {
     out
 }
 
-fn redact_header_value(lower_name: &str, raw_val: &str) -> String {
-    if lower_name == "authorization" || lower_name == "proxy-authorization" {
-        if let Some((scheme, _)) = raw_val.split_once(' ')
-            && !scheme.is_empty()
-            && scheme.len() <= 24
-            && scheme
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return format!("{scheme} ***REDACTED***");
-        }
-        return "***REDACTED***".to_string();
-    }
-    if lower_name == "cookie"
+/// Whether a (lowercase) header name carries a credential: authorization, cookies, tokens,
+/// API keys, encryption keys, signatures. Used both to redact `--dump` output and to strip
+/// headers before a request is re-issued to another origin after a redirect.
+pub(super) fn is_secret_header_name(lower_name: &str) -> bool {
+    lower_name == "authorization"
+        || lower_name == "proxy-authorization"
+        || lower_name == "cookie"
         || lower_name == "set-cookie"
         || lower_name == "x-amz-security-token"
         || lower_name == "x-aws-ec2-metadata-token"
@@ -190,7 +183,22 @@ fn redact_header_value(lower_name: &str, raw_val: &str) -> String {
         || lower_name.contains("credential")
         || lower_name.contains("customer-key")
         || lower_name.contains("encryption-key")
-    {
+}
+
+fn redact_header_value(lower_name: &str, raw_val: &str) -> String {
+    if lower_name == "authorization" || lower_name == "proxy-authorization" {
+        if let Some((scheme, _)) = raw_val.split_once(' ')
+            && !scheme.is_empty()
+            && scheme.len() <= 24
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return format!("{scheme} ***REDACTED***");
+        }
+        return "***REDACTED***".to_string();
+    }
+    if is_secret_header_name(lower_name) {
         return "***REDACTED***".to_string();
     }
     if lower_name == "location"

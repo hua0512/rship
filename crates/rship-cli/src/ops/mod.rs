@@ -37,6 +37,10 @@ pub struct TransportOverrides {
     pub connect_timeout: Option<String>,
     pub stall_timeout: Option<String>,
     pub control_timeout: Option<String>,
+    pub long_control_timeout: Option<String>,
+    pub finalize_timeout: Option<String>,
+    pub data_total_timeout: Option<String>,
+    pub max_control_response: Option<String>,
     pub tps_limit: Option<f64>,
     pub pool_max_idle_per_host: Option<usize>,
     pub dump_mode: HttpDumpMode,
@@ -104,6 +108,22 @@ impl TransportOverrides {
                 .control_timeout
                 .clone()
                 .or_else(|| profile.control_timeout.clone()),
+            long_control_timeout: cli
+                .long_control_timeout
+                .clone()
+                .or_else(|| profile.long_control_timeout.clone()),
+            finalize_timeout: cli
+                .finalize_timeout
+                .clone()
+                .or_else(|| profile.finalize_timeout.clone()),
+            data_total_timeout: cli
+                .data_total_timeout
+                .clone()
+                .or_else(|| profile.data_total_timeout.clone()),
+            max_control_response: cli
+                .max_control_response
+                .clone()
+                .or_else(|| profile.max_control_response.clone()),
             tps_limit,
             pool_max_idle_per_host: desired_idle_pool,
             dump_mode,
@@ -123,6 +143,31 @@ impl TransportOverrides {
         }
         if let Some(d) = parse_duration_opt(self.control_timeout.as_deref(), "--control-timeout")? {
             cfg.control_timeout = d;
+        }
+        if let Some(d) = parse_duration_opt(
+            self.long_control_timeout.as_deref(),
+            "--long-control-timeout",
+        )? {
+            cfg.long_control_timeout = d;
+        }
+        if let Some(d) = parse_duration_opt(self.finalize_timeout.as_deref(), "--finalize-timeout")?
+        {
+            cfg.data_finalize_timeout = d;
+        }
+        if let Some(cap) =
+            parse_optional_cap(self.data_total_timeout.as_deref(), "--data-total-timeout")?
+        {
+            cfg.data_total_timeout = cap;
+        }
+        if let Some(raw) = self.max_control_response.as_deref() {
+            let bytes = rship::config::parse_byte_size(raw)
+                .with_context(|| format!("invalid --max-control-response `{raw}`"))?;
+            if bytes == 0 {
+                return Err(
+                    rship_core::Error::config("--max-control-response must be positive").into(),
+                );
+            }
+            cfg.max_control_response_bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
         }
         if let Some(tps) = self.tps_limit {
             if !tps.is_finite() || tps < 0.0 {
@@ -354,6 +399,24 @@ pub fn parse_duration_opt(raw: Option<&str>, flag: &str) -> Result<Option<Durati
     Ok(Some(Duration::from_nanos(ns as u64)))
 }
 
+/// Parse an optional duration cap where `off`/`none`/`0` explicitly disable it.
+///
+/// Returns `None` when unset, `Some(None)` for an explicit "no cap", and `Some(Some(d))`
+/// for a positive duration.
+pub fn parse_optional_cap(raw: Option<&str>, flag: &str) -> Result<Option<Option<Duration>>> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if ["off", "none", "0"]
+        .iter()
+        .any(|v| trimmed.eq_ignore_ascii_case(v))
+    {
+        return Ok(Some(None));
+    }
+    Ok(Some(parse_duration_opt(Some(trimmed), flag)?))
+}
+
 pub fn validate_transport_overrides(opts: &TransportOverrides) -> Result<()> {
     if let Some(ca_cert) = opts.ca_cert.as_deref() {
         rship_transport::validate_ca_cert_path(ca_cert)?;
@@ -383,6 +446,30 @@ impl SignalExitTracker {
 
     pub fn exit_code_or(&self, fallback: u8) -> u8 {
         self.recorded_exit_code().unwrap_or(fallback)
+    }
+
+    /// The CLI error for a run that failed with `err`: a cancellation a signal caused exits
+    /// with that signal's code (`130` / `143`).
+    pub fn run_error(&self, err: rship_core::Error) -> anyhow::Error {
+        if err.is_cancelled()
+            && let Some(code) = self.recorded_exit_code()
+        {
+            return crate::errors::signal_cancelled_err(err.to_string(), code);
+        }
+        err.into()
+    }
+
+    /// Exit code of a finished run whose most severe error is in `category` (see
+    /// `primary_error_category`): a cancelled run exits with the code of the signal that
+    /// cancelled it.
+    pub fn report_exit_code(&self, category: Option<rship_core::ErrorCategory>) -> u8 {
+        match category {
+            Some(rship_core::ErrorCategory::Cancelled) => {
+                self.exit_code_or(crate::errors::EXIT_CANCELLED)
+            }
+            Some(cat) => crate::errors::exit_code_for_category(cat),
+            None => crate::errors::EXIT_OK,
+        }
     }
 }
 
@@ -554,4 +641,84 @@ pub(super) async fn observe_into_index(
         }
     }
     (complete, errors)
+}
+
+#[cfg(test)]
+mod transport_override_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn network_flags_and_profile_keys_wire_transport_timeouts_and_limits() {
+        let defaults = TransportOverrides::from_cli_and_profile(
+            &Cli::try_parse_from(["rship", "ls", "/tmp"]).unwrap(),
+            &TransferProfile::new(),
+            HttpDumpMode::None,
+        )
+        .unwrap()
+        .to_transport_config()
+        .unwrap();
+        assert_eq!(
+            defaults.data_total_timeout, None,
+            "no wall-clock cap by default"
+        );
+
+        // CLI flags win over the profile; unset flags fall back to the profile.
+        let mut profile = TransferProfile::new();
+        profile.long_control_timeout = Some("1h".into());
+        profile.finalize_timeout = Some("7m".into());
+        profile.data_total_timeout = Some("24h".into());
+        let cli = Cli::try_parse_from([
+            "rship",
+            "--long-control-timeout",
+            "20m",
+            "--data-total-timeout",
+            "12h",
+            "ls",
+            "/tmp",
+        ])
+        .unwrap();
+        let cfg = TransportOverrides::from_cli_and_profile(&cli, &profile, HttpDumpMode::None)
+            .unwrap()
+            .to_transport_config()
+            .unwrap();
+        assert_eq!(cfg.long_control_timeout, Duration::from_secs(20 * 60));
+        assert_eq!(cfg.data_finalize_timeout, Duration::from_secs(7 * 60));
+        assert_eq!(cfg.data_total_timeout, Some(Duration::from_secs(12 * 3600)));
+
+        // `off` explicitly disables a cap inherited from config.
+        let cli =
+            Cli::try_parse_from(["rship", "--data-total-timeout", "off", "ls", "/tmp"]).unwrap();
+        let cfg = TransportOverrides::from_cli_and_profile(&cli, &profile, HttpDumpMode::None)
+            .unwrap()
+            .to_transport_config()
+            .unwrap();
+        assert_eq!(cfg.data_total_timeout, None);
+
+        assert_eq!(
+            cfg.max_control_response_bytes,
+            rship_transport::client::DEFAULT_MAX_CONTROL_RESPONSE_BYTES
+        );
+        profile.max_control_response = Some("64M".into());
+        let cfg = TransportOverrides::from_cli_and_profile(&cli, &profile, HttpDumpMode::None)
+            .unwrap()
+            .to_transport_config()
+            .unwrap();
+        assert_eq!(cfg.max_control_response_bytes, 64 * 1024 * 1024);
+        let cli =
+            Cli::try_parse_from(["rship", "--max-control-response", "256K", "ls", "/tmp"]).unwrap();
+        let cfg = TransportOverrides::from_cli_and_profile(&cli, &profile, HttpDumpMode::None)
+            .unwrap()
+            .to_transport_config()
+            .unwrap();
+        assert_eq!(cfg.max_control_response_bytes, 256 * 1024);
+
+        let cli =
+            Cli::try_parse_from(["rship", "--finalize-timeout", "soon", "ls", "/tmp"]).unwrap();
+        let err = TransportOverrides::from_cli_and_profile(&cli, &profile, HttpDumpMode::None)
+            .unwrap()
+            .to_transport_config()
+            .unwrap_err();
+        assert!(err.to_string().contains("--finalize-timeout"), "{err}");
+    }
 }

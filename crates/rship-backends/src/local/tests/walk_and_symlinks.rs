@@ -6,6 +6,7 @@ use rship_core::clock::SystemClock;
 use rship_core::engine::{CancelFlag, EngineConfig, TransferEngine};
 use rship_core::state::JobMode;
 use rship_state::{SqliteSyncIndex, StateActor};
+use std::collections::HashSet;
 use tempfile::TempDir;
 
 #[tokio::test]
@@ -861,4 +862,120 @@ async fn windows_reparse_point_surrogate_vs_non_surrogate_and_about_unc_and_read
 
     // Suppress unused import warning on OsStringExt check above.
     let _ = std::ffi::OsString::from_wide(&unc_w);
+}
+
+/// F5: the verified-directory cache must not turn the symlink-escape check into a
+/// deterministic bypass. Once `dst/a` (or an ancestor of a cached directory) is swapped
+/// for a symlink, later writes into it are refused, for small and large files alike and
+/// for local-to-local copies.
+#[cfg(unix)]
+#[tokio::test]
+async fn swapping_a_verified_directory_for_a_symlink_is_refused_on_every_write_path() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("dst");
+    let outside = tmp.path().join("outside");
+    let src_root = tmp.path().join("src");
+    for d in [&root, &outside, &src_root] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::create_dir_all(outside.join("b")).unwrap();
+    let backend = LocalBackend::new("dst", &root).unwrap();
+    let src = LocalBackend::new("src", &src_root).unwrap();
+
+    let put = |path: &str, size: usize| {
+        let backend = backend.clone();
+        let init = UploadInit {
+            op_id: format!("op-{}", path.replace('/', "-")),
+            dst_path: RelPath::parse(path).unwrap(),
+            existing_node_id: None,
+            pregenerated_id: None,
+            total_size: size as u64,
+            src_mtime_ns: 1_700_000_000_000_000_000,
+            planned_chunk_size: size as u64,
+            checksums: vec![],
+            precondition: rship_core::state::DstPrecondition::Any,
+            src_etag: None,
+        };
+        async move {
+            let body: ByteStream = Box::pin(futures::stream::once(async move {
+                Ok(bytes::Bytes::from(vec![b'x'; size]))
+            }));
+            backend.put_single_shot(&init, body).await
+        }
+    };
+
+    // Writes verify (and cache) `dst/a` and `dst/a/b`.
+    put("a/first.txt", 3).await.unwrap();
+    put("a/b/first.txt", 3).await.unwrap();
+
+    // Whoever can write the destination swaps the verified `dst/a` for a symlink.
+    std::fs::rename(root.join("a"), root.join("a.old")).unwrap();
+    symlink(&outside, root.join("a")).unwrap();
+
+    for (path, size) in [
+        ("a/small.txt", 10),         // small-file fast path
+        ("a/large.bin", 600 * 1024), // streaming path
+        ("a/b/deeper.txt", 10),      // cached directory below the swapped ancestor
+    ] {
+        let err = put(path, size).await.unwrap_err();
+        assert_eq!(
+            err.kind,
+            rship_core::ErrorKind::InvalidPath,
+            "{path}: {err:?}"
+        );
+    }
+
+    // Local-to-local copy (all sizes go through the same cache).
+    for (name, size) in [("c-small.txt", 10usize), ("c-large.bin", 600 * 1024)] {
+        std::fs::write(src_root.join(name), vec![b'y'; size]).unwrap();
+        let entry = src
+            .stat(&BackendPath::from_rel(RelPath::parse(name).unwrap()))
+            .await
+            .unwrap()
+            .unwrap();
+        let init = UploadInit {
+            op_id: format!("op-copy-{name}"),
+            dst_path: RelPath::parse(&format!("a/{name}")).unwrap(),
+            existing_node_id: None,
+            pregenerated_id: None,
+            total_size: entry.size,
+            src_mtime_ns: entry.mtime_ns,
+            planned_chunk_size: entry.size,
+            checksums: vec![],
+            precondition: rship_core::state::DstPrecondition::Any,
+            src_etag: None,
+        };
+        let res = backend
+            .server_side_copy(
+                &src.endpoint_identity(),
+                &BackendPath::from_rel(RelPath::parse(name).unwrap()),
+                &init,
+            )
+            .await;
+        assert!(
+            res.is_err(),
+            "{name}: copy through a swapped directory: {res:?}"
+        );
+    }
+
+    let leaked: Vec<_> = walk_names(&outside);
+    assert_eq!(leaked, ["b"], "files landed outside the root: {leaked:?}");
+}
+
+#[cfg(unix)]
+fn walk_names(dir: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let e = e.unwrap();
+        let name = e.file_name().to_string_lossy().into_owned();
+        if e.file_type().unwrap().is_dir() {
+            let nested = walk_names(&e.path());
+            out.extend(nested.into_iter().map(|n| format!("{name}/{n}")));
+        }
+        out.push(name);
+    }
+    out.sort();
+    out
 }

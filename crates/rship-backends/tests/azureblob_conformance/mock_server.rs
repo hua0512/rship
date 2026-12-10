@@ -69,6 +69,9 @@ pub(crate) struct MockAzureState {
     pub(crate) corrupt_put_blob_md5_once: bool,
     pub(crate) corrupt_put_block_md5_once: bool,
     pub(crate) corrupt_get_body_once: bool,
+    /// Answer the next ranged `GetBlob` with the bytes one offset later (and a matching
+    /// `Content-Range`), like a misbehaving cache or gateway.
+    pub(crate) shift_next_range_reply: bool,
 }
 
 impl MockAzureState {
@@ -97,6 +100,7 @@ impl MockAzureState {
             corrupt_put_blob_md5_once: false,
             corrupt_put_block_md5_once: false,
             corrupt_get_body_once: false,
+            shift_next_range_reply: false,
         }
     }
 
@@ -289,12 +293,33 @@ fn preflight_azure_request(
             InjectedFault::SlowFinalize { delay } => slow_delay = Some(delay),
             InjectedFault::MidBodyReset { prefix } => {
                 if op == "GetBlob" && headers.contains_key("range") {
-                    return AzurePreFlight::Immediate(
-                        common::build_mid_body_reset_response_with_status(
-                            StatusCode::PARTIAL_CONTENT,
-                            prefix,
-                        ),
+                    let total = uri
+                        .path()
+                        .strip_prefix("/test-container/")
+                        .map(|raw| raw.split('/').map(pct_decode).collect::<Vec<_>>().join("/"))
+                        .and_then(|name| g.blobs.get(&name).map(|b| b.data.len()));
+                    let mut resp = common::build_mid_body_reset_response_with_status(
+                        StatusCode::PARTIAL_CONTENT,
+                        prefix,
                     );
+                    if let Some(total) = total
+                        && let Some(spec) = headers
+                            .get("range")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|v| v.strip_prefix("bytes="))
+                        && let Some((s, e)) = spec.split_once('-')
+                        && let Ok(start) = s.parse::<usize>()
+                    {
+                        let end = e
+                            .parse::<usize>()
+                            .unwrap_or(total.saturating_sub(1))
+                            .min(total.saturating_sub(1));
+                        resp.headers_mut().insert(
+                            "content-range",
+                            format!("bytes {start}-{end}/{total}").parse().unwrap(),
+                        );
+                    }
+                    return AzurePreFlight::Immediate(resp);
                 }
                 return AzurePreFlight::Immediate(common::build_mid_body_reset_response(prefix));
             }
@@ -898,13 +923,26 @@ fn execute_azure_request(
                 && let Some(spec) = range_hdr.strip_prefix("bytes=")
                 && let Some((s, e)) = spec.split_once('-')
             {
+                let total = blob.data.len();
                 let start: usize = s.parse().unwrap_or(0);
-                let end: usize = e.parse().unwrap_or(blob.data.len().saturating_sub(1));
-                let mut slice = blob.data[start..=end.min(blob.data.len() - 1)].to_vec();
+                let end: usize = e
+                    .parse::<usize>()
+                    .unwrap_or(total.saturating_sub(1))
+                    .min(total - 1);
+                let (start, end) =
+                    if std::mem::take(&mut g.shift_next_range_reply) && end + 1 < total {
+                        (start + 1, end + 1)
+                    } else {
+                        (start, end)
+                    };
+                let blob = g.blobs.get(&blob_name).unwrap();
+                let mut slice = blob.data[start..=end].to_vec();
                 if corrupt_body && let Some(last) = slice.last_mut() {
                     *last ^= 0xFF;
                 }
-                let mut resp = Response::builder().status(StatusCode::PARTIAL_CONTENT);
+                let mut resp = Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header("content-range", format!("bytes {start}-{end}/{total}"));
                 for (k, v) in &md5_hdr {
                     resp = resp.header(*k, v);
                 }

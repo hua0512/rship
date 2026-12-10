@@ -440,22 +440,47 @@ impl DropboxBackend {
     }
 
     fn entry_from_meta(&self, meta: DropboxMeta) -> Option<Entry> {
+        self.entry_from_meta_checked(meta).ok().flatten()
+    }
+
+    /// Like [`Self::entry_from_meta`], but a path the backend cannot represent is an
+    /// error rather than `None`, so listings report it instead of silently omitting it.
+    /// `Ok(None)` is reserved for entries that are deliberately not listed: deleted
+    /// entries, non-downloadable files (Google Docs, Paper) and the root folder itself.
+    fn entry_from_meta_checked(&self, meta: DropboxMeta) -> Result<Option<Entry>> {
         if meta.is_downloadable == Some(false) {
-            return None;
+            return Ok(None);
         }
         let kind = match meta.tag.as_str() {
             "file" => EntryKind::File,
             "folder" => EntryKind::Directory,
-            _ => return None,
+            _ => return Ok(None),
         };
         let mtime_ns = parse_meta_mtime_ns(&meta);
         let raw_full = meta.path_display.unwrap_or(meta.path_lower);
-        let stripped = strip_root_path(&raw_full, &self.inner.cfg.root_path)?;
+        let Some(stripped) = strip_root_path(&raw_full, &self.inner.cfg.root_path) else {
+            return Err(Error::protocol(format!(
+                "Dropbox returned `{raw_full}`, which is outside the configured root `{}`",
+                self.inner.cfg.root_path
+            )));
+        };
         if stripped.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let nfc_path = RelPath::parse(&stripped).ok()?;
-        Some(Entry {
+        let nfc_path = match RelPath::parse(&stripped) {
+            Ok(p)
+                if p.segments().count()
+                    == stripped.split('/').filter(|s| !s.is_empty()).count() =>
+            {
+                p
+            }
+            _ => {
+                return Err(Error::invalid_path(format!(
+                    "Dropbox path `{raw_full}` cannot be represented as a path; refusing to present the listing as complete"
+                )));
+            }
+        };
+        Ok(Some(Entry {
             node_id: meta.id.map(rship_core::types::NodeId),
             parent_id: None,
             raw_path: rship_core::types::raw_path_override(&nfc_path, &stripped),
@@ -471,7 +496,7 @@ impl DropboxBackend {
             etag: meta.rev,
             // Note: Dropbox's native `content_hash` is a 4 MiB SHA-256 block tree, NOT flat SHA-256.
             checksum: None,
-        })
+        }))
     }
 }
 
@@ -1130,6 +1155,7 @@ impl StorageBackend for DropboxBackend {
             supports_change_feed: false,
             supports_server_side_copy: true,
             default_write_qps: None,
+            io_profile: rship_core::types::IoProfile::NETWORK,
         }
     }
 

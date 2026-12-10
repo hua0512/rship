@@ -17,6 +17,7 @@ mod pool;
 mod protocols;
 mod report;
 mod run;
+mod safety;
 mod single_file;
 pub(crate) mod task;
 mod verify;
@@ -39,17 +40,19 @@ use crate::state::{
 };
 use crate::types::{Capabilities, Entry, EntryKind};
 
+pub(crate) use config::validate_backup_dir_overlap;
 pub use config::{
     BackoffJitter, BackupTarget, DEFAULT_MAX_RETRY_DELAY, DeleteMode, EngineConfig, RetryQuota,
     TokenBucketRetryQuota,
 };
-pub(crate) use config::{ProtectedDirs, validate_backup_dir_overlap};
 pub use fence::DurabilityFence;
 use report::push_file_result;
 pub use report::{
-    CancelFlag, FileTransferResult, FileTransferStatus, MAX_REPORT_CONFLICTS, MAX_REPORT_ERRORS,
-    MAX_REPORT_FILE_RESULTS, RunReport, TransferErrorInfo,
+    CancelFlag, DeletedEntry, FileTransferResult, FileTransferStatus, MAX_REPORT_CONFLICTS,
+    MAX_REPORT_DELETED, MAX_REPORT_ERRORS, MAX_REPORT_FILE_RESULTS, RunReport, TransferErrorInfo,
+    high_delete_warning_message,
 };
+pub(crate) use safety::{DirDeleteDecision, DirDeleteOutcome, ProtectedDirs, delete_dst_dir};
 
 const DIFF_PAGE_SIZE: usize = 512;
 const OBSERVE_BATCH_SIZE: usize = 2000;
@@ -346,17 +349,11 @@ impl TransferEngine {
             dst_e.node_id.clone(),
             Some(EntryKind::File),
         )?;
-        let content_matches = match src_caps.best_common_hash(dst_caps) {
-            Some(kind) => {
-                let (s, d) = tokio::join!(
-                    self.src.compute_hash(&src_bp, kind),
-                    self.dst.compute_hash(&dst_bp, kind)
-                );
-                matches!((s, d), (Ok(Some(a)), Ok(Some(b))) if a.hex.eq_ignore_ascii_case(&b.hex))
-            }
-            None => false,
-        };
-        if content_matches {
+        if content_matches_by_common_hash(
+            &self.src, &self.dst, src_caps, dst_caps, &src_bp, &dst_bp,
+        )
+        .await
+        {
             return Ok(action);
         }
         tracing::warn!(
@@ -394,6 +391,11 @@ impl TransferEngine {
         emitter: &JobEventEmitter,
         report: &mut RunReport,
     ) {
+        if src_entry.kind == EntryKind::Symlink {
+            // Not followed and never transferred, so a `move` must not delete it either.
+            self.record_symlink_skip(report);
+            return;
+        }
         if cfg.delete_source_after_transfer {
             if cfg.dry_run {
                 report.files_skipped += 1;
@@ -443,6 +445,95 @@ impl TransferEngine {
         }
     }
 
+    /// Dry run of a `--force-type-replace` replacement of the destination directory `dir`
+    /// (at `dst_path`): report everything under it and the directory itself as deletions,
+    /// in the order the real replacement removes them (files, then directories deepest
+    /// first, then `dst_path`). The delete phase skips this subtree, so each entry is
+    /// reported once. A listing error is a run error; the directory is still reported.
+    pub(super) async fn record_planned_replacement(
+        &self,
+        cfg: &EngineConfig,
+        dst_path: &RelPath,
+        dir: &BackendPath,
+        emitter: &JobEventEmitter,
+        report: &mut RunReport,
+    ) -> Result<()> {
+        let full = BackendPath::join_prefixed(
+            &cfg.dst_prefix,
+            dir.raw_path(),
+            &dir.nfc_path,
+            dir.node_id.clone(),
+            Some(EntryKind::Directory),
+        )?;
+        let listed: Result<Vec<RelPath>> = async {
+            let mut entries = match self
+                .dst
+                .list_with_options(&full.nfc_path, &ListOptions::recursive())
+                .await
+            {
+                Ok(s) => s,
+                Err(e) if e.kind == ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(e) => return Err(e),
+            };
+            let mut dirs = Vec::new();
+            while let Some(item) = entries.next().await {
+                let entry = item?;
+                if entry.nfc_path == full.nfc_path {
+                    continue;
+                }
+                let rel = strip_rel_prefix(&entry.nfc_path, &cfg.dst_prefix)
+                    .unwrap_or_else(|| entry.nfc_path.clone());
+                if entry.kind == EntryKind::Directory {
+                    dirs.push(rel);
+                } else {
+                    report.record_deleted(Some(emitter), rel.as_str(), entry.kind, true);
+                }
+            }
+            Ok(dirs)
+        }
+        .await;
+        match listed {
+            Ok(mut dirs) => {
+                dirs.sort_by_key(|d| std::cmp::Reverse(d.segments().count()));
+                for d in dirs {
+                    report.record_deleted(Some(emitter), d.as_str(), EntryKind::Directory, true);
+                }
+            }
+            Err(e) => {
+                if let Some(p) = &self.progress {
+                    p.inc_errors();
+                }
+                let msg = format!("list `{dst_path}` to plan its replacement: {e}");
+                let info = TransferErrorInfo::from_error_with_message(
+                    Some(dst_path.as_str().to_string()),
+                    &e,
+                    msg,
+                );
+                emitter.emit_error(info.clone());
+                report.push_error(info);
+            }
+        }
+        report.record_deleted(Some(emitter), dst_path.as_str(), EntryKind::Directory, true);
+        Ok(())
+    }
+
+    /// Count a source symlink that is skipped because links are not followed (no
+    /// `--copy-links`). Kept apart from [`RunReport::files_skipped`] (unchanged files).
+    pub(super) fn record_symlink_skip(&self, report: &mut RunReport) {
+        report.symlinks_skipped += 1;
+        if let Some(p) = &self.progress {
+            p.add_planned_skip();
+        }
+    }
+
+    /// Observe one side of the pair into `index`.
+    ///
+    /// Path-based filter rules apply here. Entry-attribute rules (`--min/max-size`,
+    /// `--min/max-age`) apply after pairing ([`safety::admit_source_entry`],
+    /// [`safety::plan_dst_only`]), so a source entry that fails them still shields its
+    /// destination counterpart from deletion. On the destination side, a missing root lists
+    /// as empty (C1), and every entry the filter excludes, including subtrees pruned by a
+    /// directory rule, protects its ancestor directories.
     async fn observe_side(
         &self,
         backend: &Arc<dyn StorageBackend>,
@@ -457,24 +548,31 @@ impl TransferEngine {
         let mut complete = true;
         let mut files_observed = 0u64;
         let mut protected_dirs = ProtectedDirs::default();
-        let list_opts = ListOptions::recursive()
-            .with_prefer_full_sync(mode_prefers_full_sync(cfg.mode))
-            .with_filter_pruning(filter, prefix);
-        let stream_res = tokio::select! {
-            biased;
-            () = self.cancel.cancelled() => {
-                return (false, 0, errors, protected_dirs);
+        let pruned_dst_dirs = safety::PrunedDirSink::default();
+        let stream_res = if is_src {
+            let list_opts = ListOptions::recursive()
+                .with_prefer_full_sync(mode_prefers_full_sync(cfg.mode))
+                .with_filter_pruning(filter, prefix);
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => {
+                    return (false, 0, errors, protected_dirs);
+                }
+                res = backend.list_with_options(prefix, &list_opts) => res,
             }
-            res = backend.list_with_options(prefix, &list_opts) => res,
+        } else {
+            let list_opts =
+                pruned_dst_dirs.list_options(filter, prefix, mode_prefers_full_sync(cfg.mode));
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => {
+                    return (false, 0, errors, protected_dirs);
+                }
+                res = safety::list_dst_root(backend, prefix, &list_opts) => res,
+            }
         };
         let stream = match stream_res {
             Ok(s) => s,
-            Err(e) if !is_src && backend.kind() == "local" && e.kind == ErrorKind::NotFound => {
-                // Brand-new local destination directory (e.g. `rship copy ./src ./new_dst`):
-                // treat as empty so planned mkdirs/transfers materialize it cleanly.
-                // Missing local sources and missing cloud buckets ALWAYS remain hard errors.
-                return (true, 0, errors, protected_dirs);
-            }
             Err(e) => {
                 errors.push(TransferErrorInfo::from_error_with_message(
                     None,
@@ -502,31 +600,19 @@ impl TransferEngine {
                 },
             };
             match item {
-                Ok(mut entry) => {
-                    // Strip prefix so `nfc_path` and `raw_path` are relative to the sync root.
-                    if !prefix.is_root() {
-                        let old_raw = entry.raw_path.take();
-                        if let Some(rel) = strip_rel_prefix(&entry.nfc_path, prefix) {
-                            entry.nfc_path = rel;
-                        } else {
-                            continue;
-                        }
-                        if let Some(raw_full) = old_raw
-                            && let Some(raw_rel) = strip_raw_prefix(&raw_full, prefix.as_str())
-                        {
-                            entry.set_raw_path(&raw_rel);
-                        }
-                    }
-                    if entry.nfc_path.is_root() {
+                Ok(entry) => {
+                    let Some(entry) = relative_to_prefix(entry, prefix) else {
+                        continue;
+                    };
+                    let admitted = if is_src {
+                        filter.matches_entry_path(&entry)
+                    } else {
+                        safety::admit_dst_entry(filter, &entry, &mut protected_dirs)
+                    };
+                    if !admitted {
                         continue;
                     }
-                    if !filter.matches_entry(&entry, scan_started_ns) {
-                        if !is_src {
-                            protected_dirs.protect_ancestors(&entry.nfc_path);
-                        }
-                        continue;
-                    }
-                    if entry.kind == EntryKind::File {
+                    if safety::is_observed_dst_file(filter, &entry, scan_started_ns) {
                         files_observed += 1;
                     }
                     batch.push(entry);
@@ -566,6 +652,7 @@ impl TransferEngine {
             ));
             complete = false;
         }
+        protected_dirs.absorb(pruned_dst_dirs.take());
         (complete, files_observed, errors, protected_dirs)
     }
 
@@ -594,160 +681,71 @@ impl TransferEngine {
     /// the explicitly listed relative paths on source & destination without crawling
     /// either directory tree (avoiding in-progress sibling files like `.flv` locally
     /// and avoiding remote `files.list` / `changes.list` calls on Google Drive).
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn observe_files_from(
+    pub(in crate::engine) async fn observe_files_from(
         &self,
+        cfg: &EngineConfig,
         listed: &[RelPath],
-        src_prefix: &RelPath,
-        dst_prefix: &RelPath,
-        filter: &FilterSet,
         scan_started_ns: i64,
-        concurrency: usize,
         index: &Arc<dyn SyncDiffIndex>,
-    ) -> (
-        (bool, Vec<TransferErrorInfo>),
-        (bool, Vec<TransferErrorInfo>),
-        u64,
-    ) {
+    ) -> run::IndexObservation {
         let mut src_ok = true;
         let mut dst_ok = true;
+        // A failed `stat` keeps its path out of the index on both sides; a failed index
+        // write leaves source rows without their destination rows.
+        let mut dst_index_ok = true;
         let mut dst_files_observed = 0u64;
         let mut src_errs = Vec::new();
         let mut dst_errs = Vec::new();
         let mut src_batch = Vec::with_capacity(listed.len().min(OBSERVE_BATCH_SIZE));
         let mut dst_batch = Vec::with_capacity(listed.len().min(OBSERVE_BATCH_SIZE));
 
-        let max_stat = if self.src.kind() == "local" && self.dst.kind() == "local" {
+        let max_stat = if self.src.capabilities().io_profile.local_filesystem
+            && self.dst.capabilities().io_profile.local_filesystem
+        {
             16
         } else {
             64
         };
-        let conc = concurrency.clamp(1, max_stat);
-        let src_backend = self.src.clone();
-        let dst_backend = self.dst.clone();
-        let src_pre = src_prefix.clone();
-        let dst_pre = dst_prefix.clone();
-        let cancel = self.cancel.clone();
-
         let mut stream = futures::stream::iter(listed.iter().cloned())
-            .map(move |rel| {
-                let src = src_backend.clone();
-                let dst = dst_backend.clone();
-                let sp = src_pre.clone();
-                let dp = dst_pre.clone();
-                let c = cancel.clone();
-                async move {
-                    if c.is_cancelled() {
-                        return (rel, None, None, None, None, false);
-                    }
-                    let rel_str = rel.as_str().to_string();
-                    let src_full = match join_prefix(&sp, &rel) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            let info = TransferErrorInfo::from_error(Some(rel_str), &e);
-                            return (rel, None, None, Some(info), None, false);
-                        }
-                    };
-                    let src_bp = BackendPath::from_rel(src_full);
-                    let src_entry = match src.stat(&src_bp).await {
-                        Ok(Some(mut e)) => {
-                            let old_raw = e.raw_path.take();
-                            e.nfc_path = rel.clone();
-                            if let Some(raw_full) = old_raw {
-                                if sp.is_root() {
-                                    e.set_raw_path(&raw_full);
-                                } else if let Some(raw_rel) =
-                                    strip_raw_prefix(&raw_full, sp.as_str())
-                                {
-                                    e.set_raw_path(&raw_rel);
-                                }
-                            }
-                            e
-                        }
-                        Ok(None) => {
-                            // Missing source file (e.g. already moved & deleted on an earlier
-                            // partial-failure run): skip cleanly, unless the whole source root
-                            // is missing (checked once after the scan).
-                            return (rel, None, None, None, None, true);
-                        }
-                        Err(e) => {
-                            let info = TransferErrorInfo::from_error_with_message(
-                                Some(rel_str),
-                                &e,
-                                format!("stat source `{}` failed: {e}", src_bp.nfc_path),
-                            );
-                            return (rel, None, None, Some(info), None, false);
-                        }
-                    };
-
-                    if c.is_cancelled() {
-                        return (rel, Some(src_entry), None, None, None, false);
-                    }
-
-                    let dst_full = match join_prefix(&dp, &rel) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            let info = TransferErrorInfo::from_error(Some(rel_str), &e);
-                            return (rel, Some(src_entry), None, None, Some(info), false);
-                        }
-                    };
-                    let dst_bp = BackendPath::from_rel(dst_full);
-                    match dst.stat(&dst_bp).await {
-                        Ok(Some(mut de)) => {
-                            let old_raw = de.raw_path.take();
-                            de.nfc_path = rel.clone();
-                            if let Some(raw_full) = old_raw {
-                                if dp.is_root() {
-                                    de.set_raw_path(&raw_full);
-                                } else if let Some(raw_rel) =
-                                    strip_raw_prefix(&raw_full, dp.as_str())
-                                {
-                                    de.set_raw_path(&raw_rel);
-                                }
-                            }
-                            (rel, Some(src_entry), Some(de), None, None, false)
-                        }
-                        Ok(None) => (rel, Some(src_entry), None, None, None, false),
-                        Err(e) => {
-                            let info = TransferErrorInfo::from_error_with_message(
-                                Some(rel_str),
-                                &e,
-                                format!("stat destination `{}` failed: {e}", dst_bp.nfc_path),
-                            );
-                            (rel, Some(src_entry), None, None, Some(info), false)
-                        }
-                    }
-                }
+            .map(|rel| {
+                stat_listed_for_index(
+                    self.src.clone(),
+                    self.dst.clone(),
+                    cfg.src_prefix.clone(),
+                    cfg.dst_prefix.clone(),
+                    self.cancel.clone(),
+                    rel,
+                )
             })
-            .buffer_unordered(conc);
+            .buffer_unordered(cfg.transfers.clamp(1, max_stat));
 
         let mut any_src_missing = false;
-        while let Some((_rel, src_opt, dst_opt, s_err, d_err, src_missing)) = stream.next().await {
-            any_src_missing |= src_missing;
+        while let Some(path) = stream.next().await {
+            any_src_missing |= path.src_missing;
             if self.cancel.is_cancelled() {
                 src_ok = false;
                 dst_ok = false;
                 break;
             }
-            if let Some(e) = s_err {
+            if let Some(e) = path.src_err {
                 src_ok = false;
                 if src_errs.len() < MAX_REPORT_ERRORS {
                     src_errs.push(e);
                 }
                 continue;
             }
-            if let Some(e) = d_err {
+            if let Some(e) = path.dst_err {
                 dst_ok = false;
                 if dst_errs.len() < MAX_REPORT_ERRORS {
                     dst_errs.push(e);
                 }
                 continue;
             }
-            if let Some(se) = src_opt
-                && filter.matches_entry(&se, scan_started_ns)
+            if let Some(se) = path.src
+                && cfg.filter.matches_entry(&se, scan_started_ns)
             {
                 src_batch.push(se);
-                if let Some(de) = dst_opt {
+                if let Some(de) = path.dst {
                     if de.kind == EntryKind::File {
                         dst_files_observed += 1;
                     }
@@ -758,11 +756,7 @@ impl TransferEngine {
                         std::mem::replace(&mut src_batch, Vec::with_capacity(OBSERVE_BATCH_SIZE));
                     if let Err(e) = index.insert_src_batch(sb).await {
                         src_ok = false;
-                        src_errs.push(TransferErrorInfo::from_error_with_message(
-                            None,
-                            &e,
-                            format!("sync index insert failed: {e}"),
-                        ));
+                        src_errs.push(index_write_error(&e, "insert"));
                         break;
                     }
                 }
@@ -771,11 +765,8 @@ impl TransferEngine {
                         std::mem::replace(&mut dst_batch, Vec::with_capacity(OBSERVE_BATCH_SIZE));
                     if let Err(e) = index.insert_dst_batch(db).await {
                         dst_ok = false;
-                        dst_errs.push(TransferErrorInfo::from_error_with_message(
-                            None,
-                            &e,
-                            format!("sync index insert failed: {e}"),
-                        ));
+                        dst_index_ok = false;
+                        dst_errs.push(index_write_error(&e, "insert"));
                         break;
                     }
                 }
@@ -786,32 +777,168 @@ impl TransferEngine {
             && let Err(e) = index.insert_src_batch(src_batch).await
         {
             src_ok = false;
-            src_errs.push(TransferErrorInfo::from_error_with_message(
-                None,
-                &e,
-                format!("sync index flush failed: {e}"),
-            ));
+            src_errs.push(index_write_error(&e, "flush"));
         }
         if !dst_batch.is_empty()
             && let Err(e) = index.insert_dst_batch(dst_batch).await
         {
             dst_ok = false;
-            dst_errs.push(TransferErrorInfo::from_error_with_message(
-                None,
-                &e,
-                format!("sync index flush failed: {e}"),
-            ));
+            dst_index_ok = false;
+            dst_errs.push(index_write_error(&e, "flush"));
         }
         if any_src_missing
             && src_ok
-            && let Some(e) = self.missing_source_root(src_prefix).await
+            && let Some(e) = self.missing_source_root(&cfg.src_prefix).await
         {
             src_ok = false;
             src_errs.push(TransferErrorInfo::from_error(None, &e));
         }
 
-        ((src_ok, src_errs), (dst_ok, dst_errs), dst_files_observed)
+        run::IndexObservation {
+            src_ok,
+            src_errs,
+            dst_ok,
+            dst_errs,
+            dst_known: dst_index_ok,
+            observed_dst_files: dst_files_observed,
+            protected_dst_dirs: ProtectedDirs::default(),
+        }
     }
+}
+
+/// A failed write of observed entries into the run's index (`what`: `insert` or `flush`).
+fn index_write_error(err: &Error, what: &str) -> TransferErrorInfo {
+    TransferErrorInfo::from_error_with_message(
+        None,
+        err,
+        format!("sync index {what} failed: {err}"),
+    )
+}
+
+/// One `--files-from` path `stat`ed for the index (`--no-traverse`).
+struct ListedForIndex {
+    src: Option<Entry>,
+    dst: Option<Entry>,
+    src_err: Option<TransferErrorInfo>,
+    dst_err: Option<TransferErrorInfo>,
+    /// The source does not exist (skipped, unless the whole source root is missing).
+    src_missing: bool,
+}
+
+impl ListedForIndex {
+    const NOTHING: Self = Self {
+        src: None,
+        dst: None,
+        src_err: None,
+        dst_err: None,
+        src_missing: false,
+    };
+}
+
+/// `stat` one `--files-from` path on both sides for [`TransferEngine::observe_files_from`].
+async fn stat_listed_for_index(
+    src: Arc<dyn StorageBackend>,
+    dst: Arc<dyn StorageBackend>,
+    src_prefix: RelPath,
+    dst_prefix: RelPath,
+    cancel: CancelFlag,
+    rel: RelPath,
+) -> ListedForIndex {
+    if cancel.is_cancelled() {
+        return ListedForIndex::NOTHING;
+    }
+    let rel_str = rel.as_str().to_string();
+    let src_bp = match join_prefix(&src_prefix, &rel) {
+        Ok(p) => BackendPath::from_rel(p),
+        Err(e) => {
+            return ListedForIndex {
+                src_err: Some(TransferErrorInfo::from_error(Some(rel_str), &e)),
+                ..ListedForIndex::NOTHING
+            };
+        }
+    };
+    let src_entry = match src.stat(&src_bp).await {
+        Ok(Some(e)) => rebase_stat_entry(e, &rel, &src_prefix),
+        Ok(None) => {
+            // Missing source file (e.g. already moved & deleted on an earlier
+            // partial-failure run): skip cleanly, unless the whole source root
+            // is missing (checked once after the scan).
+            return ListedForIndex {
+                src_missing: true,
+                ..ListedForIndex::NOTHING
+            };
+        }
+        Err(e) => {
+            let msg = format!("stat source `{}` failed: {e}", src_bp.nfc_path);
+            return ListedForIndex {
+                src_err: Some(TransferErrorInfo::from_error_with_message(
+                    Some(rel_str),
+                    &e,
+                    msg,
+                )),
+                ..ListedForIndex::NOTHING
+            };
+        }
+    };
+    let with_src = ListedForIndex {
+        src: Some(src_entry),
+        ..ListedForIndex::NOTHING
+    };
+    if cancel.is_cancelled() {
+        return with_src;
+    }
+    let dst_bp = match join_prefix(&dst_prefix, &rel) {
+        Ok(p) => BackendPath::from_rel(p),
+        Err(e) => {
+            return ListedForIndex {
+                dst_err: Some(TransferErrorInfo::from_error(Some(rel_str), &e)),
+                ..with_src
+            };
+        }
+    };
+    match dst.stat(&dst_bp).await {
+        Ok(Some(de)) => ListedForIndex {
+            dst: Some(rebase_stat_entry(de, &rel, &dst_prefix)),
+            ..with_src
+        },
+        Ok(None) => with_src,
+        Err(e) => {
+            let msg = format!("stat destination `{}` failed: {e}", dst_bp.nfc_path);
+            ListedForIndex {
+                dst_err: Some(TransferErrorInfo::from_error_with_message(
+                    Some(rel_str),
+                    &e,
+                    msg,
+                )),
+                ..with_src
+            }
+        }
+    }
+}
+
+/// Whether `src_path` and `dst_path` hold the same bytes according to the strongest hash
+/// both backends compute. `false` when there is no common hash or either side fails to
+/// produce one.
+///
+/// This is the only evidence that makes a destination file left by a crash on a backend
+/// that defers durability ([`StorageBackend::defers_durable_writes`]) trustworthy: a power
+/// loss can keep its size, mtime and identity while dropping its data.
+pub(crate) async fn content_matches_by_common_hash(
+    src: &Arc<dyn StorageBackend>,
+    dst: &Arc<dyn StorageBackend>,
+    src_caps: &Capabilities,
+    dst_caps: &Capabilities,
+    src_path: &BackendPath,
+    dst_path: &BackendPath,
+) -> bool {
+    let Some(kind) = src_caps.best_common_hash(dst_caps) else {
+        return false;
+    };
+    let (s, d) = tokio::join!(
+        src.compute_hash(src_path, kind),
+        dst.compute_hash(dst_path, kind)
+    );
+    matches!((s, d), (Ok(Some(a)), Ok(Some(b))) if a.hex.eq_ignore_ascii_case(&b.hex))
 }
 
 pub(crate) fn validate_max_delete_percent(pct: Option<f64>) -> Result<()> {
@@ -1120,6 +1247,36 @@ pub(crate) fn join_prefix(prefix: &RelPath, rel: &RelPath) -> Result<RelPath> {
 
 pub(crate) fn strip_rel_prefix(path: &RelPath, prefix: &RelPath) -> Option<RelPath> {
     path.strip_prefix(prefix)
+}
+
+/// Make a listed `entry` relative to the listing `prefix` (its NFC path, and its raw path
+/// when that has the prefix too). `None` for the prefix itself or an entry outside it.
+pub(super) fn relative_to_prefix(mut entry: Entry, prefix: &RelPath) -> Option<Entry> {
+    if !prefix.is_root() {
+        let old_raw = entry.raw_path.take();
+        entry.nfc_path = strip_rel_prefix(&entry.nfc_path, prefix)?;
+        if let Some(raw_full) = old_raw
+            && let Some(raw_rel) = strip_raw_prefix(&raw_full, prefix.as_str())
+        {
+            entry.set_raw_path(&raw_rel);
+        }
+    }
+    (!entry.nfc_path.is_root()).then_some(entry)
+}
+
+/// Make an entry `stat`ed at `prefix`/`rel` relative to the sync root: its NFC path becomes
+/// `rel` and its raw path loses the prefix.
+pub(super) fn rebase_stat_entry(mut entry: Entry, rel: &RelPath, prefix: &RelPath) -> Entry {
+    let old_raw = entry.raw_path.take();
+    entry.nfc_path = rel.clone();
+    if let Some(raw_full) = old_raw {
+        if prefix.is_root() {
+            entry.set_raw_path(&raw_full);
+        } else if let Some(raw_rel) = strip_raw_prefix(&raw_full, prefix.as_str()) {
+            entry.set_raw_path(&raw_rel);
+        }
+    }
+    entry
 }
 
 pub(crate) fn strip_raw_prefix(raw: &str, prefix: &str) -> Option<String> {

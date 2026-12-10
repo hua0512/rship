@@ -12,11 +12,12 @@ The `azureblob` backend (`backend-azureblob`) implements Microsoft Azure Blob St
 <CodeTab label="SharedKey HMAC-SHA256">
 
 ```bash
+# In a terminal, rship asks for the authentication method and then the
+# Base64 account key (not echoed)
 rship auth azureblob az \
   --account myaccount \
   --container backups \
-  --access-tier Cool \
-  --key "<BASE64_STORAGE_ACCOUNT_KEY>"
+  --access-tier Cool
 
 rship about az:
 ```
@@ -25,17 +26,18 @@ rship about az:
 <CodeTab label="SAS URL & Sovereign Cloud">
 
 ```bash
-# Scoped SAS token or full SAS container/account URL
+# Scoped SAS token or full SAS container/account URL, read from a file
+# (`-` reads stdin) or from RSHIP_AUTH_AZUREBLOB_SAS_URL
 rship auth azureblob az-sas \
-  --sas-url "https://myaccount.blob.core.windows.net?sv=2023-11-03&..." \
+  --sas-url-file ~/.config/rship/az-backups.sas \
   --container backups
 
-# Custom endpoint (e.g. Azure China)
+# Custom endpoint (e.g. Azure China); account key from the environment
+export RSHIP_AUTH_AZUREBLOB_KEY="$(pass show azure/myaccount-key)"
 rship auth azureblob az-cn \
   --account myaccount \
   --container backups \
-  --endpoint https://myaccount.blob.core.chinacloudapi.cn \
-  --key "<KEY>"
+  --endpoint https://myaccount.blob.core.chinacloudapi.cn
 ```
 
 </CodeTab>
@@ -48,6 +50,8 @@ rship auth azureblob azurite --container test --use-emulator
 </CodeTab>
 </CodeTabs>
 
+Avoid `--key <VALUE>` and `--sas-url <VALUE>` on the command line: the values end up in your shell history and are visible to other users in `ps`. A SAS URL is a credential too.
+
 ## Flags Reference (`rship auth azureblob`)
 
 | Flag | Default | Description |
@@ -56,8 +60,8 @@ rship auth azureblob azurite --container test --use-emulator
 | `--account` | Conditional | Storage account name (optional with `--sas-url` or `--use-emulator`) |
 | `--container` | Optional | Default blob container name |
 | `--prefix` | Empty | Virtual directory prefix inside the container |
-| `--key` | None | Base64 SharedKey secret |
-| `--sas-url` | None | SAS query token (`?sv=...`) or full account SAS URL |
+| `--key` / `--key-file` | Prompt | Base64 SharedKey secret, or a file to read it from (`-` reads stdin). Prompted without echo in a terminal; also read from `RSHIP_AUTH_AZUREBLOB_KEY` |
+| `--sas-url` / `--sas-url-file` | None | SAS query token (`?sv=...`) or full account SAS URL, or a file to read it from; also read from `RSHIP_AUTH_AZUREBLOB_SAS_URL` |
 | `--endpoint` | `blob.core.windows.net` | Custom base URL for Azure China, Azure Gov, or mock servers |
 | `--access-tier` | Default | `Hot`, `Cool`, `Cold`, or `Archive` |
 | `--use-emulator` | `false` | Configure standard Azurite `devstoreaccount1` at `127.0.0.1:10000` |
@@ -67,4 +71,10 @@ rship auth azureblob azurite --container test --use-emulator
 
 - **Parallel Block Blob resume**: Objects `<= 16 MiB` upload in a single `PutBlob`; larger blobs upload parallel `8 MiB` blocks (`256 KiB` min to `100 MiB` max per block, up to `50,000` blocks per blob). After interruption, `GetBlockList` inspects uncommitted blocks and skips already-uploaded parts before calling `PutBlockList`.
 - **Integrity & server-side copy**: Validates `Content-MD5` end-to-end and uses `x-ms-copy-source` for server-side intra-account copies.
-- **Range reads**: Full HTTP `Range` support for `rship cat` and seekable encrypted vaults (`crypt` over `azureblob`).
+- **Range reads**: Full HTTP `Range` support for `rship cat` and seekable encrypted vaults (`crypt` over `azureblob`). Every ranged reply must carry a `Content-Range` naming exactly the requested bytes, and a read pinned to a version (`If-Match`) that gets `412` or `404` fails as "source changed".
+
+## Listing & Delete Safety
+
+- **A missing container is an error**: listing a container that does not exist fails with `NotFound` (exit code `3`) before anything is changed. A prefix with no blobs inside an existing container is still an empty listing.
+- **Incomplete listings disable deletes**: a List Blobs reply must be a complete `<EnumerationResults>` document; an `<Error>` document inside a `200`, an HTML page, or a truncated body is retried and then fails the listing. A failed later page, a repeated `NextMarker`, or a blob without a valid `Content-Length` also fails the listing, so `sync` skips deletes for the run. Blob names with a `.` or `..` segment or a NUL byte cannot be paths: they are skipped with one warning per listing giving the count.
+- **Directory deletes are never recursive**: deleting a directory marker fails with `DirectoryNotEmpty` while any other blob exists under its prefix, so the directory is kept.

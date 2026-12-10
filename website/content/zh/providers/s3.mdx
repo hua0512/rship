@@ -12,13 +12,13 @@ section: providers
 <CodeTab label="Cloudflare R2">
 
 ```bash
+# 会提示输入 Secret Access Key（输入内容不回显）
 rship auth s3 r2 \
   --provider r2 \
   --bucket backups \
   --region auto \
   --endpoint https://<ACCOUNT_ID>.r2.cloudflarestorage.com \
-  --access-key-id <ACCESS_KEY_ID> \
-  --secret-access-key <SECRET_ACCESS_KEY>
+  --access-key-id <ACCESS_KEY_ID>
 
 rship about r2:backups
 ```
@@ -27,14 +27,14 @@ rship about r2:backups
 <CodeTab label="AWS S3（环境变量 / 密钥）">
 
 ```bash
-# 从环境变量读取 AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY
+# 运行时动态解析凭据（AWS_* 环境变量、~/.aws/credentials、ECS、EC2 IMDSv2）
 rship auth s3 aws-prod \
   --provider aws \
   --bucket corp-archive \
   --region us-east-1 \
   --env-auth
 
-# 或交互/命令行直接传入密钥及可选 STS 会话令牌
+# 或保存静态密钥：在终端中运行，rship 会依次询问 Key ID 和密钥
 rship auth s3 aws-prod --provider aws --bucket corp-archive --region us-east-1
 ```
 
@@ -42,12 +42,17 @@ rship auth s3 aws-prod --provider aws --bucket corp-archive --region us-east-1
 <CodeTab label="MinIO / 自建服务">
 
 ```bash
+# 从环境变量读取密钥（从你的密钥管理工具中取值）……
+export RSHIP_AUTH_S3_SECRET_ACCESS_KEY="$(pass show minio/secret-key)"
 rship auth s3 minio \
   --provider minio \
   --bucket media \
   --endpoint http://127.0.0.1:9000 \
-  --access-key-id minioadmin \
-  --secret-access-key minioadmin
+  --access-key-id <ACCESS_KEY_ID>
+
+# ……或从文件读取（`-` 表示从标准输入读取）
+rship auth s3 minio --provider minio --bucket media --endpoint http://127.0.0.1:9000 \
+  --access-key-id <ACCESS_KEY_ID> --secret-access-key-file ~/.config/rship/minio.key
 ```
 
 </CodeTab>
@@ -64,6 +69,8 @@ rship auth s3 oss --provider oss --bucket prod-data --region oss-cn-hangzhou --p
 </CodeTab>
 </CodeTabs>
 
+不要在命令行里写 `--secret-access-key <值>` 或 `--session-token <值>`：这些值会留在 shell 历史记录里，其他用户也能通过 `ps` 看到。
+
 ## 12 个内置预设
 
 在 `rship auth s3` 中传入 `--provider <preset>` 即可选用预设；如需微调，所有字段都可以用 `--region`、`--endpoint`、`--force-path-style` 或 `--strict-sigv4` 显式覆盖。
@@ -79,7 +86,7 @@ rship auth s3 oss --provider oss --bucket prod-data --region oss-cn-hangzhou --p
 | `digitalocean` | DigitalOcean Spaces | `nyc3` | Virtual-hosted | `5 TiB` | `SHA256`、`MD5` |
 | `cos` | 腾讯云 COS | `ap-guangzhou` | Virtual-hosted | `~48.8 TiB` | `SHA256`、`MD5` |
 | `tigris` | Tigris Storage | `auto` | Virtual-hosted | `5 TiB` | 端点 `fly.storage.tigris.dev`；`CRC32C`、`SHA256`、`MD5`；支持 `If-None-Match` 与 `If-Match` |
-| `scaleway` | Scaleway Object | `fr-par` | Virtual-hosted | `5 TiB` | `SHA256`、`MD5` |
+| `scaleway` | Scaleway Object | `fr-par` | Virtual-hosted | `5 TiB` | `SHA256`、`MD5`；每次上传**最多 1,000 个分片**（rship 会自动增大分片以满足限制） |
 | `hetzner` | Hetzner Object | `fsn1` | Virtual-hosted | `5 TiB` | `SHA256`、`MD5` |
 | `generic` | Ceph / Garage / SeaweedFS | `us-east-1` | Path-style | `5 TiB` | `SHA256`、`MD5`（别名：`other`、`ceph`、`seaweedfs`、`garage`） |
 
@@ -94,17 +101,35 @@ rship auth s3 oss --provider oss --bucket prod-data --region oss-cn-hangzhou --p
 | `--region` | 预设默认值 | AWS 或对应云厂商的区域标识 |
 | `--endpoint` | 预设默认值 | 自定义端点 URL（`r2`、`minio`、`generic` 必填） |
 | `--force-path-style` | 预设默认值 | 强制路径风格 `endpoint/bucket/key`（`true`）或虚拟主机风格 `bucket.endpoint/key`（`false`） |
-| `--env-auth` | `false` | 从环境变量读取 `AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY` 和 `AWS_SESSION_TOKEN` |
+| `--access-key-id` | 交互提示 | Access Key ID（非机密；未提供任何凭据时在终端中提示输入） |
+| `--secret-access-key` | 交互提示 | Secret Access Key。在终端中省略时会提示输入且不回显；也可从 `RSHIP_AUTH_S3_SECRET_ACCESS_KEY` 读取 |
+| `--secret-access-key-file` | 无 | 从文件读取 Secret Access Key（`-` 表示从标准输入读取） |
+| `--session-token` / `--session-token-file` | 无 | 临时 STS 会话令牌（也可从 `RSHIP_AUTH_S3_SESSION_TOKEN` 读取） |
+| `--env-auth` | `false` | 运行时动态解析凭据：`AWS_*` 环境变量、`~/.aws/credentials`、ECS/EKS 容器凭据、EC2 IMDSv2 |
+| `--aws-profile` | 无 | `~/.aws/credentials` / `~/.aws/config` 中的命名 profile |
 | `--strict-sigv4` | `false` | 即使走 HTTPS 也强制计算完整请求体的 SHA-256 签名 |
 | `--storage-class` | 无 | 上传时附加 `x-amz-storage-class` 请求头（如 `STANDARD_IA`、`GLACIER`） |
+| `--sse` / `--kms-key-id` | 无 | 服务端加密：`AES256`（SSE-S3）或 `aws:kms`（SSE-KMS，可指定 KMS Key ID 或 ARN） |
 
 ## 协议细节与断点续传
 
 - **小文件直传与并发分片上传**：不超过 `16 MiB`（`single_shot_max_bytes`）的文件走单次 `PutObject`；更大的文件通过 `CreateMultipartUpload` + 并发 `UploadPart` 流式上传（默认 `--part-concurrency 4`，分片默认 `16 MiB`，最小 `5 MiB`，最多 `10,000` 片）。
-- **基于 `ListParts` 的崩溃续传**：Upload ID 以及已完成分片的 ETag 和偏移量都会写入 SQLite WAL。进程崩溃或被 `SIGKILL` 中断后，`rship` 会分页调用 `ListParts` 核对服务端已有分片，只补传缺失部分再合并提交。运行 `rship gc --all` 可中止远端残留的未完成分片上传。
+- **基于 `ListParts` 的崩溃续传**：Upload ID 以及已完成分片的 ETag 和偏移量都会写入 SQLite WAL。进程崩溃或被 `SIGKILL` 中断后，`rship` 会分页调用 `ListParts` 核对服务端已有分片，只补传缺失部分再合并提交。`rship gc` 只会在 rship 记录的上传被放弃满 30 天后才将其中止（可用 `--older-than` 调整；`--all` 会中止所有未在运行的任务记录的上传），`rship gc --remote-multipart r2:backups` 则会中止存储桶里实际存在的未完成分片上传（默认只处理 `7d` 以前的）。
 - **免去 `aws-chunked` 额外扫描**：默认模式（`PayloadSigningMode::Auto`）在 HTTPS 上传时使用 `x-amz-content-sha256: UNSIGNED-PAYLOAD`，省去一遍请求体哈希计算；仅在明文 `http://` 或开启 `--strict-sigv4` 时切换为流式 SHA-256 签名。
-- **服务端拷贝与随机区间读取**：同远端拷贝在 `5 GiB` 以内走 `CopyObject`，超过 `5 GiB` 自动切换分片 `UploadPartCopy`；`rship cat` 支持通过 HTTP `Range` 按字节偏移读取。
+- **服务端拷贝与随机区间读取**：同远端拷贝在 `512 MiB` 以内（若预设的单分片上限更小，则以该上限为准）走单次 `CopyObject`，超过后自动切换为并发分片 `UploadPartCopy`；`rship cat` 支持通过 HTTP `Range` 按字节偏移读取，每个分段响应都必须带有与请求字节完全一致的 `Content-Range`，若对象总长度不同，则按“源已变更”使本次读取失败。
+- **修改时间**：列举得到的时间会截断到整秒，与 `HeadObject` 返回值一致（MinIO、R2 和 Ceph 的列举结果精确到毫秒）。rship 0.1.x 以毫秒精度记录的基线可能导致文件被重传一次。AWS 会把分片对象的时间记为上传开始的时刻，因此在 `CompleteMultipartUpload` 之后（以及耗时超过 500 ms 的 `PutObject` 之后），rship 会多发一次 `HeadObject`，记录之后列举会显示的时间；上传到 AWS 的分片对象不会再在每次同步时被重新上传。
+- **默认启用 SSE-KMS 加密的存储桶**：这类存储桶列出的 ETag 不是 MD5。rship 每次运行会读取一次存储桶的默认加密配置（`GetBucketEncryption`），对 KMS 存储桶不再把列出的 ETag 当作 MD5。`s3:GetEncryptionConfiguration` 权限不是必需的：没有该权限时，rship 改为对一个列出的对象发送 `HeadObject` 来判断。
+- **AWS 凭据**：来自 EC2 IMDS、ECS/EKS 或 STS 的缓存凭据在刷新失败时会继续使用到临近过期，元数据服务短暂不可用不会导致传输失败。访问链路本地或回环地址上的元数据端点时永远不经过 `--proxy`。
 - **从 rclone 迁移**：现有的 `type = s3` 远端配置（含 `provider`、`endpoint`、`access_key_id`、`secret_access_key`）可直接用 `rship config import-rclone` 导入。
+
+<span id="listing--delete-safety" className="block scroll-mt-24" aria-hidden="true" />
+
+## 列举与删除的安全保障
+
+- **存储桶不存在会直接报错**：列举不存在的存储桶会以 `NotFound`（退出码 `3`）失败，不会改动任何内容。已存在的存储桶中没有对象的键前缀，依然按空列表处理。
+- **列举不完整时不执行删除**：`ListObjects` 响应必须是完整的 `<ListBucketResult>`；空的或无关的 `200` 响应体会先重试，仍然如此则列举失败；`200` 响应中的 `<Error>` 文档按错误处理；缺少有效键名或大小的条目视为错误，而不是 0 字节文件。大型列举按键区间拆分时，任一区间失败都会使整个列举失败。出现以上任一情况，该次 `sync` 都会跳过删除。
+- **无法表示为路径的键**：含有 `.` 或 `..` 路径段或 NUL 字节的键无法表示为路径。它们不会被传输、比较或删除，每次列举只打印一条带计数的警告。
+- **删除目录绝不递归**：删除目录标记时，只要其前缀下还有其他键，就会以 `DirectoryNotEmpty` 失败，目录得以保留。
 
 ## 下一步
 

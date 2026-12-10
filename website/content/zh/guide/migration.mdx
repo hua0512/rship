@@ -4,7 +4,7 @@ description: 一条命令导入现有的 rclone.conf 配置，对比 rship 与 r
 section: getting-started
 ---
 
-`rship` 可以作为 `rclone` 的低内存、崩溃安全替代方案。你不用把各个云盘重新授权一遍，直接导入现有配置即可上手，并默认获得更稳妥的并发控制和安全保护。
+`rship` 是面向传输与同步任务、内存占用较低的 `rclone` 替代方案。你不用把各个云盘重新授权一遍，直接导入现有配置即可上手。
 
 ## 交互式命令对照
 
@@ -14,7 +14,7 @@ section: getting-started
 
 ## 一条命令导入 `rclone.conf`
 
-`rship` 原生支持解析 **8 种云存储与网络协议**的 INI 配置：**Google Drive**、**S3**、**OneDrive**、**Dropbox**、**GCS**、**Azure Blob**、**WebDAV** 和 **SFTP**。`rclone.conf` 里经 AES-256-CTR 混淆的密码会自动解开，并以 `0600` 权限写入 `config.toml`。
+`rship` 可以解析全部 **8 个云存储服务**在 `rclone.conf` 中的配置：**Google Drive**、**S3**、**OneDrive**、**Dropbox**、**GCS**、**Azure Blob**、**WebDAV** 和 **SFTP**。`rclone.conf` 里经 AES-256-CTR 混淆的密码会自动解开，并以 `0600` 权限写入 `config.toml`。
 
 ```bash
 # 先试运行，确认要导入哪些远端（不会改动磁盘文件）
@@ -42,18 +42,18 @@ rship auth keyring-migrate
 
 | 对比维度 | `rclone` 默认行为 | `rship` 默认行为与保障 |
 | :--- | :--- | :--- |
-| **峰值内存** | 随 `--transfers` 和分片缓冲快速上涨（4 路并发上传 GDrive 可达 `315 MiB`） | `BufferPool` 字节信号量硬上限（`<= 64 MiB` RSS；实际云盘传输通常在 `16–22 MiB`） |
-| **崩溃恢复** | 遇到 `SIGKILL` 后，未提交的文件或分片需要重传 | SQLite WAL 记录操作意图并做异常提交核对，断点续传零重复文件 |
-| **同步误删保护** | 目录遍历部分出错时，若未额外设防可能误删目标文件 | **目录完整遍历保护**：任一分页失败即中止全部删除；默认 `--delete-after` 并支持 `--max-delete` 阈值熔断 |
-| **双向同步冲突** | 需按命令自行指定冲突处理方式 | 三树 `bisync` 默认使用 `keep-both`，绝不静默覆盖并发修改 |
+| **峰值内存** | 随 `--transfers` 和分片大小上涨（rclone v1.60.1-DEV 以 `--drive-chunk-size 64M` 并行上传 4×64 MiB 到 Google Drive 时为 `374.5 MiB`） | 传输缓冲池 `BufferPool` 有上限（默认 `16 MiB`）；在[有测试设限的场景](/benchmarks/#where-the-64-mib-figure-holds)中峰值 RSS 低于 64 MiB，但有已知例外，例如超大目录对的首次 `bisync` |
+| **崩溃恢复** | 遇到 `SIGKILL` 后，未提交的文件或分片需要重传 | SQLite WAL 记录操作意图；提交结果不确定时，先与目标端核对再决定是否重试 |
+| **同步误删保护** | 默认在传输完成后删除；列举出错时的处理方式请参考其文档 | 源路径不存在时任务直接失败；列举失败或不完整时不做任何删除；目录永远不会被递归删除；其余情况可用 `--max-delete` 限制 |
+| **双向同步冲突** | 需按命令自行指定冲突处理方式 | 三树 `bisync` 默认使用 `keep-both`；同一路径对的首次运行只合并、不删除 |
 | **Google Drive 750 GiB 配额** | 遇到 `userRateLimitExceeded` 会持续重试并阻塞任务 | 开启 `--drive-stop-on-upload-limit` 后立即返回 `QuotaExceeded`，方便配合 `FailoverPool` 切号 |
 | **分发形态** | Go 运行时二进制 | 单个自包含 Rust 原生二进制 |
 
 ## 什么时候适合用 `rship`，什么时候继续留用 `rclone`
 
-`rship` 刻意聚焦在 10 种主流协议的高可靠传输上，并不打算把 `rclone` 的所有周边功能都照搬一遍：
+`rship` 聚焦在内置 10 种后端之间的传输与同步上，并不打算把 `rclone` 的所有周边功能都照搬一遍：
 
-- **适合直接切换 `rship`**：小内存 VPS 或 Docker 容器需要把 RSS 压在 `64 MiB` 以内；看重 `SIGKILL` 后零重复断点续传；需要默认 `keep-both` 不丢数据的双向同步；需要按字节区间随机读取加密归档；或者想在 Rust 服务里直接嵌入传输引擎。
+- **适合直接切换 `rship`**：在小内存 VPS 或 Docker 容器上运行；需要在 `SIGKILL` 之后也能续传；需要冲突时保留双方版本（`keep-both`）的三树双向同步；需要按字节区间随机读取的客户端加密；或者想在 Rust 服务里直接嵌入传输引擎。
 - **建议继续保留 `rclone`**：重度依赖 `rclone mount`（FUSE / WinFsp 挂载本地盘）、需要 `rcd` Web 控制台或远程 API、必须原地读写存量 `rclone crypt` 密文桶，或者用到了这 10 种内置驱动之外的小众网盘。
 
 <span id="production-headless-mapping" className="block scroll-mt-24" aria-hidden="true" />

@@ -102,6 +102,35 @@ impl RshipClient {
         )
     }
 
+    /// Start building a directory transfer whose mode is chosen at run time (the same as
+    /// [`Self::copy`], [`Self::sync`] or [`Self::move_path`] for that `mode`).
+    pub fn transfer(
+        &self,
+        mode: JobMode,
+        src: impl Into<TransferTarget>,
+        dst: impl Into<TransferTarget>,
+    ) -> TransferBuilder<'_> {
+        TransferBuilder::new(self, mode, src.into(), dst.into(), TransferShape::Directory)
+    }
+
+    /// Start building a single-file transfer whose mode is chosen at run time (the same as
+    /// [`Self::copy_file`] or [`Self::move_file`] for [`JobMode::Copy`] and
+    /// [`JobMode::Move`]).
+    pub fn transfer_file(
+        &self,
+        mode: JobMode,
+        src: impl Into<TransferTarget>,
+        dst: impl Into<TransferTarget>,
+    ) -> TransferBuilder<'_> {
+        TransferBuilder::new(
+            self,
+            mode,
+            src.into(),
+            dst.into(),
+            TransferShape::SingleFile,
+        )
+    }
+
     /// Start building a direct-stat batch `copy_files` transfer over an explicit list of relative
     /// file paths (skips full directory listing and requires no sync diff index).
     pub fn copy_files<I, S>(

@@ -19,6 +19,26 @@ use crate::types::{
 
 pub type EntryStream = Pin<Box<dyn Stream<Item = Result<Entry>> + Send>>;
 
+/// Result of [`StorageBackend::delete_batch_detailed`].
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct DeleteBatchOutcome {
+    /// Paths that failed to delete, with why (as [`StorageBackend::delete_batch`]).
+    pub failures: Vec<(BackendPath, Error)>,
+    /// Paths that did not exist when the delete ran, so nothing was deleted there. Only
+    /// backends that can tell report these; the others report none.
+    pub already_gone: Vec<BackendPath>,
+}
+
+impl DeleteBatchOutcome {
+    pub fn new(failures: Vec<(BackendPath, Error)>, already_gone: Vec<BackendPath>) -> Self {
+        Self {
+            failures,
+            already_gone,
+        }
+    }
+}
+
 /// One lexicographically ascending UTF-8 page returned by
 /// [`StorageBackend::list_ordered_page`] for zero-disk streaming merge-join.
 #[derive(Debug, Clone, Default)]
@@ -449,9 +469,28 @@ pub trait StorageBackend: Send + Sync {
 
     /// Stream entries under `prefix`. Implementations must respect `filter`
     /// directory pruning where applicable and never collect full trees in RAM.
+    ///
+    /// # Missing roots
+    ///
+    /// Listing a `prefix` that does not exist is an error, not an empty listing. The call
+    /// itself must return `Err` with [`crate::ErrorKind::NotFound`] (not a stream whose first
+    /// item is that error):
+    ///
+    /// - on backends with real directories (local, SFTP, WebDAV, Google Drive, Dropbox,
+    ///   OneDrive, ...) when the configured root or any component of `prefix` is missing;
+    /// - on object stores (S3, GCS, Azure Blob) when the bucket or container itself is
+    ///   missing. A key prefix with no objects inside an existing bucket is legitimately
+    ///   empty and lists as an empty stream.
+    ///
+    /// An existing empty directory lists as an empty stream. The engine relies on this to
+    /// tell "nothing there" from "wrong path": `NotFound` on a sync source fails the run
+    /// before any mutation, and `NotFound` on a destination is treated as an empty
+    /// destination that the run creates. See `rship_core::conformance::assert_missing_root_is_not_found`.
     async fn list_stream(&self, prefix: &RelPath, recursive: bool) -> Result<EntryStream>;
 
     /// Stream entries under `prefix` using extensible [`ListOptions`] (recursive, max_depth, dir_pruner).
+    ///
+    /// Same missing-root contract as [`Self::list_stream`].
     async fn list_with_options(
         &self,
         prefix: &RelPath,
@@ -524,13 +563,33 @@ pub trait StorageBackend: Send + Sync {
 
     async fn mkdir(&self, path: &RelPath) -> Result<()>;
 
+    /// Delete one file, symlink or directory.
+    ///
+    /// Deleting a path that does not exist succeeds (idempotent).
+    ///
+    /// # Directories are never deleted recursively
+    ///
+    /// When the target is a directory (or an object-store directory marker), `delete` must
+    /// fail with [`crate::ErrorKind::DirectoryNotEmpty`] if the directory has any child,
+    /// including children the backend's own listing would hide (staging files, trashed or
+    /// hidden items, keys under the marker's prefix). Only an empty directory is removed.
+    /// This holds whether or not `path.kind` says `Directory`.
+    ///
+    /// The engine deletes destination-only directories deepest first after their contents,
+    /// and treats `DirectoryNotEmpty` there as "kept", not as a run error, so a backend that
+    /// refuses is always safe. A backend whose native folder delete is recursive (Drive
+    /// trash, Dropbox `delete_v2`, OneDrive, WebDAV `DELETE` on a collection) must check for
+    /// children first. Callers that really want a subtree gone remove its children
+    /// explicitly first (`rship purge`, `--force-type-replace`). See
+    /// `rship_core::conformance::assert_dir_delete_is_non_recursive`.
     async fn delete(&self, path: &BackendPath) -> Result<()>;
 
     /// Delete a batch of paths (files or directory markers).
     ///
     /// Backends with native bulk-delete APIs (e.g., S3 `DeleteObjects`, up to 1,000 keys/request)
     /// override this method. The default executes bounded concurrent `delete()` calls (16 in flight).
-    /// Returns `(path, error)` entries ONLY for items that failed to delete.
+    /// Returns `(path, error)` entries ONLY for items that failed to delete. Directory entries
+    /// follow the same non-recursive contract as [`Self::delete`].
     async fn delete_batch(&self, paths: &[BackendPath]) -> Result<Vec<(BackendPath, Error)>> {
         if paths.is_empty() {
             return Ok(Vec::new());
@@ -547,6 +606,17 @@ pub trait StorageBackend: Send + Sync {
             .collect::<Vec<_>>()
             .await;
         Ok(failures)
+    }
+
+    /// [`Self::delete_batch`], also naming the paths that were already gone (deleting them
+    /// still succeeds: `delete` is idempotent). The engine uses this to report only what a
+    /// run actually deleted. The default cannot tell and names none; a backend that learns
+    /// whether each path existed (the local filesystem does) overrides it.
+    async fn delete_batch_detailed(&self, paths: &[BackendPath]) -> Result<DeleteBatchOutcome> {
+        Ok(DeleteBatchOutcome::new(
+            self.delete_batch(paths).await?,
+            Vec::new(),
+        ))
     }
 
     /// Compute or fetch a file's checksum when supported.

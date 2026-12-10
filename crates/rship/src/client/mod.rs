@@ -3,22 +3,23 @@
 
 mod bisync;
 mod builder;
+mod job;
 mod ops;
 mod resolve;
+mod settings;
 mod slots;
 mod transfer;
 
-pub use bisync::BisyncBuilder;
+pub use bisync::{BisyncBuilder, PreparedBisync};
 pub use builder::ClientBuilder;
-pub use transfer::TransferBuilder;
+pub use transfer::{PreparedTransfer, TransferBuilder};
 
 use rship_core::backend::StorageBackend;
 use rship_core::buffer::BufferPool;
 use rship_core::clock::Clock;
 use rship_core::path::{RelPath, TargetPath};
 use rship_core::state::{
-    DeltaInventoryStore, InProcessScopeLocker, JournalStore, MemoryJournalStore, MemorySyncIndex,
-    ScopeLocker, SyncDiffIndex,
+    DeltaInventoryStore, InProcessScopeLocker, JournalStore, MemoryJournalStore, ScopeLocker,
 };
 use rship_core::types::{Entry, FsyncMode};
 use rship_core::{Error, Result};
@@ -252,6 +253,11 @@ pub(super) struct ActiveJobGuard {
 impl Drop for ActiveJobGuard {
     fn drop(&mut self) {
         if self.inner.active_jobs.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // Idle: let `rship gc --prune-baselines` prune the pairs this client used.
+            #[cfg(feature = "sqlite")]
+            if let Some(actor) = self.inner.state_actor.get_if_init() {
+                actor.release_idle_baselines();
+            }
             self.inner.shutdown_notify.notify_waiters();
         }
     }
@@ -261,6 +267,8 @@ pub(super) struct ClientParts {
     pub(super) app_cfg: AppConfig,
     pub(super) paths: AppPaths,
     pub(super) runtime_options: RuntimeOptions,
+    pub(super) explicit_copy_links: Option<bool>,
+    pub(super) explicit_fsync_mode: Option<FsyncMode>,
     pub(super) memory_creds: InMemoryCredentials,
     pub(super) ephemeral: bool,
     #[cfg(feature = "sqlite")]
@@ -280,6 +288,10 @@ struct ClientInner {
     app_cfg: AppConfig,
     paths: AppPaths,
     runtime_options: RuntimeOptions,
+    /// `copy_links` / `fsync_mode` of [`Self::runtime_options`] when set on the
+    /// [`ClientBuilder`], which then win over the config's in transfers.
+    explicit_copy_links: Option<bool>,
+    explicit_fsync_mode: Option<FsyncMode>,
     memory_creds: InMemoryCredentials,
     ephemeral: bool,
     #[cfg(feature = "sqlite")]
@@ -363,6 +375,8 @@ impl RshipClient {
                 app_cfg: parts.app_cfg,
                 paths: parts.paths,
                 runtime_options: parts.runtime_options,
+                explicit_copy_links: parts.explicit_copy_links,
+                explicit_fsync_mode: parts.explicit_fsync_mode,
                 memory_creds: parts.memory_creds,
                 ephemeral: parts.ephemeral,
                 #[cfg(feature = "sqlite")]
@@ -410,6 +424,8 @@ impl RshipClient {
     /// `sync`/`copy`/`bisync` scans. For very large directory trees (100k+ entries), either
     /// use a persistent client or configure [`ClientBuilder::ephemeral_index_dir`] (requires
     /// the `sqlite` feature) to spill the diff index to temporary disk.
+    ///
+    /// [`MemorySyncIndex`]: rship_core::state::MemorySyncIndex
     #[cfg_attr(not(feature = "sqlite"), allow(rustdoc::broken_intra_doc_links))]
     pub fn ephemeral() -> Result<Self> {
         ClientBuilder::new().ephemeral().build()
@@ -423,6 +439,16 @@ impl RshipClient {
     /// Access the process-level runtime overrides active on this client.
     pub fn runtime_options(&self) -> &RuntimeOptions {
         &self.inner.runtime_options
+    }
+
+    /// The `copy_links` set on the [`ClientBuilder`], if it was.
+    pub(super) fn explicit_copy_links(&self) -> Option<bool> {
+        self.inner.explicit_copy_links
+    }
+
+    /// The `fsync_mode` set on the [`ClientBuilder`], if it was.
+    pub(super) fn explicit_fsync_mode(&self) -> Option<FsyncMode> {
+        self.inner.explicit_fsync_mode
     }
 
     /// Access the resolved config/state directory layout.
@@ -509,11 +535,12 @@ impl RshipClient {
     }
 
     /// Run a throttled, provider-agnostic state-directory housekeeping pass using `policy`
-    /// (sweeping stale `runs/`, `locks/`, expired `operations`, old terminal `jobs`, and
-    /// empty leftover `inventory/` shards).
+    /// (sweeping stale `<state_dir>/runs/` and `locks/`, dead and abandoned `operations`,
+    /// old `jobs`, and empty leftover `inventory/` shards). Rows of a job that any process
+    /// is running are never touched.
     ///
-    /// No-op in ephemeral mode (except sweeping `ephemeral_index_dir` when configured) or
-    /// when a pass ran within `policy.min_interval`.
+    /// In ephemeral mode only `<ephemeral_index_dir>/rship-runs/` is swept (when configured);
+    /// a pass is skipped when one ran within `policy.min_interval`.
     #[cfg(feature = "sqlite")]
     pub async fn run_maintenance(
         &self,
@@ -523,9 +550,9 @@ impl RshipClient {
             return Ok(rship_state::MaintenanceReport::default());
         }
         if self.inner.ephemeral {
-            if let Some(dir) = &self.inner.ephemeral_index_dir {
+            if let Some(runs_dir) = self.ephemeral_runs_dir() {
                 let swept_runs = rship_state::sync_index::sweep_stale_runs_with_min_age_async(
-                    dir.clone(),
+                    runs_dir,
                     policy.run_min_age,
                 )
                 .await;
@@ -552,16 +579,47 @@ impl RshipClient {
         )
         .await?;
         if report.ran
-            && let Some(dir) = &self.inner.ephemeral_index_dir
-            && dir != &self.inner.paths.ephemeral_dir()
+            && let Some(runs_dir) = self.ephemeral_runs_dir()
+            && runs_dir != self.inner.paths.ephemeral_dir()
         {
             report.swept_runs += rship_state::sync_index::sweep_stale_runs_with_min_age_async(
-                dir.clone(),
+                runs_dir,
                 policy.run_min_age,
             )
             .await;
         }
         Ok(report)
+    }
+
+    /// `<ephemeral_index_dir>/rship-runs`: the directory rship owns inside a caller-supplied
+    /// index directory (the caller's directory itself is never swept).
+    #[cfg(feature = "sqlite")]
+    fn ephemeral_runs_dir(&self) -> Option<PathBuf> {
+        self.inner
+            .ephemeral_index_dir
+            .as_ref()
+            .map(|dir| dir.join(rship_state::DEDICATED_RUNS_SUBDIR))
+    }
+
+    /// Mark `job_id` as running for the rest of this process's work on it, by taking its
+    /// liveness lock `<state_dir>/locks/jobs/<job>.lock` ([`rship_state::JobLock`]).
+    ///
+    /// While the returned lock is held, `rship gc` (even `--all`) and automatic maintenance in
+    /// any process leave the job's journal rows alone, and `rship status` shows the job as
+    /// running; a `running` job whose lock is free is shown as interrupted. The transfer and
+    /// bisync builders take it automatically; call this when driving the engine directly.
+    ///
+    /// Returns `Ok(None)` when this client keeps no on-disk journal (ephemeral or in-memory
+    /// journal), and [`ErrorKind::LockBusy`](rship_core::ErrorKind::LockBusy) when another
+    /// process is running the same job.
+    #[cfg(feature = "sqlite")]
+    pub async fn acquire_job_lock(&self, job_id: &str) -> Result<Option<rship_state::JobLock>> {
+        if self.inner.ephemeral || self.inner.memory_journal.is_some() {
+            return Ok(None);
+        }
+        rship_state::JobLock::acquire(&self.inner.paths.state_dir, job_id)
+            .await
+            .map(Some)
     }
 
     /// Best-effort in-process and cross-process throttled housekeeping using
@@ -574,6 +632,8 @@ impl RshipClient {
         if self.inner.shutting_down.load(Ordering::Acquire) {
             return;
         }
+        // Callers hold their job's liveness lock (see `acquire_job_lock`) before this runs,
+        // so the pass never prunes the rows the job is about to resume from.
         if self.inner.ephemeral && self.inner.ephemeral_index_dir.is_none() {
             return;
         }
@@ -709,25 +769,6 @@ impl RshipClient {
             ctx
         };
         ctx
-    }
-
-    pub(super) fn open_sync_index(&self, job_id: &str) -> Result<Arc<dyn SyncDiffIndex>> {
-        #[cfg(feature = "sqlite")]
-        {
-            if let Some(dir) = &self.inner.ephemeral_index_dir {
-                return Ok(Arc::new(rship_state::SqliteSyncIndex::open_temp(
-                    dir, job_id,
-                )?));
-            }
-            if !self.inner.ephemeral {
-                return Ok(Arc::new(rship_state::SqliteSyncIndex::open_temp(
-                    &self.inner.paths.ephemeral_dir(),
-                    job_id,
-                )?));
-            }
-        }
-        let _ = job_id;
-        Ok(Arc::new(MemorySyncIndex::new()))
     }
 }
 

@@ -10,6 +10,19 @@
 //!    with an internal pinned sleep reset strictly on non-empty chunks (`len > 0`)
 //!    plus an optional independent total deadline.
 //!
+//! # Bandwidth pacing is not a stall
+//!
+//! Under `--bwlimit`, one token bucket paces every stream, so with many streams each one
+//! may wait longer than the stall timeout between pieces. When a paced upload body returns
+//! `Pending` only because it is waiting for tokens, [`WatchedByteStream`] records the end of
+//! that wait ([`ProgressHandle::note_pacing_until`]) and [`ProgressWatchdog::run`] does not
+//! fire before `end of wait + stall_timeout`. Once the wait is over, a body that is not
+//! pulled again (a blackholed socket) trips the stall timeout as usual.
+//!
+//! Downloads need no exemption: [`StallWatchdogStream`] only checks its deadline when the
+//! consumer polls and the network has nothing, so a consumer that pauses (the throttle sits
+//! outside the download watchdog) fails only if no bytes arrived for the whole window.
+//!
 //! # Known limitation: the tail of an upload body
 //!
 //! Byte progress is measured where the body is handed to hyper, not where it leaves the
@@ -40,6 +53,8 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::{Instant, Sleep};
 
+use rship_core::bandwidth::{note_poll_pacing_deadline, take_poll_pacing_deadline};
+
 /// Default timeout allowed after upload body EOF while waiting for server-side
 /// assembly/finalization (e.g. Drive/OneDrive final fragment, Nextcloud assembly, SSE-KMS).
 pub const DEFAULT_DATA_FINALIZE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -51,6 +66,9 @@ pub struct ProgressHandle {
     bytes: Arc<AtomicU64>,
     body_eof: Arc<AtomicBool>,
     notify: Arc<Notify>,
+    /// End of the latest bandwidth-pacing wait, in nanoseconds after `epoch` (0 = none).
+    pacing_until_ns: Arc<AtomicU64>,
+    epoch: Instant,
 }
 
 impl ProgressHandle {
@@ -59,7 +77,23 @@ impl ProgressHandle {
             bytes: Arc::new(AtomicU64::new(0)),
             body_eof: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
+            pacing_until_ns: Arc::new(AtomicU64::new(0)),
+            epoch: Instant::now(),
         }
+    }
+
+    /// Record that the upload body is waiting for bandwidth tokens until `deadline`.
+    /// [`ProgressWatchdog::run`] does not count that wait as a stall.
+    pub fn note_pacing_until(&self, deadline: Instant) {
+        let ns = deadline.saturating_duration_since(self.epoch).as_nanos();
+        let ns = u64::try_from(ns).unwrap_or(u64::MAX).max(1);
+        self.pacing_until_ns.fetch_max(ns, Ordering::AcqRel);
+    }
+
+    /// End of the latest bandwidth-pacing wait recorded by [`Self::note_pacing_until`].
+    pub fn pacing_until(&self) -> Option<Instant> {
+        let ns = self.pacing_until_ns.load(Ordering::Acquire);
+        (ns != 0).then(|| self.epoch + Duration::from_nanos(ns))
     }
 
     /// Record forward byte progress. Zero-byte ticks are deliberately ignored so
@@ -117,8 +151,11 @@ impl ProgressWatchdog {
 
     /// Override the post-body-EOF finalize timeout used while waiting for server
     /// upload assembly/finalization after the last request body chunk is sent.
+    ///
+    /// The finalize timeout is never shorter than the stall timeout: a value below it is
+    /// raised to the stall timeout.
     pub fn with_finalize_timeout(mut self, finalize_timeout: Duration) -> Self {
-        self.finalize_timeout = finalize_timeout;
+        self.finalize_timeout = finalize_timeout.max(self.stall_timeout);
         self
     }
 
@@ -250,9 +287,17 @@ impl ProgressWatchdog {
                             active_sleep.as_mut().reset(Instant::now() + finalize_timeout);
                         } else {
                             let now_bytes = progress.total_bytes();
+                            let paced_until = progress
+                                .pacing_until()
+                                .map(|until| until + stall_timeout)
+                                .filter(|deadline| *deadline > Instant::now());
                             if now_bytes != last_seen {
                                 last_seen = now_bytes;
                                 active_sleep.as_mut().reset(Instant::now() + stall_timeout);
+                            } else if let Some(deadline) = paced_until {
+                                // Waiting for bandwidth tokens is not a stall: allow a full
+                                // stall window after the pacing wait ends.
+                                active_sleep.as_mut().reset(deadline);
                             } else {
                                 return Err(Error::new(
                                     ErrorKind::Timeout,
@@ -289,8 +334,9 @@ impl ProgressWatchdog {
 }
 
 /// Adapter around an upload `ByteStream` that notifies a [`ProgressHandle`] on
-/// every non-empty `Bytes` chunk pulled by the HTTP client and signals body EOF
-/// once the underlying stream terminates.
+/// every non-empty `Bytes` chunk pulled by the HTTP client, signals body EOF
+/// once the underlying stream terminates, and reports `--bwlimit` pacing waits (see the
+/// module docs).
 pub struct WatchedByteStream<S> {
     inner: S,
     progress: ProgressHandle,
@@ -304,7 +350,11 @@ where
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.as_mut().get_mut();
-        match Pin::new(&mut this.inner).poll_next(cx) {
+        // Bracket the inner poll so the pacing deadline read below belongs to it.
+        let _ = take_poll_pacing_deadline();
+        let polled = Pin::new(&mut this.inner).poll_next(cx);
+        let paced_until = take_poll_pacing_deadline();
+        match polled {
             Poll::Ready(Some(Ok(chunk))) => {
                 this.progress.record_bytes(chunk.len());
                 Poll::Ready(Some(Ok(chunk)))
@@ -312,6 +362,14 @@ where
             Poll::Ready(None) => {
                 this.progress.mark_body_eof();
                 Poll::Ready(None)
+            }
+            Poll::Pending => {
+                if let Some(until) = paced_until {
+                    this.progress.note_pacing_until(until);
+                    // Keep it visible to any enclosing wrapper polling this stream.
+                    note_poll_pacing_deadline(until);
+                }
+                Poll::Pending
             }
             other => other,
         }
@@ -511,6 +569,91 @@ mod tests {
         let err = watched.next().await.unwrap().unwrap_err();
         assert_eq!(err.kind, ErrorKind::Timeout);
         assert!(err.message.contains("total timeout"));
+    }
+
+    /// Finding 4: many streams sharing one low `--bwlimit` bucket each see long gaps between
+    /// 64 KiB pieces. Time spent waiting for bandwidth tokens is not a network stall.
+    #[tokio::test(start_paused = true)]
+    async fn upload_watchdog_ignores_time_spent_waiting_for_bwlimit_tokens() {
+        use rship_core::bandwidth::BandwidthLimiter;
+        use rship_core::engine::CancelFlag;
+        use rship_core::source::ByteStream;
+
+        // 8 streams share 64 KiB/s: each stream gets a 64 KiB piece roughly every 8 s,
+        // which is longer than the 5 s stall timeout.
+        let limiter = BandwidthLimiter::new(64 * 1024).unwrap();
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let limiter = limiter.clone();
+            tasks.push(tokio::spawn(async move {
+                let data = Bytes::from(vec![0u8; 512 * 1024]);
+                let raw: ByteStream = Box::pin(futures::stream::once(async move { Ok(data) }));
+                let paced = limiter.wrap_stream(raw, CancelFlag::new());
+                let wd = ProgressWatchdog::new(Duration::from_secs(5), None);
+                let mut body = wd.watch_upload_stream(paced);
+                wd.run(async move {
+                    let mut sent = 0usize;
+                    while let Some(chunk) = body.next().await {
+                        sent += chunk?.len();
+                    }
+                    Ok::<usize, Error>(sent)
+                })
+                .await
+            }));
+        }
+        for task in tasks {
+            let sent = task.await.unwrap().expect("paced upload must not stall");
+            assert_eq!(sent, 512 * 1024);
+        }
+    }
+
+    /// Finding 4 (safety): once the pacing wait is over, a body that is not pulled again
+    /// (e.g. hyper blocked on a blackholed socket) still trips the stall timeout.
+    #[tokio::test(start_paused = true)]
+    async fn upload_watchdog_still_fires_after_a_pacing_wait_ends() {
+        use rship_core::bandwidth::BandwidthLimiter;
+        use rship_core::engine::CancelFlag;
+        use rship_core::source::ByteStream;
+
+        let limiter = BandwidthLimiter::new(16 * 1024).unwrap();
+        let data = Bytes::from(vec![0u8; 1024 * 1024]);
+        let raw: ByteStream = Box::pin(futures::stream::once(async move { Ok(data) }));
+        let paced = limiter.wrap_stream(raw, CancelFlag::new());
+        let wd = ProgressWatchdog::new(Duration::from_secs(5), None);
+        let mut body = wd.watch_upload_stream(paced);
+        let started = Instant::now();
+        let err = wd
+            .run(async move {
+                // Pull one piece, then poll once more (pacing wait of ~4 s), then stop
+                // pulling for good.
+                body.next().await.unwrap()?;
+                let _ = futures::poll!(body.next());
+                std::future::pending::<Result<()>>().await
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Timeout);
+        assert!(err.message.contains("stalled"), "{err}");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed <= Duration::from_secs(20),
+            "stall must fire soon after the pacing wait ends, took {elapsed:?}"
+        );
+    }
+
+    /// Finding 4 (downloads): the download watchdog only fires when the consumer finds no
+    /// data; a consumer that pauses (bwlimit pacing outside the watchdog) is not a stall.
+    #[tokio::test(start_paused = true)]
+    async fn download_watchdog_does_not_count_consumer_pauses() {
+        let raw =
+            futures::stream::iter((0..4).map(|_| Ok::<Bytes, Error>(Bytes::from(vec![1u8; 64]))));
+        let mut watched = StallWatchdogStream::new(Box::pin(raw), Duration::from_secs(5), None);
+        for _ in 0..4 {
+            assert!(watched.next().await.unwrap().is_ok());
+            // The consumer (e.g. a bwlimit pacing sleep) pauses far longer than the stall.
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+        assert!(watched.next().await.is_none());
     }
 
     #[tokio::test(start_paused = true)]

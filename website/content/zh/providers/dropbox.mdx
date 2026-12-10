@@ -30,19 +30,29 @@ rship auth keyring-migrate
 rship about dbx:
 ```
 
+如果你的应用有 App Secret，可以让 rship 提示输入（不带参数运行即进入完整交互配置），或通过 `RSHIP_AUTH_DROPBOX_CLIENT_SECRET`、`--client-secret-file` 传入。不要在命令行里写 `--client-secret <值>` 或 `--access-token <值>`：这些值会留在 shell 历史记录里，其他用户也能通过 `ps` 看到。
+
 ## 参数参考（`rship auth dropbox`）
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `<REMOTE>` | — | 远端别名（如 `dropbox`、`work-dbx`） |
 | `--client-id` | 交互提示 | Dropbox App Console 里的 App Key |
-| `--client-secret` | 无 | 可选的 App Secret（公开桌面 PKCE 应用可留空） |
+| `--client-secret` / `--client-secret-file` | 无 | 可选的 App Secret（公开桌面 PKCE 应用可留空），或从文件读取（`-` 表示从标准输入读取）；也可从 `RSHIP_AUTH_DROPBOX_CLIENT_SECRET` 读取 |
 | `--root-path` | `/` | Dropbox 内的操作根目录（如 `/backups`） |
-| `--access-token` | 无 | 直接传入 Bearer 令牌，用于 CI 或自动化测试 |
+| `--access-token` / `--access-token-file` | 无 | 直接传入 Bearer 令牌（用于 CI 或自动化测试），或从文件读取；也可从 `RSHIP_AUTH_DROPBOX_ACCESS_TOKEN` 读取 |
 
 ## 协议细节
 
 - **4 MiB 对齐的上传会话**：不超过 `4 MiB` 的文件直接走 `/files/upload`；更大的文件通过 `upload_session/start`、`append_v2` 和 `finish` 分片上传，默认分片 `48 MiB`（`12 × 4 MiB`，低于 Dropbox 单次 `148 MiB` 安全上限），所有非末尾分片严格按 `4 MiB` 对齐。
 - **基于 `incorrect_offset` 的断线恢复**：进程重启或网络中断后如果发现偏移量不一致，`rship` 会根据服务端返回的 `correct_offset` 自动校正，从精确边界继续传，避免重复上传。
 - **原生 `dropbox_content_hash`**：内置 Dropbox 4 MiB 块 SHA-256 哈希树计算，`rship check` 和去重无需把文件重新拉回本地即可完成逐字节一致性校验。
-- **服务端拷贝与批量删除**：同网盘拷贝调用 `files/copy_v2`，`rship sync` 与 `delete` 则使用 `delete_batch` 批量删除。
+- **服务端拷贝与批量删除**：同网盘拷贝调用 `files/copy_v2`。批量删除会先逐个查询路径（每次 16 个）：文件合并进一次 `delete_batch` 调用，文件夹走下文带检查的单个删除，已不存在的路径视为删除成功。
+
+<span id="listing--delete-safety" className="block scroll-mt-24" aria-hidden="true" />
+
+## 列举与删除的安全保障
+
+- **路径不存在会直接报错**：列举不存在的路径（包括所配置的 `--root-path`）会以 `NotFound`（退出码 `3`）失败，不会改动任何内容。
+- **列举不完整时不执行删除**：路径无法表示或位于根目录之外的条目会作为列举错误上报，而不是被悄悄丢弃。在远端配置中设置 `shared_folders = true` 时，共享文件夹列举（`sharing/list_folders`，现在会读取第 1,000 条之后的结果）失败同样算作列举错误。出现以上任一情况，该次 `sync` 都会跳过删除。
+- **删除文件夹绝不递归**：Dropbox 的 `delete_v2` 会连同文件夹内的所有内容一起删除，而列举结果不包含无法下载的文件（如 Google 文档和 Paper 文档）。删除文件夹之前，rship 会以 `include_non_downloadable_files = true` 列举该文件夹，只要里面还有内容就保留。由于 Dropbox 不提供非递归的文件夹删除，在检查与删除之间的短暂窗口内新加入的文件会随文件夹一起被删除。

@@ -289,6 +289,42 @@ pub fn format_duration_human(d: Duration) -> String {
     }
 }
 
+/// How many planned transfers and how many planned deletions a human dry run lists before
+/// summarising the rest as "… and N more".
+pub const PLAN_LIST_LIMIT: usize = 50;
+
+/// `"1 file"`, `"3 files"`.
+pub fn plural(n: u64, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// List at most [`PLAN_LIST_LIMIT`] of a dry run's planned deletions (directories end in
+/// `/`), then how many more of `total` there are.
+pub fn print_planned_deletions(
+    st: &Style,
+    items: &[rship_core::engine::DeletedEntry],
+    total: u64,
+) -> anyhow::Result<()> {
+    let shown = items.len().min(PLAN_LIST_LIMIT);
+    for item in &items[..shown] {
+        let dir = if item.kind == rship_core::types::EntryKind::Directory {
+            "/"
+        } else {
+            ""
+        };
+        outln!(
+            "    {}  {}{dir}",
+            st.warn(&format!("{:<8}", "delete")),
+            item.path
+        )?;
+    }
+    let more = total.saturating_sub(shown as u64);
+    if more > 0 {
+        outln!("    {}", st.dim(&format!("… and {more} more to delete")))?;
+    }
+    Ok(())
+}
+
 /// Format average transfer throughput (`42.8 MiB/s`), returning `None` for zero bytes/time.
 pub fn format_rate(bytes: u64, elapsed: Duration) -> Option<String> {
     let secs = elapsed.as_secs_f64();

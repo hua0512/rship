@@ -439,6 +439,14 @@ async fn s3_to_s3_auto_baseline_skips_head_object_and_baseline_writes_on_single_
             .split_once('/')
             .map(|(_, k)| k)
             .unwrap_or("");
+        if method == Method::GET && uri.query().unwrap_or("").contains("encryption") {
+            return (
+                StatusCode::OK,
+                [("content-type", "application/xml")],
+                "<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>",
+            )
+                .into_response();
+        }
         if method == Method::GET && uri.query().unwrap_or("").contains("list-type=2") {
             let g = st.objects.lock().unwrap();
             let mut xml = String::from(
@@ -463,6 +471,10 @@ async fn s3_to_s3_auto_baseline_skips_head_object_and_baseline_writes_on_single_
                 return Response::builder()
                     .status(StatusCode::PARTIAL_CONTENT)
                     .header("content-length", d.len().to_string())
+                    .header(
+                        "content-range",
+                        format!("bytes 0-{}/{}", d.len() - 1, d.len()),
+                    )
                     .header("etag", etag.as_str())
                     .body(Body::from(d.clone()))
                     .unwrap();

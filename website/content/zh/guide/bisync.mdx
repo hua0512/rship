@@ -14,28 +14,49 @@ section: core
 
 1. **Tree A** — `path_a` 的当前目录快照，写入临时索引库 `SqliteSyncIndex`。
 2. **Tree B** — `path_b` 的当前目录快照，并发写入同一有界索引。
-3. **Merge-Base O** — 存于 `state.db` 的双端基线表 `sync_baseline`，记录上一次成功同步后双方达成一致的状态。
+3. **Merge-Base O** — 按路径对存放在 `<state_dir>/baselines/` 下的双端基线 `sync_baseline`，记录上一次成功同步后双方达成一致的状态；该路径对的双向同步状态保存在 `journal.db` 中。
 
 因为同时保存了双端的基线指纹，哪怕面对 S3 这类把 `LastModified` 记为上传时间而非源文件修改时间的对象存储，也不会误判文件变更。
 
-## 首次建立基线（`--resync`）
+<span id="first-run-and---resync" className="block scroll-mt-24" aria-hidden="true" />
 
-首次同步两个已存在内容的目录时，`state.db` 里还没有这一对路径的基线记录。此时必须传入 `--resync`，让 `rship` 安全合并两端的并集，避免把空基线误判成全量删除：
+## 首次运行与 `--resync`
+
+如果某个路径对还没有任何一次完成的双向同步记录，`rship` 会像 `--resync` 一样合并两端：只在一端存在的文件复制到另一端，两端都有的文件逐一比对，**两端都不会删除任何文件**。这适用于第一次运行、基线已被删除的路径对（例如执行过 `rship gc --prune-baselines`），以及此前只做过单向同步的路径对（比如连续几个月只跑 `rship copy`）——单向同步留下的基线不会被当作合并基准。发生这种情况时，`rship` 会打印提示，`--json` 输出中会有 `"implicit_resync": true`。如果这次合并被中断，下次运行会重新合并。
 
 ```bash
-# 1. 首次初始化前先用 --dry-run 试运行，不会修改任何文件
-rship bisync ./notes gdrive:notes --resync --dry-run
+# 1. 先用 --dry-run 预览首次运行，不修改任何一端
+rship bisync ./notes gdrive:notes --dry-run
 
-# 2. 建立基线，并让两端内容保持一致
-rship bisync ./notes gdrive:notes --resync
+# 2. 首次运行：合并两端并集，不删除任何文件，并记录合并基准
+rship bisync ./notes gdrive:notes
 
-# 3. 之后直接运行即可，会自动基于 Merge-Base O 计算增量变更
+# 3. 之后的运行会基于已记录的合并基准比对两端变化
 rship bisync ./notes gdrive:notes
 ```
 
-<Callout type="tip" title="先试运行再正式写入">
-在执行 `--resync` 或调整过滤规则之后，建议先加 `--dry-run` 确认即将发生的传输、冲突重命名和删除操作，无误后再正式运行。
+修改过滤规则之后（过滤规则与上次不同时，bisync 会拒绝运行，退出码 `2`），或者想重建合并基准时，请显式传入 `--resync`。显式的 `--resync` 也按同样的方式合并，并且不再先丢弃该路径对的全部基线：只有两端仍与某条基线一致时，这条基线才会被沿用。
+
+<Callout type="warning" title="合并会把已删除的文件带回来">
+合并无法区分“在 A 端被删除”和“A 端从来没有”。如果合并基准已经丢失，而你在上次完成的同步之后在某一端删除过文件，合并会从另一端把它们复制回来。删除基线之后，请先用 `--dry-run` 预览。
 </Callout>
+
+<span id="preview-with---dry-run" className="block scroll-mt-24" aria-hidden="true" />
+
+## 用 `--dry-run` 预览
+
+`--dry-run` 不会修改任何一端，并会列出这次运行将要执行的操作：两个方向的复制、两侧的删除，以及每个冲突将如何解决。
+
+```text
+▲ bisync (dry-run)  2 a→b · 2 b→a · del 1/0 · …
+  dry run: nothing was copied, deleted or resolved; this run would:
+    copy a→b     one
+    copy b→a     three
+    delete on a  two
+    conflict     conf  (keep-both: side B's version is kept as `conf.conflict-1796919177` on both sides)
+```
+
+使用 `--json` 时，同样的列表位于 `actions` 字段中，每项操作一个对象，包含 `action`（`copy_a_to_b`、`copy_b_to_a`、`delete_on_a`、`delete_on_b` 或 `conflict_resolved`）、`path`，删除操作还带有 `kind`，冲突带有 `detail`。列表被截断时，`actions_truncated` 为 `true`。正式运行会用同样的字段报告实际执行的操作。
 
 ## 冲突处理策略（`--conflict-strategy`）
 
@@ -58,11 +79,17 @@ rship bisync ./contracts s3:bucket/contracts --conflict-strategy abort
 
 ## 内置安全保护
 
+- **某一端不完整或不存在**：只要任一端无法完整列举（列举出错、后端无法表示某个条目、根目录不存在），bisync 会在**改动任何一端之前**停止，报错并指明是哪一端（根目录不存在时退出码为 `3`）。即使是首次运行，它也不会自动创建缺失的根目录：请先创建目录（或改正路径）再运行。
+- **空端保护**：如果某一端上次还有文件、这次却列举为空（比如磁盘没有挂载），bisync 会拒绝运行，而不是把另一端全部删除。只有确实是有意清空该端时，才传入 `--force-empty-side`。
+- **删除数量上限**：计划删除的数量超过 `--max-delete` 时，`bisync` 会中止，默认值为 `50%`。
+- **并发修改**：删除或覆盖文件之前，bisync 会确认它仍与列举时一致。在不支持条件写入的一端，新建文件之前也会再检查一次：如果列举之后该路径上出现了新文件，这次复制会以前置条件错误失败，下一次运行会把两个版本当作冲突处理。
+- **目录**：只有当某个目录的基线也是目录时才会删除它，而且永远不会递归删除：目录里还有内容时会被保留。
+- **复制先落盘**：无论 `--fsync` 是哪种模式，每个复制完成的文件都会先刷盘，再记录基线，避免断电后留下指向已丢失数据的基线。
 - **文件与目录类型冲突**：如果一端的普通文件在另一端变成了目录，`rship` 会直接报告冲突，绝不会清空目录强行替换。
-- **目录完整遍历保护**：只要 `A` 或 `B` **任一端**在列举目录中途出错，本次运行会自动禁用**两端的全部删除操作**。
 - **禁止重叠目录**：如果传入的本地目录存在嵌套或重叠（例如 `./repo` 与 `./repo/docs`），会在规划阶段之前直接报错拦截。
-- **Unicode NFC 与大小写冲突检测**：借助非唯一 `nfc_path` 与大小写折叠索引，在两端互相覆盖之前提前标出大小写混用或 macOS NFD/NFC 同名冲突。
-- **统一的过滤与限流参数**：`--exclude`、`--filter-from`、`--min-size`、`--max-size`、`--max-age`、`--bwlimit`、`--max-buffer-mem` 与 `--max-delete` 的用法与 `rship sync` 完全一致：
+- **Unicode NFC 与大小写冲突检测**：大小写混用或 macOS NFD/NFC 同名冲突会被标记为冲突，相关路径在两端都保持不动。
+- **同一路径对同时只能运行一次**：bisync 运行时会持有该路径对的锁；再对同一路径对运行 `rship bisync`，或由 SDK 客户端运行，会以退出码 `9` 失败，而不会基于同一份基线重复规划。
+- **过滤规则**：`--exclude`、`--include`、`--filter-from`、`--min-size`、`--max-size`、`--min-age` 与 `--max-age` 的用法与 `rship sync` 相同。只在一端满足大小或时间规则的路径（例如在 `--min-age 1h` 下，一端的文件一分钟前刚被修改），在两端满足规则之前都保持不动。
 
 ```bash
 rship bisync ./projects nextcloud:projects \
@@ -73,9 +100,9 @@ rship bisync ./projects nextcloud:projects \
 ```
 
 <Callout type="warning" title="保持 --state-dir 持久可写">
-`state.db` 中以规范化的 `(side_a, side_b)` 路径对隔离保存各组同步基线。请确保 `--state-dir` 在多次运行之间持久可写（详见 [VPS、Docker 与密钥环](/guide/deployment)）；如果删掉 `state.db`，合并基线会被清空，下次必须重新用 `--resync` 建立基线。
+基线按规范化的 `(side_a, side_b)` 路径对隔离保存，每个路径对在 `<state_dir>/baselines/` 下有一个独立分片。请确保 `--state-dir` 在多次运行之间持久可写（详见 [VPS、Docker 与密钥环](/guide/deployment)）。基线丢失或被清理后，下一次运行会按首次运行的方式合并（见上文）。`rship status` 和 `rship gc` 会显示基线分片的数量和大小。
 </Callout>
 
 ## 中断与崩溃恢复
 
-`bisync` 每次运行都会把作业进度与分片上传断点写入 `state.db`（SQLite WAL）。遇到 `Ctrl+C`、`SIGTERM` 或断电中断后，直接重新运行 `rship bisync`（也可先通过 `rship status` 查看上次作业状态），即可接续未完成的分片上传，并基于已提交的基线重新处理剩余文件。
+`bisync` 每次运行都会把作业进度与分片上传断点写入 `journal.db`（SQLite WAL）。遇到 `Ctrl+C`、`SIGTERM` 或断电中断后，直接重新运行 `rship bisync`（也可先通过 `rship status` 查看上次作业状态），即可接续未完成的分片上传，并基于已提交的基线重新处理剩余文件。被中断的首次合并或 `--resync` 会在下次运行时重新执行。

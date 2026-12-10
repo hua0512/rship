@@ -1,5 +1,5 @@
 use crate::common::InjectedFault;
-use crate::mock_server::start_mock_dav;
+use crate::mock_server::{scripted_collection_probe, start_mock_dav};
 use axum::body::Bytes;
 use axum::http::StatusCode;
 use futures::StreamExt;
@@ -513,11 +513,26 @@ async fn webdav_p0_trailing_slash_strict_nginx_and_no_301_get_downgrade() {
     );
     backend.abort_upload(&op).await.unwrap();
 
-    // Delete directory even when caller didn't populate `kind` (`kind == None`)!
-    backend
+    // Delete directories even when the caller didn't populate `kind` (`kind == None`).
+    // `delete` is never recursive: `strict` still holds `strict/sub`.
+    let err = backend
         .delete(&BackendPath::from_rel(RelPath::parse("strict").unwrap()))
         .await
-        .expect("dir delete must succeed in strict trailing-slash mode");
+        .expect_err("a non-empty collection must not be deleted");
+    assert_eq!(err.kind, ErrorKind::DirectoryNotEmpty, "{err:?}");
+    assert!(
+        st.lock()
+            .unwrap()
+            .dirs
+            .contains(&format!("{ROOT}/strict/sub"))
+    );
+    for dir in ["strict/sub", "strict"] {
+        backend
+            .delete(&BackendPath::from_rel(RelPath::parse(dir).unwrap()))
+            .await
+            .expect("empty dir delete must succeed in strict trailing-slash mode");
+    }
+    assert!(!st.lock().unwrap().dirs.contains(&format!("{ROOT}/strict")));
 
     // Verify 301/302 redirect on MKCOL does NOT downgrade to GET!
     st.lock().unwrap().requests_seen.clear();
@@ -784,20 +799,43 @@ async fn webdav_p0_and_p1_list_max_depth_cycle_guard_and_phantom_filter() {
     assert!(d2.contains(&"a/f1.txt".to_string()));
     assert!(!d2.contains(&"a/b/f2.txt".to_string()));
 
-    // 3. Full recursive listing terminates cleanly despite ancestor/sibling cycle injections.
+    // 3. Full recursive listing terminates cleanly despite ancestor/sibling cycle injections,
+    //    and reports those out-of-collection hrefs as an incomplete listing instead of
+    //    silently dropping them.
     let full: Vec<_> = backend
         .list_stream(&RelPath::root(), true)
         .await
         .unwrap()
-        .map(|r| r.unwrap().nfc_path.as_str().to_string())
         .collect()
         .await;
-    assert!(full.contains(&"a/b/f2.txt".to_string()));
-    assert!(!full.contains(&"sibling".to_string()));
+    let ok: Vec<String> = full
+        .iter()
+        .filter_map(|r| r.as_ref().ok())
+        .map(|e| e.nfc_path.as_str().to_string())
+        .collect();
+    assert!(ok.contains(&"a/b/f2.txt".to_string()));
+    assert!(!ok.contains(&"sibling".to_string()));
+    let errs: Vec<String> = full
+        .iter()
+        .filter_map(|r| r.as_ref().err())
+        .map(|e| e.to_string())
+        .collect();
+    assert!(
+        errs.iter().any(|e| e.contains("outside that collection")),
+        "{errs:?}"
+    );
 
-    // 4. Non-2xx <propstat> in PROPFIND never emits 0-byte phantom entries.
+    // 4. Non-2xx <propstat> in PROPFIND never emits 0-byte phantom entries; the refused
+    //    child makes the listing incomplete instead.
     let phantom_xml = br#"<?xml version="1.0" encoding="utf-8"?>
 <d:multistatus xmlns:d="DAV:">
+  <d:response>
+    <d:href>/remote.php/dav/files/alice/</d:href>
+    <d:propstat>
+      <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
   <d:response>
     <d:href>/remote.php/dav/files/alice/phantom.txt</d:href>
     <d:propstat>
@@ -813,22 +851,30 @@ async fn webdav_p0_and_p1_list_max_depth_cycle_guard_and_phantom_filter() {
     </d:propstat>
   </d:response>
 </d:multistatus>"#;
-    st.lock().unwrap().scripted_responses.push_back((
-        "PROPFIND".into(),
-        StatusCode::MULTI_STATUS,
-        vec![("content-type".into(), "application/xml".into())],
-        String::from_utf8_lossy(phantom_xml).to_string(),
-    ));
-    let listed: Vec<_> = backend
+    {
+        let mut g = st.lock().unwrap();
+        g.scripted_responses
+            .push_back(scripted_collection_probe(&format!("{ROOT}/")));
+        g.scripted_responses.push_back((
+            "PROPFIND".into(),
+            StatusCode::MULTI_STATUS,
+            vec![("content-type".into(), "application/xml".into())],
+            String::from_utf8_lossy(phantom_xml).to_string(),
+        ));
+    }
+    let items: Vec<_> = backend
         .list_stream(&RelPath::root(), false)
         .await
         .unwrap()
-        .map(|r| r.unwrap())
         .collect()
         .await;
+    let listed: Vec<_> = items.iter().filter_map(|r| r.as_ref().ok()).collect();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].nfc_path.as_str(), "real.txt");
     assert_eq!(listed[0].size, 9);
+    let errs: Vec<_> = items.iter().filter_map(|r| r.as_ref().err()).collect();
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(errs[0].message().contains("phantom.txt"), "{errs:?}");
 }
 
 #[tokio::test]
@@ -1186,23 +1232,32 @@ async fn webdav_r2_truncated_207_and_propfind_xml_fail_with_protocol_error() {
   </d:response>
   <d:response>
     <d:href>/remote.php/dav/files/alice/cut.txt</d:href>"#;
-    st.lock().unwrap().scripted_responses.push_back((
-        "PROPFIND".into(),
-        StatusCode::MULTI_STATUS,
-        vec![("content-type".into(), "application/xml".into())],
-        truncated_propfind.into(),
-    ));
+    {
+        let mut g = st.lock().unwrap();
+        g.scripted_responses
+            .push_back(scripted_collection_probe(&format!("{ROOT}/")));
+        g.scripted_responses.push_back((
+            "PROPFIND".into(),
+            StatusCode::MULTI_STATUS,
+            vec![("content-type".into(), "application/xml".into())],
+            truncated_propfind.into(),
+        ));
+    }
     let listed: Vec<_> = backend
         .list_stream(&RelPath::root(), false)
         .await
         .unwrap()
         .collect()
         .await;
-    assert_eq!(listed.len(), 1);
-    let list_err = listed[0]
+    // The listing streams: entries parsed before the cut may come first, but it always
+    // ends in the error, so the engine treats it as incomplete.
+    let list_err = listed
+        .last()
+        .expect("an item")
         .as_ref()
         .expect_err("truncated PROPFIND must surface Protocol error");
     assert_eq!(list_err.kind, ErrorKind::Protocol);
+    assert!(listed.len() <= 2, "{listed:?}");
 }
 
 #[tokio::test]
@@ -1470,12 +1525,17 @@ async fn webdav_r2_redirects_refused_cross_origin_and_303_and_safe_same_origin_u
             .delete(&BackendPath::from_rel(RelPath::parse("del.txt").unwrap()))
             .await
             .expect("same-origin 301 on DELETE must succeed");
-        assert!(
-            !st.lock()
-                .unwrap()
-                .files
-                .contains_key(&format!("{ROOT}/same_renamed.txt"))
-        );
+        {
+            let g = st.lock().unwrap();
+            // The redirect is followed with the DELETE verb, but the DELETE is conditional
+            // on the ETag of the file that was checked, so the redirect target (another
+            // file) is refused and the checked file itself is deleted.
+            assert!(g.requests_seen.iter().any(|(m, p, h)| m == "DELETE"
+                && p.ends_with("/same_renamed.txt")
+                && h.contains_key("if-match")));
+            assert!(g.files.contains_key(&format!("{ROOT}/same_renamed.txt")));
+            assert!(!g.files.contains_key(&format!("{ROOT}/del.txt")));
+        }
 
         assert!(
             st.lock()

@@ -9,6 +9,8 @@ use crate::common::http::RetryPolicyConfig;
 pub const DEFAULT_WEBDAV_CHUNK_SIZE: u64 = 10 * 1024 * 1024; // 10 MiB (Nextcloud v2 friendly)
 pub const DEFAULT_WEBDAV_SINGLE_SHOT_MAX: u64 = 10 * 1024 * 1024;
 pub const MAX_NEXTCLOUD_CHUNK_BYTES: u64 = 100 * 1024 * 1024;
+/// Nextcloud chunked upload v2 numbers chunks 1 to 10,000.
+pub const MAX_NEXTCLOUD_PARTS: u32 = 10_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebdavChunkNaming {

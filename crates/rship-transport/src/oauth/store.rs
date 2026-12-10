@@ -4,6 +4,11 @@
 use rship_core::{Error, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex as StdMutex;
+use std::time::Duration;
+
+/// A token temp file older than this was abandoned by a writer that died between creating
+/// and renaming it (a live writer renames within milliseconds), and is swept.
+const STALE_TEMP_FILE_AGE: Duration = Duration::from_secs(60 * 60);
 
 use super::{OAuthToken, StoredOAuthToken};
 
@@ -94,13 +99,9 @@ impl FileTokenStore {
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent)
+            // Owner-only from `mkdir` on; a directory that already exists keeps its mode.
+            rship_core::private_fs::create_private_dir_all(parent)
                 .map_err(|e| Error::io(format!("create token dir `{}`", parent.display()), e))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-            }
         }
         Ok(())
     }
@@ -206,7 +207,71 @@ impl FileTokenStore {
                 e,
             ));
         }
+
+        // Make the rename itself durable: without syncing the directory, power loss can
+        // bring back the previous file, whose refresh token the IdP may already have
+        // revoked by rotating it (which locks the user out).
+        #[cfg(unix)]
+        self.sync_parent_dir();
+
+        self.sweep_stale_temp_files(file_name);
         Ok(())
+    }
+
+    fn parent_dir(&self) -> &Path {
+        match self.path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        }
+    }
+
+    #[cfg(unix)]
+    fn sync_parent_dir(&self) {
+        let dir = self.parent_dir();
+        // Some filesystems reject fsync on a directory; there is nothing better to do there.
+        if let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+            tracing::debug!(dir = %dir.display(), "fsync token directory failed: {e}");
+        }
+    }
+
+    /// Remove `.{file_name}.{pid}.{seq}.tmp` files (which hold token material) left behind
+    /// by a writer killed mid-save. Only this token file's temp files are considered, only
+    /// regular files, and only ones older than [`STALE_TEMP_FILE_AGE`], so a concurrent
+    /// writer's in-flight temp file is never touched. Best effort: errors are ignored.
+    fn sweep_stale_temp_files(&self, file_name: &str) {
+        let Ok(entries) = std::fs::read_dir(self.parent_dir()) else {
+            return;
+        };
+        let prefix = format!(".{file_name}.");
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let is_ours = name
+                .strip_prefix(&prefix)
+                .and_then(|rest| rest.strip_suffix(".tmp"))
+                .and_then(|mid| mid.split_once('.'))
+                .is_some_and(|(pid, seq)| {
+                    [pid, seq]
+                        .iter()
+                        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+                });
+            if !is_ours {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            let stale = meta
+                .modified()
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .is_some_and(|age| age >= STALE_TEMP_FILE_AGE);
+            if meta.is_file() && stale {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 }
 

@@ -19,6 +19,15 @@ async fn dropbox_passes_full_backend_conformance_suite() {
 }
 
 #[tokio::test]
+async fn dropbox_missing_root_is_not_found_and_dir_delete_is_non_recursive() {
+    let (base_url, _) = spawn_mock_dropbox().await;
+    let backend: Arc<dyn StorageBackend> = make_backend(&base_url);
+    rship_core::conformance::assert_missing_root_is_not_found(backend.clone()).await;
+    rship_core::conformance::assert_dir_delete_is_non_recursive(backend, SystemClock::shared())
+        .await;
+}
+
+#[tokio::test]
 async fn dropbox_handles_utf16_unicode_429_retry_incorrect_offset_resume_copy_move_and_quota() {
     let (base_url, state) = spawn_mock_dropbox().await;
     let backend = make_backend(&base_url);
@@ -809,7 +818,7 @@ async fn dropbox_list_non_downloadable_team_headers_and_quota_and_content_hash_i
 }
 
 #[tokio::test]
-async fn dropbox_shared_folders_tolerates_unmocked_404_and_finish_omits_zero_mtime() {
+async fn dropbox_shared_folders_failure_is_reported_and_finish_omits_zero_mtime() {
     let (base_url, state) = spawn_mock_dropbox().await;
     let mut cfg =
         rship_backends::dropbox::DropboxConfig::new("dbx-shared").with_shared_folders(true);
@@ -824,18 +833,19 @@ async fn dropbox_shared_folders_tolerates_unmocked_404_and_finish_omits_zero_mti
     ));
     let backend = rship_backends::dropbox::DropboxBackend::new(cfg, auth, transport).unwrap();
 
-    // 1. `shared_folders = true` queries `/2/sharing/list_folders`; 404 on unmocked server
-    //    must NOT break `list_stream`.
+    // 1. `shared_folders = true` queries `/2/sharing/list_folders`. When that call fails
+    //    (404 on this unmocked server) the listing cannot show the unmounted shared
+    //    folders, so it reports itself incomplete instead of looking complete.
     let listed: Vec<_> = backend
         .list_stream(&RelPath::root(), false)
         .await
         .unwrap()
         .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
-    assert!(listed.is_empty());
+        .await;
+    assert!(
+        listed.iter().any(Result::is_err),
+        "a failed sharing/list_folders call must surface as an error item: {listed:?}"
+    );
     assert!(
         state
             .lock()

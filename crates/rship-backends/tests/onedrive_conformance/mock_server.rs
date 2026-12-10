@@ -88,6 +88,14 @@ pub(crate) struct MockGraphState {
     pub(crate) observed_list_urls: Vec<String>,
     pub(crate) retry_after_zero_on_in_progress: bool,
     pub(crate) malformed_patch_once: bool,
+    /// Folder paths whose `children` listing answers `404` (a folder deleted between its
+    /// parent's listing and its own).
+    pub(crate) vanished_list_paths: HashSet<String>,
+    /// `parentReference.driveType` reported for items of the default drive.
+    pub(crate) drive_type: Option<String>,
+    /// Write library metadata into uploaded `.docx`/`.xlsx`/`.pptx` files as they are
+    /// stored, like a SharePoint document library.
+    pub(crate) rewrite_office_uploads: bool,
 }
 
 impl MockGraphState {
@@ -130,6 +138,9 @@ impl MockGraphState {
             observed_list_urls: Vec::new(),
             retry_after_zero_on_in_progress: false,
             malformed_patch_once: false,
+            vanished_list_paths: HashSet::new(),
+            drive_type: None,
+            rewrite_office_uploads: false,
         };
         s.items_by_path.insert(
             String::new(),
@@ -168,6 +179,19 @@ impl MockGraphState {
         self.item_json_in_drive(None, item)
     }
 
+    /// Bytes stored for an upload of `data` to `path`.
+    fn ingest(&self, path: &str, mut data: Vec<u8>) -> Vec<u8> {
+        let lower = path.to_ascii_lowercase();
+        if self.rewrite_office_uploads
+            && [".docx", ".xlsx", ".pptx"]
+                .iter()
+                .any(|ext| lower.ends_with(ext))
+        {
+            data.extend_from_slice(b"<sp:library-metadata/>");
+        }
+        data
+    }
+
     fn item_json_in_drive(&self, drive_id: Option<&str>, item: &MockItem) -> serde_json::Value {
         let name = item.path.rsplit('/').next().unwrap_or("root");
         let mut obj = serde_json::json!({
@@ -183,6 +207,8 @@ impl MockGraphState {
         });
         if let Some(did) = drive_id {
             obj["parentReference"] = serde_json::json!({ "driveId": did });
+        } else if let Some(dt) = &self.drive_type {
+            obj["parentReference"] = serde_json::json!({ "driveType": dt });
         }
         if drive_id.is_none() && self.package_paths.contains(&item.path) {
             obj["package"] = serde_json::json!({ "type": "oneNote" });
@@ -579,7 +605,9 @@ fn list_children_response(
         Some(m) => m,
         None => &g.items_by_path,
     };
-    if !items_map.contains_key(target_path) {
+    if !items_map.contains_key(target_path)
+        || (drive_id.is_none() && g.vanished_list_paths.contains(target_path))
+    {
         return StatusCode::NOT_FOUND.into_response();
     }
     let prefix = if target_path.is_empty() {
@@ -768,7 +796,7 @@ fn handle_graph_inner(
                         id,
                         path: finished.dst_path.clone(),
                         is_folder: false,
-                        data: finished.buf,
+                        data: g.ingest(&finished.dst_path, finished.buf),
                         last_modified: finished.last_modified,
                     };
                     g.bump_etag(&item.id);
@@ -1170,7 +1198,7 @@ fn handle_graph_inner(
                         id,
                         path: target_path.clone(),
                         is_folder: false,
-                        data: body.to_vec(),
+                        data: g.ingest(&target_path, body.to_vec()),
                         last_modified: "2026-11-24T12:00:00Z".into(),
                     };
                     g.bump_etag(&item.id);

@@ -354,9 +354,22 @@ impl ListV2Tag {
     }
 }
 
+/// Error for a `200 OK` listing body that is not a complete listing document.
+///
+/// Retryable: a truncated body or an interposed proxy/captive-portal page is transient
+/// more often than not, and treating it as an empty final page would feed sync deletes.
+fn malformed_listing(what: &str, detail: impl std::fmt::Display) -> Error {
+    Error::network(format!("{what}: {detail}"))
+}
+
 /// Parse `ListObjectsV2` (and legacy v1 fallback) XML response, decoding URL-encoded
 /// keys/prefixes whenever `<EncodingType>url</EncodingType>` is present.
+///
+/// The document must be a well-formed `<ListBucketResult>`: any other root element (an
+/// `<Error>` document, an HTML page), an empty body, a truncated document, or an entry
+/// without a valid `<Key>`/`<Size>` is an error, never an empty final page.
 pub fn parse_list_objects_v2(body: &[u8]) -> Result<ListObjectsV2Page> {
+    const WHAT: &str = "S3 ListObjects returned an invalid listing body";
     let mut reader = Reader::from_reader(body);
     reader.config_mut().trim_text(false);
 
@@ -366,6 +379,10 @@ pub fn parse_list_objects_v2(body: &[u8]) -> Result<ListObjectsV2Page> {
     };
     let mut encoding_url = false;
     let mut stack: Vec<ListV2Tag> = Vec::with_capacity(8);
+    let mut saw_root = false;
+    let mut root_closed = false;
+    let mut cur_has_key = false;
+    let mut cur_has_size = false;
 
     let mut cur_key = String::new();
     let mut cur_size = String::new();
@@ -381,6 +398,18 @@ pub fn parse_list_objects_v2(body: &[u8]) -> Result<ListObjectsV2Page> {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
                 let tag = ListV2Tag::from_name(local_name(e.name()));
+                if stack.is_empty() {
+                    if saw_root || tag != ListV2Tag::ListBucketResult {
+                        return Err(malformed_listing(
+                            WHAT,
+                            format!(
+                                "unexpected root element <{}>",
+                                local_name(e.name()).chars().take(64).collect::<String>()
+                            ),
+                        ));
+                    }
+                    saw_root = true;
+                }
                 let parent = stack.last().copied();
                 if parent == Some(ListV2Tag::ListBucketResult) {
                     if tag == ListV2Tag::Contents {
@@ -388,11 +417,38 @@ pub fn parse_list_objects_v2(body: &[u8]) -> Result<ListObjectsV2Page> {
                         cur_size.clear();
                         cur_lm.clear();
                         cur_etag.clear();
+                        cur_has_key = false;
+                        cur_has_size = false;
                     } else if tag == ListV2Tag::CommonPrefixes {
                         cur_prefix.clear();
                     }
                 }
+                if parent == Some(ListV2Tag::Contents) {
+                    match tag {
+                        ListV2Tag::Key => cur_has_key = true,
+                        ListV2Tag::Size => cur_has_size = true,
+                        _ => {}
+                    }
+                }
                 stack.push(tag);
+            }
+            Ok(Event::Empty(e)) => {
+                let tag = ListV2Tag::from_name(local_name(e.name()));
+                if stack.is_empty() {
+                    // `<ListBucketResult/>` is not a listing (no `IsTruncated`), and an empty
+                    // `<Error/>` or any other root is not one either.
+                    return Err(malformed_listing(
+                        WHAT,
+                        format!(
+                            "unexpected empty root element <{}/>",
+                            local_name(e.name()).chars().take(64).collect::<String>()
+                        ),
+                    ));
+                }
+                if stack.last().copied() == Some(ListV2Tag::Contents) && tag == ListV2Tag::Key {
+                    // `<Key/>`: an empty key is still a key (rejected below as empty).
+                    cur_has_key = true;
+                }
             }
             Ok(ev @ (Event::Text(_) | Event::CData(_) | Event::GeneralRef(_))) => {
                 let Some(&top) = stack.last() else {
@@ -434,12 +490,32 @@ pub fn parse_list_objects_v2(body: &[u8]) -> Result<ListObjectsV2Page> {
             Ok(Event::End(_)) => {
                 let popped = stack.pop();
                 let parent = stack.last().copied();
+                if parent.is_none() && popped == Some(ListV2Tag::ListBucketResult) {
+                    root_closed = true;
+                }
                 match (parent, popped) {
                     (Some(ListV2Tag::ListBucketResult), Some(ListV2Tag::EncodingType)) => {
                         encoding_url = raw_encoding.trim().eq_ignore_ascii_case("url");
                     }
                     (Some(ListV2Tag::ListBucketResult), Some(ListV2Tag::Contents)) => {
-                        let size = cur_size.trim().parse::<u64>().unwrap_or(0);
+                        if !cur_has_key || cur_key.is_empty() {
+                            return Err(malformed_listing(WHAT, "<Contents> without a <Key>"));
+                        }
+                        if !cur_has_size {
+                            return Err(malformed_listing(
+                                WHAT,
+                                format!("<Contents> for `{cur_key}` without a <Size>"),
+                            ));
+                        }
+                        let size = cur_size.trim().parse::<u64>().map_err(|e| {
+                            malformed_listing(
+                                WHAT,
+                                format!(
+                                    "invalid <Size> `{}` for `{cur_key}`: {e}",
+                                    cur_size.trim()
+                                ),
+                            )
+                        })?;
                         let lm_trimmed = cur_lm.trim();
                         let last_modified_ns = if lm_trimmed.is_empty() {
                             None
@@ -465,12 +541,26 @@ pub fn parse_list_objects_v2(body: &[u8]) -> Result<ListObjectsV2Page> {
             }
             Ok(Event::Eof) => break,
             Err(e) => {
-                return Err(Error::protocol(format!(
-                    "parse ListObjectsV2 XML failed: {e}"
-                )));
+                return Err(malformed_listing(WHAT, format!("XML parse error: {e}")));
             }
             _ => {}
         }
+    }
+    if !saw_root {
+        return Err(malformed_listing(WHAT, "no <ListBucketResult> element"));
+    }
+    if !root_closed || !stack.is_empty() {
+        return Err(malformed_listing(WHAT, "truncated document"));
+    }
+    let truncated_flag = raw_truncated.trim();
+    if !truncated_flag.is_empty()
+        && !truncated_flag.eq_ignore_ascii_case("true")
+        && !truncated_flag.eq_ignore_ascii_case("false")
+    {
+        return Err(malformed_listing(
+            WHAT,
+            format!("invalid <IsTruncated> `{truncated_flag}`"),
+        ));
     }
 
     // Decode URL-encoded keys/prefixes AFTER parsing the full document so servers that
@@ -499,6 +589,55 @@ pub fn parse_list_objects_v2(body: &[u8]) -> Result<ListObjectsV2Page> {
         });
     }
     Ok(page)
+}
+
+/// Parse a `GetBucketEncryption` reply (`<ServerSideEncryptionConfiguration>`) into the
+/// first rule's default `SSEAlgorithm`, or `None` when no rule sets one.
+pub fn parse_bucket_encryption_algorithm(body: &[u8]) -> Result<Option<String>> {
+    let mut reader = Reader::from_reader(body);
+    reader.config_mut().trim_text(false);
+    let mut saw_root = false;
+    let mut current = String::new();
+    let mut algorithm = String::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let name = local_name(e.name());
+                if !saw_root {
+                    if name != "ServerSideEncryptionConfiguration" {
+                        return Err(Error::protocol(format!(
+                            "GetBucketEncryption: unexpected root element <{}>",
+                            name.chars().take(64).collect::<String>()
+                        )));
+                    }
+                    saw_root = true;
+                }
+                current.clear();
+                current.push_str(name);
+            }
+            Ok(ev @ (Event::Text(_) | Event::CData(_) | Event::GeneralRef(_)))
+                if current == "SSEAlgorithm" && algorithm.is_empty() =>
+            {
+                if let Some(text) = event_text(&ev)? {
+                    algorithm.push_str(text.trim());
+                }
+            }
+            Ok(Event::End(_)) => current.clear(),
+            Ok(Event::Eof) => break,
+            Err(e) => {
+                return Err(Error::protocol(format!(
+                    "parse ServerSideEncryptionConfiguration XML: {e}"
+                )));
+            }
+            _ => {}
+        }
+    }
+    if !saw_root {
+        return Err(Error::protocol(
+            "GetBucketEncryption: missing <ServerSideEncryptionConfiguration>",
+        ));
+    }
+    Ok((!algorithm.is_empty()).then_some(algorithm))
 }
 
 /// Parse `<InitiateMultipartUploadResult><UploadId>...</UploadId></InitiateMultipartUploadResult>`.

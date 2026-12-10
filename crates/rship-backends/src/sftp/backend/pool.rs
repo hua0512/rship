@@ -2,17 +2,19 @@
 //! opt-in healthy RAII connection lease, and SFTP/SSH protocol error classification.
 
 use rship_core::{Error, ErrorKind, Result, RetryClass};
+use russh::ChannelStream;
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
 use russh::keys::{
     HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key,
     load_secret_key,
 };
-use russh_sftp::client::SftpSession;
 use russh_sftp::client::error::Error as SftpClientError;
+use russh_sftp::client::{Config as SftpClientConfig, RawSftpSession, SftpSession};
 use russh_sftp::protocol::StatusCode as SftpStatus;
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -188,12 +190,50 @@ impl Drop for ChannelLeaseGuard {
     }
 }
 
-struct LiveSftpConn {
-    ssh: Arc<SharedSshHandle>,
-    sftp: Arc<SftpSession>,
+/// An SFTP client session type the pool can open on an SSH subsystem channel.
+///
+/// [`SftpSession`] serves every file operation. [`RawSftpSession`] is used only by
+/// directory listings: `SftpSession::read_dir` collects a whole directory into memory
+/// under one call, while the raw session lets the walker issue `READDIR` requests itself
+/// and emit each batch as it arrives.
+pub(super) trait PooledSession: Send + Sync + Sized + 'static {
+    fn open(stream: ChannelStream<client::Msg>, cfg: SftpClientConfig) -> OpenSessionFuture<Self>;
+    fn idle(pool: &SftpPool) -> &StdMutex<Vec<LiveConn<Self>>>;
 }
 
-impl Drop for LiveSftpConn {
+type OpenSessionFuture<S> =
+    Pin<Box<dyn Future<Output = std::result::Result<S, SftpClientError>> + Send>>;
+
+impl PooledSession for SftpSession {
+    fn open(stream: ChannelStream<client::Msg>, cfg: SftpClientConfig) -> OpenSessionFuture<Self> {
+        Box::pin(SftpSession::new_with_config(stream, cfg))
+    }
+
+    fn idle(pool: &SftpPool) -> &StdMutex<Vec<LiveConn<Self>>> {
+        &pool.idle
+    }
+}
+
+impl PooledSession for RawSftpSession {
+    fn open(stream: ChannelStream<client::Msg>, cfg: SftpClientConfig) -> OpenSessionFuture<Self> {
+        Box::pin(async move {
+            let raw = RawSftpSession::new_with_config(stream, cfg);
+            raw.init().await?;
+            Ok(raw)
+        })
+    }
+
+    fn idle(pool: &SftpPool) -> &StdMutex<Vec<LiveConn<Self>>> {
+        &pool.idle_raw
+    }
+}
+
+pub(super) struct LiveConn<S> {
+    ssh: Arc<SharedSshHandle>,
+    sftp: Arc<S>,
+}
+
+impl<S> Drop for LiveConn<S> {
     fn drop(&mut self) {
         self.ssh.release_channel();
     }
@@ -203,7 +243,8 @@ pub(super) struct SftpPool {
     conn_slots: Arc<Semaphore>,
     handshake_gate: Arc<Semaphore>,
     ssh_handles: StdMutex<Vec<Arc<SharedSshHandle>>>,
-    idle: StdMutex<Vec<LiveSftpConn>>,
+    idle: StdMutex<Vec<LiveConn<SftpSession>>>,
+    idle_raw: StdMutex<Vec<LiveConn<RawSftpSession>>>,
 }
 
 impl SftpPool {
@@ -213,11 +254,12 @@ impl SftpPool {
             handshake_gate: Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES)),
             ssh_handles: StdMutex::new(Vec::new()),
             idle: StdMutex::new(Vec::new()),
+            idle_raw: StdMutex::new(Vec::new()),
         })
     }
 
-    fn pop_idle(&self) -> Option<LiveSftpConn> {
-        let mut pool = lock_unpoisoned(&self.idle);
+    fn pop_idle<S: PooledSession>(&self) -> Option<LiveConn<S>> {
+        let mut pool = lock_unpoisoned(S::idle(self));
         loop {
             match pool.pop() {
                 Some(c) if !c.ssh.ssh.is_closed() => return Some(c),
@@ -244,16 +286,19 @@ impl SftpPool {
         handles.push(handle);
     }
 
-    async fn try_acquire_from_existing(&self, cfg: &SftpConfig) -> Result<Option<LiveSftpConn>> {
+    async fn try_acquire_from_existing<S: PooledSession>(
+        &self,
+        cfg: &SftpConfig,
+    ) -> Result<Option<LiveConn<S>>> {
         while let Some(reserved) = self.reserve_existing_handle() {
             match tokio::time::timeout(
                 cfg.connect_timeout,
-                open_sftp_channel(&reserved.handle.ssh, cfg),
+                open_sftp_channel::<S>(&reserved.handle.ssh, cfg),
             )
             .await
             {
                 Ok(Ok(sftp)) => {
-                    return Ok(Some(LiveSftpConn {
+                    return Ok(Some(LiveConn {
                         ssh: reserved.into_handle(),
                         sftp,
                     }));
@@ -280,7 +325,10 @@ impl SftpPool {
         Ok(None)
     }
 
-    pub(super) async fn acquire(self: &Arc<Self>, cfg: &SftpConfig) -> Result<PooledSftpConn> {
+    pub(super) async fn acquire<S: PooledSession>(
+        self: &Arc<Self>,
+        cfg: &SftpConfig,
+    ) -> Result<Pooled<S>> {
         let permit = self
             .conn_slots
             .clone()
@@ -288,8 +336,8 @@ impl SftpPool {
             .await
             .map_err(|_| Error::protocol("SFTP connection pool closed"))?;
 
-        if let Some(cached) = self.pop_idle() {
-            return Ok(PooledSftpConn {
+        if let Some(cached) = self.pop_idle::<S>() {
+            return Ok(Pooled {
                 pool: Arc::clone(self),
                 live: Some(cached),
                 _slot_permit: permit,
@@ -299,8 +347,8 @@ impl SftpPool {
         }
 
         // First try multiplexing an SFTP subsystem channel over an existing healthy SSH handle.
-        if let Some(live) = self.try_acquire_from_existing(cfg).await? {
-            return Ok(PooledSftpConn {
+        if let Some(live) = self.try_acquire_from_existing::<S>(cfg).await? {
+            return Ok(Pooled {
                 pool: Arc::clone(self),
                 live: Some(live),
                 _slot_permit: permit,
@@ -318,8 +366,8 @@ impl SftpPool {
             .map_err(|_| Error::protocol("SFTP handshake gate closed"))?;
 
         // Re-check after acquiring the handshake gate: a concurrent task may have created a handle.
-        if let Some(cached) = self.pop_idle() {
-            return Ok(PooledSftpConn {
+        if let Some(cached) = self.pop_idle::<S>() {
+            return Ok(Pooled {
                 pool: Arc::clone(self),
                 live: Some(cached),
                 _slot_permit: permit,
@@ -327,8 +375,8 @@ impl SftpPool {
                 healthy: false,
             });
         }
-        if let Some(live) = self.try_acquire_from_existing(cfg).await? {
-            return Ok(PooledSftpConn {
+        if let Some(live) = self.try_acquire_from_existing::<S>(cfg).await? {
+            return Ok(Pooled {
                 pool: Arc::clone(self),
                 live: Some(live),
                 _slot_permit: permit,
@@ -337,8 +385,8 @@ impl SftpPool {
             });
         }
 
-        let live = connect_fresh(cfg, self).await?;
-        Ok(PooledSftpConn {
+        let live = connect_fresh::<S>(cfg, self).await?;
+        Ok(Pooled {
             pool: Arc::clone(self),
             live: Some(live),
             _slot_permit: permit,
@@ -353,20 +401,25 @@ impl SftpPool {
 /// Connections start with `healthy = false` so cancelled futures, mid-stream drops, or
 /// connection errors NEVER poison the pool with half-consumed or leaked SFTP handle state.
 /// Callers must call [`Self::mark_healthy`] once their RPC & file handle shutdown succeed.
-pub(super) struct PooledSftpConn {
+pub(super) struct Pooled<S: PooledSession> {
     pool: Arc<SftpPool>,
-    live: Option<LiveSftpConn>,
+    live: Option<LiveConn<S>>,
     _slot_permit: OwnedSemaphorePermit,
     was_reused: bool,
     healthy: bool,
 }
 
-impl PooledSftpConn {
-    pub(super) fn session(&self) -> &SftpSession {
+/// A lease on a full [`SftpSession`] (every file operation).
+pub(super) type PooledSftpConn = Pooled<SftpSession>;
+/// A lease on a [`RawSftpSession`] (incremental directory reads).
+pub(super) type PooledRawConn = Pooled<RawSftpSession>;
+
+impl<S: PooledSession> Pooled<S> {
+    pub(super) fn session(&self) -> &S {
         &self.live.as_ref().expect("active sftp lease").sftp
     }
 
-    pub(super) fn session_arc(&self) -> Arc<SftpSession> {
+    pub(super) fn session_arc(&self) -> Arc<S> {
         Arc::clone(&self.live.as_ref().expect("active sftp lease").sftp)
     }
 
@@ -379,7 +432,7 @@ impl PooledSftpConn {
     }
 }
 
-impl Drop for PooledSftpConn {
+impl<S: PooledSession> Drop for Pooled<S> {
     fn drop(&mut self) {
         if !self.healthy {
             return;
@@ -387,7 +440,7 @@ impl Drop for PooledSftpConn {
         if let Some(live) = self.live.take()
             && !live.ssh.ssh.is_closed()
         {
-            let mut pool = lock_unpoisoned(&self.pool.idle);
+            let mut pool = lock_unpoisoned(S::idle(&self.pool));
             if pool.len() < MAX_SFTP_CONNS {
                 pool.push(live);
             }
@@ -601,10 +654,10 @@ fn is_sftp_mux_disconnect(err: &SftpClientError) -> bool {
     }
 }
 
-async fn open_sftp_channel(
+async fn open_sftp_channel<S: PooledSession>(
     handle: &client::Handle<SshClientHandler>,
     cfg: &SftpConfig,
-) -> std::result::Result<Arc<SftpSession>, OpenChannelOutcome> {
+) -> std::result::Result<Arc<S>, OpenChannelOutcome> {
     let mut channel = match handle.channel_open_session().await {
         Ok(ch) => ch,
         Err(e) => {
@@ -646,14 +699,14 @@ async fn open_sftp_channel(
             Some(_) => continue,
         }
     }
-    let sftp_cfg = russh_sftp::client::Config {
+    let sftp_cfg = SftpClientConfig {
         max_packet_len: SFTP_MAX_PACKET_LEN,
         max_concurrent_reads: SFTP_PIPELINE_DEPTH,
         max_concurrent_writes: SFTP_PIPELINE_DEPTH,
         max_write_packet_len: SFTP_MAX_WRITE_PACKET_LEN,
         request_timeout_secs: cfg.io_timeout.as_secs().max(10),
     };
-    let sftp = match SftpSession::new_with_config(channel.into_stream(), sftp_cfg).await {
+    let sftp = match S::open(channel.into_stream(), sftp_cfg).await {
         Ok(s) => s,
         Err(e) => {
             let retry_mux = is_sftp_mux_disconnect(&e);
@@ -668,7 +721,7 @@ async fn open_sftp_channel(
     Ok(Arc::new(sftp))
 }
 
-async fn connect_fresh(cfg: &SftpConfig, pool: &SftpPool) -> Result<LiveSftpConn> {
+async fn connect_fresh<S: PooledSession>(cfg: &SftpConfig, pool: &SftpPool) -> Result<LiveConn<S>> {
     // Decode private key before starting connect timeout (or lazily inside connect_fresh so
     // `SftpBackend::new` never fails on stub/unreadable keys prior to real connection).
     let maybe_key = load_auth_key(&cfg.auth)?;
@@ -737,13 +790,15 @@ async fn connect_fresh(cfg: &SftpConfig, pool: &SftpPool) -> Result<LiveSftpConn
         let shared = SharedSshHandle::new(handle);
         assert!(shared.try_reserve_channel());
         let guard = ChannelLeaseGuard::new(Arc::clone(&shared));
-        let sftp = open_sftp_channel(&shared.ssh, cfg)
-            .await
-            .map_err(|outcome| match outcome {
-                OpenChannelOutcome::HandleSaturatedOrClosed(e) | OpenChannelOutcome::Fatal(e) => e,
-            })?;
+        let sftp =
+            open_sftp_channel::<S>(&shared.ssh, cfg)
+                .await
+                .map_err(|outcome| match outcome {
+                    OpenChannelOutcome::HandleSaturatedOrClosed(e)
+                    | OpenChannelOutcome::Fatal(e) => e,
+                })?;
         pool.register_handle(Arc::clone(&shared));
-        Ok(LiveSftpConn {
+        Ok(LiveConn {
             ssh: guard.into_handle(),
             sftp,
         })

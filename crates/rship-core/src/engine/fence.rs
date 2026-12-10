@@ -6,7 +6,8 @@
 //! durable before that file's data is flushed. Those records are:
 //!
 //! - `sync_baseline` rows (a later run skips the file when the listing matches them),
-//! - operation retirement (a later run then has no reason to reconcile the file),
+//! - operation retirement, whether through a commit or [`JournalStore::delete_operation`]
+//!   (a later run then has no reason to reconcile or distrust the file),
 //! - a finished job status (`Completed`, `CompletedWithConflicts`, `Paused`) and the bisync
 //!   pair state.
 //!
@@ -25,7 +26,9 @@
 //! - before any write that touches a queued record's rows (ordering).
 //!
 //! Reads see queued records (read-your-writes): a queued operation retirement hides the
-//! operation, and a queued baseline overrides the stored one.
+//! operation (a lookup that would return it drains first, so a newer operation for the
+//! same session key is never hidden behind it), and a queued baseline overrides the stored
+//! one.
 //!
 //! A failed flush (or commit) drops the queued batch, so none of its records is ever
 //! written, and poisons the fence: every later commit and finished-status write fails, and
@@ -60,6 +63,9 @@ struct PendingCommit {
     baseline: Option<BaselineRecord>,
     job_id: String,
     bytes: u64,
+    /// A bare operation retirement ([`JournalStore::delete_operation`]): no baseline and
+    /// no job counters.
+    retire_only: bool,
 }
 
 #[derive(Default)]
@@ -225,13 +231,20 @@ impl DurabilityFence {
         // Concurrent submission lets the state actor group-commit the batch into one
         // transaction. Queued records never share a baseline key or an operation (a
         // duplicate key drains first), so their relative order does not matter.
-        let results = futures::future::join_all(batch.iter().map(|c| {
-            self.inner.commit_verified_transfer(
-                c.op_id.as_deref(),
-                c.baseline.as_ref(),
-                &c.job_id,
-                c.bytes,
-            )
+        let results = futures::future::join_all(batch.iter().map(|c| async move {
+            match (&c.op_id, c.retire_only) {
+                (Some(op_id), true) => self.inner.delete_operation(op_id).await,
+                _ => {
+                    self.inner
+                        .commit_verified_transfer(
+                            c.op_id.as_deref(),
+                            c.baseline.as_ref(),
+                            &c.job_id,
+                            c.bytes,
+                        )
+                        .await
+                }
+            }
         }))
         .await;
         results.into_iter().collect::<Result<Vec<()>>>()?;
@@ -323,7 +336,10 @@ impl JournalStore for DurabilityFence {
             && let Some(o) = &op
             && self.op_pending(&o.op_id)
         {
-            return Ok(None);
+            // The stored operation is being retired. Finish that first and look again, so
+            // a newer operation for the same key is returned rather than hidden.
+            self.drain_if_pending().await?;
+            return self.inner.get_operation_by_key(session_key).await;
         }
         Ok(op)
     }
@@ -339,8 +355,38 @@ impl JournalStore for DurabilityFence {
         Ok(ops)
     }
 
+    /// Retiring an operation is a trust record: the operation is what makes a later run
+    /// reconcile (or distrust) the file it covers. It is queued like a commit and applied
+    /// only after the next destination flush; reads already treat it as gone.
     async fn delete_operation(&self, op_id: &str) -> Result<()> {
-        self.inner.delete_operation(op_id).await
+        if !self.enabled {
+            return self.inner.delete_operation(op_id).await;
+        }
+        if self.op_pending(op_id) {
+            self.drain_if_pending().await?;
+        }
+        let due = {
+            let mut st = self.lock();
+            if let Some(err) = st.failure_error() {
+                return Err(err);
+            }
+            st.retired_ops.insert(op_id.to_string());
+            st.queue.push(PendingCommit {
+                op_id: Some(op_id.to_string()),
+                baseline: None,
+                job_id: String::new(),
+                bytes: 0,
+                retire_only: true,
+            });
+            if st.oldest_ns.is_none() {
+                st.oldest_ns = Some(self.clock.now_unix_nanos());
+            }
+            st.queue.len() >= MAX_PENDING_COMMITS || self.due_by_age(&st)
+        };
+        if due {
+            self.drain_if_pending().await?;
+        }
+        Ok(())
     }
 
     async fn upsert_part(&self, op_id: &str, part: &CompletedPart) -> Result<()> {
@@ -389,6 +435,7 @@ impl JournalStore for DurabilityFence {
                 baseline: baseline.cloned(),
                 job_id: job_id.to_string(),
                 bytes: bytes_transferred,
+                retire_only: false,
             });
             if st.oldest_ns.is_none() {
                 st.oldest_ns = Some(self.clock.now_unix_nanos());

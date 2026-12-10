@@ -115,8 +115,13 @@ where
 
 /// Zero-copy download verification stream wrapper that computes a running digest as
 /// downloaded bytes stream to the caller and verifies it against `expected_hex` upon
-/// reaching exact `expected_len` bytes (or EOF), returning a retryable
-/// [`Error::network`] if bytes were corrupted in transit.
+/// reaching exact `expected_len` bytes, returning an [`Error::integrity`] if bytes were
+/// corrupted in transit.
+///
+/// It fails closed on its own when the length is wrong, so a digest is never skipped: a
+/// stream that ends short of `expected_len` yields a retryable [`Error::network`], and one
+/// that delivers more than `expected_len` bytes yields a permanent [`Error::protocol`]
+/// (the same errors as `ExactDownloadStream`).
 ///
 /// Callers MUST ONLY wrap full-object reads (`offset == 0 && len == total_len`) with a
 /// full-object checksum, never sub-range slices.
@@ -156,6 +161,24 @@ where
     }
 }
 
+impl<S, H> VerifyingDownloadStream<S, H>
+where
+    H: StreamingDigest<Output = String>,
+{
+    /// Finalize the digest (once) and return a mismatch error, if any.
+    fn verify(&mut self) -> Option<Error> {
+        let actual = self.hasher.take()?.finalize();
+        (!actual.eq_ignore_ascii_case(&self.expected_hex)).then(|| {
+            checksum_mismatch_error(
+                &format!("{} download", self.label),
+                self.algorithm,
+                &self.expected_hex,
+                &actual,
+            )
+        })
+    }
+}
+
 impl<S, H> Stream for VerifyingDownloadStream<S, H>
 where
     S: Stream<Item = Result<Bytes>> + Unpin,
@@ -171,19 +194,22 @@ where
         match Pin::new(&mut this.inner).poll_next(cx) {
             Poll::Ready(Some(Ok(chunk))) => {
                 this.seen_len = this.seen_len.saturating_add(chunk.len() as u64);
+                if this.seen_len > this.expected_len {
+                    this.done = true;
+                    this.hasher = None;
+                    return Poll::Ready(Some(Err(Error::protocol(format!(
+                        "{} download returned more bytes ({}) than expected ({}); \
+                         {} not verified",
+                        this.label, this.seen_len, this.expected_len, this.algorithm
+                    )))));
+                }
                 if let Some(ref mut hasher) = this.hasher {
                     hasher.update(&chunk);
-                    if this.seen_len == this.expected_len {
-                        let actual = this.hasher.take().expect("hasher present").finalize();
-                        if !actual.eq_ignore_ascii_case(&this.expected_hex) {
-                            this.done = true;
-                            return Poll::Ready(Some(Err(checksum_mismatch_error(
-                                &format!("{} download", this.label),
-                                this.algorithm,
-                                &this.expected_hex,
-                                &actual,
-                            ))));
-                        }
+                    if this.seen_len == this.expected_len
+                        && let Some(err) = this.verify()
+                    {
+                        this.done = true;
+                        return Poll::Ready(Some(Err(err)));
                     }
                 }
                 Poll::Ready(Some(Ok(chunk)))
@@ -195,20 +221,18 @@ where
             }
             Poll::Ready(None) => {
                 this.done = true;
-                if let Some(h) = this.hasher.take()
-                    && this.seen_len == this.expected_len
-                {
-                    let actual = h.finalize();
-                    if !actual.eq_ignore_ascii_case(&this.expected_hex) {
-                        return Poll::Ready(Some(Err(checksum_mismatch_error(
-                            &format!("{} download", this.label),
-                            this.algorithm,
-                            &this.expected_hex,
-                            &actual,
-                        ))));
-                    }
+                if this.seen_len != this.expected_len {
+                    this.hasher = None;
+                    return Poll::Ready(Some(Err(Error::network(format!(
+                        "truncated {} download stream: received {} of {} bytes; {} not verified",
+                        this.label, this.seen_len, this.expected_len, this.algorithm
+                    )))));
                 }
-                Poll::Ready(None)
+                // `expected_len == 0`: no chunk ever reached the length check above.
+                match this.verify() {
+                    Some(err) => Poll::Ready(Some(Err(err))),
+                    None => Poll::Ready(None),
+                }
             }
             Poll::Pending => Poll::Pending,
         }
@@ -1124,5 +1148,60 @@ mod tests {
         assert!(!err.is_retryable());
         assert!(!err.is_throttled());
         assert!(err.message().contains("checksum mismatch"));
+    }
+    /// Finding 6: `VerifyingDownloadStream` fails closed on its own when the stream ends
+    /// short of, or runs past, `expected_len`, instead of ending cleanly unverified.
+    #[tokio::test]
+    async fn verifying_download_stream_fails_closed_on_length_mismatch() {
+        struct XorDigest(u8);
+        impl StreamingDigest for XorDigest {
+            type Output = String;
+            fn update(&mut self, chunk: &[u8]) {
+                for &b in chunk {
+                    self.0 ^= b;
+                }
+            }
+            fn finalize(self) -> String {
+                format!("{:02x}", self.0)
+            }
+        }
+
+        async fn drain(chunks: Vec<&'static [u8]>, expected_len: u64) -> Result<Vec<u8>> {
+            let inner = futures::stream::iter(
+                chunks
+                    .into_iter()
+                    .map(|c| Ok::<Bytes, Error>(Bytes::from_static(c))),
+            );
+            let mut dl = VerifyingDownloadStream::new(
+                "Test",
+                "XOR",
+                inner,
+                XorDigest(0),
+                expected_len,
+                "00",
+            );
+            let mut got = Vec::new();
+            while let Some(item) = dl.next().await {
+                got.extend_from_slice(&item?);
+            }
+            Ok(got)
+        }
+
+        // Short: 4 of 6 bytes, then EOF. Must be a retryable error, not a clean end.
+        let short = drain(vec![b"ab", b"ab"], 6).await.unwrap_err();
+        assert!(short.is_retryable(), "{short}");
+        assert!(short.message().contains("4 of 6"), "{short}");
+
+        // Overshoot inside one chunk (seen_len jumps past expected_len): must error.
+        let over = drain(vec![b"abab", b"abab"], 6).await.unwrap_err();
+        assert!(!over.is_retryable(), "{over}");
+        assert!(over.message().contains("more bytes"), "{over}");
+
+        // Overshoot after an exact, verified prefix: must error too.
+        let over_after = drain(vec![b"ab", b"ab", b"x"], 4).await.unwrap_err();
+        assert!(over_after.message().contains("more bytes"), "{over_after}");
+
+        // Exact length with a matching digest still succeeds.
+        assert_eq!(drain(vec![b"ab", b"ab"], 4).await.unwrap(), b"abab");
     }
 }

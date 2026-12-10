@@ -18,7 +18,7 @@ pub const FILE_FIELDS: &str = "id,name,mimeType,size,modifiedTime,md5Checksum,sh
 pub const FILE_LIST_FIELDS: &str = "nextPageToken,incompleteSearch,files(id,name,mimeType,size,modifiedTime,md5Checksum,sha1Checksum,sha256Checksum,parents,trashed,sharedWithMeTime,shortcutDetails(targetId,targetMimeType),appProperties)";
 
 /// Explicit `fields` mask for `changes.list`.
-pub const CHANGES_LIST_FIELDS: &str = "nextPageToken,newStartPageToken,changes(fileId,removed,file(id,name,mimeType,size,modifiedTime,md5Checksum,sha1Checksum,sha256Checksum,parents,trashed,sharedWithMeTime,shortcutDetails(targetId,targetMimeType),appProperties))";
+pub const CHANGES_LIST_FIELDS: &str = "nextPageToken,newStartPageToken,changes(changeType,fileId,driveId,removed,file(id,name,mimeType,size,modifiedTime,md5Checksum,sha1Checksum,sha256Checksum,parents,trashed,sharedWithMeTime,shortcutDetails(targetId,targetMimeType),appProperties))";
 
 /// Escape a string literal for Google Drive `q` expressions (`name = '<escaped>'`).
 ///

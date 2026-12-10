@@ -18,14 +18,23 @@ Short help (`-h`) shows only everyday options; pass `--help` to view every advan
 | `--ca-cert <PATH>` | `RSHIP_CA_CERT` | Custom PEM CA certificate bundle for corporate/proxy TLS roots |
 | `--proxy <URL>` | `RSHIP_PROXY` | Explicit proxy (`http://`, `https://`, `socks5://`, `socks5h://`) for Control & Data Planes |
 | `--connect-timeout <DUR>` | — | TCP/TLS connect timeout (e.g. `15s`, `30s`) |
-| `--stall-timeout <DUR>` | — | Data-plane byte-progress idle stall watchdog timeout (e.g. `30s`, `2m`) |
+| `--stall-timeout <DUR>` | — | Data-plane byte-progress idle stall watchdog timeout (e.g. `30s`, `2m`). Pauses caused by `--bwlimit` do not count as stalls |
 | `--control-timeout <DUR>` | — | Control-plane metadata/RPC timeout (e.g. `60s`, `2m`) |
+| `--long-control-timeout <DUR>` | — | Timeout for slow control-plane operations: server-side copy, multipart completion, chunk assembly (default `5m`, never below `--control-timeout`) |
+| `--finalize-timeout <DUR>` | — | How long an upload may wait for the server to commit after its last byte was sent (default `5m`, never below `--stall-timeout`) |
+| `--data-total-timeout <DUR>` | — | Optional wall-clock cap per upload or download request, on top of the stall timeout (default `off`; e.g. `12h`) |
+| `--max-control-response <SIZE>` | — | Largest control-plane response held in memory (default `16M`). WebDAV directory listings are streamed and not limited by it |
 | `--tpslimit <N>` | `RSHIP_TPSLIMIT` | Proactive global API requests-per-second ceiling across reads & writes |
 | `--drive-stop-on-upload-limit` | `RSHIP_DRIVE_STOP_ON_UPLOAD_LIMIT` | Fast-fail with `QuotaExceeded` on Google Drive 750 GiB/day `403 userRateLimitExceeded` |
 | `--low-level-retries <N>` | `RSHIP_LOW_LEVEL_RETRIES` | Override per-HTTP-request low-level retry count on cloud backends |
 | `--metadata-cache <MODE>` | `RSHIP_METADATA_CACHE` | Metadata cache policy for delta-capable backends (`auto`, `sparse`, `full`, `off`) |
 | `--no-changes-feed` | — | Force `sparse` mode on Google Drive for this invocation (overrides `--metadata-cache` and remote config) |
+| `--non-interactive` | `RSHIP_NON_INTERACTIVE` | Never prompt; fail fast when a required value is missing |
+| `--log-file <PATH>` | `RSHIP_LOG_FILE` | Append diagnostic logs to a file instead of `stderr` |
+| `--dump headers` | `RSHIP_DUMP` | Log redacted HTTP request and response headers for troubleshooting |
 | `-v` / `-vv` / `-vvv` | — | Increase tracing verbosity (`info` / `debug` / `trace`) |
+
+The timeout and size settings can also be set as `connect_timeout`, `stall_timeout`, `control_timeout`, `long_control_timeout`, `finalize_timeout`, `data_total_timeout` and `max_control_response` under `[defaults]` or `[profiles.<name>]` in `config.toml`; a flag wins over the config.
 
 ## Transfer & Synchronization Commands
 
@@ -33,10 +42,12 @@ Short help (`-h`) shows only everyday options; pass `--help` to view every advan
 | :--- | :--- |
 | `rship copy <SRC> <DST>` | Copy files or directories from source to destination without deleting destination extras |
 | `rship copyto <SRC> <DST>` | Copy a single file to an exact destination path (supports rename & server-side copy) |
-| `rship sync <SRC> <DST>` | Mirror source into destination; deletes extraneous destination files only after Observation Completeness Gate passes |
-| `rship move <SRC> <DST>` | Move files; deletes each source file **only after verified remote commit** (`--delete-empty-src-dirs` optional) |
+| `rship sync <SRC> <DST>` | Mirror source into destination; deletes extraneous destination files only when both listings were complete |
+| `rship move <SRC> <DST>` | Move files; deletes each source file **only after verified remote commit** (`--delete-empty-src-dirs` removes source directories that end up empty) |
 | `rship moveto <SRC> <DST>` | Move a single file to an exact destination path |
-| `rship bisync <A> <B>` | [Three-Tree bidirectional sync](/guide/bisync) (`--conflict-strategy keep-both|abort|prefer-a|prefer-b`, `--resync`) |
+| `rship bisync <A> <B>` | [Three-Tree bidirectional sync](/guide/bisync) (`--conflict-strategy keep-both|abort|prefer-a|prefer-b`, `--resync`, `--force-empty-side`) |
+
+A source path that does not exist is an error (exit code `3`) and nothing is changed; a destination that does not exist is created. If any listing fails or is incomplete, the run deletes nothing. Directories are never deleted recursively: a destination directory that still holds anything (an excluded subtree, a file the listing hides, a file whose delete failed) is kept.
 
 ### Key Transfer Flags
 
@@ -44,19 +55,66 @@ Short help (`-h`) shows only everyday options; pass `--help` to view every advan
 - `--adaptive` / `--no-adaptive` — Enable or explicitly disable Falcon dual-lane (`<= 1 MiB` small pipelined vs `> 1 MiB` large streaming) concurrency control.
 - `--part-concurrency <N>` *(default: `[defaults]` or `4`)* — Concurrent parts for parallel-multipart backends (S3, Azure Blob, Local).
 - `--chunk-size <SIZE>` — Override protocol chunk size (`64M`, `128M`, `256K`).
-- `--max-buffer-mem <SIZE>` — Hard cap on `BufferPool` byte semaphore (e.g. `8M`, `16M`).
+- `--max-buffer-mem <SIZE>` — Cap on the transfer buffer pool, cached and in-use buffers together (e.g. `8M`, `16M`). Other memory (HTTP clients, SQLite caches, key derivation) comes on top.
 - `--bwlimit <RATE>` — Sustained bandwidth cap or timetable (`10M`, `500K`, `"08:00,10M 23:00,off"`, `off`).
-- `-n, --dry-run` — Simulate without mutating destination or state.
+- `-n, --dry-run` — Simulate without mutating destination or state, and list what the run would do ([below](#dry-runs-and-run-output)).
 - `--checksum` — Compare files by common hash instead of size + mtime.
 - `--delete-mode <after|during|before>` — Control when extraneous destination files are deleted during `sync` (default `after`; `--delete-before` / `--delete-during` / `--delete-after` remain supported aliases).
+- `--backup-dir <TARGET>` — Move overwritten or deleted destination files into this target instead of losing them.
+- `--fsync <always|batch|never>` — Local durability mode. The default `batch` defers per-file flushes and records nothing as done until every filesystem written to under the destination has been flushed; `move` and `bisync` always flush a file before deleting its source or recording its baseline.
+- `--force-type-replace` — Allow replacing a file with a directory or the reverse; the source is checked again and the replaced directory's contents are removed explicitly.
 - `--strict-source` — Freeze actively written source files into private snapshots before upload (`--strict-source-max-size`, default `256M`).
 - `--no-server-side-copy` — Force local streaming relay instead of cloud-side copy.
-- `--max-delete <LIMIT>` — Circuit breaker aborting sync/delete if planned deletions exceed a count (`100`), percentage (`50%`), or `off`.
+- `--max-delete <LIMIT>` — Abort deletions if the planned deletions exceed a count (`100`), a percentage (`50%`), or `off`. Without it, `sync` only warns, before the first delete, when it is about to delete more than half of the destination files, including when the source exists but is empty.
 - `--retries <N>` *(default `5`)* — Per-file/session transfer retry limit.
 - `--no-traverse` — With `--files-from`, directly `stat` only listed paths without scanning directories.
 - `--no-lock` — Disable advisory destination `ProcessLock` when an external orchestrator manages concurrency.
 - `--tui` / `--progress` — Live multi-task terminal TUI dashboard (auto-enabled on interactive TTY unless `--json`).
 - `--json` / `--json-progress --stats 1s` — Machine-readable final summary JSON on `stdout` and real-time JSONL lifecycle progress on `stderr`.
+
+### Dry Runs and Run Output
+
+`--dry-run` lists what the run would do, 50 entries of each kind, then a line such as `… and 10 more to delete`:
+
+```text
+▲ sync would delete 2 of 2 observed destination files (100.0% > 50%)
+▲ sync (dry-run)  3 transferred · 1 symlink not followed · 2 files deleted · 1 dir deleted · …
+  dry run: nothing was transferred or deleted; this run would:
+    transfer  f1.txt
+    transfer  f2.txt
+    transfer  f3.txt
+    delete    gone.txt
+    delete    old/x.txt
+    delete    old/
+▲ 1 symlink skipped: links are not followed; pass -L/--copy-links to copy what they point to
+```
+
+- The summary counts files and directories deleted separately, and counts symlinks that were not followed separately from unchanged files (`skipped`). Pass `-L` / `--copy-links` to copy what local symlinks point to.
+- When a `sync` is about to delete more than half of the destination files it observed, it prints the warning before the first delete: `sync will delete …` in a real run, `sync would delete …` in a dry run. It still goes ahead; set `--max-delete` to stop it.
+- `bisync --dry-run` lists the copies in each direction, the deletes on each side and how each conflict would be resolved (see [Bisync](/guide/bisync#preview-with---dry-run)).
+- `rship delete --dry-run` and `rship purge --dry-run` list the paths they would remove (`▲ would purge 3 item(s)`). `purge` keeps its whole listing in memory, so a very large purge uses more memory than a `sync`.
+
+With `--json`, the summary on `stdout` also names what was deleted, in real runs and dry runs alike:
+
+| Command | Fields |
+| :--- | :--- |
+| `sync`, `copy`, `move` | `dry_run`, `files_deleted`, `dirs_deleted`, `deleted_items` (each `{"path", "kind"}`, `kind` is `file` or `directory`), `deleted_items_truncated`, `deletes_already_gone`, `symlinks_skipped`, `high_delete_warning` |
+| `bisync` | `dry_run`, `actions` (each with `action`, `path`, and `kind` or `detail` where they apply), `actions_truncated`, `implicit_resync` |
+| `delete`, `purge` | `dry_run`, `deleted_items`, `deleted_items_truncated` |
+
+`deleted_items` keeps at most 10,000 entries; past that the counts stay exact and `deleted_items_truncated` is `true`. `files_skipped` counts unchanged files only.
+
+A planned deletion whose target someone else removed after the listing is not an error and is not counted as deleted: the summary shows `1 already gone` and `--json` has `deletes_already_gone`. rship can tell only with `--backup-dir` or on a destination that reports it (local, and `crypt` over local); on other destinations without `--backup-dir`, such a file is counted as deleted.
+
+With `--json-progress`, `stderr` gets one `delete` event per deletion (planned deletions in a dry run) and a `high_delete` notice before the first one:
+
+```json
+{"dry_run":false,"event":"notice","job_id":"job-…","kind":"high_delete","message":"sync will delete 2 of 2 observed destination files (100.0% > 50%)","observed_files":2,"planned_file_deletes":2,"ts_unix_ms":…}
+{"dry_run":false,"event":"delete","job_id":"job-…","kind":"file","mode":"sync","path":"gone.txt","ts_unix_ms":…}
+{"dry_run":false,"event":"delete","job_id":"job-…","kind":"directory","mode":"sync","path":"old","ts_unix_ms":…}
+```
+
+`--force-type-replace` removes a replaced destination directory's whole subtree as part of the replacement, in every `--delete-mode`, and reports each removed entry once. With `--backup-dir` it archives every file in it first; if a file cannot be archived, that transfer fails and the directory is kept.
 
 ## Inspection, Verification & Streaming Commands
 
@@ -73,11 +131,11 @@ Short help (`-h`) shows only everyday options; pass `--help` to view every advan
 | `rship rcat <TARGET>` | Stream `stdin` into a local, cloud, or encrypted remote (`--max-spool 256M`) |
 | `rship mkdir <TARGET>` | Idempotent directory creation |
 | `rship delete <TARGET>` | Delete filtered files while preserving directories (`--max-delete`, `--dry-run`) |
-| `rship purge <TARGET>` | Recursively remove all files and directories under prefix (`--max-delete`, `--dry-run`) |
+| `rship purge <TARGET>` | Recursively remove all files and directories under prefix (`--max-delete`, `--dry-run`); holds the whole listing in memory |
 
 ## Filtering Rules (Shared Across Transfer & Inspection)
 
-All filtering flags work consistently across `copy`, `sync`, `move`, `bisync`, `check`, `hashsum`, `size`, `tree`, and `delete`:
+All filtering flags work consistently across `copy`, `sync`, `move`, `bisync`, `check`, `hashsum`, `size`, `tree`, and `delete`. Size and age rules (`--min-size`, `--max-size`, `--min-age`, `--max-age`) are applied after source and destination are paired: a file that exists on the source but fails one of them is left alone on both sides, so its destination copy is not deleted.
 
 ```bash
 rship sync ./project r2:project \
@@ -103,13 +161,62 @@ Example `rules.txt` (first matching `+`/`-` rule wins; `#` and `;` lines are com
 
 | Command | Summary |
 | :--- | :--- |
-| `rship status [--limit 20] [--json]` | Inspect recent jobs and active resumable operations in SQLite |
-| `rship resume <JOB_ID>` | Resume a paused/failed job with all original persisted options |
-| `rship gc [--all]` | Garbage-collect stale local staging, S3 multipart, and GDrive resumable sessions |
-| `rship auth <provider> <remote> ...` | Authorize `gdrive`, `s3`, `dropbox`, `gcs`, `azureblob`, `onedrive`, `webdav`, `sftp`, `crypt` |
-| `rship auth export <remote>` / `import` | Portable `rship-remote-v1:` / `rship-auth-v1:` credential bundles for headless servers |
+| `rship status [--limit 20] [--json]` | Recent jobs, active resumable operations, and the number and size of baseline shards. A job whose process died is shown as `interrupted` (JSON: `"status": "interrupted"`, `"running": false`). Read-only: it never creates the state directory or writes to the journal |
+| `rship resume <JOB_ID>` | Resume a paused, failed or interrupted job with all original persisted options |
+| `rship gc` | Remove resumable upload sessions abandoned for 30 days (aborting them on the provider), old job records, stale locks and run directories. Jobs running in another process are skipped |
+| `rship gc --older-than <DUR>` | Replace the 30-day abandonment window (and job and lock retention) |
+| `rship gc --all` | Remove every stored active operation (aborting its remote session) except integrity markers; still skips running jobs |
+| `rship gc --prune-baselines --older-than <DUR>` | Remove per-pair baseline shards not used for that long; the next `bisync` of a removed pair merges both sides without deleting |
+| `rship gc --prune-inventory` / `--vacuum` | Prune orphaned, empty or idle metadata-cache shards; compact `journal.db` |
+| `rship gc --remote-multipart <REMOTE:BUCKET>` | Abort stale incomplete multipart uploads on an object store (default `--older-than 7d`) |
+| `rship gc --dry-run` | Show what would be cleaned without creating, changing or deleting any file |
+| `rship auth <provider> <remote> ...` | Authorize `gdrive`, `s3`, `dropbox`, `gcs`, `azureblob`, `onedrive`, `webdav`, `sftp`, `crypt` (see [Secrets](#secrets-in-rship-auth) below) |
+| `rship auth export <remote>` / `import` | Portable `rship-remote-v1:` / `rship-auth-v1:` credential bundles for headless servers (`import` also reads `RSHIP_AUTH_BUNDLE`) |
 | `rship auth keyring-migrate` | Move inline secrets in `config.toml` to OS Keyring (`keyring://rship/...`) |
-| `rship config path|show|profiles|test|rm|import-rclone` | Manage remotes & presets (`config profiles` lists `[defaults]` and `[profiles.*]`; `config show` redacts secrets by default) |
+| `rship config path|list|show|profiles|test|rm|import-rclone` | Manage remotes & presets (`config profiles` lists `[defaults]` and `[profiles.*]`; `config show` and `config list` mask secrets, including credentials inside URLs, unless `--show-secrets` is passed) |
 | `rship completions <shell>` | Emit completions for `bash`, `zsh`, `fish`, `powershell`, or `elvish` |
+
+## Secrets in `rship auth`
+
+Run `rship auth` in a terminal and leave secrets out: it prompts for them without echo. A secret passed as a flag value is saved in your shell history and visible to other users in `ps`. For scripts, every secret flag has two other sources:
+
+| Flag | Environment variable | File option |
+| :--- | :--- | :--- |
+| `auth gdrive --client-secret` | `RSHIP_AUTH_GDRIVE_CLIENT_SECRET` | `--client-secret-file` |
+| `auth s3 --secret-access-key` / `--session-token` | `RSHIP_AUTH_S3_SECRET_ACCESS_KEY` / `RSHIP_AUTH_S3_SESSION_TOKEN` | `--secret-access-key-file` / `--session-token-file` |
+| `auth dropbox --client-secret` / `--access-token` | `RSHIP_AUTH_DROPBOX_CLIENT_SECRET` / `RSHIP_AUTH_DROPBOX_ACCESS_TOKEN` | `--client-secret-file` / `--access-token-file` |
+| `auth gcs --client-secret` / `--access-token` | `RSHIP_AUTH_GCS_CLIENT_SECRET` / `RSHIP_AUTH_GCS_ACCESS_TOKEN` | `--client-secret-file` / `--access-token-file` |
+| `auth azureblob --key` / `--sas-url` | `RSHIP_AUTH_AZUREBLOB_KEY` / `RSHIP_AUTH_AZUREBLOB_SAS_URL` | `--key-file` / `--sas-url-file` |
+| `auth onedrive --client-secret` / `--access-token` | `RSHIP_AUTH_ONEDRIVE_CLIENT_SECRET` / `RSHIP_AUTH_ONEDRIVE_ACCESS_TOKEN` | `--client-secret-file` / `--access-token-file` |
+| `auth webdav --password` / `--bearer-token` | `RSHIP_AUTH_WEBDAV_PASSWORD` / `RSHIP_AUTH_WEBDAV_BEARER_TOKEN` | `--password-file` / `--bearer-token-file` |
+| `auth sftp --password` / `--key-passphrase` | `RSHIP_AUTH_SFTP_PASSWORD` / `RSHIP_AUTH_SFTP_KEY_PASSPHRASE` | `--password-file` / `--key-passphrase-file` |
+| `auth crypt --password` / `--key-hex` | `RSHIP_AUTH_CRYPT_PASSWORD` / `RSHIP_AUTH_CRYPT_KEY_HEX` | `--password-file` / `--key-hex-file` |
+
+A file option reads the whole file (one trailing newline is removed); `-` reads stdin, once per command. A flag and its file option cannot be combined.
+
+```bash
+export RSHIP_AUTH_WEBDAV_PASSWORD="$(pass show nas/webdav)"
+rship auth webdav nas --vendor nextcloud --url https://cloud.example.com/remote.php/dav/files/alice --username alice
+
+pass show rship/vault | rship auth crypt vault --target r2:encrypted-vault --password-file -
+```
+
+`rship auth crypt` also takes `--kdf-memory <SIZE>` and `--kdf-iterations <N>` for a new vault, and `--legacy-kdf` to re-attach a vault created by rship 0.1; see [Client-Side Encryption](/guide/encryption).
+
+## Exit Codes
+
+| Code | Meaning |
+| :--- | :--- |
+| `0` | Success |
+| `1` | Other error (I/O, unexpected) |
+| `2` | Conflict (a conflict, a failed precondition, an existing target, or a directory that was not empty) |
+| `3` | Not found (a source path, bucket or container that does not exist) |
+| `4` | Authentication failed or permission denied |
+| `5` | Transient error after retries (network, timeout, expired session, source changed during the transfer, checksum mismatch) |
+| `6` | Rate limited |
+| `7` | Configuration error, invalid path, or unsupported operation |
+| `8` | Quota exceeded |
+| `9` | Lock busy (another rship process holds the lock) |
+| `130` / `143` | Cancelled by `SIGINT` / `SIGTERM` |
 
 See [Configuration & Troubleshooting](/guide/troubleshooting) for the full annotated `config.toml` layout, `state/` directory contents, lock handling, and recovery recipes.

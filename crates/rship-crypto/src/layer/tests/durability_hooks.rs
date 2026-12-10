@@ -743,3 +743,37 @@ async fn crypt_single_shot_max_bytes_clamps_4mib_and_routes_4mib_to_resumable() 
         Some(4 * 1024 * 1024)
     );
 }
+
+/// `crypt` is not itself a local filesystem, but it carries over whether its bytes land on a
+/// local disk and says that it encrypts, so the engine never has to parse its endpoint
+/// identity (review 2026-12 finding 7).
+#[test]
+fn crypt_io_profile_derives_local_disk_from_its_inner_backend() {
+    use rship_core::chaos::ChaosBackend;
+    use rship_core::types::IoProfile;
+
+    let tmp = TempDir::new().unwrap();
+    let local: Arc<dyn StorageBackend> = Arc::new(LocalBackend::new("enc", tmp.path()).unwrap());
+    assert_eq!(local.capabilities().io_profile, IoProfile::LOCAL_FILESYSTEM);
+
+    let over_local = crypt_over(local);
+    let io = over_local.capabilities().io_profile;
+    assert!(io.local_disk_backed && io.encrypts_content);
+    assert!(!io.local_filesystem && !io.local_seekable_reads);
+
+    let nested = crypt_over(over_local);
+    assert_eq!(
+        nested.capabilities().io_profile,
+        io,
+        "crypt over crypt over local"
+    );
+
+    let network = crypt_over(Arc::new(ChaosBackend::parallel_s3_like(
+        "s3",
+        5 * 1024 * 1024,
+    )));
+    assert_eq!(
+        network.capabilities().io_profile,
+        IoProfile::NETWORK.with_encrypts_content(true)
+    );
+}

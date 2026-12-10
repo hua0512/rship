@@ -1095,7 +1095,7 @@ fn cli_gc_dry_run_expired_ops_jobs_inventory_vacuum_config_rm_and_bisync_mainten
     let now = rship_core::time::now_unix_secs();
     let old = now - 60 * 86_400;
 
-    // Seed journal jobs, operations (expired active, live active, integrity marker), and 3 inventory shards
+    // Seed journal jobs, operations (abandoned active, live active, integrity marker), and 3 inventory shards
     // (`keep_rem`, `rm_rem`, and `orphan_rem` not in config.toml).
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
@@ -1175,13 +1175,15 @@ fn cli_gc_dry_run_expired_ops_jobs_inventory_vacuum_config_rm_and_bisync_mainten
                 expires_at: exp,
             }
         };
+        // Abandoned session (row and local deadline untouched for 30+ days): plain `gc`
+        // removes it. A merely expired local deadline would not be enough.
         actor
             .put_operation(&mk_op(
                 "op-expired-gcs",
                 "gcs",
                 OperationState::Active,
-                now - 10 * 86_400,
-                Some(now - 7200),
+                now - 40 * 86_400,
+                Some(now - 35 * 86_400),
             ))
             .await
             .unwrap();
@@ -2048,4 +2050,578 @@ fn cli_gc_safety_invariants_dry_run_parity_wal_preservation_and_conflicts() {
     assert!(ops3.contains(&"op-unsupported-active"));
     assert!(ops3.contains(&"op-reconcile-fresh"));
     assert!(ops3.contains(&"op-integrity-keep"));
+}
+
+fn r12_snapshot(dir: &std::path::Path) -> Vec<(String, u64, std::time::SystemTime)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let meta = e.metadata().unwrap();
+            if meta.is_dir() {
+                stack.push(e.path());
+            } else {
+                out.push((
+                    e.path().strip_prefix(dir).unwrap().display().to_string(),
+                    meta.len(),
+                    meta.modified().unwrap(),
+                ));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Review 2026-12 findings 4 and 5 through the CLI: `rship gc --all` skips a job that another
+/// process is running and says so, `rship status` shows a crashed `running` job as
+/// interrupted, `--prune-baselines` removes unused baseline shards, and `--dry-run` is
+/// strictly read-only.
+#[test]
+fn r12_cli_gc_and_status_respect_running_jobs_and_prune_baselines() {
+    use rship_core::path::RelPath;
+    use rship_core::state::{
+        BaselineRecord, BisyncPairState, DstPrecondition, JobMode, JobRecord, JobStatus,
+        JournalStore, OperationRecord, OperationState, SourceVersion, compute_pair_key,
+        compute_session_key,
+    };
+    use rship_core::types::EntryKind;
+    use rship_state::{JobLock, StateActor};
+    use std::time::{Duration, SystemTime};
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = tmp.path().join("config.toml");
+    let state = tmp.path().join("state");
+    let now = rship_core::time::now_unix_secs();
+    let old = now - 60 * 86_400;
+    let pair_old = compute_pair_key("local://dump", "local://backups/2026-01-01");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let actor = StateActor::open(&state).unwrap();
+        for (id, status, at) in [
+            ("job-live", JobStatus::Running, now - 10),
+            ("job-crashed", JobStatus::Running, now - 10),
+        ] {
+            actor
+                .upsert_job(&JobRecord {
+                    job_id: id.into(),
+                    mode: JobMode::Copy,
+                    src_spec: "a".into(),
+                    dst_spec: "b".into(),
+                    status,
+                    files_total: 1,
+                    files_done: 0,
+                    bytes_total: 10,
+                    bytes_done: 0,
+                    created_at: at,
+                    updated_at: at,
+                    options_json: None,
+                    resume_cursor: None,
+                })
+                .await
+                .unwrap();
+        }
+        let mk_op = |id: &str, job: &str, st: OperationState, upd: i64| {
+            let rel = RelPath::parse(&format!("{id}.bin")).unwrap();
+            OperationRecord {
+                op_id: id.into(),
+                session_key: compute_session_key("local://a", id, "gcs://b", &rel),
+                job_id: job.into(),
+                src_endpoint: "local://a".into(),
+                dst_endpoint: "gcs://b".into(),
+                src_raw_path: format!("{id}.bin"),
+                dst_raw_path: format!("{id}.bin"),
+                dst_nfc_path: rel,
+                src_version: SourceVersion {
+                    node_id: None,
+                    size: 10,
+                    mtime_ns: 1,
+                    ctime_ns: None,
+                    etag: None,
+                },
+                dst_precondition: DstPrecondition::Absent,
+                existing_dst_node_id: None,
+                remote_op_id: None,
+                backend_kind: "gcs".into(),
+                session_token: Some(format!("tok-{id}")),
+                backend_meta: "{}".into(),
+                planned_chunk_size: 8,
+                confirmed_offset: 0,
+                state: st,
+                created_at: upd,
+                updated_at: upd,
+                expires_at: None,
+            }
+        };
+        // `Completing` needs no remote abort, so `gc --all` would delete it if it could.
+        actor
+            .put_operation(&mk_op(
+                "op-live",
+                "job-live",
+                OperationState::Completing,
+                now - 10,
+            ))
+            .await
+            .unwrap();
+        actor
+            .put_operation(&mk_op(
+                "op-crashed",
+                "job-crashed",
+                OperationState::Verified,
+                old,
+            ))
+            .await
+            .unwrap();
+        actor
+            .commit_verified_transfer(
+                None,
+                Some(&BaselineRecord {
+                    pair_key: pair_old.clone(),
+                    nfc_path: RelPath::parse("dump.sql").unwrap(),
+                    kind: EntryKind::File,
+                    size: 1,
+                    src_mtime_ns: 1,
+                    dst_mtime_ns: 1,
+                    src_node_id: None,
+                    dst_node_id: None,
+                    dst_etag: None,
+                    hash_kind: None,
+                    hash_hex: None,
+                    updated_at: old,
+                }),
+                "job-old",
+                1,
+            )
+            .await
+            .unwrap();
+        actor
+            .upsert_bisync_state(&BisyncPairState {
+                pair_key: pair_old.clone(),
+                filter_hash: "h".into(),
+                last_a_files: 1,
+                last_b_files: 1,
+                updated_at: old,
+            })
+            .await
+            .unwrap();
+        actor.shutdown().await.unwrap();
+    });
+    let shard = state.join("baselines").join(format!("{pair_old}.db"));
+    for suffix in ["", "-wal"] {
+        let mut p = shard.as_os_str().to_os_string();
+        p.push(suffix);
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&p) {
+            f.set_modified(SystemTime::now() - Duration::from_secs(60 * 86_400))
+                .unwrap();
+        }
+    }
+
+    // This test process plays the process that is running `job-live`.
+    let live = rt.block_on(JobLock::acquire(&state, "job-live")).unwrap();
+    let run = |args: &[&str]| {
+        let mut full = vec![
+            "--config",
+            cfg.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+        ];
+        full.extend_from_slice(args);
+        Command::new(rship_bin()).args(&full).output().unwrap()
+    };
+    let json_of = |out: &std::process::Output| -> serde_json::Value {
+        assert!(
+            out.status.success(),
+            "rship failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let st = json_of(&run(&["status", "--json"]));
+    let job = |id: &str| {
+        st["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["job_id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(job("job-live")["status"], "running");
+    assert_eq!(job("job-live")["running"], true);
+    assert_eq!(job("job-crashed")["status"], "interrupted");
+    assert_eq!(job("job-crashed")["running"], false);
+    assert_eq!(st["baselines"]["shards"], 1);
+    let text = run(&["status"]);
+    assert!(String::from_utf8_lossy(&text.stdout).contains("interrupted"));
+
+    let missing_age = run(&["gc", "--prune-baselines"]);
+    assert!(
+        !missing_age.status.success(),
+        "--prune-baselines without --older-than must be rejected"
+    );
+
+    // Dry runs report what would happen and change nothing on disk.
+    let before = r12_snapshot(&state);
+    let dry_all = json_of(&run(&["gc", "--all", "--dry-run", "--json"]));
+    assert_eq!(dry_all["cleaned_operations"], 1);
+    assert_eq!(
+        dry_all["skipped_running_jobs"],
+        serde_json::json!(["job-live"])
+    );
+    assert_eq!(dry_all["skipped_running_operations"], 1);
+    let dry_base = json_of(&run(&[
+        "gc",
+        "--prune-baselines",
+        "--older-than",
+        "30d",
+        "--dry-run",
+        "--json",
+    ]));
+    assert_eq!(dry_base["pruned_baselines"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        dry_base["pruned_baselines"][0]["pair_key"],
+        pair_old.as_str()
+    );
+    assert_eq!(dry_base["baseline_shards"], 1);
+    assert_eq!(
+        r12_snapshot(&state),
+        before,
+        "gc --dry-run must not create, modify or remove any file"
+    );
+
+    let gc_all = json_of(&run(&["gc", "--all", "--json"]));
+    assert_eq!(gc_all["cleaned_operations"], 1);
+    assert_eq!(
+        gc_all["skipped_running_jobs"],
+        serde_json::json!(["job-live"])
+    );
+    let text_gc = run(&["gc", "--all"]);
+    assert!(
+        String::from_utf8_lossy(&text_gc.stdout).contains("running job(s): job-live"),
+        "{}",
+        String::from_utf8_lossy(&text_gc.stdout)
+    );
+    let gc_base = json_of(&run(&[
+        "gc",
+        "--prune-baselines",
+        "--older-than",
+        "30d",
+        "--json",
+    ]));
+    assert_eq!(gc_base["pruned_baselines"].as_array().unwrap().len(), 1);
+    assert_eq!(gc_base["baseline_shards"], 0);
+    assert!(!shard.exists());
+
+    let st2 = json_of(&run(&["status", "--json"]));
+    let ops: Vec<&str> = st2["active_operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|o| o["op_id"].as_str())
+        .collect();
+    assert_eq!(
+        ops,
+        vec!["op-live"],
+        "the running job's rows must survive gc --all"
+    );
+
+    // Once the job stops, `gc --all` may clean its rows too.
+    drop(live);
+    let gc_after = json_of(&run(&["gc", "--all", "--json"]));
+    assert_eq!(gc_after["cleaned_operations"], 1);
+    assert_eq!(gc_after["skipped_running_jobs"], serde_json::json!([]));
+}
+
+/// Coordinator decision on review 2026-12 finding 2: plain `rship gc` (no `--all`) removes an
+/// `active` row only when it is abandoned (row, job row and local deadline older than 30 days,
+/// or than an explicit `--older-than`), never just because its local `expires_at` passed.
+#[test]
+fn r12_cli_plain_gc_keeps_resumable_sessions_until_abandoned() {
+    use rship_core::path::RelPath;
+    use rship_core::state::{
+        DstPrecondition, JobMode, JobRecord, JobStatus, JournalStore, OperationRecord,
+        OperationState, SourceVersion, compute_session_key,
+    };
+    use rship_state::StateActor;
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = tmp.path().join("config.toml");
+    let state = tmp.path().join("state");
+    let now = rship_core::time::now_unix_secs();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let actor = StateActor::open(&state).unwrap();
+        actor
+            .upsert_job(&JobRecord {
+                job_id: "job-paused".into(),
+                mode: JobMode::Copy,
+                src_spec: "a".into(),
+                dst_spec: "b".into(),
+                status: JobStatus::Paused,
+                files_total: 1,
+                files_done: 0,
+                bytes_total: 10,
+                bytes_done: 0,
+                created_at: now - 2 * 3600,
+                updated_at: now - 2 * 3600,
+                options_json: None,
+                resume_cursor: None,
+            })
+            .await
+            .unwrap();
+        let mk = |id: &str, job: &str, upd: i64, exp: i64| {
+            let rel = RelPath::parse(&format!("{id}.bin")).unwrap();
+            OperationRecord {
+                op_id: id.into(),
+                session_key: compute_session_key("local://a", id, "gcs://b", &rel),
+                job_id: job.into(),
+                src_endpoint: "local://a".into(),
+                dst_endpoint: "gcs://b".into(),
+                src_raw_path: format!("{id}.bin"),
+                dst_raw_path: format!("{id}.bin"),
+                dst_nfc_path: rel,
+                src_version: SourceVersion {
+                    node_id: None,
+                    size: 10,
+                    mtime_ns: 1,
+                    ctime_ns: None,
+                    etag: None,
+                },
+                dst_precondition: DstPrecondition::Absent,
+                existing_dst_node_id: None,
+                remote_op_id: None,
+                backend_kind: "gcs".into(),
+                session_token: Some(format!("https://gcs/{id}")),
+                backend_meta: "{}".into(),
+                planned_chunk_size: 8,
+                confirmed_offset: 4,
+                state: OperationState::Active,
+                created_at: upd,
+                updated_at: upd,
+                expires_at: Some(exp),
+            }
+        };
+        for op in [
+            // Paused two hours ago; its local deadline already passed.
+            mk("op-paused", "job-paused", now - 2 * 3600, now - 2 * 3600),
+            // Job row gone, locally expired two days ago, but touched only three days ago.
+            mk("op-recent", "job-gone", now - 3 * 86_400, now - 2 * 86_400),
+            // Abandoned: untouched, and expired, for more than 30 days.
+            mk(
+                "op-abandoned",
+                "job-gone",
+                now - 40 * 86_400,
+                now - 35 * 86_400,
+            ),
+        ] {
+            actor.put_operation(&op).await.unwrap();
+        }
+        actor.shutdown().await.unwrap();
+    });
+
+    let run = |args: &[&str]| -> serde_json::Value {
+        let mut full = vec![
+            "--config",
+            cfg.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+        ];
+        full.extend_from_slice(args);
+        let out = Command::new(rship_bin()).args(&full).output().unwrap();
+        assert!(
+            out.status.success(),
+            "rship {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let remaining = || -> Vec<String> {
+        let mut ids: Vec<String> = run(&["status", "--json"])["active_operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|o| o["op_id"].as_str().map(str::to_string))
+            .collect();
+        ids.sort();
+        ids
+    };
+
+    assert_eq!(run(&["gc", "--dry-run", "--json"])["cleaned_operations"], 1);
+    assert_eq!(run(&["gc", "--json"])["cleaned_operations"], 1);
+    assert_eq!(remaining(), vec!["op-paused", "op-recent"]);
+
+    // An explicit `--older-than` replaces the 30-day window.
+    assert_eq!(
+        run(&["gc", "--older-than", "1d", "--json"])["cleaned_operations"],
+        1
+    );
+    assert_eq!(remaining(), vec!["op-paused"]);
+    assert_eq!(
+        run(&["gc", "--older-than", "0s", "--json"])["cleaned_operations"],
+        1
+    );
+    assert!(remaining().is_empty());
+}
+
+/// C1: `rship sync nas:photso backup` (a typo'd sub-path of an existing named local remote)
+/// used to list as an empty source, delete everything in `backup`, and exit 0.
+#[test]
+fn cli_sync_from_missing_subpath_of_named_remote_fails_and_keeps_destination() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = tmp.path().join("config.toml");
+    let state = tmp.path().join("state");
+    let nas = tmp.path().join("nas");
+    let backup = tmp.path().join("backup");
+    std::fs::create_dir_all(nas.join("photos")).unwrap();
+    std::fs::create_dir_all(backup.join("2024")).unwrap();
+    std::fs::write(nas.join("photos/a.jpg"), b"a").unwrap();
+    std::fs::write(backup.join("a.jpg"), b"a").unwrap();
+    std::fs::write(backup.join("2024/b.jpg"), b"b").unwrap();
+    std::fs::write(
+        &cfg,
+        format!(
+            "[remotes.nas]\ntype = \"local\"\nroot = {:?}\n",
+            nas.display().to_string()
+        ),
+    )
+    .unwrap();
+
+    let out = Command::new(rship_bin())
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "sync",
+            "nas:photso",
+            backup.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "a missing source sub-path must exit with NotFound; stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::read(backup.join("a.jpg")).unwrap(), b"a");
+    assert_eq!(std::fs::read(backup.join("2024/b.jpg")).unwrap(), b"b");
+}
+
+/// C2 / finding 1: a destination-only directory that still holds an excluded subtree is
+/// kept (no `rmdir` error, exit 0) and nothing under the excluded subtree is touched.
+#[test]
+fn cli_sync_keeps_destination_dir_holding_excluded_subtree() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let fs = tmp.path().join("fs");
+    let fd = tmp.path().join("fd");
+    std::fs::create_dir_all(fs.join("2023/keep")).unwrap();
+    std::fs::create_dir_all(fs.join("2024")).unwrap();
+    std::fs::write(fs.join("2023/a.jpg"), b"a").unwrap();
+    std::fs::write(fs.join("2023/keep/x.jpg"), b"x").unwrap();
+    std::fs::write(fs.join("2024/b.jpg"), b"b").unwrap();
+
+    let sync = |extra: &[&str]| {
+        let mut args = vec![
+            "--state-dir",
+            state.to_str().unwrap(),
+            "sync",
+            fs.to_str().unwrap(),
+            fd.to_str().unwrap(),
+        ];
+        args.extend_from_slice(extra);
+        Command::new(rship_bin()).args(&args).output().unwrap()
+    };
+    let first = sync(&[]);
+    assert!(
+        first.status.success(),
+        "initial sync failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(fd.join("2023/keep/x.jpg").exists());
+
+    std::fs::remove_dir_all(fs.join("2023")).unwrap();
+    let second = sync(&["--exclude", "2023/keep/"]);
+    assert!(
+        second.status.success(),
+        "sync with an excluded destination subtree must succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(
+        !fd.join("2023/a.jpg").exists(),
+        "unexcluded files are deleted"
+    );
+    assert_eq!(
+        std::fs::read(fd.join("2023/keep/x.jpg")).unwrap(),
+        b"x",
+        "the excluded subtree is never touched"
+    );
+    assert!(fd.join("2024/b.jpg").exists());
+}
+
+/// On Unix a `\` is an ordinary character of a file name, not a separator: `back\slash.txt`
+/// is one file, distinct from `back/slash.txt`, and the names standing in for it in paths
+/// (`＼`, quoted with `‛`) are ordinary names too.
+#[cfg(unix)]
+#[test]
+fn cli_copy_keeps_unix_names_holding_a_backslash() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    let state = tmp.path().join("state");
+    std::fs::create_dir_all(src.join("special/back")).unwrap();
+    std::fs::create_dir_all(&dst).unwrap();
+    let files: [(&str, &[u8]); 5] = [
+        ("special/back\\slash.txt", b"one name"),
+        ("special/back/slash.txt", b"nested"),
+        ("lit\u{FF3C}eral.txt", b"stand-in"),
+        ("\u{201B}quote\u{201B}\u{FF3C}.txt", b"quotes"),
+        ("\u{201B}\u{201B}.txt", b"two quotes"),
+    ];
+    for (path, data) in files {
+        std::fs::write(src.join(path), data).unwrap();
+    }
+
+    let copy = || {
+        Command::new(rship_bin())
+            .args([
+                "--state-dir",
+                state.to_str().unwrap(),
+                "copy",
+                src.to_str().unwrap(),
+                dst.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    };
+    let out = copy();
+    assert!(
+        out.status.success(),
+        "copy failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["files_transferred"], 5, "{json}");
+    assert_eq!(json["conflicts"], serde_json::json!([]), "{json}");
+    for (path, data) in files {
+        assert_eq!(std::fs::read(dst.join(path)).unwrap(), data, "{path}");
+    }
+    let mut special: Vec<String> = std::fs::read_dir(dst.join("special"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    special.sort();
+    assert_eq!(special, ["back", "back\\slash.txt"]);
+
+    let again = copy();
+    assert!(again.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(json["files_transferred"], 0, "{json}");
 }

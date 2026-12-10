@@ -215,6 +215,9 @@ struct GraphParentRef {
     id: Option<String>,
     #[serde(default)]
     drive_id: Option<String>,
+    /// `personal`, `business` or `documentLibrary`.
+    #[serde(default)]
+    drive_type: Option<String>,
 }
 
 struct OnedriveInner {
@@ -921,6 +924,7 @@ impl StorageBackend for OnedriveBackend {
             supports_change_feed: false,
             supports_server_side_copy: true,
             default_write_qps: None,
+            io_profile: rship_core::types::IoProfile::NETWORK,
         }
     }
 

@@ -7,13 +7,14 @@ use super::fs_util::copy_file_ex_to_staging;
 #[cfg(not(windows))]
 use super::fs_util::create_staging_exclusive;
 use super::fs_util::{
-    StagingGuard, cache_verified_dir, commit_staging_file, create_staging_exclusive_for_rename,
-    ensure_no_symlink_escape, ensure_no_symlink_escape_cached, open_read_sequential_opt,
-    open_read_shared_opt, to_os_path,
+    StagedCommit, StagingGuard, cache_verified_dir, commit_staging_file,
+    create_staging_exclusive_for_rename, ensure_no_symlink_escape, ensure_no_symlink_escape_cached,
+    join_segments, open_read_sequential_opt, open_read_shared_opt,
 };
 use super::{LocalBackend, SMALL_SINGLE_SHOT_INLINE_MAX};
 use rship_core::backend::{BackendPath, UploadInit};
 use rship_core::clock::system_time_to_unix_nanos;
+use rship_core::encoding::EncodingMode;
 use rship_core::types::Entry;
 use rship_core::{Error, ErrorKind, Result};
 use std::fs::File;
@@ -194,16 +195,9 @@ impl LocalBackend {
             return Ok(None);
         };
         let src_root = PathBuf::from(src_root_str);
-        let mut src_abs = src_root.clone();
-        let src_raw = src_path.raw_path();
-        if !src_raw.is_empty() {
-            for seg in src_raw.split('/') {
-                if !seg.is_empty() {
-                    src_abs.push(seg);
-                }
-            }
-        }
-        let src_abs = to_os_path(&src_abs);
+        // The source backend's own names: its endpoint does not say which encoding it
+        // uses, so it is taken to be `Identity`, as before.
+        let src_abs = join_segments(&src_root, EncodingMode::Identity, src_path.raw_path())?;
 
         let dst_root = self.root.clone();
         let encoding = self.encoding;
@@ -237,7 +231,7 @@ impl LocalBackend {
 
             if !parent_exists && let Some(parent) = final_path.parent() {
                 durability.create_dir_all(parent)?;
-                cache_verified_dir(&verified_dirs, parent);
+                cache_verified_dir(&verified_dirs, &dst_root, &final_path)?;
             }
 
             let mut guard = StagingGuard::new(part_path.clone());
@@ -336,15 +330,17 @@ impl LocalBackend {
 
             let entry = commit_staging_file(
                 dst_f,
-                &part_path,
-                &final_path,
-                expected_mtime_ns,
-                &precondition,
-                durable,
-                &dst_root,
-                dst_rel,
-                encoding,
-                use_in_handle_rename,
+                StagedCommit {
+                    part_path: &part_path,
+                    final_path: &final_path,
+                    root: &dst_root,
+                    encoding,
+                    dst_rel,
+                    mtime_ns: expected_mtime_ns,
+                    precondition: &precondition,
+                    durable,
+                    use_in_handle_rename,
+                },
             )?;
             guard.disarm();
             durability.after_commit(&final_path)?;

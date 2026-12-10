@@ -27,12 +27,19 @@ rship about vps:
 <CodeTab label="密码 / 加密私钥">
 
 ```bash
+# 在终端中运行时，rship 会询问认证方式；选择密码认证后
+# 输入密码（不回显）
 rship auth sftp nas \
   --host nas.local \
   --user backup \
-  --password "<SSH_PASSWORD>" \
   --host-key-policy strict \
   --known-hosts ~/.ssh/known_hosts
+
+# 脚本中：从环境变量或文件读取密码（或私钥口令）
+export RSHIP_AUTH_SFTP_PASSWORD="$(pass show nas/backup)"
+rship auth sftp nas --host nas.local --user backup
+rship auth sftp vps --host 10.0.0.5 --user deploy --key-file ~/.ssh/id_ed25519 \
+  --key-passphrase-file ~/.config/rship/vps-key.pass
 
 # 将密码迁入系统密钥环
 rship auth keyring-migrate
@@ -40,6 +47,8 @@ rship auth keyring-migrate
 
 </CodeTab>
 </CodeTabs>
+
+不要在命令行里写 `--password <值>` 或 `--key-passphrase <值>`：这些值会留在 shell 历史记录里，其他用户也能通过 `ps` 看到。
 
 ## 参数参考（`rship auth sftp`）
 
@@ -51,15 +60,26 @@ rship auth keyring-migrate
 | `--user` | 必填 | SSH 登录用户名 |
 | `--root-path` | 空 | 远端工作根目录（支持绝对路径 `/data/backups` 或相对路径 `backups`） |
 | `--key-file` | 无 | 私钥文件路径（支持 `ed25519`、`ecdsa`、`rsa`） |
-| `--key-passphrase` | 无 | 加密私钥的解锁口令 |
-| `--password` | 无 | 密码登录凭据 |
+| `--key-passphrase` / `--key-passphrase-file` | 无 | 加密私钥的解锁口令，或从文件读取（`-` 表示从标准输入读取）；也可从 `RSHIP_AUTH_SFTP_KEY_PASSPHRASE` 读取 |
+| `--password` / `--password-file` | 交互提示 | 密码登录凭据，或从文件读取。未提供私钥或密码时在终端中提示输入且不回显；也可从 `RSHIP_AUTH_SFTP_PASSWORD` 读取 |
 | `--host-key-policy` | `accept-new` | 主机密钥策略：`accept-new`（首次连接信任并记录）、`strict`（严格匹配 `known_hosts`）或 `insecure` |
 | `--known-hosts` | 默认 SSH 路径 | 自定义 `known_hosts` 文件路径 |
 
 ## 协议细节与断点续传
 
-- **小文件直写与大文件断点暂存**：不超过 `256 KiB` 的文件直接写入临时文件并提交；更大的文件写入 `.rship.part.*` 暂存文件并每 `16 MiB` 记录一次断点，中断后从精确字节偏移续传，传完后再调用 SFTP `posix-rename` 原子提交。
-- **按需建立的有界连接池**：在并发上限内按需复用 SSH/SFTP 会话，建连超时默认 `15s`，单次 I/O 超时默认 `30s`。
+- **小文件直写与大文件断点暂存**：不超过 `256 KiB` 的文件直接写入临时文件并提交；更大的文件写入目标旁的 `.rship.part.<op_id>` 暂存文件并每 `16 MiB` 记录一次断点，中断后从精确字节偏移续传，传完后再通过 `posix-rename@openssh.com` 原子提交。暂存文件名不再包含原文件名，因此名称接近服务器 255 字节上限的文件也能上传。
+- **不支持 `posix-rename` 的服务器**：覆盖写入时会先把旧文件改名为 `.rship.bak.<op_id>`，再把暂存文件改名到位，最后删除备份。如果连接或进程在两次改名之间中断，下一次尝试（或 `rship resume`）会恢复该备份，或在新文件已就位时将其删除。
+- **按需建立的有界连接池**：在并发上限内按需复用 SSH/SFTP 会话，建连超时默认 `15s`，单次 I/O 超时默认 `30s`。目录内容按服务器返回的批次逐批读取，因此 `io_timeout` 作用于每个请求而不是整个目录，内存也不会随目录大小增长。
+- **主机密钥**：使用 `--host-key-policy accept-new` 时，新见到的主机密钥会在文件锁保护下原地追加到 `known_hosts`，其他进程（或 OpenSSH）同时添加的条目不会丢失，作为符号链接的 `known_hosts` 也仍是符号链接。
 - **磁盘空间查询**：`rship about <remote>:` 直接调用 SFTP 的 `statvfs` 扩展，不需要在远端启动 Shell。
-- **跨 SFTP 传输说明**：与 `rclone` 类似，SFTP 协议本身没有服务端拷贝接口，`sftp -> sftp` 会经由本地 `BufferPool` 流式中转（内存仍控制在 `<= 64 MiB` RSS）。
+- **跨 SFTP 传输说明**：与 `rclone` 类似，SFTP 协议本身没有服务端拷贝接口，`sftp -> sftp` 会经由本地 `BufferPool` 流式中转（受 `--max-buffer-mem` 约束），不会在本地磁盘暂存。
+- **加密库**：SFTP 服务器通常将名称限制在 255 字节以内，因此开启文件名加密后，SFTP 上的 `crypt` 加密库只接受不超过 127 字节的名称，更长的名称会被直接拒绝（详见[客户端加密](/guide/encryption)）。
 - **从 rclone 迁移**：运行 `rship config import-rclone` 即可导入 `host`、`port`、`user`、混淆后的 `pass`、`key_file` 与 `key_file_pass`。
+
+<span id="listing--delete-safety" className="block scroll-mt-24" aria-hidden="true" />
+
+## 列举与删除的安全保障
+
+- **路径不存在会直接报错**：遍历之前会先检查起始目录，根路径或前缀不存在时以 `NotFound`（退出码 `3`）失败，而不会被当成空目录。`rship sync nas:photso /backup` 会在改动任何内容之前停下来。
+- **列举不完整时不执行删除**：父目录已列出后又消失的子目录、服务器以无效 UTF-8 发送的名称、含有 `/` 或 NUL 的名称，以及遗留的 `.rship.bak.<op_id>` 备份文件，都会作为列举错误上报，因此该次 `sync` 不会删除任何内容。遗留备份在 rship 对相应传输完成核对之前，会一直报告为冲突。
+- **删除目录绝不递归**：SFTP 对非空目录执行 `rmdir` 只会返回笼统的失败，因此 rship 会先查看目录内部（暂存文件和备份文件也计算在内），目录不为空就保留。

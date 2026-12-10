@@ -22,12 +22,17 @@ use crate::s3::xml::{
 };
 use rship_core::path::RelPath;
 
+use super::listing::s3_listed_mtime_ns;
 use super::streams::{
     S3RangeReader, decode_s3_base64_checksum_hex, extract_tagged_part_checksum_from_headers,
     extract_verified_checksum_from_headers, parse_http_date_nanos,
     try_insert_known_s3_checksum_header, verify_known_source_checksums_against_entry,
 };
-use super::{META_OP_ID, S3Backend, S3SessionMeta};
+use super::{META_OP_ID, S3Backend, S3SessionMeta, SignedRequest};
+
+/// Longest `PutObject` whose response `Date` is recorded as the object's mtime instead of
+/// asking `HeadObject` (see [`S3Backend::resolve_committed_mtime_ns`]).
+const PUT_DATE_AS_MTIME_MAX: std::time::Duration = std::time::Duration::from_millis(500);
 
 pub(super) struct MultipartCompleteParams<'a> {
     pub(super) op_id: &'a str,
@@ -131,7 +136,7 @@ impl S3Backend {
             _ => {}
         }
 
-        let (resp_headers, _) = self
+        let reply = self
             .send_data_put(
                 "PutObject",
                 &full_key,
@@ -145,6 +150,7 @@ impl S3Backend {
                 false,
             )
             .await?;
+        let resp_headers = reply.headers;
 
         let etag = resp_headers
             .get(http::header::ETAG)
@@ -167,7 +173,7 @@ impl S3Backend {
             })
         });
         let mtime_ns = self
-            .resolve_committed_mtime_ns(&full_key, &resp_headers)
+            .resolve_committed_mtime_ns(&full_key, &resp_headers, Some(reply.elapsed))
             .await;
 
         Ok(Entry {
@@ -261,11 +267,13 @@ impl S3Backend {
         let (_, _, body) = self
             .control_signed_request(
                 "CreateMultipartUpload",
-                Method::POST,
-                &full_key,
-                &query,
-                headers,
-                Bytes::new(),
+                SignedRequest {
+                    method: Method::POST,
+                    full_key: &full_key,
+                    query_pairs: &query,
+                    extra_headers: headers,
+                    body: Bytes::new(),
+                },
                 false,
                 true,
             )
@@ -327,11 +335,13 @@ impl S3Backend {
             let res = self
                 .control_signed_request(
                     "ListParts",
-                    Method::GET,
-                    full_key,
-                    &query,
-                    HeaderMap::new(),
-                    Bytes::new(),
+                    SignedRequest {
+                        method: Method::GET,
+                        full_key,
+                        query_pairs: &query,
+                        extra_headers: HeaderMap::new(),
+                        body: Bytes::new(),
+                    },
                     false,
                     true,
                 )
@@ -431,7 +441,7 @@ impl S3Backend {
         let mut extra_headers = HeaderMap::new();
         self.apply_sse_c_headers_if_needed(&mut extra_headers)?;
 
-        let (resp_headers, sent_part_checksum) = self
+        let reply = self
             .send_data_put(
                 "UploadPart",
                 &full_key,
@@ -445,6 +455,8 @@ impl S3Backend {
                 true,
             )
             .await?;
+        let resp_headers = reply.headers;
+        let sent_part_checksum = reply.sent_part_checksum;
 
         let etag = resp_headers
             .get(http::header::ETAG)
@@ -662,11 +674,13 @@ impl S3Backend {
         let outcome = self
             .control_signed_request_with_policy(
                 "CompleteMultipartUpload",
-                Method::POST,
-                params.full_key,
-                &query,
-                headers,
-                xml_body,
+                SignedRequest {
+                    method: Method::POST,
+                    full_key: params.full_key,
+                    query_pairs: &query,
+                    extra_headers: headers,
+                    body: xml_body,
+                },
                 true,
                 Idempotency::Idempotent,
                 |resp| {
@@ -776,8 +790,10 @@ impl S3Backend {
             params.expected_checksums,
             checksum.as_ref(),
         )?;
+        // AWS stamps a multipart object's `Last-Modified` with the time the upload was
+        // INITIATED and sends none on Complete, so ask the server what it recorded.
         let mtime_ns = self
-            .resolve_committed_mtime_ns(params.full_key, &complete_headers)
+            .resolve_committed_mtime_ns(params.full_key, &complete_headers, None)
             .await;
 
         Ok(Entry {
@@ -797,31 +813,57 @@ impl S3Backend {
         })
     }
 
-    /// Resolve S3's server-assigned `Last-Modified` timestamp so `sync_baseline` matches
-    /// subsequent `ListObjectsV2` / `HeadObject` observations without re-hashing local files
-    /// (and enabling O(1) skips when wrapped by `CryptoBackend`).
+    /// Resolve the `Last-Modified` a later `ListObjectsV2` / `HeadObject` will report for
+    /// a just-committed object, so the `sync_baseline` recorded from the returned entry
+    /// matches the next observation and the object is not transferred again.
+    ///
+    /// - A `Last-Modified` header on the commit response is used as-is.
+    /// - AWS sends none on `PutObject` and stamps the object with the time the request
+    ///   STARTED (Google's S3 transfer docs: "the time the object begins uploading").
+    ///   For a PUT that completed within [`PUT_DATE_AS_MTIME_MAX`] the response `Date`
+    ///   lands in the same or the next whole second, within the planner's 1 s tolerance,
+    ///   so no extra request is needed on the small-file path.
+    /// - A slower PUT, a `CompleteMultipartUpload` (AWS uses the INITIATION time, which
+    ///   can be hours earlier) or a copy without `<LastModified>` is resolved with one
+    ///   `HeadObject`. If that fails the response `Date` (or the local clock) is used: the
+    ///   only cost of a wrong guess is one redundant transfer on the next run.
+    ///
+    /// `put_elapsed` is the send-to-response time of a single `PutObject`, `None` otherwise.
     pub(super) async fn resolve_committed_mtime_ns(
         &self,
         full_key: &str,
         resp_headers: &HeaderMap,
+        put_elapsed: Option<std::time::Duration>,
     ) -> i64 {
-        if let Some(ns) = resp_headers
-            .get(http::header::LAST_MODIFIED)
-            .or_else(|| resp_headers.get(http::header::DATE))
-            .and_then(|v| v.to_str().ok())
-            .and_then(parse_http_date_nanos)
-        {
-            return ns;
-        }
-        if let Ok(Some(h)) = self.head_object_raw(full_key).await
-            && let Some(ns) = h
-                .get(http::header::LAST_MODIFIED)
+        let header_ns = |h: &HeaderMap, name: http::header::HeaderName| {
+            h.get(name)
                 .and_then(|v| v.to_str().ok())
                 .and_then(parse_http_date_nanos)
+                .map(|ns| s3_listed_mtime_ns(Some(ns)))
+        };
+        if let Some(ns) = header_ns(resp_headers, http::header::LAST_MODIFIED) {
+            return ns;
+        }
+        if put_elapsed.is_some_and(|d| d <= PUT_DATE_AS_MTIME_MAX)
+            && let Some(ns) = header_ns(resp_headers, http::header::DATE)
         {
             return ns;
         }
-        self.inner.clock.now_unix_secs() * 1_000_000_000
+        match self.head_object_raw(full_key).await {
+            Ok(Some(h)) => {
+                if let Some(ns) = header_ns(&h, http::header::LAST_MODIFIED) {
+                    return ns;
+                }
+            }
+            Ok(None) => {
+                tracing::debug!(key = %full_key, "HeadObject after commit found no object");
+            }
+            Err(e) => {
+                tracing::debug!(key = %full_key, error = %e, "HeadObject after commit failed");
+            }
+        }
+        header_ns(resp_headers, http::header::DATE)
+            .unwrap_or_else(|| self.inner.clock.now_unix_secs() * 1_000_000_000)
     }
 
     pub(super) async fn abort_upload_impl(&self, op: &OperationRecord) -> Result<()> {

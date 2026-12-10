@@ -2,6 +2,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::OriginalUri;
 use axum::http::Method;
+use axum::response::IntoResponse;
 use futures::StreamExt;
 use md5::{Digest as _, Md5};
 use rship_backends::s3::{
@@ -274,9 +275,14 @@ async fn s3_oss_and_dotted_bucket_and_ip_literals_path_style_auto_fallback() {
                         .to_string();
                     s.lock().unwrap().push((host, uri.path().to_string()));
                     if method == Method::HEAD {
-                        axum::http::StatusCode::NOT_FOUND
+                        axum::http::StatusCode::NOT_FOUND.into_response()
                     } else {
-                        axum::http::StatusCode::OK
+                        // An empty `200` is not a listing; answer with an empty, final one.
+                        (
+                            axum::http::StatusCode::OK,
+                            "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
+                        )
+                            .into_response()
                     }
                 }
             },

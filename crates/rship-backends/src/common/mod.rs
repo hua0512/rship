@@ -29,6 +29,14 @@ pub mod google_sa;
 ))]
 pub mod http;
 #[cfg(any(
+    feature = "gdrive",
+    feature = "sftp",
+    all(feature = "local", not(windows))
+))]
+pub(crate) mod names;
+#[cfg(any(feature = "s3", feature = "gcs", feature = "azureblob"))]
+pub mod objstore;
+#[cfg(any(
     feature = "local",
     feature = "webdav",
     feature = "onedrive",

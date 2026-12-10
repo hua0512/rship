@@ -373,6 +373,7 @@ async fn verify_pair_hash(
     common_hash: Option<HashKind>,
     src_hashes: &[HashKind],
     dst_hashes: &[HashKind],
+    remote_hash_first: bool,
 ) -> Result<HashOutcome> {
     let chosen = dst_e
         .checksum
@@ -401,10 +402,7 @@ async fn verify_pair_hash(
 
     // Fetch remote hash BEFORE hashing local disk so we skip wasted local I/O if the remote
     // lacks the hash or errors out.
-    let fetch_src_first = cached_src.is_none()
-        && cached_dst.is_none()
-        && db.kind() == "local"
-        && sb.kind() != "local";
+    let fetch_src_first = cached_src.is_none() && cached_dst.is_none() && remote_hash_first;
 
     let (sh, dh) = if fetch_src_first {
         let Some(sh) = sb.compute_hash(&src_bp, hk).await?.map(|c| c.hex) else {
@@ -458,6 +456,7 @@ async fn verify_hash_batch(
     common_hash: Option<HashKind>,
     src_hashes: &[HashKind],
     dst_hashes: &[HashKind],
+    remote_hash_first: bool,
     checkers: usize,
     report: &mut CheckReport,
 ) {
@@ -501,6 +500,7 @@ async fn verify_hash_batch(
                     common_hash,
                     &src_hashes,
                     &dst_hashes,
+                    remote_hash_first,
                 )
                 .await;
                 (label, outcome)
@@ -536,6 +536,10 @@ pub async fn execute_check(args: CheckArgs, rt: &mut CliRuntime<'_>) -> Result<E
     } else {
         src_caps.best_common_hash(&dst_caps)
     };
+    // Hashing a local file reads all of it: ask the other side for its hash first, so a
+    // file it cannot hash is never read from disk for nothing.
+    let remote_hash_first =
+        dst_caps.io_profile.local_filesystem && !src_caps.io_profile.local_filesystem;
 
     let can_stream_check = src_caps.supports_ordered_utf8_list
         && dst_caps.supports_ordered_utf8_list
@@ -573,6 +577,8 @@ pub async fn execute_check(args: CheckArgs, rt: &mut CliRuntime<'_>) -> Result<E
                 };
                 match item {
                     DiffItem::Conflict(c) => report.record_conflict(c),
+                    // Only yielded with `with_conflict_blocking`, which `check` does not enable.
+                    DiffItem::Blocked { .. } => {}
                     DiffItem::SrcOnly(src_e) => {
                         if src_e.kind == EntryKind::File && filter.matches_entry(&src_e, now_ns) {
                             report.record_missing_on_dst(src_e.nfc_path.as_str().to_string());
@@ -616,6 +622,7 @@ pub async fn execute_check(args: CheckArgs, rt: &mut CliRuntime<'_>) -> Result<E
                 common_hash,
                 &src_caps.hashes,
                 &dst_caps.hashes,
+                remote_hash_first,
                 checkers,
                 &mut report,
             )
@@ -710,6 +717,7 @@ pub async fn execute_check(args: CheckArgs, rt: &mut CliRuntime<'_>) -> Result<E
                 common_hash,
                 &src_caps.hashes,
                 &dst_caps.hashes,
+                remote_hash_first,
                 checkers,
                 &mut report,
             )
@@ -822,6 +830,8 @@ async fn execute_single_file_check(
                         common_hash,
                         &src_caps.hashes,
                         &dst_caps.hashes,
+                        dst_caps.io_profile.local_filesystem
+                            && !src_caps.io_profile.local_filesystem,
                     )
                     .await;
                     report.record_hash_result(res, Some(label));

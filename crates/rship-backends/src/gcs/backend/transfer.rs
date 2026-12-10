@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use crate::common::http::{Idempotency, PolicyDecision, send_watched_sized_upload_with_capture};
+use crate::common::objstore::check_range_reply;
 use crate::common::{
     BoundedSessionMap, Crc32cHasher, ExactDownloadStream, StreamingDigest, StreamingHashStream,
     StreamingMd5, StrictBodyStream, VerifyingDownloadStream, checksum_mismatch_error,
@@ -32,7 +33,7 @@ use crate::common::{
 use crate::gcs::config::{GCS_CHUNK_ALIGN_BYTES, gcs_encode_object_name};
 
 use super::{
-    GcsBackend, GcsInner, GcsObject, META_OP_ID, append_dst_precondition_query,
+    ControlRequest, GcsBackend, GcsInner, GcsObject, META_OP_ID, append_dst_precondition_query,
     append_user_project_cfg, map_gcs_http_error_with_headers,
 };
 
@@ -400,6 +401,23 @@ struct ResumablePutSent {
     final_crc32c_hex: Option<String>,
 }
 
+/// The bytes one resumable-session `PUT` carries: `len` bytes at `offset` of an object of
+/// `total_size` bytes (`len == 0` sends none, to query or finish the session).
+#[derive(Clone, Copy)]
+struct PutRange {
+    offset: u64,
+    len: u64,
+    total_size: u64,
+}
+
+/// The reply to an upload request, and the bearer token it was sent with.
+struct UploadReply<'a> {
+    status: StatusCode,
+    headers: &'a HeaderMap,
+    body: &'a [u8],
+    used_tok: Option<&'a str>,
+}
+
 /// Raw response of one resumable `PUT`: status, headers, body, and the bearer token used.
 type ResumablePutResponse = (StatusCode, HeaderMap, Bytes, Option<String>);
 
@@ -500,6 +518,14 @@ impl RemoteRangeReadable for GcsRangeReader {
             if status == StatusCode::PARTIAL_CONTENT
                 || (status == StatusCode::OK && range.offset == 0 && range.len == self.total_len)
             {
+                check_range_reply(
+                    "GCS range download",
+                    status,
+                    resp.headers(),
+                    range.offset,
+                    range.len,
+                    self.total_len,
+                )?;
                 break resp;
             }
 
@@ -671,17 +697,19 @@ impl GcsBackend {
         lock_unpoisoned(&self.inner.refreshed_401_tokens).remove(&op_id.to_string());
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn handle_upload_error_response(
         &self,
         context: &str,
         op_id: &str,
-        status: StatusCode,
-        resp_headers: &HeaderMap,
-        resp_body: &[u8],
-        used_tok: Option<&str>,
+        reply: UploadReply<'_>,
         provided_crc32c_hex: Option<&str>,
     ) -> Error {
+        let UploadReply {
+            status,
+            headers: resp_headers,
+            body: resp_body,
+            used_tok,
+        } = reply;
         if status == StatusCode::UNAUTHORIZED
             && let (Some(auth), Some(tok)) = (&self.inner.auth, used_tok)
         {
@@ -825,10 +853,12 @@ impl GcsBackend {
                 .handle_upload_error_response(
                     "GCS single-shot upload",
                     &init.op_id,
-                    status,
-                    &resp_headers,
-                    &resp_body,
-                    used_tok.as_deref(),
+                    UploadReply {
+                        status,
+                        headers: &resp_headers,
+                        body: &resp_body,
+                        used_tok: used_tok.as_deref(),
+                    },
                     None,
                 )
                 .await);
@@ -937,10 +967,12 @@ impl GcsBackend {
         let (status, resp_headers, resp_body) = self
             .control_request_with_policy(
                 "GCS query resumable upload",
-                Method::PUT,
-                session_uri,
-                headers,
-                Some(Bytes::new()),
+                ControlRequest {
+                    method: Method::PUT,
+                    url: session_uri,
+                    extra_headers: headers,
+                    body: Some(Bytes::new()),
+                },
                 false,
                 Idempotency::Idempotent,
                 |resp| {
@@ -1005,9 +1037,11 @@ impl GcsBackend {
             let resp = self
                 .send_resumable_put(
                     session_uri,
-                    chunk.offset,
-                    0,
-                    chunk.total_size,
+                    PutRange {
+                        offset: chunk.offset,
+                        len: 0,
+                        total_size: chunk.total_size,
+                    },
                     futures::stream::empty(),
                     Arc::new(StdMutex::new(None)),
                     x_goog_hash,
@@ -1050,9 +1084,11 @@ impl GcsBackend {
             );
             self.send_resumable_put(
                 session_uri,
-                chunk.offset,
-                chunk.len,
-                chunk.total_size,
+                PutRange {
+                    offset: chunk.offset,
+                    len: chunk.len,
+                    total_size: chunk.total_size,
+                },
                 hashed,
                 captured_err,
                 None,
@@ -1061,9 +1097,11 @@ impl GcsBackend {
         } else {
             self.send_resumable_put(
                 session_uri,
-                chunk.offset,
-                chunk.len,
-                chunk.total_size,
+                PutRange {
+                    offset: chunk.offset,
+                    len: chunk.len,
+                    total_size: chunk.total_size,
+                },
                 strict,
                 captured_err,
                 None,
@@ -1121,9 +1159,11 @@ impl GcsBackend {
             let resp = self
                 .send_resumable_put(
                     session_uri,
-                    offset,
-                    head_len,
-                    chunk.total_size,
+                    PutRange {
+                        offset,
+                        len: head_len,
+                        total_size: chunk.total_size,
+                    },
                     hashed,
                     captured_err,
                     None,
@@ -1164,9 +1204,11 @@ impl GcsBackend {
         let resp = self
             .send_resumable_put(
                 session_uri,
-                offset,
-                tail_len,
-                chunk.total_size,
+                PutRange {
+                    offset,
+                    len: tail_len,
+                    total_size: chunk.total_size,
+                },
                 futures::stream::iter([Ok(tail)]),
                 Arc::new(StdMutex::new(None)),
                 Some(crc32c_x_goog_hash(crc)?),
@@ -1182,14 +1224,11 @@ impl GcsBackend {
             .await
     }
 
-    /// Send one resumable-session `PUT` of `len` bytes at `offset`.
-    #[allow(clippy::too_many_arguments)]
+    /// Send one resumable-session `PUT` of the bytes `range`.
     async fn send_resumable_put<S>(
         &self,
         session_uri: &str,
-        offset: u64,
-        len: u64,
-        total_size: u64,
+        range: PutRange,
         body: S,
         captured_err: Arc<StdMutex<Option<Error>>>,
         x_goog_hash: Option<HeaderValue>,
@@ -1197,6 +1236,11 @@ impl GcsBackend {
     where
         S: futures::Stream<Item = Result<Bytes>> + Send + Unpin + 'static,
     {
+        let PutRange {
+            offset,
+            len,
+            total_size,
+        } = range;
         let content_range = if len == 0 {
             format!("bytes */{total_size}")
         } else {
@@ -1315,10 +1359,12 @@ impl GcsBackend {
             .handle_upload_error_response(
                 "GCS upload chunk",
                 &op.op_id,
-                status,
-                &resp_headers,
-                &resp_body,
-                used_tok.as_deref(),
+                UploadReply {
+                    status,
+                    headers: &resp_headers,
+                    body: &resp_body,
+                    used_tok: used_tok.as_deref(),
+                },
                 sent.final_crc32c_hex.as_deref(),
             )
             .await;
@@ -1335,24 +1381,38 @@ impl GcsBackend {
     ) -> Result<Entry> {
         let expected_checksums = parse_gcs_session_expected_checksums(&op.backend_meta);
         let obj = match self.query_upload_inner(op).await? {
+            // The session itself reports the object it finalized.
             (UploadProgress::AlreadyCompleted(_), Some(obj)) => obj,
+            (UploadProgress::SequentialOffset(persisted), _) => {
+                return Err(Error::protocol(format!(
+                    "GCS finish_upload: resumable session for `{}` is not complete ({persisted} of {} bytes persisted)",
+                    op.dst_nfc_path, op.src_version.size
+                )));
+            }
             _ => {
-                let dst_raw = if op.dst_raw_path.is_empty() {
-                    op.dst_nfc_path.as_str()
-                } else {
-                    op.dst_raw_path.as_str()
-                };
-                let dst_bp = BackendPath::new(
-                    dst_raw,
-                    op.dst_nfc_path.clone(),
-                    op.existing_dst_node_id.clone(),
-                );
-                let full_key = self.inner.cfg.full_key(dst_bp.raw_path());
-                self.get_object_meta(&full_key).await?.ok_or_else(|| {
-                    Error::protocol("GCS finish_upload: object not found on server")
-                })?
+                // The session is gone (expired or already cleaned up). Whatever object now
+                // sits at the key is only this upload's commit when it carries this
+                // operation's `rship-op-id` and the expected size, the same proof
+                // `reconcile_operation` requires; an older object must never be recorded
+                // as the new commit (a `move` would then delete the source).
+                let full_key = self.inner.cfg.full_key(op_dst_raw(op));
+                match self.get_object_meta(&full_key).await? {
+                    Some(obj) if object_is_commit_of(&obj, op) => obj,
+                    _ => {
+                        return Err(Error::session_expired(format!(
+                            "GCS finish_upload: resumable session for `{}` is gone and the destination object is not this upload's commit (op-id `{}`, {} bytes)",
+                            op.dst_nfc_path, op.op_id, op.src_version.size
+                        )));
+                    }
+                }
             }
         };
+        if !object_is_commit_of(&obj, op) {
+            return Err(Error::protocol(format!(
+                "GCS finish_upload: finalized object `{}` does not carry op-id `{}` with {} bytes",
+                obj.name, op.op_id, op.src_version.size
+            )));
+        }
         verify_gcs_object_checksums("GCS finish_upload", &obj, None, &expected_checksums)?;
         self.object_to_entry(&obj)?
             .ok_or_else(|| Error::protocol("GCS finish_upload: object outside configured prefix"))
@@ -1367,10 +1427,12 @@ impl GcsBackend {
         // abort is best-effort cleanup.
         self.control_request_with_policy(
             "GCS abort resumable upload",
-            Method::DELETE,
-            session_uri,
-            HeaderMap::new(),
-            None,
+            ControlRequest {
+                method: Method::DELETE,
+                url: session_uri,
+                extra_headers: HeaderMap::new(),
+                body: None,
+            },
             false,
             Idempotency::Idempotent,
             |resp| {
@@ -1392,22 +1454,11 @@ impl GcsBackend {
         &self,
         op: &OperationRecord,
     ) -> Result<ReconcileOutcome> {
-        let dst_raw = if op.dst_raw_path.is_empty() {
-            op.dst_nfc_path.as_str()
-        } else {
-            op.dst_raw_path.as_str()
-        };
-        let full_key = self.inner.cfg.full_key(dst_raw);
+        let full_key = self.inner.cfg.full_key(op_dst_raw(op));
         let Some(obj) = self.get_object_meta(&full_key).await? else {
             return Ok(ReconcileOutcome::NotCommitted);
         };
-        let op_matches = obj
-            .metadata
-            .as_ref()
-            .and_then(|m| m.get(META_OP_ID))
-            .is_some_and(|id| id == &op.op_id);
-        if op_matches
-            && obj.parsed_size() == op.src_version.size
+        if object_is_commit_of(&obj, op)
             && let Some(entry) = self.object_to_entry(&obj)?
         {
             return Ok(ReconcileOutcome::Committed(entry));
@@ -1415,6 +1466,25 @@ impl GcsBackend {
         Ok(ReconcileOutcome::Ambiguous(format!(
             "GCS object `{full_key}` exists with different op-id or size"
         )))
+    }
+}
+
+/// Whether `obj` is the object `op` committed: it carries `op`'s `rship-op-id` and the
+/// expected size.
+fn object_is_commit_of(obj: &GcsObject, op: &OperationRecord) -> bool {
+    obj.metadata
+        .as_ref()
+        .and_then(|m| m.get(META_OP_ID))
+        .is_some_and(|id| id == &op.op_id)
+        && obj.parsed_size() == op.src_version.size
+}
+
+/// Raw destination path of `op` (its NFC path when no raw form was recorded).
+fn op_dst_raw(op: &OperationRecord) -> &str {
+    if op.dst_raw_path.is_empty() {
+        op.dst_nfc_path.as_str()
+    } else {
+        op.dst_raw_path.as_str()
     }
 }
 

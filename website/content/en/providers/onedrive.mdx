@@ -34,16 +34,18 @@ rship ls sp-docs:
 </CodeTab>
 </CodeTabs>
 
+If your app registration has a client secret, let rship prompt for it (run without flags for the full interactive setup) or pass it through `RSHIP_AUTH_ONEDRIVE_CLIENT_SECRET` or `--client-secret-file`. Avoid `--client-secret <VALUE>` and `--access-token <VALUE>` on the command line: the values end up in your shell history and are visible to other users in `ps`.
+
 ## Flags Reference (`rship auth onedrive`)
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `<REMOTE>` | — | Logical remote name (e.g. `onedrive`, `sp-docs`) |
 | `--client-id` | Interactive prompt | Azure App Registration (Entra ID) Application `client_id` |
-| `--client-secret` | None | Optional client secret (omit for public Mobile/Desktop PKCE app registrations) |
+| `--client-secret` / `--client-secret-file` | None | Optional client secret (omit for public Mobile/Desktop PKCE app registrations), or a file to read it from (`-` reads stdin); also read from `RSHIP_AUTH_ONEDRIVE_CLIENT_SECRET` |
 | `--drive-id` | `/me/drive` | Explicit Microsoft Graph `drive_id` for SharePoint libraries |
 | `--scope` | `Files.ReadWrite.All offline_access User.Read` | Custom Graph OAuth scope string |
-| `--access-token` | None | Direct Graph bearer token for non-interactive automation |
+| `--access-token` / `--access-token-file` | None | Direct Graph bearer token for non-interactive automation, or a file to read it from; also read from `RSHIP_AUTH_ONEDRIVE_ACCESS_TOKEN` |
 
 <Callout type="info" title="Entra ID Redirect URI">
 When registering your Azure app under **Authentication → Mobile and desktop applications**, add `http://localhost` (or loopback redirect support) so Desktop PKCE works seamlessly on Linux, macOS, and Windows.
@@ -55,3 +57,22 @@ When registering your Azure app under **Authentication → Mobile and desktop ap
 - **`nextExpectedRanges` crash-resume**: Queries active upload session URLs directly via Graph and resumes precisely at the server's reported `nextExpectedRanges` byte offset.
 - **Async server-side copy**: Same-drive copies dispatch Microsoft Graph's async copy endpoint and poll the monitor URL until committed.
 - **rclone migration**: Existing OneDrive remotes (`token`, `drive_id`, `drive_type`, `client_id`, `client_secret`) import with `rship config import-rclone`.
+- **Encrypted vaults**: OneDrive limits a name to 255 characters, so with filename encryption a `crypt` vault on OneDrive accepts names of at most 127 bytes and refuses longer ones up front (see [Client-Side Encryption](/guide/encryption)).
+
+## Office Files in SharePoint Libraries
+
+SharePoint and OneDrive for Business document libraries write library metadata into the Word, Excel and PowerPoint files they store, so the stored file never matches what was uploaded and the upload fails verification. Microsoft does not document which libraries and formats do this, so rship does not assume it: by default such an upload fails with an integrity error that says how to opt in. To accept these files, set this in the remote's `config.toml` entry (there is no CLI flag):
+
+```toml
+[remotes.sp-docs]
+type = "onedrive"
+accept_rewritten_office_uploads = true
+```
+
+It applies only to Word, Excel and PowerPoint files stored in a drive reported as `business` or `documentLibrary`. Each accepted file is logged with a warning and counts as unverified. Personal drives, drives of unknown type and all other file types are always verified, and the setting is rejected for a remote with `drive_type = "personal"`. Because the stored file differs from yours, later syncs may upload such files again.
+
+## Listing & Delete Safety
+
+- **A missing path is an error**: listing a missing path, a missing drive root, or a path that is a OneNote notebook fails with `NotFound` (exit code `3`) before anything is changed.
+- **Incomplete listings disable deletes**: a subfolder that answers `404` while it is being listed, or a child whose name cannot be represented as a path, is reported as a listing error instead of being skipped, so `sync` deletes nothing on that run. Listings walk the tree depth-first with at most 8 page requests in flight, so memory grows with folder depth, not with the total number of folders.
+- **Folder deletes are never recursive**: Graph's `DELETE` on a folder removes everything inside it, and listings leave out OneNote notebooks. Before deleting a folder (or a notebook), rship asks Graph for any child with an unfiltered `children` request and keeps the folder if there is one; a notebook counts as a child. Graph has no non-recursive folder delete, so an item added in the short window between that check and the delete is removed with the folder.

@@ -70,6 +70,7 @@ impl StorageBackend for ChunkedMemoryBackend {
             supports_change_feed: false,
             supports_server_side_copy: false,
             default_write_qps: None,
+            io_profile: rship_core::types::IoProfile::NETWORK,
         }
     }
     async fn stat(&self, path: &BackendPath) -> Result<Option<Entry>> {
@@ -281,7 +282,7 @@ async fn prop_stream_encrypt_full_decrypt_and_range_reader_roundtrip() {
             &bp,
             pt_len as u64,
             expected_ct_len,
-            keys.data_key,
+            keys.clone(),
             &pool,
         )
         .await
@@ -459,7 +460,7 @@ async fn prop_layer_range_and_full_decrypt_reject_tampered_ciphertext() {
                 &bp,
                 pt_len as u64,
                 ct_len,
-                keys.data_key,
+                keys.clone(),
                 &pool,
             )
             .await?;
@@ -524,7 +525,7 @@ async fn prop_layer_range_and_full_decrypt_reject_tampered_ciphertext() {
                 &bp,
                 pt_len as u64,
                 ct_len,
-                keys.data_key,
+                keys.clone(),
                 &pool,
             )
             .await?;

@@ -12,11 +12,12 @@ section: providers
 <CodeTab label="SharedKey HMAC-SHA256">
 
 ```bash
+# 在终端中运行时，rship 会先询问认证方式，再提示输入
+# Base64 账户密钥（输入内容不回显）
 rship auth azureblob az \
   --account myaccount \
   --container backups \
-  --access-tier Cool \
-  --key "<BASE64_STORAGE_ACCOUNT_KEY>"
+  --access-tier Cool
 
 rship about az:
 ```
@@ -25,17 +26,18 @@ rship about az:
 <CodeTab label="SAS URL 与主权云">
 
 ```bash
-# 使用带权限范围的 SAS 令牌或完整 SAS URL
+# 带权限范围的 SAS 令牌或完整 SAS URL，从文件（`-` 表示标准输入）
+# 或 RSHIP_AUTH_AZUREBLOB_SAS_URL 读取
 rship auth azureblob az-sas \
-  --sas-url "https://myaccount.blob.core.windows.net?sv=2023-11-03&..." \
+  --sas-url-file ~/.config/rship/az-backups.sas \
   --container backups
 
-# 指定主权云端点（例如 Azure 中国区）
+# 指定主权云端点（例如 Azure 中国区），账户密钥从环境变量读取
+export RSHIP_AUTH_AZUREBLOB_KEY="$(pass show azure/myaccount-key)"
 rship auth azureblob az-cn \
   --account myaccount \
   --container backups \
-  --endpoint https://myaccount.blob.core.chinacloudapi.cn \
-  --key "<KEY>"
+  --endpoint https://myaccount.blob.core.chinacloudapi.cn
 ```
 
 </CodeTab>
@@ -48,6 +50,8 @@ rship auth azureblob azurite --container test --use-emulator
 </CodeTab>
 </CodeTabs>
 
+不要在命令行里写 `--key <值>` 或 `--sas-url <值>`：这些值会留在 shell 历史记录里，其他用户也能通过 `ps` 看到。SAS URL 本身也是凭据。
+
 ## 参数参考（`rship auth azureblob`）
 
 | 参数 | 默认值 | 说明 |
@@ -56,8 +60,8 @@ rship auth azureblob azurite --container test --use-emulator
 | `--account` | 条件必填 | 存储账户名（使用 `--sas-url` 或 `--use-emulator` 时可省略） |
 | `--container` | 可选 | 默认 Blob 容器名 |
 | `--prefix` | 空 | 容器内的路径前缀 |
-| `--key` | 无 | Base64 编码的 `SharedKey` 访问密钥 |
-| `--sas-url` | 无 | SAS 查询串（`?sv=...`）或完整的容器/账户 SAS URL |
+| `--key` / `--key-file` | 交互提示 | Base64 编码的 `SharedKey` 访问密钥，或从文件读取（`-` 表示从标准输入读取）。在终端中会提示输入且不回显；也可从 `RSHIP_AUTH_AZUREBLOB_KEY` 读取 |
+| `--sas-url` / `--sas-url-file` | 无 | SAS 查询串（`?sv=...`）或完整的容器/账户 SAS URL，或从文件读取；也可从 `RSHIP_AUTH_AZUREBLOB_SAS_URL` 读取 |
 | `--endpoint` | `blob.core.windows.net` | 自定义服务域名（用于 Azure 中国区、Azure Gov 或 Mock 服务） |
 | `--access-tier` | 默认值 | 存储访问层：`Hot`、`Cool`、`Cold` 或 `Archive` |
 | `--use-emulator` | `false` | 自动连接位于 `127.0.0.1:10000` 的 `Azurite` 默认账户 `devstoreaccount1` |
@@ -67,4 +71,12 @@ rship auth azureblob azurite --container test --use-emulator
 
 - **Block Blob 并发续传**：不超过 `16 MiB` 的对象走单次 `PutBlob`；更大的对象按 `8 MiB` 分块并发上传（单块允许 `256 KiB` 到 `100 MiB`，单 Blob 最多 `50,000` 块）。崩溃恢复时会先通过 `GetBlockList` 查出已上传的未提交块，跳过已完成的块再调用 `PutBlockList` 提交。
 - **完整性校验与服务端拷贝**：全程校验 `Content-MD5`，同账户内拷贝通过 `x-ms-copy-source` 直接在服务端完成。
-- **随机区间读取**：完整支持 HTTP `Range` 请求，既可用于 `rship cat` 切片读取，也支持在其上叠加可随机读取的 `crypt` 加密库。
+- **随机区间读取**：完整支持 HTTP `Range` 请求，既可用于 `rship cat` 切片读取，也支持在其上叠加可随机读取的 `crypt` 加密库。每个分段响应都必须带有与请求字节完全一致的 `Content-Range`；固定到某个版本（`If-Match`）的读取若收到 `412` 或 `404`，按“源已变更”失败。
+
+<span id="listing--delete-safety" className="block scroll-mt-24" aria-hidden="true" />
+
+## 列举与删除的安全保障
+
+- **容器不存在会直接报错**：列举不存在的容器会以 `NotFound`（退出码 `3`）失败，不会改动任何内容。已存在的容器中没有 Blob 的前缀，依然按空列表处理。
+- **列举不完整时不执行删除**：List Blobs 响应必须是完整的 `<EnumerationResults>` 文档；`200` 响应中的 `<Error>` 文档、HTML 页面或被截断的响应体会先重试，仍然如此则列举失败。后续分页失败、`NextMarker` 重复，或 Blob 缺少有效的 `Content-Length`，也都会使列举失败，该次 `sync` 会跳过删除。含有 `.` 或 `..` 路径段或 NUL 字节的 Blob 名无法表示为路径，会被跳过，每次列举只打印一条带计数的警告。
+- **删除目录绝不递归**：删除目录标记时，只要其前缀下还有其他 Blob，就会以 `DirectoryNotEmpty` 失败，目录得以保留。

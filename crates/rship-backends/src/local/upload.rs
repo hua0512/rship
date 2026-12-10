@@ -2,14 +2,13 @@
 //! part-manifest crash recovery and atomic commit/reconciliation.
 
 use super::fs_util::{
-    StagingGuard, cache_verified_dir, commit_staging_file, create_staging_exclusive,
+    StagedCommit, StagingGuard, cache_verified_dir, commit_staging_file, create_staging_exclusive,
     ensure_no_symlink_escape, ensure_no_symlink_escape_cached, entry_raw_override,
     metadata_to_entry, open_append_shared, open_read_shared_opt, open_write_shared,
     staging_manifest_path,
 };
 use super::{LocalBackend, SMALL_SINGLE_SHOT_INLINE_MAX};
 use crate::common::crc32c_update;
-use bytes::Bytes;
 use futures::StreamExt;
 use rship_core::backend::{
     ChunkAck, ChunkUpload, CompletedPart, ReconcileOutcome, UploadInit, UploadProgress,
@@ -20,16 +19,199 @@ use rship_core::state::OperationRecord;
 use rship_core::types::Entry;
 use rship_core::{Error, ErrorKind, Result};
 use std::collections::HashMap;
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 
 const STREAM_WRITER_BUF_BYTES: usize = 256 * 1024;
-const STREAM_WRITER_QUEUE_CAP: usize = 3;
+/// Buffers per streaming writer: one being filled, the rest queued or being written.
+const STREAM_WRITER_BUFS: usize = 4;
 
 enum WriteMsg {
-    Data(Bytes),
+    /// A buffer of at most [`STREAM_WRITER_BUF_BYTES`], handed back once written.
+    Data(Vec<u8>),
     Commit,
+}
+
+/// The writer thread stopped early; join it to learn why.
+struct WriterGone;
+
+/// Feeds one blocking file writer through a fixed set of reused buffers.
+///
+/// Each incoming frame is copied into a buffer the async side owns and dropped at once, and
+/// the writer hands every buffer back after writing it, so the writer thread never frees
+/// memory that a Tokio worker allocated. Under mimalloc's cross-thread page reclaim those
+/// frees made blocking writers adopt worker pages and keep them while idle, so download peak
+/// RSS grew with part concurrency and on busy CPUs (150 MiB for 8 parts of a 2.5 GiB Drive
+/// download; 120 MiB for a vault read on one core). Dropping frames on arrival also lets the
+/// HTTP client reuse its read buffer rather than allocate a new one while frames are queued.
+/// One writer holds at most `STREAM_WRITER_BUFS` buffers; a full set waits for the disk.
+struct WriteFeed {
+    tx: mpsc::Sender<WriteMsg>,
+    spare_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    fill: Option<Vec<u8>>,
+    allocated: usize,
+}
+
+/// The writer thread's end of a [`WriteFeed`].
+struct WriteSink {
+    rx: mpsc::Receiver<WriteMsg>,
+    spare_tx: mpsc::UnboundedSender<Vec<u8>>,
+}
+
+impl WriteFeed {
+    fn new() -> (Self, WriteSink) {
+        let (tx, rx) = mpsc::channel(STREAM_WRITER_BUFS);
+        let (spare_tx, spare_rx) = mpsc::unbounded_channel();
+        let feed = Self {
+            tx,
+            spare_rx,
+            fill: None,
+            allocated: 0,
+        };
+        (feed, WriteSink { rx, spare_tx })
+    }
+
+    /// Copy `data` into the buffers, sending each one that fills.
+    async fn push(&mut self, mut data: &[u8]) -> std::result::Result<(), WriterGone> {
+        while !data.is_empty() {
+            let mut buf = match self.fill.take() {
+                Some(buf) => buf,
+                None => self.spare().await?,
+            };
+            let n = (STREAM_WRITER_BUF_BYTES - buf.len()).min(data.len());
+            buf.extend_from_slice(&data[..n]);
+            data = &data[n..];
+            if buf.len() == STREAM_WRITER_BUF_BYTES {
+                self.send(buf).await?;
+            } else {
+                self.fill = Some(buf);
+            }
+        }
+        Ok(())
+    }
+
+    async fn spare(&mut self) -> std::result::Result<Vec<u8>, WriterGone> {
+        if let Ok(buf) = self.spare_rx.try_recv() {
+            return Ok(buf);
+        }
+        if self.allocated < STREAM_WRITER_BUFS {
+            self.allocated += 1;
+            return Ok(Vec::with_capacity(STREAM_WRITER_BUF_BYTES));
+        }
+        self.spare_rx.recv().await.ok_or(WriterGone)
+    }
+
+    async fn send(&mut self, buf: Vec<u8>) -> std::result::Result<(), WriterGone> {
+        self.tx
+            .send(WriteMsg::Data(buf))
+            .await
+            .map_err(|_| WriterGone)
+    }
+
+    /// Send the last partial buffer and the commit marker. Drop the feed only after joining
+    /// the writer, so the buffers it hands back are freed here rather than on its thread.
+    async fn commit(&mut self) -> std::result::Result<(), WriterGone> {
+        if let Some(buf) = self.fill.take().filter(|b| !b.is_empty()) {
+            self.send(buf).await?;
+        }
+        self.tx.send(WriteMsg::Commit).await.map_err(|_| WriterGone)
+    }
+}
+
+impl WriteSink {
+    /// Write each buffer to `file`, after passing it to `inspect`, and hand it back. Returns
+    /// `Ok(false)` if the async side hung up before the commit marker.
+    fn write_until_commit(
+        &mut self,
+        file: &mut File,
+        mut inspect: impl FnMut(&[u8]),
+    ) -> std::io::Result<bool> {
+        while let Some(msg) = self.rx.blocking_recv() {
+            match msg {
+                WriteMsg::Data(mut buf) => {
+                    inspect(&buf);
+                    file.write_all(&buf)?;
+                    buf.clear();
+                    // A closed channel means the feed is gone; the buffer is freed here then.
+                    let _ = self.spare_tx.send(buf);
+                }
+                WriteMsg::Commit => return Ok(true),
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// Prefix of a session token whose staging path is not valid Unicode (see
+/// [`staging_path_to_token`]). No absolute path starts with it.
+const RAW_PATH_TOKEN_PREFIX: &str = "rship-raw-path-hex:";
+
+/// Encode a staging path as an upload session token without losing anything. A path that is
+/// valid Unicode is stored as is, so tokens recorded by older versions still decode; any
+/// other path is stored as hex behind [`RAW_PATH_TOKEN_PREFIX`] (its bytes on Unix, its
+/// UTF-16 code units on Windows), where a lossy conversion would point a resumed upload at a
+/// different path and make it look expired.
+pub(super) fn staging_path_to_token(path: &Path) -> String {
+    use std::fmt::Write as _;
+    if let Some(s) = path.to_str()
+        && !s.starts_with(RAW_PATH_TOKEN_PREFIX)
+    {
+        return s.to_owned();
+    }
+    let mut token = String::from(RAW_PATH_TOKEN_PREFIX);
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        for b in path.as_os_str().as_bytes() {
+            let _ = write!(token, "{b:02x}");
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        for unit in path.as_os_str().encode_wide() {
+            let _ = write!(token, "{unit:04x}");
+        }
+    }
+    token
+}
+
+/// Decode a token from [`staging_path_to_token`]. A malformed hex token decodes to itself,
+/// a path that does not exist, so the upload is treated as expired.
+pub(super) fn staging_path_from_token(token: &str) -> PathBuf {
+    let Some(hex) = token.strip_prefix(RAW_PATH_TOKEN_PREFIX) else {
+        return PathBuf::from(token);
+    };
+    #[cfg(unix)]
+    const DIGITS: usize = 2;
+    #[cfg(windows)]
+    const DIGITS: usize = 4;
+    if hex.is_empty() || !hex.is_ascii() || hex.len() % DIGITS != 0 {
+        return PathBuf::from(token);
+    }
+    #[cfg(unix)]
+    let parse = |digits: &str| u8::from_str_radix(digits, 16).ok();
+    #[cfg(windows)]
+    let parse = |digits: &str| u16::from_str_radix(digits, 16).ok();
+    let units: Option<Vec<_>> = (0..hex.len())
+        .step_by(DIGITS)
+        .map(|i| parse(&hex[i..i + DIGITS]))
+        .collect();
+    let Some(units) = units else {
+        return PathBuf::from(token);
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_vec(units))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_wide(&units))
+    }
 }
 
 struct RecordedPart {
@@ -182,7 +364,7 @@ impl LocalBackend {
                     ensure_no_symlink_escape_cached(&root, &final_path, &verified_dirs, skip_leaf)?;
                 if !parent_exists && let Some(parent) = final_path.parent() {
                     durability.create_dir_all(parent)?;
-                    cache_verified_dir(&verified_dirs, parent);
+                    cache_verified_dir(&verified_dirs, &root, &final_path)?;
                 }
                 let mut guard = StagingGuard::new(part_path.clone());
                 let mut file = create_staging_exclusive(&part_path)?;
@@ -194,15 +376,17 @@ impl LocalBackend {
                 let durable = durability.commit_durably();
                 let entry = commit_staging_file(
                     file,
-                    &part_path,
-                    &final_path,
-                    src_mtime_ns,
-                    &precondition,
-                    durable,
-                    &root,
-                    dst_rel,
-                    encoding,
-                    false,
+                    StagedCommit {
+                        part_path: &part_path,
+                        final_path: &final_path,
+                        root: &root,
+                        encoding,
+                        dst_rel,
+                        mtime_ns: src_mtime_ns,
+                        precondition: &precondition,
+                        durable,
+                        use_in_handle_rename: false,
+                    },
                 )?;
                 guard.disarm();
                 durability.after_commit(&final_path)?;
@@ -213,57 +397,44 @@ impl LocalBackend {
         }
 
         // Large single-shot streaming path (> 256 KiB): pipeline incoming chunks to ONE
-        // dedicated `spawn_blocking` buffered writer over a bounded channel (<= 2 MiB in flight)
-        // so reading/encryption and disk I/O overlap without per-chunk thread-pool handoffs.
+        // dedicated `spawn_blocking` writer through a `WriteFeed` (<= 1 MiB in flight) so
+        // reading/decryption and disk I/O overlap without per-chunk thread-pool handoffs.
         let precondition = init.precondition.clone();
         let durability = self.durability.clone();
-        let (tx, mut rx) = mpsc::channel::<WriteMsg>(STREAM_WRITER_QUEUE_CAP);
+        let verified_dirs = self.verified_dirs.clone();
+        let skip_leaf = matches!(precondition, rship_core::state::DstPrecondition::Absent);
+        let (mut feed, mut sink) = WriteFeed::new();
         let writer_handle = tokio::task::spawn_blocking(move || {
-            let parent_exists = ensure_no_symlink_escape(&root, &final_path)?;
+            // Same symlink-escape policy as the small-file path above.
+            let parent_exists =
+                ensure_no_symlink_escape_cached(&root, &final_path, &verified_dirs, skip_leaf)?;
             if !parent_exists && let Some(parent) = final_path.parent() {
                 durability.create_dir_all(parent)?;
+                cache_verified_dir(&verified_dirs, &root, &final_path)?;
             }
             let mut guard = StagingGuard::new(part_path.clone());
-            let file = create_staging_exclusive(&part_path)?;
-            let mut writer = BufWriter::with_capacity(STREAM_WRITER_BUF_BYTES, file);
-            let mut committed = false;
-
-            while let Some(msg) = rx.blocking_recv() {
-                match msg {
-                    WriteMsg::Data(data) => {
-                        writer.write_all(&data).map_err(|e| {
-                            Error::io(format!("write staging `{}`", part_path.display()), e)
-                        })?;
-                    }
-                    WriteMsg::Commit => {
-                        committed = true;
-                        break;
-                    }
-                }
-            }
-
+            let mut file = create_staging_exclusive(&part_path)?;
+            let committed = sink
+                .write_until_commit(&mut file, |_| {})
+                .map_err(|e| Error::io(format!("write staging `{}`", part_path.display()), e))?;
             if !committed {
                 return Err(Error::cancelled("single-shot upload aborted before commit"));
             }
 
-            let file = writer.into_inner().map_err(|e| {
-                Error::io(
-                    format!("flush staging `{}`", part_path.display()),
-                    e.into_error(),
-                )
-            })?;
             let durable = durability.commit_durably();
             let entry = commit_staging_file(
                 file,
-                &part_path,
-                &final_path,
-                src_mtime_ns,
-                &precondition,
-                durable,
-                &root,
-                dst_rel,
-                encoding,
-                false,
+                StagedCommit {
+                    part_path: &part_path,
+                    final_path: &final_path,
+                    root: &root,
+                    encoding,
+                    dst_rel,
+                    mtime_ns: src_mtime_ns,
+                    precondition: &precondition,
+                    durable,
+                    use_in_handle_rename: false,
+                },
             )?;
             guard.disarm();
             durability.after_commit(&final_path)?;
@@ -275,7 +446,7 @@ impl LocalBackend {
             let data = match chunk {
                 Ok(b) => b,
                 Err(e) => {
-                    drop(tx);
+                    drop(feed);
                     let _ = writer_handle.await;
                     return Err(e);
                 }
@@ -285,14 +456,14 @@ impl LocalBackend {
             }
             written = written.saturating_add(data.len() as u64);
             if written > init.total_size {
-                drop(tx);
+                drop(feed);
                 let _ = writer_handle.await;
                 return Err(Error::source_mutated(format!(
                     "oversized write: expected {} bytes, received {written}",
                     init.total_size
                 )));
             }
-            if tx.send(WriteMsg::Data(data)).await.is_err() {
+            if feed.push(&data).await.is_err() {
                 return writer_handle
                     .await
                     .map_err(|e| Error::protocol(format!("writer join: {e}")))?;
@@ -300,7 +471,7 @@ impl LocalBackend {
         }
 
         if written != init.total_size {
-            drop(tx);
+            drop(feed);
             let _ = writer_handle.await;
             return Err(Error::source_mutated(format!(
                 "short write: expected {} bytes, got {written}",
@@ -308,8 +479,7 @@ impl LocalBackend {
             )));
         }
 
-        let _ = tx.send(WriteMsg::Commit).await;
-        drop(tx);
+        let _ = feed.commit().await;
         writer_handle
             .await
             .map_err(|e| Error::protocol(format!("commit join: {e}")))?
@@ -346,7 +516,7 @@ impl LocalBackend {
         .map_err(|e| Error::protocol(format!("begin_upload join: {e}")))??;
 
         Ok(UploadSessionInit {
-            session_token: part_path.to_string_lossy().into_owned(),
+            session_token: staging_path_to_token(&part_path),
             backend_meta: final_path.to_string_lossy().into_owned(),
             remote_op_id: Some(init.op_id.clone()),
             expires_at_unix_secs: None,
@@ -358,7 +528,7 @@ impl LocalBackend {
             return Ok(UploadProgress::Expired);
         };
         let root = self.root.clone();
-        let part_path = PathBuf::from(tok);
+        let part_path = staging_path_from_token(tok);
         let manifest_path = staging_manifest_path(&part_path);
         let expected_total = op.src_version.size;
 
@@ -464,10 +634,10 @@ impl LocalBackend {
         }
 
         let root = self.root.clone();
-        let part_path = PathBuf::from(tok);
+        let part_path = staging_path_from_token(tok);
         let manifest_path = staging_manifest_path(&part_path);
 
-        let (tx, mut rx) = mpsc::channel::<WriteMsg>(STREAM_WRITER_QUEUE_CAP);
+        let (mut feed, mut sink) = WriteFeed::new();
         let writer_handle = tokio::task::spawn_blocking(move || {
             ensure_no_symlink_escape(&root, &part_path)?;
             ensure_no_symlink_escape(&root, &manifest_path)?;
@@ -492,33 +662,14 @@ impl LocalBackend {
             }
             f.seek(SeekFrom::Start(offset))
                 .map_err(|e| Error::io("seek part", e))?;
-            let mut writer = BufWriter::with_capacity(STREAM_WRITER_BUF_BYTES, f);
             let mut crc = u32::MAX;
-            let mut committed = false;
-
-            while let Some(msg) = rx.blocking_recv() {
-                match msg {
-                    WriteMsg::Data(data) => {
-                        crc = crc32c_update(crc, &data);
-                        writer
-                            .write_all(&data)
-                            .map_err(|e| Error::io("write part chunk", e))?;
-                    }
-                    WriteMsg::Commit => {
-                        committed = true;
-                        break;
-                    }
-                }
-            }
-
+            let committed = sink
+                .write_until_commit(&mut f, |data| crc = crc32c_update(crc, data))
+                .map_err(|e| Error::io("write part chunk", e))?;
             if !committed {
                 return Err(Error::cancelled("chunk upload aborted before commit"));
             }
-
-            let f_handle = writer
-                .into_inner()
-                .map_err(|e| Error::io("flush part chunk", e.into_error()))?;
-            drop(f_handle);
+            drop(f);
 
             let checksum = !crc;
             let line = format!("{part_number} {offset} {expected_len} {checksum:08x}\n");
@@ -533,7 +684,7 @@ impl LocalBackend {
             let data = match slice {
                 Ok(b) => b,
                 Err(e) => {
-                    drop(tx);
+                    drop(feed);
                     let _ = writer_handle.await;
                     return Err(e);
                 }
@@ -543,13 +694,13 @@ impl LocalBackend {
             }
             written = written.saturating_add(data.len() as u64);
             if written > expected_len {
-                drop(tx);
+                drop(feed);
                 let _ = writer_handle.await;
                 return Err(Error::source_mutated(format!(
                     "oversized part {part_number}: expected {expected_len} bytes, received {written}"
                 )));
             }
-            if tx.send(WriteMsg::Data(data)).await.is_err() {
+            if feed.push(&data).await.is_err() {
                 writer_handle
                     .await
                     .map_err(|e| Error::protocol(format!("chunk writer join: {e}")))??;
@@ -558,18 +709,18 @@ impl LocalBackend {
         }
 
         if written != expected_len {
-            drop(tx);
+            drop(feed);
             let _ = writer_handle.await;
             return Err(Error::source_mutated(format!(
                 "short part {part_number}: expected {expected_len} bytes, got {written}"
             )));
         }
 
-        let _ = tx.send(WriteMsg::Commit).await;
-        drop(tx);
+        let _ = feed.commit().await;
         let checksum = writer_handle
             .await
             .map_err(|e| Error::protocol(format!("chunk commit join: {e}")))??;
+        drop(feed);
 
         let next_offset = offset
             .checked_add(written)
@@ -596,7 +747,7 @@ impl LocalBackend {
 
         let root = self.root.clone();
         let encoding = self.encoding;
-        let part_path = PathBuf::from(tok);
+        let part_path = staging_path_from_token(tok);
         let manifest_path = staging_manifest_path(&part_path);
         let final_path = self
             .resolve_write_path(&op.dst_nfc_path, op.dst_precondition.may_exist())
@@ -671,15 +822,17 @@ impl LocalBackend {
             let durable = durability.commit_durably();
             let entry = commit_staging_file(
                 f,
-                &part_path,
-                &final_path,
-                mtime_ns,
-                &precondition,
-                durable,
-                &root,
-                nfc_path,
-                encoding,
-                false,
+                StagedCommit {
+                    part_path: &part_path,
+                    final_path: &final_path,
+                    root: &root,
+                    encoding,
+                    dst_rel: nfc_path,
+                    mtime_ns,
+                    precondition: &precondition,
+                    durable,
+                    use_in_handle_rename: false,
+                },
             )?;
             let _ = std::fs::remove_file(&manifest_path);
             guard.disarm();
@@ -696,7 +849,7 @@ impl LocalBackend {
         let part_path = op
             .session_token
             .as_ref()
-            .map(PathBuf::from)
+            .map(|tok| staging_path_from_token(tok))
             .unwrap_or_else(|| self.staging_path(&final_path, &op.op_id));
         let manifest_path = staging_manifest_path(&part_path);
         tokio::task::spawn_blocking(move || {
@@ -730,7 +883,7 @@ impl LocalBackend {
         let part_path = op
             .session_token
             .as_ref()
-            .map(PathBuf::from)
+            .map(|tok| staging_path_from_token(tok))
             .unwrap_or_else(|| self.staging_path(&final_path, &op.op_id));
         let nfc_path = op.dst_nfc_path.clone();
         let op_c = op.clone();

@@ -219,6 +219,32 @@ async fn conformance_suite_passes_on_chaos_sequential_and_parallel() {
 }
 
 #[tokio::test]
+async fn chaos_honours_missing_root_and_non_recursive_delete_contracts() {
+    let clock: Arc<dyn crate::clock::Clock> = Arc::new(VirtualClock::new(1_700_000_000));
+    for backend in [
+        Arc::new(ChaosBackend::sequential_gdrive_like("c1c2-seq", 256 * 1024)),
+        Arc::new(ChaosBackend::parallel_s3_like("c1c2-par", 128 * 1024)),
+    ] {
+        crate::conformance::assert_missing_root_is_not_found(backend.clone()).await;
+        crate::conformance::assert_dir_delete_is_non_recursive(backend.clone(), clock.clone())
+            .await;
+
+        // A child hidden from listings still blocks the delete.
+        backend.insert_dir("hidden-parent");
+        backend.insert_file("hidden-parent/.rship.part.x", b"staging".to_vec(), 1);
+        backend.hide_from_listing("hidden-parent/.rship.part.x");
+        let err = backend
+            .delete(
+                &crate::backend::BackendPath::from_rel(RelPath::parse("hidden-parent").unwrap())
+                    .with_kind(Some(crate::types::EntryKind::Directory)),
+            )
+            .await
+            .expect_err("a hidden child blocks the directory delete");
+        assert_eq!(err.kind, crate::error::ErrorKind::DirectoryNotEmpty);
+    }
+}
+
+#[tokio::test]
 async fn dst_overlap_detection_blocks_nested_and_allows_excluded() {
     let same = Arc::new(ChaosBackend::sequential_gdrive_like("bucket", 256 * 1024));
     let journal = Arc::new(InMemoryJournal::default());
@@ -496,6 +522,80 @@ async fn dst_move_deletes_source_only_after_commit_and_strict_source_snapshots()
         .collect();
     assert!(remaining.is_empty(), "spool file leaked: {remaining:?}");
     let _ = std::fs::remove_dir_all(&spool_dir);
+}
+
+/// Without a configured snapshot or scratch directory, `--strict-source` snapshots (plaintext
+/// copies of source files) go to a private, uniquely named directory under the temp dir that
+/// is removed when the run ends, never to the fixed shared `<tmp>/rship-strict-source` another
+/// local user could pre-create. Runs in a child process with its own `TMPDIR`.
+#[cfg(unix)]
+#[tokio::test]
+async fn strict_source_without_scratch_dir_snapshots_into_a_private_temp_dir() {
+    const NAME: &str = "strict_source_without_scratch_dir_snapshots_into_a_private_temp_dir";
+    const CHILD_ENV: &str = "RSHIP_TEST_STRICT_SOURCE_TMP_CHILD";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let tmp = std::env::temp_dir();
+        // The old fixed names, planted as plain files: reusing them fails the run.
+        for planted in ["rship-strict-source", "rship-delete-spill"] {
+            std::fs::write(tmp.join(planted), b"planted").unwrap();
+        }
+        let src = Arc::new(ChaosBackend::sequential_gdrive_like("src", 256 * 1024));
+        let dst = Arc::new(ChaosBackend::sequential_gdrive_like("dst", 256 * 1024));
+        let payload: Vec<u8> = (0..(120 * 1024)).map(|i| (i % 251) as u8).collect();
+        src.insert_file("snap.bin", payload.clone(), 1_700_000_000_000_000_000);
+        let pool = BufferPool::new(512 * 1024, 256 * 1024).unwrap();
+        let engine = TransferEngine::new(
+            src,
+            dst.clone(),
+            Arc::new(InMemoryJournal::default()),
+            pool,
+            Arc::new(VirtualClock::new(1_700_000_100)),
+            CancelFlag::new(),
+        );
+        let mut cfg = EngineConfig::new("job-strict-tmp", JobMode::Copy, "src:", "dst:");
+        cfg.strict_source = true;
+        assert!(cfg.strict_source_dir.is_none() && cfg.scratch_dir.is_none());
+        let rep = engine
+            .run(&cfg, Arc::new(InMemorySyncIndex::default()))
+            .await
+            .unwrap();
+        assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+        assert_eq!(rep.files_transferred, 1);
+        assert_eq!(
+            dst.get_file_bytes("snap.bin").as_deref(),
+            Some(payload.as_slice())
+        );
+        let mut left: Vec<String> = std::fs::read_dir(&tmp)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            ["rship-delete-spill", "rship-strict-source"],
+            "the run's private snapshot dir must be gone and the planted names untouched"
+        );
+        return;
+    }
+    let root = crate::private_fs::PrivateTempDir::new("rship-strict-tmp-test-").unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("chaos::tests::basic::{NAME}"),
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD_ENV, "1")
+        .env("TMPDIR", root.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "child test run failed ({}):\n--- stdout\n{stdout}\n--- stderr\n{stderr}",
+        out.status
+    );
 }
 
 /// The 2-second progress heartbeat is skipped under instant-sleep clocks, so exercise it

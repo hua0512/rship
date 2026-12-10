@@ -23,9 +23,10 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::sync::Mutex;
 
+use crate::common::names::NameCodec;
 use crate::sftp::config::SftpConfig;
 
-use pool::{PooledSftpConn, SftpPool};
+use pool::{PooledRawConn, PooledSftpConn, SftpPool};
 
 const PART_PREFIX: &str = ".rship.part.";
 const BAK_PREFIX: &str = ".rship.bak.";
@@ -74,28 +75,44 @@ impl SftpBackend {
         })
     }
 
-    fn remote_path(&self, rel: &str) -> String {
+    /// The server path of `rel`. A name holding `\` is listed under an encoded segment
+    /// (see [`NameCodec::Posix`]); every operation addresses the server through here, which
+    /// decodes it back to the exact name.
+    fn remote_path(&self, rel: &str) -> Result<String> {
         let trimmed = rel.trim_matches('/');
-        match (self.inner.root_norm.as_str(), trimmed.is_empty()) {
+        let names = NameCodec::Posix.segments_to_names(trimmed).ok_or_else(|| {
+            Error::invalid_path(format!(
+                "`{trimmed}` cannot be an SFTP path: `‛` before `‛` or `＼` is reserved for encoding `\\` in names"
+            ))
+        })?;
+        Ok(match (self.inner.root_norm.as_str(), names.is_empty()) {
             ("", true) => ".".to_string(),
-            ("", false) => trimmed.to_string(),
+            ("", false) => names.into_owned(),
             ("/", true) => "/".to_string(),
-            ("/", false) => format!("/{trimmed}"),
+            ("/", false) => format!("/{names}"),
             (root, true) => root.to_string(),
-            (root, false) => format!("{root}/{trimmed}"),
-        }
+            (root, false) => format!("{root}/{names}"),
+        })
     }
 
+    /// `<parent>/<prefix><op_id>`: a sibling of `final_remote` named by the operation id
+    /// only. Embedding the file name too would push long names past the server's
+    /// `NAME_MAX` (255 bytes on most filesystems), so such files could never be uploaded.
     fn sibling_temp_path(&self, final_remote: &str, prefix: &str, op_id: &str) -> String {
-        match final_remote.rsplit_once('/') {
-            Some((parent, fname)) => {
-                if parent.is_empty() {
-                    format!("/{prefix}{op_id}.{fname}")
+        let safe_id: String = op_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
                 } else {
-                    format!("{parent}/{prefix}{op_id}.{fname}")
+                    '_'
                 }
-            }
-            None => format!("{prefix}{op_id}.{final_remote}"),
+            })
+            .collect();
+        match final_remote.rsplit_once('/') {
+            Some(("", _)) => format!("/{prefix}{safe_id}"),
+            Some((parent, _)) => format!("{parent}/{prefix}{safe_id}"),
+            None => format!("{prefix}{safe_id}"),
         }
     }
 
@@ -108,6 +125,11 @@ impl SftpBackend {
     }
 
     async fn acquire_conn(&self) -> Result<PooledSftpConn> {
+        self.inner.pool.acquire(&self.inner.cfg).await
+    }
+
+    /// A raw SFTP session for incremental directory reads (see [`pool::PooledSession`]).
+    async fn acquire_raw_conn(&self) -> Result<PooledRawConn> {
         self.inner.pool.acquire(&self.inner.cfg).await
     }
 
@@ -168,6 +190,7 @@ impl StorageBackend for SftpBackend {
             supports_change_feed: false,
             supports_server_side_copy: false,
             default_write_qps: None,
+            io_profile: rship_core::types::IoProfile::NETWORK,
         }
     }
 
@@ -262,20 +285,56 @@ mod tests {
     #[test]
     fn preserves_root_slash_and_expands_tilde_root_paths() {
         let b_slash = make_backend_with_root("/");
-        assert_eq!(b_slash.remote_path(""), "/");
-        assert_eq!(b_slash.remote_path("etc/hosts"), "/etc/hosts");
+        assert_eq!(b_slash.remote_path("").unwrap(), "/");
+        assert_eq!(b_slash.remote_path("etc/hosts").unwrap(), "/etc/hosts");
 
         let b_tilde = make_backend_with_root("~");
-        assert_eq!(b_tilde.remote_path(""), ".");
-        assert_eq!(b_tilde.remote_path("a/b"), "a/b");
+        assert_eq!(b_tilde.remote_path("").unwrap(), ".");
+        assert_eq!(b_tilde.remote_path("a/b").unwrap(), "a/b");
 
         let b_tilde_slash = make_backend_with_root("~/");
-        assert_eq!(b_tilde_slash.remote_path(""), ".");
-        assert_eq!(b_tilde_slash.remote_path("a"), "a");
+        assert_eq!(b_tilde_slash.remote_path("").unwrap(), ".");
+        assert_eq!(b_tilde_slash.remote_path("a").unwrap(), "a");
 
         let b_tilde_sub = make_backend_with_root("~/backups/");
-        assert_eq!(b_tilde_sub.remote_path(""), "backups");
-        assert_eq!(b_tilde_sub.remote_path("file.tar"), "backups/file.tar");
+        assert_eq!(b_tilde_sub.remote_path("").unwrap(), "backups");
+        assert_eq!(
+            b_tilde_sub.remote_path("file.tar").unwrap(),
+            "backups/file.tar"
+        );
+    }
+
+    #[test]
+    fn remote_path_decodes_names_holding_a_backslash() {
+        let b = make_backend_with_root("/data");
+        assert_eq!(
+            b.remote_path("dir＼x/back＼slash.txt").unwrap(),
+            "/data/dir\\x/back\\slash.txt"
+        );
+        assert_eq!(b.remote_path("a‛＼b").unwrap(), "/data/a＼b");
+        let err = b.remote_path("dir/a‛‛").unwrap_err();
+        assert_eq!(err.kind, rship_core::ErrorKind::InvalidPath);
+        // A literal `\` is not a segment any listing produces.
+        assert!(b.remote_path("a\\b").is_err());
+    }
+
+    #[test]
+    fn staging_and_backup_names_use_the_op_id_only() {
+        let b = make_backend_with_root("/data");
+        let long_name = "n".repeat(250);
+        let final_remote = b.remote_path(&format!("dir/{long_name}")).unwrap();
+        let part = b.staging_remote_path(&final_remote, "op-18f2a-3-abcdef012345");
+        let bak = b.backup_remote_path(&final_remote, "op-18f2a-3-abcdef012345");
+        assert_eq!(part, "/data/dir/.rship.part.op-18f2a-3-abcdef012345");
+        assert_eq!(bak, "/data/dir/.rship.bak.op-18f2a-3-abcdef012345");
+        // A 250-byte file name fits; the staging leaf stays far below NAME_MAX.
+        assert!(part.rsplit('/').next().unwrap().len() < 64);
+
+        assert_eq!(
+            b.staging_remote_path("/top.bin", "op/odd id"),
+            "/.rship.part.op_odd_id"
+        );
+        assert_eq!(b.staging_remote_path("rel.bin", "op-1"), ".rship.part.op-1");
     }
 
     #[test]

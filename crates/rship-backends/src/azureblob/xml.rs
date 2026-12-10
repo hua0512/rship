@@ -120,13 +120,27 @@ fn has_encoded_true(e: &quick_xml::events::BytesStart<'_>) -> bool {
     })
 }
 
+fn malformed_listing(detail: impl std::fmt::Display) -> Error {
+    Error::network(format!(
+        "Azure ListBlobs returned an invalid listing body: {detail}"
+    ))
+}
+
 /// Parse `<EnumerationResults>` XML from `GET /{container}?restype=container&comp=list`.
+///
+/// The document must be a well-formed `<EnumerationResults>`: any other root element (an
+/// `<Error>` document, an HTML page), an empty body, a truncated document, a blob without
+/// a `<Name>`, or a file blob without a valid `<Content-Length>` is an error, never an
+/// empty final page or a zero-byte file.
 pub fn parse_list_blobs(body: &[u8]) -> Result<ListBlobsPage> {
     let mut reader = Reader::from_reader(body);
     reader.config_mut().trim_text(false);
 
     let mut page = ListBlobsPage::default();
     let mut stack: Vec<AzBlobTag> = Vec::with_capacity(8);
+    let mut saw_root = false;
+    let mut root_closed = false;
+    let mut cur_has_size = false;
 
     let mut cur_name = String::new();
     let mut cur_name_encoded = false;
@@ -155,7 +169,20 @@ pub fn parse_list_blobs(body: &[u8]) -> Result<ListBlobsPage> {
                     stack.push(AzBlobTag::MetaEntry);
                 } else {
                     let tag = AzBlobTag::from_name(local_name(e.name()));
+                    if parent.is_none() {
+                        if saw_root || tag != AzBlobTag::EnumerationResults {
+                            return Err(malformed_listing(format!(
+                                "unexpected root element <{}>",
+                                local_name(e.name()).chars().take(64).collect::<String>()
+                            )));
+                        }
+                        saw_root = true;
+                    }
+                    if tag == AzBlobTag::ContentLength && parent == Some(AzBlobTag::Properties) {
+                        cur_has_size = true;
+                    }
                     if tag == AzBlobTag::Blob {
+                        cur_has_size = false;
                         cur_name.clear();
                         cur_name_encoded = false;
                         cur_size.clear();
@@ -181,8 +208,24 @@ pub fn parse_list_blobs(body: &[u8]) -> Result<ListBlobsPage> {
                 }
             }
             Ok(Event::Empty(e)) => {
-                if stack.last().copied() == Some(AzBlobTag::Metadata) {
-                    cur_meta.insert(local_name(e.name()).to_ascii_lowercase(), String::new());
+                match stack.last().copied() {
+                    None => {
+                        return Err(malformed_listing(format!(
+                            "unexpected empty root element <{}/>",
+                            local_name(e.name()).chars().take(64).collect::<String>()
+                        )));
+                    }
+                    Some(AzBlobTag::Metadata) => {
+                        cur_meta.insert(local_name(e.name()).to_ascii_lowercase(), String::new());
+                    }
+                    Some(AzBlobTag::Properties)
+                        if AzBlobTag::from_name(local_name(e.name()))
+                            == AzBlobTag::ContentLength =>
+                    {
+                        // `<Content-Length/>`: present but empty, rejected below for files.
+                        cur_has_size = true;
+                    }
+                    _ => {}
                 }
             }
             Ok(ev @ (Event::Text(_) | Event::CData(_) | Event::GeneralRef(_))) => {
@@ -228,6 +271,9 @@ pub fn parse_list_blobs(body: &[u8]) -> Result<ListBlobsPage> {
             Ok(Event::End(e)) => {
                 let popped = stack.pop();
                 let parent = stack.last().copied();
+                if parent.is_none() && popped == Some(AzBlobTag::EnumerationResults) {
+                    root_closed = true;
+                }
                 match (parent, popped) {
                     (Some(AzBlobTag::Metadata), Some(AzBlobTag::MetaEntry)) => {
                         cur_meta.insert(
@@ -243,15 +289,18 @@ pub fn parse_list_blobs(body: &[u8]) -> Result<ListBlobsPage> {
                         } else {
                             raw_name
                         };
+                        if name.is_empty() {
+                            return Err(malformed_listing("<Blob> without a <Name>"));
+                        }
                         let opt = |s: &mut String| {
                             let t = s.trim();
                             let res = (!t.is_empty()).then(|| t.to_string());
                             s.clear();
                             res
                         };
-                        page.blobs.push(ListedBlob {
+                        let mut blob = ListedBlob {
                             name,
-                            size: cur_size.trim().parse::<u64>().unwrap_or(0),
+                            size: 0,
                             last_modified: opt(&mut cur_lm),
                             etag: normalize_azure_etag(&cur_etag),
                             content_md5_b64: opt(&mut cur_md5),
@@ -260,7 +309,23 @@ pub fn parse_list_blobs(body: &[u8]) -> Result<ListBlobsPage> {
                             access_tier: opt(&mut cur_access_tier),
                             archive_status: opt(&mut cur_archive_status),
                             metadata: std::mem::take(&mut cur_meta),
-                        });
+                        };
+                        let raw_size = std::mem::take(&mut cur_size);
+                        let raw_size = raw_size.trim();
+                        if cur_has_size && !raw_size.is_empty() {
+                            blob.size = raw_size.parse::<u64>().map_err(|e| {
+                                malformed_listing(format!(
+                                    "invalid <Content-Length> `{raw_size}` for `{}`: {e}",
+                                    blob.name
+                                ))
+                            })?;
+                        } else if !blob.is_directory() {
+                            return Err(malformed_listing(format!(
+                                "<Blob> `{}` without a <Content-Length>",
+                                blob.name
+                            )));
+                        }
+                        page.blobs.push(blob);
                     }
                     (_, Some(AzBlobTag::BlobPrefix)) if !cur_prefix.is_empty() => {
                         let raw_prefix = std::mem::take(&mut cur_prefix);
@@ -278,12 +343,16 @@ pub fn parse_list_blobs(body: &[u8]) -> Result<ListBlobsPage> {
             }
             Ok(Event::Eof) => break,
             Err(e) => {
-                return Err(Error::protocol(format!(
-                    "parse Azure ListBlobs XML failed: {e}"
-                )));
+                return Err(malformed_listing(format!("XML parse error: {e}")));
             }
             _ => {}
         }
+    }
+    if !saw_root {
+        return Err(malformed_listing("no <EnumerationResults> element"));
+    }
+    if !root_closed || !stack.is_empty() {
+        return Err(malformed_listing("truncated document"));
     }
 
     if !next_marker.trim().is_empty() {
@@ -519,6 +588,39 @@ mod tests {
             page.blobs[0].metadata.get("emptykey").map(String::as_str),
             Some("")
         );
+    }
+
+    #[test]
+    fn list_blobs_rejects_bodies_that_are_not_a_complete_listing() {
+        let ok = br#"<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>a.txt</Name><Properties><Content-Length>3</Content-Length></Properties></Blob></Blobs><NextMarker/></EnumerationResults>"#;
+        assert_eq!(parse_list_blobs(ok).unwrap().blobs[0].size, 3);
+        let empty_container =
+            br#"<EnumerationResults ContainerName="c"><Blobs /><NextMarker /></EnumerationResults>"#;
+        assert!(parse_list_blobs(empty_container).unwrap().blobs.is_empty());
+
+        let bad: &[&[u8]] = &[
+            b"",
+            b"   ",
+            b"<html><body>proxy login</body></html>",
+            br#"<?xml version="1.0"?><Error><Code>InternalError</Code><Message>x</Message></Error>"#,
+            b"<EnumerationResults/>",
+            b"<EnumerationResults><Blobs><Blob><Name>a.txt</Name>",
+            b"<EnumerationResults><Blobs></EnumerationResults>",
+            b"<EnumerationResults></EnumerationResults><EnumerationResults></EnumerationResults>",
+            b"<EnumerationResults><Blobs><Blob><Properties><Content-Length>1</Content-Length></Properties></Blob></Blobs></EnumerationResults>",
+            b"<EnumerationResults><Blobs><Blob><Name>a.txt</Name><Properties></Properties></Blob></Blobs></EnumerationResults>",
+            b"<EnumerationResults><Blobs><Blob><Name>a.txt</Name><Properties><Content-Length>12x</Content-Length></Properties></Blob></Blobs></EnumerationResults>",
+            b"<EnumerationResults><Blobs><Blob><Name>a.txt</Name><Properties><Content-Length/></Properties></Blob></Blobs></EnumerationResults>",
+            b"<EnumerationResults><Blobs><Blob><Name>a.txt</Name><Properties><Content-Length>-1</Content-Length></Properties></Blob></Blobs></EnumerationResults>",
+        ];
+        for body in bad {
+            let err = parse_list_blobs(body).expect_err(&String::from_utf8_lossy(body));
+            assert_eq!(err.kind, rship_core::ErrorKind::Network, "{err}");
+        }
+
+        // Directories (markers, HNS) may omit the length.
+        let dirs = br#"<EnumerationResults><Blobs><Blob><Name>d/</Name><Properties/></Blob><Blob><Name>h</Name><Properties><ResourceType>directory</ResourceType></Properties></Blob></Blobs></EnumerationResults>"#;
+        assert_eq!(parse_list_blobs(dirs).unwrap().blobs.len(), 2);
     }
 
     #[test]

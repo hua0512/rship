@@ -34,7 +34,7 @@ async fn crypto_seekable_range_read_and_tamper_detection_across_multi_chunk_file
 
     let local_src = Arc::new(LocalBackend::new("src", &src_dir).unwrap());
     let local_enc = Arc::new(LocalBackend::new("enc", &enc_dir).unwrap());
-    let keys = MasterKey::from_passphrase("correct-horse-battery-staple", None)
+    let keys = MasterKey::from_passphrase_legacy("correct-horse-battery-staple", None)
         .unwrap()
         .derive_subkeys();
     let crypto = Arc::new(
@@ -255,6 +255,7 @@ async fn crypto_single_get_full_decrypt_preserves_etag_and_disables_ordered_list
                 supports_change_feed: false,
                 supports_server_side_copy: false,
                 default_write_qps: None,
+                io_profile: rship_core::types::IoProfile::NETWORK,
             }
         }
         async fn stat(&self, path: &BackendPath) -> Result<Option<Entry>> {

@@ -50,6 +50,24 @@ pub(crate) struct MockDavState {
     pub(crate) scripted_responses: VecDeque<ScriptedResponse>,
     /// Extra `<response>` entries injected into `PROPFIND` Depth:1 for a directory path.
     pub(crate) extra_propfind_entries: BTreeMap<String, Vec<(String, bool, usize)>>,
+    /// Children whose properties `PROPFIND` refuses with this status (403, 423, ...).
+    pub(crate) refused_children: BTreeMap<String, u16>,
+    /// Rewrite the leading `from` of every `PROPFIND` href to `to` (a reverse proxy that
+    /// maps a different path prefix).
+    pub(crate) href_prefix_rewrite: Option<(String, String)>,
+    /// Collections whose `Depth: 1` `PROPFIND` answers `404` (deleted after their parent
+    /// was listed).
+    pub(crate) vanish_on_depth1: BTreeSet<String>,
+    /// Leave the collection's own `<response>` out of `Depth: 1` replies.
+    pub(crate) omit_self_in_depth1: bool,
+    /// Once: send only the first `n` bytes of the `Depth: 1` `PROPFIND` body of this
+    /// collection, then reset the connection.
+    pub(crate) propfind_reset_once: Option<(String, usize)>,
+    /// Just before the next `DELETE` is handled, create this file (a concurrent writer).
+    pub(crate) before_next_delete_create: Option<String>,
+    /// Answer `412` to every `DELETE` carrying `If-Match` (a server whose `If-Match` never
+    /// matches its own `PROPFIND` ETags).
+    pub(crate) if_match_always_fails: bool,
 }
 
 fn format_http_date(secs: i64) -> String {
@@ -68,6 +86,27 @@ impl MockDavState {
                 format!("\"seed-{}\"", hex::encode(Md5::digest(data)))
             }
         }
+    }
+
+    /// ETag of a collection: changes whenever a direct member is added, removed or
+    /// rewritten (as on Nextcloud/ownCloud and Apache `mod_dav_fs`).
+    pub(crate) fn dir_etag_of(&self, dir: &str) -> String {
+        use md5::{Digest as _, Md5};
+        let prefix = format!("{dir}/");
+        let direct = |p: &&String| {
+            p.strip_prefix(&prefix)
+                .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+        };
+        let mut h = Md5::new();
+        for d in self.dirs.iter().filter(direct) {
+            h.update(d.as_bytes());
+            h.update(b"/");
+        }
+        for f in self.files.keys().filter(direct) {
+            h.update(f.as_bytes());
+            h.update(self.etag_of(f).as_bytes());
+        }
+        format!("\"d-{}\"", &hex::encode(h.finalize())[..16])
     }
 
     /// Record a write to `path` (PUT, COPY/MOVE destination, chunk assembly).
@@ -307,6 +346,18 @@ pub(crate) async fn handle_dav(
                 if g.require_trailing_slash && is_dir && !has_trailing_slash {
                     return StatusCode::CONFLICT.into_response();
                 }
+                if depth == "1" && g.vanish_on_depth1.contains(&path) {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                let rewrite = g.href_prefix_rewrite.clone();
+                // Rewrites hrefs strictly under `from` (an href equal to `from` is kept).
+                let rewrite_href = |href: &str| match &rewrite {
+                    Some((from, to)) => match href.strip_prefix(from.as_str()) {
+                        Some(rest) if !rest.is_empty() => format!("{to}{rest}"),
+                        _ => href.to_string(),
+                    },
+                    None => href.to_string(),
+                };
                 if !is_file && !is_dir {
                     StatusCode::NOT_FOUND.into_response()
                 } else {
@@ -328,7 +379,13 @@ pub(crate) async fn handle_dav(
                             .unwrap_or_default();
                         xml.push_str(&format!(
                             "<d:response><d:href>{}</d:href><d:propstat><d:prop><d:resourcetype>{rt}</d:resourcetype><d:getcontentlength>{len}</d:getcontentlength><d:getlastmodified>{lm}</d:getlastmodified>{etag_tag}<d:quota-available-bytes>8000000</d:quota-available-bytes><d:quota-used-bytes>2000000</d:quota-used-bytes></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
-                            encode_href(href)
+                            encode_href(&rewrite_href(href))
+                        ));
+                    };
+                    let push_refused = |xml: &mut String, href: &str, code: u16| {
+                        xml.push_str(&format!(
+                            "<d:response><d:href>{}</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength/></d:prop><d:status>HTTP/1.1 {code} Refused</d:status></d:propstat></d:response>",
+                            encode_href(&rewrite_href(href))
                         ));
                     };
 
@@ -343,8 +400,17 @@ pub(crate) async fn handle_dav(
                             etag.as_deref(),
                         );
                     } else {
-                        let dir_etag = (!g.omit_etag).then_some("\"dir\"");
-                        push_item(&mut xml, &format!("{path}/"), true, 0, None, dir_etag);
+                        let dir_etag = (!g.omit_etag).then(|| g.dir_etag_of(&path));
+                        if depth != "1" || !g.omit_self_in_depth1 {
+                            push_item(
+                                &mut xml,
+                                &format!("{path}/"),
+                                true,
+                                0,
+                                None,
+                                dir_etag.as_deref(),
+                            );
+                        }
                         if depth == "1" {
                             let prefix = format!("{path}/");
                             for d in g.dirs.iter() {
@@ -352,7 +418,19 @@ pub(crate) async fn handle_dav(
                                     && !rest.is_empty()
                                     && !rest.contains('/')
                                 {
-                                    push_item(&mut xml, &format!("{d}/"), true, 0, None, dir_etag);
+                                    if let Some(&code) = g.refused_children.get(d) {
+                                        push_refused(&mut xml, &format!("{d}/"), code);
+                                        continue;
+                                    }
+                                    let etag = (!g.omit_etag).then(|| g.dir_etag_of(d));
+                                    push_item(
+                                        &mut xml,
+                                        &format!("{d}/"),
+                                        true,
+                                        0,
+                                        None,
+                                        etag.as_deref(),
+                                    );
                                 }
                             }
                             for (f, data) in g.files.iter() {
@@ -360,6 +438,10 @@ pub(crate) async fn handle_dav(
                                     && !rest.is_empty()
                                     && !rest.contains('/')
                                 {
+                                    if let Some(&code) = g.refused_children.get(f) {
+                                        push_refused(&mut xml, f, code);
+                                        continue;
+                                    }
                                     let etag = (!g.omit_etag).then(|| g.etag_of(f));
                                     push_item(
                                         &mut xml,
@@ -380,6 +462,17 @@ pub(crate) async fn handle_dav(
                         }
                     }
                     xml.push_str("</d:multistatus>");
+                    if depth == "1"
+                        && let Some((reset_path, n)) = g.propfind_reset_once.clone()
+                        && reset_path == path
+                    {
+                        g.propfind_reset_once = None;
+                        let cut = Bytes::copy_from_slice(&xml.as_bytes()[..n.min(xml.len())]);
+                        return build_mid_body_reset_response_with_status(
+                            StatusCode::MULTI_STATUS,
+                            cut,
+                        );
+                    }
                     (
                         StatusCode::MULTI_STATUS,
                         [("content-type", "application/xml")],
@@ -519,6 +612,23 @@ pub(crate) async fn handle_dav(
             "DELETE" => {
                 if g.require_trailing_slash && g.dirs.contains(&path) && !has_trailing_slash {
                     return StatusCode::CONFLICT.into_response();
+                }
+                if let Some(racer) = g.before_next_delete_create.take() {
+                    g.files.insert(racer.clone(), b"concurrent".to_vec());
+                    g.bump_etag(&racer);
+                }
+                // RFC 7232 `If-Match` on DELETE: compare with the target's current ETag.
+                if let Some(want) = header_str(&headers, "if-match") {
+                    let current = if g.files.contains_key(&path) {
+                        Some(g.etag_of(&path))
+                    } else if g.dirs.contains(&path) {
+                        Some(g.dir_etag_of(&path))
+                    } else {
+                        None
+                    };
+                    if g.if_match_always_fails || current.as_deref() != Some(want.trim()) {
+                        return StatusCode::PRECONDITION_FAILED.into_response();
+                    }
                 }
                 let removed_file = g.files.remove(&path).is_some();
                 let removed_dir = g.dirs.remove(&path);
@@ -717,6 +827,18 @@ pub(crate) async fn handle_dav(
     }
 
     normal_resp
+}
+
+/// A scripted `207` describing one collection (the `Depth: 0` probe a listing sends first).
+pub(crate) fn scripted_collection_probe(href: &str) -> ScriptedResponse {
+    (
+        "PROPFIND".into(),
+        StatusCode::MULTI_STATUS,
+        vec![("content-type".into(), "application/xml".into())],
+        format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"
+        ),
+    )
 }
 
 pub(crate) async fn start_mock_dav() -> (String, Arc<Mutex<MockDavState>>) {

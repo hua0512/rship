@@ -51,10 +51,17 @@ Google enforces two distinct paths for Google Drive OAuth Client IDs:
 
 ### Step 5: Authorize `rship`
 ```bash
-# Interactive Desktop PKCE login (opens loopback listener on 127.0.0.1)
+# Interactive Desktop PKCE login: prompts for the client secret (not echoed),
+# then opens a loopback listener on 127.0.0.1
 rship auth gdrive gdrive \
-  --client-id "<YOUR_CLIENT_ID>.apps.googleusercontent.com" \
-  --client-secret "<YOUR_CLIENT_SECRET>"
+  --client-id "<YOUR_CLIENT_ID>.apps.googleusercontent.com"
+
+# Without a terminal prompt: read the secret from an environment variable,
+# or from a file (`-` reads stdin)
+export RSHIP_AUTH_GDRIVE_CLIENT_SECRET="$(pass show rship/gdrive-client-secret)"
+rship auth gdrive gdrive --client-id "<YOUR_CLIENT_ID>.apps.googleusercontent.com"
+rship auth gdrive gdrive --client-id "<YOUR_CLIENT_ID>.apps.googleusercontent.com" \
+  --client-secret-file ~/.config/rship/gdrive-client-secret
 
 # Optional: move credentials immediately into OS Keyring (Windows Credential Manager / macOS Keychain / Linux Secret Service)
 rship auth keyring-migrate
@@ -63,6 +70,8 @@ rship auth keyring-migrate
 rship config test gdrive
 rship about gdrive:
 ```
+
+Avoid `--client-secret <VALUE>` on the command line: the value ends up in your shell history and is visible to other users in `ps`.
 
 ### Step 6: Headless Server / VPS & Docker Authorization
 
@@ -135,7 +144,7 @@ If you decide to publish a shared official Client ID for `rship` users, prepare 
    - Host the standalone public docs site (`website/`, published via GitHub Pages at `https://hua0512.github.io/rship/` or your custom domain) explaining what `rship` does and linking clearly to the Privacy Policy.
 2. **Public Privacy Policy URL**:
    - Must be hosted on the verified domain and explain Google API User Data usage + Google API Services User Data Policy Limited Use compliance.
-   - Included both in Markdown at [`docs/PRIVACY_POLICY.md`](./PRIVACY_POLICY.md) and as a dedicated public page at `/privacy` (`website/privacy.md`).
+   - Included both in Markdown at [`docs/PRIVACY_POLICY.md`](./PRIVACY_POLICY.md) and as a dedicated public page at `/privacy` (`website/content/en/privacy.mdx`).
 3. **App Logo**: 120×120 px PNG/JPG (< 1 MB) — ready at [`assets/logo-120.png`](../assets/logo-120.png) (plus vector [`assets/logo.svg`](../assets/logo.svg) and favicon [`assets/logo.ico`](../assets/logo.ico)).
 4. **Scope Justification Template** (paste into GCP Verification Form):
    - **`drive.file`**: *"rship is a local, user-controlled open-source CLI backup and file synchronization utility. It requests `drive.file` solely to create, upload, resume, verify, and manage user-initiated backup folders and files in the user's own Google Drive directly from the user's local machine. No user data or OAuth tokens are transmitted to any developer-operated server."*

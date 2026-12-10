@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
@@ -74,12 +74,12 @@ windows-sys = { version = "0.101", features = [
 ] }
 zeroize = "1.9"
 
-rship-core = { version = "0.1.1", path = "crates/rship-core" }
-rship-crypto = { version = "0.1.1", path = "crates/rship-crypto" }
-rship-state = { version = "0.1.1", path = "crates/rship-state" }
-rship-transport = { version = "0.1.1", path = "crates/rship-transport" }
-rship-backends = { version = "0.1.1", path = "crates/rship-backends", default-features = false }
-rship = { version = "0.1.1", path = "crates/rship", default-features = false }
+rship-core = { version = "0.1.2", path = "crates/rship-core" }
+rship-crypto = { version = "0.1.2", path = "crates/rship-crypto" }
+rship-state = { version = "0.1.2", path = "crates/rship-state" }
+rship-transport = { version = "0.1.2", path = "crates/rship-transport" }
+rship-backends = { version = "0.1.2", path = "crates/rship-backends", default-features = false }
+rship = { version = "0.1.2", path = "crates/rship", default-features = false }
 
 [workspace.lints.clippy]
 dbg_macro = "warn"
@@ -92,3 +92,11 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
+
+# Argon2id key derivation for passphrase vaults is ~20x slower unoptimized; keep it fast in
+# debug and test builds so every crypt open does not pay seconds of KDF time.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

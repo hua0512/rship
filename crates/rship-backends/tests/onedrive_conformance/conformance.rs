@@ -37,6 +37,20 @@ async fn onedrive_passes_universal_conformance_and_quota_about() {
 }
 
 #[tokio::test]
+async fn onedrive_missing_root_is_not_found_and_dir_delete_is_non_recursive() {
+    let (base_url, _st) = start_mock_graph().await;
+    let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+    let mut cfg = OnedriveConfig::new("od-contracts");
+    cfg.api_base_url = format!("{base_url}/v1.0");
+    let auth = Arc::new(StaticBearerAuth::new("alice@outlook.com", "tok-od"));
+    let backend: Arc<dyn StorageBackend> =
+        Arc::new(OnedriveBackend::new(cfg, auth, transport).unwrap());
+    rship_core::conformance::assert_missing_root_is_not_found(backend.clone()).await;
+    rship_core::conformance::assert_dir_delete_is_non_recursive(backend, SystemClock::shared())
+        .await;
+}
+
+#[tokio::test]
 async fn onedrive_320kib_resumable_session_crash_resume_and_async_server_side_copy() {
     let (base_url, st) = start_mock_graph().await;
     let transport = HttpTransport::new(TransportConfig::default()).unwrap();

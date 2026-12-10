@@ -297,142 +297,260 @@ pub fn parse_multistatus_statuses(body: &[u8]) -> Result<Vec<DavResponseStatus>>
 /// Parse a WebDAV `207 Multi-Status` XML response into [`DavPropItem`] entries.
 /// Only properties inside `2xx` `<propstat>` blocks are applied, and `<response>`
 /// elements without any `2xx` status/propstat are omitted.
+///
+/// Use it where a response that was refused can only mean "not there" (a `Depth: 0`
+/// probe). A listing must not drop refused responses: it uses [`MultistatusParser`].
 pub fn parse_multistatus(body: &[u8]) -> Result<Vec<DavPropItem>> {
-    let mut reader = Reader::from_reader(body);
-    reader.config_mut().trim_text(false);
+    Ok(parse_multistatus_responses(body)?
+        .into_iter()
+        .filter(DavResponse::is_ok)
+        .map(|r| r.item)
+        .collect())
+}
 
-    let mut items = Vec::new();
-    let mut stack: Vec<DavTag> = Vec::with_capacity(8);
-    let mut saw_multistatus = false;
+/// Parse a whole `207 Multi-Status` body into one [`DavResponse`] per `<response>`,
+/// refused ones included.
+pub fn parse_multistatus_responses(body: &[u8]) -> Result<Vec<DavResponse>> {
+    let mut parser = MultistatusParser::new();
+    parser.feed(body)?;
+    parser.finish()?;
+    Ok(std::iter::from_fn(|| parser.next_response()).collect())
+}
 
-    let mut in_response = false;
-    let mut cur = DavPropItem::default();
-    let mut has_ok_propstat = false;
-    let mut response_status = String::new();
+/// One `<response>` of a multistatus document, whether or not the server returned its
+/// properties.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DavResponse {
+    /// Properties from the `2xx` `<propstat>` blocks; `item.href` is the trimmed `<href>`.
+    pub item: DavPropItem,
+    /// Whether at least one `<propstat>` had a `2xx` (or no) status.
+    pub has_ok_propstat: bool,
+    /// `Some(is_2xx)` when the response carried a response-level `<status>`.
+    pub response_status_ok: Option<bool>,
+    /// The first non-`2xx` status code seen (response-level, else from a `<propstat>`).
+    pub failed_status: Option<u16>,
+}
 
-    // Track per-`<propstat>` buffer so 404 `<propstat>` blocks don't overwrite 200 values.
-    let mut in_propstat = false;
-    let mut ps = PropStatBuilder::default();
+impl DavResponse {
+    /// Whether the server returned this resource's properties: it has an href, no failing
+    /// response-level status, and a `2xx` propstat or response status.
+    pub fn is_ok(&self) -> bool {
+        !self.item.href.is_empty()
+            && self.response_status_ok != Some(false)
+            && (self.has_ok_propstat || self.response_status_ok == Some(true))
+    }
+}
 
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) => {
+/// Longest stretch of a multistatus body the parser buffers while waiting for an element
+/// to complete. Real elements are a few hundred bytes; this only bounds garbage.
+const MAX_PENDING_XML_BYTES: usize = 1024 * 1024;
+
+/// Incremental RFC 4918 multistatus parser: feed the body chunk by chunk and take each
+/// `<response>` as soon as its closing tag arrived, so memory stays constant however
+/// many responses the document holds (a PROPFIND of a directory with a million entries).
+///
+/// Only the unconsumed tail of the input (less than one XML event) is buffered between
+/// chunks. Each [`Self::feed`] parses complete events from that buffer; an event cut by
+/// the chunk boundary (or a text node that reaches the end of the data, which may end in
+/// the middle of a UTF-8 sequence or an entity) waits for the next chunk.
+#[derive(Default)]
+pub struct MultistatusParser {
+    pending: Vec<u8>,
+    stack: Vec<DavTag>,
+    saw_multistatus: bool,
+    in_response: bool,
+    in_propstat: bool,
+    cur: DavResponse,
+    response_status: String,
+    ps: PropStatBuilder,
+    ready: std::collections::VecDeque<DavResponse>,
+}
+
+impl MultistatusParser {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Parse the next body chunk. Completed responses are then available from
+    /// [`Self::next_response`].
+    pub fn feed(&mut self, chunk: &[u8]) -> Result<()> {
+        self.pending.extend_from_slice(chunk);
+        self.parse(false)
+    }
+
+    /// The body ended: parse the rest and check that the document was complete.
+    pub fn finish(&mut self) -> Result<()> {
+        self.parse(true)?;
+        if !self.pending.iter().all(u8::is_ascii_whitespace) || !self.stack.is_empty() {
+            return Err(Error::protocol(
+                "parse WebDAV PROPFIND XML: unexpected EOF with unclosed elements",
+            ));
+        }
+        if !self.saw_multistatus {
+            return Err(Error::protocol(
+                "parse WebDAV PROPFIND XML: missing multistatus root element",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The next `<response>` whose closing tag has been parsed, in document order.
+    pub fn next_response(&mut self) -> Option<DavResponse> {
+        self.ready.pop_front()
+    }
+
+    fn parse(&mut self, eof: bool) -> Result<()> {
+        let pending = std::mem::take(&mut self.pending);
+        let mut reader = Reader::from_reader(pending.as_slice());
+        {
+            let cfg = reader.config_mut();
+            cfg.trim_text(false);
+            // Each call starts a fresh reader on the unconsumed tail, so end tags may close
+            // elements opened in an earlier call. `self.stack` checks the nesting instead.
+            cfg.check_end_names = false;
+            cfg.allow_unmatched_ends = true;
+        }
+        let mut consumed = 0usize;
+        let outcome = loop {
+            let ev = reader.read_event();
+            let pos = usize::try_from(reader.buffer_position()).unwrap_or(usize::MAX);
+            match ev {
+                Ok(Event::Eof) => break Ok(()),
+                Ok(Event::Text(_) | Event::GeneralRef(_)) if !eof && pos >= pending.len() => {
+                    // May continue in the next chunk.
+                    break Ok(());
+                }
+                Ok(ev) => {
+                    if let Err(e) = self.handle(ev) {
+                        break Err(e);
+                    }
+                    consumed = pos;
+                }
+                // Most likely an element cut by the chunk boundary: wait for more data.
+                Err(_) if !eof => break Ok(()),
+                Err(e) => break Err(Error::protocol(format!("parse WebDAV PROPFIND XML: {e}"))),
+            }
+        };
+        self.pending = pending;
+        self.pending.drain(..consumed.min(self.pending.len()));
+        outcome?;
+        if self.pending.len() > MAX_PENDING_XML_BYTES {
+            return Err(Error::protocol(format!(
+                "parse WebDAV PROPFIND XML: no complete element in {MAX_PENDING_XML_BYTES} bytes"
+            )));
+        }
+        Ok(())
+    }
+
+    fn handle(&mut self, ev: Event<'_>) -> Result<()> {
+        match ev {
+            Event::Start(e) => {
                 let lname = local_name(e.name());
                 if lname.eq_ignore_ascii_case("multistatus") {
-                    saw_multistatus = true;
+                    self.saw_multistatus = true;
                 }
                 let tag = DavTag::from_name(lname);
                 match tag {
                     DavTag::Response => {
-                        in_response = true;
-                        in_propstat = false;
-                        cur = DavPropItem::default();
-                        has_ok_propstat = false;
-                        response_status.clear();
+                        self.in_response = true;
+                        self.in_propstat = false;
+                        self.cur = DavResponse::default();
+                        self.response_status.clear();
                     }
-                    DavTag::Propstat if in_response => {
-                        in_propstat = true;
-                        ps.reset();
+                    DavTag::Propstat if self.in_response => {
+                        self.in_propstat = true;
+                        self.ps.reset();
                     }
                     DavTag::Collection
-                        if in_propstat && stack.last().copied() == Some(DavTag::Resourcetype) =>
+                        if self.in_propstat
+                            && self.stack.last().copied() == Some(DavTag::Resourcetype) =>
                     {
-                        ps.is_collection = true;
+                        self.ps.is_collection = true;
                     }
                     _ => {}
                 }
-                stack.push(tag);
+                self.stack.push(tag);
             }
-            Ok(Event::Empty(e)) => {
+            Event::Empty(e) => {
                 let lname = local_name(e.name());
                 if lname.eq_ignore_ascii_case("multistatus") {
-                    saw_multistatus = true;
-                } else if in_propstat
-                    && stack.last().copied() == Some(DavTag::Resourcetype)
+                    self.saw_multistatus = true;
+                } else if self.in_propstat
+                    && self.stack.last().copied() == Some(DavTag::Resourcetype)
                     && DavTag::from_name(lname) == DavTag::Collection
                 {
-                    ps.is_collection = true;
+                    self.ps.is_collection = true;
                 }
             }
-            Ok(ev @ (Event::Text(_) | Event::CData(_) | Event::GeneralRef(_))) if in_response => {
-                let Some(&top) = stack.last() else {
-                    continue;
+            ev @ (Event::Text(_) | Event::CData(_) | Event::GeneralRef(_)) if self.in_response => {
+                let Some(&top) = self.stack.last() else {
+                    return Ok(());
                 };
                 if top == DavTag::Other {
-                    continue;
+                    return Ok(());
                 }
-                let parent = stack
+                let parent = self
+                    .stack
                     .len()
                     .checked_sub(2)
-                    .and_then(|i| stack.get(i).copied());
-                let target = if !in_propstat
-                    && top == DavTag::Href
-                    && parent == Some(DavTag::Response)
-                {
-                    Some(&mut cur.href)
-                } else if !in_propstat && top == DavTag::Status && parent == Some(DavTag::Response)
-                {
-                    Some(&mut response_status)
-                } else if in_propstat {
-                    ps.text_target(top, parent)
-                } else {
-                    None
-                };
+                    .and_then(|i| self.stack.get(i).copied());
+                let target =
+                    if !self.in_propstat && top == DavTag::Href && parent == Some(DavTag::Response)
+                    {
+                        Some(&mut self.cur.item.href)
+                    } else if !self.in_propstat
+                        && top == DavTag::Status
+                        && parent == Some(DavTag::Response)
+                    {
+                        Some(&mut self.response_status)
+                    } else if self.in_propstat {
+                        self.ps.text_target(top, parent)
+                    } else {
+                        None
+                    };
                 if let Some(dst) = target
                     && let Some(text) = event_text(&ev)?
                 {
                     dst.push_str(&text);
                 }
             }
-            Ok(Event::End(_)) => {
-                let popped = stack.pop();
-                if popped == Some(DavTag::Propstat) && in_propstat {
-                    in_propstat = false;
-                    if ps.apply_if_ok(&mut cur) {
-                        has_ok_propstat = true;
+            Event::End(e) => {
+                let popped = self.stack.pop();
+                if popped.is_none_or(|tag| tag != DavTag::from_name(local_name(e.name()))) {
+                    return Err(Error::protocol(format!(
+                        "parse WebDAV PROPFIND XML: unexpected closing tag `{}`",
+                        e.name().into_inner()
+                    )));
+                }
+                if popped == Some(DavTag::Propstat) && self.in_propstat {
+                    self.in_propstat = false;
+                    if self.ps.apply_if_ok(&mut self.cur.item) {
+                        self.cur.has_ok_propstat = true;
+                    } else if self.cur.failed_status.is_none() {
+                        self.cur.failed_status = parse_http_status_code(self.ps.status.trim());
                     }
-                } else if popped == Some(DavTag::Response) && in_response {
-                    in_response = false;
-                    let trimmed = cur.href.trim();
-                    if trimmed.len() != cur.href.len() {
-                        cur.href = trimmed.to_string();
+                } else if popped == Some(DavTag::Response) && self.in_response {
+                    self.in_response = false;
+                    let trimmed = self.cur.item.href.trim();
+                    if trimmed.len() != self.cur.item.href.len() {
+                        self.cur.item.href = trimmed.to_string();
                     }
-                    let resp_status_trimmed = response_status.trim();
-                    let resp_status_ok = if resp_status_trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(
-                            parse_http_status_code(resp_status_trimmed)
-                                .is_some_and(|code| (200..300).contains(&code)),
-                        )
-                    };
-                    if !cur.href.is_empty()
-                        && resp_status_ok != Some(false)
-                        && (has_ok_propstat || resp_status_ok == Some(true))
-                    {
-                        items.push(std::mem::take(&mut cur));
+                    let status = self.response_status.trim();
+                    if !status.is_empty() {
+                        let code = parse_http_status_code(status);
+                        let ok = code.is_some_and(|c| (200..300).contains(&c));
+                        self.cur.response_status_ok = Some(ok);
+                        if !ok {
+                            self.cur.failed_status = code;
+                        }
                     }
+                    self.ready.push_back(std::mem::take(&mut self.cur));
                 }
             }
-            Ok(Event::Eof) => {
-                if !stack.is_empty() {
-                    return Err(Error::protocol(
-                        "parse WebDAV PROPFIND XML: unexpected EOF with unclosed elements",
-                    ));
-                }
-                if !saw_multistatus {
-                    return Err(Error::protocol(
-                        "parse WebDAV PROPFIND XML: missing multistatus root element",
-                    ));
-                }
-                break;
-            }
-            Err(e) => return Err(Error::protocol(format!("parse WebDAV PROPFIND XML: {e}"))),
             _ => {}
         }
+        Ok(())
     }
-
-    Ok(items)
 }
 
 pub fn parse_dav_timestamp_ns(raw: &str) -> Option<i64> {
@@ -662,5 +780,102 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert!(parsed[0].is_collection);
         assert_eq!(parsed[0].href, "/dav/col/");
+    }
+
+    const MIXED_DOC: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:oc="http://owncloud.org/ns">
+  <D:response>
+    <D:href>/dav/caf%C3%A9/</D:href>
+    <D:propstat>
+      <D:prop><D:resourcetype><D:collection/></D:resourcetype><oc:id>x&amp;y</oc:id></D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/dav/caf%C3%A9/na&#xEF;ve &amp; done.txt</D:href>
+    <D:propstat>
+      <D:prop>
+        <D:getcontentlength>1234567</D:getcontentlength>
+        <D:getlastmodified>Tue, 24 Nov 2026 12:00:00 GMT</D:getlastmodified>
+        <D:getetag><![CDATA["etag-ü"]]></D:getetag>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+    <D:propstat><D:prop><D:quota-used-bytes/></D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/dav/caf%C3%A9/locked.txt</D:href>
+    <D:propstat><D:prop><D:getcontentlength/></D:prop><D:status>HTTP/1.1 423 Locked</D:status></D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/dav/caf%C3%A9/forbidden/</D:href>
+    <D:status>HTTP/1.1 403 Forbidden</D:status>
+  </D:response>
+</D:multistatus>
+"#;
+
+    #[test]
+    fn incremental_parser_matches_whole_document_parse_at_every_chunk_size() {
+        let whole = parse_multistatus_responses(MIXED_DOC.as_bytes()).unwrap();
+        assert_eq!(whole.len(), 4);
+        assert!(whole[0].is_ok() && whole[0].item.is_collection);
+        assert!(whole[1].is_ok());
+        assert_eq!(whole[1].item.href, "/dav/caf%C3%A9/naïve & done.txt");
+        assert_eq!(whole[1].item.content_length, 1_234_567);
+        assert_eq!(whole[1].item.etag.as_deref(), Some("\"etag-ü\""));
+        // Refused responses are reported, with the status that refused them.
+        assert!(!whole[2].is_ok());
+        assert_eq!(whole[2].failed_status, Some(423));
+        assert!(!whole[3].is_ok());
+        assert_eq!(whole[3].failed_status, Some(403));
+        // `parse_multistatus` keeps only the responses whose properties came back.
+        assert_eq!(parse_multistatus(MIXED_DOC.as_bytes()).unwrap().len(), 2);
+
+        let bytes = MIXED_DOC.as_bytes();
+        for chunk in [1usize, 2, 3, 5, 7, 13, 64, 4096] {
+            let mut parser = MultistatusParser::new();
+            let mut got = Vec::new();
+            for piece in bytes.chunks(chunk) {
+                parser.feed(piece).unwrap();
+                got.extend(std::iter::from_fn(|| parser.next_response()));
+            }
+            parser.finish().unwrap();
+            got.extend(std::iter::from_fn(|| parser.next_response()));
+            assert_eq!(got, whole, "chunk size {chunk}");
+        }
+    }
+
+    #[test]
+    fn incremental_parser_emits_each_response_before_the_document_ends() {
+        let mut parser = MultistatusParser::new();
+        let cut = MIXED_DOC
+            .find("<D:response>\n    <D:href>/dav/caf%C3%A9/locked")
+            .unwrap();
+        parser.feed(&MIXED_DOC.as_bytes()[..cut]).unwrap();
+        let early: Vec<_> = std::iter::from_fn(|| parser.next_response()).collect();
+        assert_eq!(early.len(), 2, "the two complete responses are ready");
+        // Only the unparsed tail is buffered.
+        assert!(parser.pending.len() < 64, "{}", parser.pending.len());
+        parser.feed(&MIXED_DOC.as_bytes()[cut..]).unwrap();
+        parser.finish().unwrap();
+        assert_eq!(std::iter::from_fn(|| parser.next_response()).count(), 2);
+    }
+
+    #[test]
+    fn incremental_parser_rejects_truncated_and_mismatched_documents() {
+        for cut in [10, 120, MIXED_DOC.len() - 20, MIXED_DOC.len() - 3] {
+            let mut parser = MultistatusParser::new();
+            parser.feed(&MIXED_DOC.as_bytes()[..cut]).unwrap();
+            assert!(parser.finish().is_err(), "truncated at {cut}");
+        }
+        let mismatched = br#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/a</d:propstat></d:response></d:multistatus>"#;
+        let mut parser = MultistatusParser::new();
+        let res = parser.feed(mismatched).and_then(|()| parser.finish());
+        assert!(res.is_err());
+        let mut parser = MultistatusParser::new();
+        let res = parser
+            .feed(b"<html><body>gateway error")
+            .and_then(|()| parser.finish());
+        assert!(res.is_err());
     }
 }

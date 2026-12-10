@@ -166,7 +166,7 @@ pub fn remote_summary(rcfg: &RemoteConfig) -> String {
                 parts.push(r.clone());
             }
             if let Some(ep) = &s.endpoint {
-                parts.push(ep.clone());
+                parts.push(rship::config::redact_url_credentials(ep));
             }
             parts.join(" · ")
         }
@@ -183,7 +183,10 @@ pub fn remote_summary(rcfg: &RemoteConfig) -> String {
         }
         RemoteConfig::Webdav(w) => {
             let vendor = w.vendor.as_deref().unwrap_or("generic");
-            format!("{vendor} · {}", w.url)
+            format!(
+                "{vendor} · {}",
+                rship::config::redact_url_credentials(&w.url)
+            )
         }
         RemoteConfig::Sftp(s) => {
             let port = s.port.unwrap_or(22);
@@ -435,6 +438,21 @@ pub async fn post_save_interactive(
             // A signal ends the wizard (exit 130 / 143); never print it and prompt again.
             if crate::errors::is_signal_cancelled(&e) {
                 return Err(e);
+            }
+            // Listing a missing root is `NotFound` (it never looks empty). A remote that was
+            // just configured, such as a new crypt vault folder, often does not exist yet:
+            // the backend answered, so report it instead of asking to fix the settings.
+            if crate::errors::classify_anyhow_error(&e).kind == rship_core::ErrorKind::NotFound {
+                let st = Style::stderr();
+                eprintln!(
+                    "{} `{remote_name}` answered, but its root does not exist yet: {e}",
+                    st.sym_warn()
+                );
+                eprintln!(
+                    "  {} a sync into `{remote_name}` creates it; check the path if you expected existing data.",
+                    st.accent_bold("hint:")
+                );
+                return Ok(PostSaveAction::Done);
             }
             crate::ui::print_error(&e);
             if prompt::confirm(
@@ -905,6 +923,23 @@ mod tests {
     use super::*;
     use rship::config::WebdavRemoteConfig;
     use tempfile::TempDir;
+
+    #[test]
+    fn remote_summary_masks_credentials_embedded_in_urls() {
+        let dav: RemoteConfig =
+            WebdavRemoteConfig::new("https://alice:dav-pass-123@cloud.example.com/dav").into();
+        let s3: RemoteConfig = rship::config::S3RemoteConfig::new("minio")
+            .with_endpoint("https://AKIAX:s3-pass-456@minio.local:9000")
+            .into();
+        for (cfg, secret, host) in [
+            (&dav, "dav-pass-123", "cloud.example.com"),
+            (&s3, "s3-pass-456", "minio.local:9000"),
+        ] {
+            let summary = remote_summary(cfg);
+            assert!(!summary.contains(secret), "{summary}");
+            assert!(summary.contains(host), "{summary}");
+        }
+    }
 
     #[test]
     fn webdav_headers_count_and_storage_badge_cover_inline_keyring_mixed_and_empty() {

@@ -4,16 +4,23 @@ description: 分 4 步在 rship-backends 中实现按特性编译的 StorageBack
 section: sdk
 ---
 
-`rship` 目前内置了 **10 种存储后端**，但整个仓库始终保持在 **7 个 crate**。接入新后端不需要新建 workspace crate——只要在 `rship-backends` 里加一个按 Cargo feature 控制的模块，在 `rship` 中接上配置与工厂逻辑，再在 `rship-cli` 注册一个轻量 `ProviderAdapter` 即可。
+`rship` 目前内置了 **10 种后端**（8 个云存储服务、本地文件系统和 `crypt` 加密层），但整个仓库始终保持在 **7 个 crate**。接入新后端不需要新建 workspace crate——只要在 `rship-backends` 里加一个按 Cargo feature 控制的模块，在 `rship` 中接上配置与工厂逻辑，再在 `rship-cli` 注册一个轻量 `ProviderAdapter` 即可。
 
-## 所有后端必须遵守的 3 条约束
+<span id="core-invariants-every-provider-must-uphold" className="block scroll-mt-24" aria-hidden="true" />
 
-1. **低内存（`<= 64 MiB` RSS）**：目录列举必须通过有界 `mpsc::channel(256)`（`EntryStream`）流式产出；上传请求体直接流式发送，严禁把大文件整个读进内存；`open_read` 返回 `DataSource::RemoteRangeReadable`，让云间中转无需额外缓冲内存。
-2. **崩溃可续传上传**：在 `Capabilities` 中准确声明分片能力（`UploadTopology::Sequential` 或 `ParallelParts`、`ChunkAlignment`、`single_shot_max_bytes`、`default_chunk_size`），并实现 `begin_upload`、`query_upload`、`upload_chunk`、`finish_upload`、`abort_upload` 与 `reconcile_operation`。
-3. **复用公共基础设施**：
+## 所有后端必须遵守的约束
+
+1. **有界内存**：目录列举必须通过有界 `mpsc::channel(256)`（`EntryStream`）流式产出；上传请求体直接流式发送，严禁把大文件整个读进内存；`open_read` 返回 `DataSource::RemoteRangeReadable`，让云间中转无需额外缓冲内存。
+2. **列举与删除契约**（引擎的删除安全依赖于此）：
+   - **根目录不存在必须报错。** 根目录或前缀中任一级不存在时（对象存储则是存储桶或容器不存在），`list_stream` / `list_with_options` 必须在调用本身就返回 `Err(ErrorKind::NotFound)`。已存在的空目录，或已存在的存储桶中没有对象的键前缀，列举结果为空。如果只有拿到第一页才能知道，就先取第一页再返回数据流。
+   - **列举不到的内容绝不能静默跳过。** 请求失败的分页、遍历途中消失的目录、根目录之外的条目、不是合法路径段的名称，或返回 HTTP 200 但内容并非列举结果的响应，都必须作为数据流中的 `Err` 条目；引擎随后会在本次运行中不做任何删除。路径无法容纳的名称要么用可逆编码表示，要么（对于在另一端不可能有对应项的对象键）计数并只警告一次（`common::objstore::SkippedListingKeys`）。
+   - **`delete` 删除目录时绝不递归。** 只要还有任何子项（包括你自己的列举会隐藏的子项），就必须以 `ErrorKind::DirectoryNotEmpty` 失败。如果服务商的文件夹删除接口是递归的，请先检查子项（API 支持时使用条件请求），并在文档中说明剩余的时间窗口。
+   - **可选：报告已不存在的路径。** 如果你的后端能判断删除时路径是否存在，请重写 `delete_batch_detailed`，返回删除时已不存在的路径（`DeleteBatchOutcome::already_gone`）。默认实现不报告任何路径，因此列举之后被他人删除的文件会被计为本次运行删除的文件。
+3. **崩溃可续传上传**：在 `Capabilities` 中准确声明分片能力（`UploadTopology::Sequential` 或 `ParallelParts`、`ChunkAlignment`——服务商限制分片数量时使用 `MultipleOfMaxParts`、`single_shot_max_bytes`、`default_chunk_size`），并实现 `begin_upload`、`query_upload`、`upload_chunk`、`finish_upload`、`abort_upload` 与 `reconcile_operation`。同时设置 `io_profile`：网络存储使用 `IoProfile::NETWORK`（默认值），只有本地文件系统才使用 `IoProfile::LOCAL_FILESYSTEM`。引擎根据这些标志而不是后端名称来调整哈希顺序、并发、日志记录和服务端拷贝。
+4. **复用公共基础设施**：
    - `rship_transport::HttpTransport`（H2/H1 分离传输、`--proxy`、`--ca-cert`、停滞看门狗、CUBIC 限流器）
    - `rship_transport::oauth`（`PkceSession`、`OAuth2TokenManager`、`FileTokenStore`）
-   - `rship_backends::common`（`rx_to_entry_stream`、`StrictBodyStream`、`ExactDownloadStream`、`common::http`、`common::crc`、`common::google_sa`、`common::xml`）
+   - `rship_backends::common`（`rx_to_entry_stream`、`StrictBodyStream`、`ExactDownloadStream`、`common::http`、`common::crc`、`common::objstore`（`check_range_reply`、`SkippedListingKeys`）、`common::google_sa`、`common::xml`）
    - `rship_core::rclone_ini`（INI 解析与 AES-256-CTR 混淆密码解密）
 
 ## 4 步接入新后端 `foo`
@@ -39,11 +46,23 @@ crates/rship-backends/
 
 先实现核心命名空间与读写方法（`stat`、`list_stream`、`mkdir`、`delete`、`compute_hash`、`open_read`）以及断点续传上传接口，再按平台能力覆写常用可选方法（`delete_batch`、`can_server_side_copy_from` / `server_side_copy`、`about`、`rename`）。
 
-接着在 `foo_conformance.rs` 中调用通用套件，一次性验证全部 9 项基础约束：
+接着在 `foo_conformance.rs` 中调用通用套件验证基础约束，再用单独的检查验证列举与删除契约：
 
 ```rust
-rship_core::conformance::run_backend_conformance(Arc::new(backend), clock).await;
+use rship_core::conformance::{
+    assert_dir_delete_is_non_recursive, assert_missing_bucket_is_not_found,
+    assert_missing_root_is_not_found, run_backend_conformance,
+};
+
+run_backend_conformance(backend.clone(), clock.clone()).await;
+// 有真实目录的后端（全新、为空且根目录已存在的后端实例）：
+assert_missing_root_is_not_found(backend.clone()).await;
+// 对象存储则改用指向不存在存储桶的后端实例：
+// assert_missing_bucket_is_not_found(missing_bucket_backend).await;
+assert_dir_delete_is_non_recursive(backend.clone(), clock.clone()).await;
 ```
+
+另外请自己补一个测试：在目录中放入一个你的列举会隐藏的子项，断言 `delete` 以 `DirectoryNotEmpty` 失败。
 
 ```bash
 # 开发时只编译并测试单个新后端，反馈最快
@@ -63,7 +82,7 @@ cargo test -p rship-backends --no-default-features --features foo
 ### 第 4 步：在 `rship-cli` 接入认证与生命周期管理
 
 1. **`crates/rship-cli/Cargo.toml`**：在 features 和 `all-backends` 中添加 `backend-foo = ["rship/foo", "rship-backends/foo"]`。
-2. **`crates/rship-cli/src/cli.rs`**：添加 `FooAuthArgs` 与 `AuthAction::Foo(FooAuthArgs)`。
+2. **`crates/rship-cli/src/cli.rs`**：添加 `FooAuthArgs` 与 `AuthAction::Foo(FooAuthArgs)`。为每个密钥参数配一个 `RSHIP_AUTH_FOO_<FLAG>` 环境变量（`hide_env_values = true`）和一个 `--<flag>-file` 参数，在 `providers/secret_sources.rs` 中登记，并在缺少密钥时以不回显的方式提示输入。
 3. **`crates/rship-cli/src/ops/config_ops.rs`**：补齐 `RemoteConfig::Foo` 的配置摘要、描述、排序与别名。
 4. **`crates/rship-cli/src/providers/foo.rs` + `providers/mod.rs`**：实现 `ProviderAdapter`（`kind`、`rclone_type`、可选的外部令牌文件清理 `cleanup_secrets`、复用 `abort_gc_for_remotes` 的 `abort_gc_operation`、`export_bundle`、`import_bundle`）和 `handle_auth`，在 `registered_providers()` 中注册 `&foo::FooAdapter`，并在 `dispatch_provider_auth` 中分发 `AuthAction::Foo`。日志脱敏和系统密钥环迁移会经由 `RemoteConfig::visit_secrets*` 自动生效。
 

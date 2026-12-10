@@ -604,15 +604,16 @@ async fn dropbox_single_flight_401_refresh_preserves_retry_quota_and_exhausted_r
             InjectedFault::service_unavailable(Some("0")),
         ],
     );
-    let mut stream = backend_exhaust
-        .list_stream(&RelPath::root(), true)
-        .await
-        .unwrap();
-    let err_503 = stream
-        .next()
-        .await
-        .expect("stream must yield error item")
-        .expect_err("persistent 503 must exhaust retries");
+    // The first `list_folder` page is fetched by the call itself (so a missing path is
+    // `NotFound` from the call), so its exhausted retries fail the call.
+    let err_503 = match backend_exhaust.list_stream(&RelPath::root(), true).await {
+        Err(e) => e,
+        Ok(mut stream) => stream
+            .next()
+            .await
+            .expect("stream must yield error item")
+            .expect_err("persistent 503 must exhaust retries"),
+    };
     assert!(
         err_503.retries_exhausted(),
         "exhausted 503 must set retries_exhausted() == true, got {err_503:?}"

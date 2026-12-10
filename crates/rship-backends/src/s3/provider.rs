@@ -143,6 +143,10 @@ impl S3Provider {
                 ..ProviderProfile::base(Self::Tigris, "auto")
             },
             Self::Scaleway => ProviderProfile {
+                // Scaleway Object Storage accepts part numbers 1..=1000 only ("Part number
+                // must be an integer between 1 and 1000"), 5 MB..5 GB per part, 5 TB objects.
+                // https://www.scaleway.com/en/docs/s3-multipart-upload/
+                max_parts: 1_000,
                 default_force_path_style: false,
                 ..ProviderProfile::base(Self::Scaleway, "fr-par")
             },
@@ -229,6 +233,7 @@ impl ProviderProfile {
             supports_change_feed: false,
             supports_server_side_copy: true,
             default_write_qps: None,
+            io_profile: rship_core::types::IoProfile::NETWORK,
         }
     }
 }
@@ -272,5 +277,50 @@ mod tests {
         assert_eq!(b2.max_object_bytes, 10 * TIB);
         assert!(!b2.supports_crc64nvme);
         assert!(b2.hashes.contains(&HashKind::Sha1));
+    }
+
+    #[test]
+    fn part_count_limits_match_provider_documentation() {
+        for provider in [
+            S3Provider::Aws,
+            S3Provider::R2,
+            S3Provider::Minio,
+            S3Provider::Oss,
+            S3Provider::B2,
+            S3Provider::Wasabi,
+            S3Provider::DigitalOcean,
+            S3Provider::Cos,
+            S3Provider::Tigris,
+            S3Provider::Hetzner,
+            S3Provider::Generic,
+        ] {
+            assert_eq!(provider.profile().max_parts, 10_000, "{provider:?}");
+        }
+        assert_eq!(S3Provider::Scaleway.profile().max_parts, 1_000);
+    }
+
+    /// With Scaleway's 1,000-part cap the planner must grow parts for large files instead of
+    /// planning parts beyond 1,000 that fail after the first 1,000 have been uploaded.
+    #[test]
+    fn scaleway_plans_at_most_1000_parts() {
+        use rship_core::chunking::{UploadPlan, plan_upload};
+        let caps = S3Provider::Scaleway
+            .profile()
+            .to_capabilities(None, None, None);
+        for size in [200 * GIB, 125 * GIB + 1, 4 * TIB] {
+            match plan_upload(size, &caps, None).unwrap() {
+                UploadPlan::Resumable {
+                    chunk_size,
+                    total_parts,
+                    ..
+                } => {
+                    assert!(total_parts <= 1_000, "{size}: {total_parts} parts");
+                    assert!(chunk_size <= 5 * GIB, "{size}: part {chunk_size}");
+                }
+                other => panic!("{size}: unexpected plan {other:?}"),
+            }
+        }
+        // A user part size that would need more than 1,000 parts is rejected up front.
+        assert!(plan_upload(200 * GIB, &caps, Some(16 * MIB)).is_err());
     }
 }

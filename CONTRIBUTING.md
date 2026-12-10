@@ -136,7 +136,7 @@ just live-s3
 
 ### Provider Test Verification Matrix
 
-We explicitly distinguish **mock-verified** providers from **automated live-tested** providers so contributors and users know the exact test coverage of each backend:
+We explicitly distinguish **mock-verified** providers from **automated live-tested** providers so contributors and users know the exact test coverage of each backend. A fix to a mock-verified provider is only as good as the mock's model of that service: say so in the changelog when a fix has not been tried against the live service.
 
 | Provider | Verification Status | Test Suite(s) |
 | :--- | :--- | :--- |
@@ -157,8 +157,9 @@ We explicitly distinguish **mock-verified** providers from **automated live-test
 
 Please keep these core invariants intact when opening a pull request (see [`ARCHITECTURE.md`](ARCHITECTURE.md) and [`docs/ADDING_A_PROVIDER.md`](docs/ADDING_A_PROVIDER.md) for full details):
 
-1. **Memory ceiling (`<= 64 MiB` RSS)**: Never buffer whole files or full listings in RAM. Stream via `BufferPool` (`Bytes::from_owner(PooledSlice)`) and disk-backed `SqliteSyncIndex`.
+1. **Bounded memory**: Never buffer whole files or full listings in RAM. Stream via `BufferPool` (`Bytes::from_owner(PooledSlice)`) and disk-backed `SqliteSyncIndex`. The isolated-subprocess RSS gates in `crates/rship-cli/tests/acceptance_benchmarks.rs` (each asserting a `64 MiB` peak for its workload) must keep passing.
 2. **`unsafe` discipline**: 5 of 7 crates enforce `#![forbid(unsafe_code)]` (`rship-core`, `rship-state`, `rship-transport`, `rship-crypto`, `rship`). Any `unsafe` block in `rship-backends` or `rship-cli` must carry a clear `// SAFETY:` justification (`clippy::undocumented_unsafe_blocks`).
-3. **Shared HTTP retry & secret hygiene**: Route HTTP backend requests through `rship_backends::common::http` retry/reconciliation helpers and mark bearer/auth headers sensitive (`HeaderValue::set_sensitive(true)`). Never log raw credentials.
-4. **Feature isolation**: Preserve lean optional features so minimal builds (`rship` default local-only, `rship-backends --no-default-features --features sftp`, minimal CLI builds) compile cleanly with zero unnecessary dependencies.
-5. **Pre-push verification**: Run `just ci` (and `just deny` / `just powerset` if you touched dependencies or feature flags) before submitting a PR.
+3. **Shared HTTP retry & secret hygiene**: Route HTTP backend requests through `rship_backends::common::http` retry/reconciliation helpers and mark bearer/auth headers sensitive (`HeaderValue::set_sensitive(true)`). Never log raw credentials, and give new secret CLI flags an `RSHIP_AUTH_*` environment variable and a `--<flag>-file` option.
+4. **Backend listing and delete contracts**: A missing root lists as `ErrorKind::NotFound`, anything a listing cannot read is an `Err` item, and `delete` on a directory is never recursive. Backends run `assert_missing_root_is_not_found` (or `assert_missing_bucket_is_not_found`) and `assert_dir_delete_is_non_recursive` from `rship_core::conformance`; see [`docs/ADDING_A_PROVIDER.md`](docs/ADDING_A_PROVIDER.md).
+5. **Feature isolation**: Preserve lean optional features so minimal builds (`rship` default local-only, `rship-backends --no-default-features --features sftp`, minimal CLI builds) compile cleanly with zero unnecessary dependencies.
+6. **Pre-push verification**: Run `just ci` (and `just deny` / `just powerset` if you touched dependencies or feature flags) before submitting a PR.

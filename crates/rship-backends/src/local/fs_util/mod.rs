@@ -22,6 +22,8 @@ pub(super) use platform::{
     open_read_sequential_opt, open_read_shared_opt, open_write_shared, probe_case_sensitivity,
     sync_dir, sync_file_and_parent, sync_file_durable,
 };
+#[cfg(all(target_os = "linux", test))]
+pub(super) use unix::group_by_device;
 #[cfg(all(unix, test))]
 pub(super) use unix::is_fullfsync_unsupported;
 #[cfg(windows)]
@@ -29,6 +31,8 @@ pub(super) use windows::{copy_file_ex_to_staging, try_rename_open_handle_windows
 #[cfg(all(windows, test))]
 pub(super) use windows::{format_disk_free_space_path, is_reparse_tag_name_surrogate};
 
+#[cfg(not(windows))]
+use crate::common::names::NameCodec;
 use async_trait::async_trait;
 use platform::PlatformReadHandle;
 use rship_core::buffer::PooledSlice;
@@ -38,7 +42,8 @@ use rship_core::path::RelPath;
 use rship_core::source::SeekableSource;
 use rship_core::types::{Entry, EntryKind};
 use rship_core::{Error, Result};
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex as StdMutex;
@@ -199,21 +204,41 @@ pub(super) fn create_staging_exclusive(part_path: &Path) -> Result<File> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn commit_staging_file(
-    file: File,
-    part_path: &Path,
-    final_path: &Path,
-    src_mtime_ns: i64,
-    precondition: &rship_core::state::DstPrecondition,
-    durable: bool,
-    root: &Path,
-    dst_rel: RelPath,
-    encoding: EncodingMode,
-    use_in_handle_rename: bool,
-) -> Result<Entry> {
+/// How [`commit_staging_file`] publishes a staging file.
+pub(super) struct StagedCommit<'a> {
+    pub part_path: &'a Path,
+    pub final_path: &'a Path,
+    /// Backend root, encoding and path of the destination entry, for the returned entry.
+    pub root: &'a Path,
+    pub encoding: EncodingMode,
+    pub dst_rel: RelPath,
+    /// Modification time set on the file before it is published.
+    pub mtime_ns: i64,
+    /// Checked against the destination immediately before the rename.
+    pub precondition: &'a rship_core::state::DstPrecondition,
+    /// Sync the file before the rename, and the rename itself.
+    pub durable: bool,
+    /// Windows: rename a non-durable file through its open handle.
+    pub use_in_handle_rename: bool,
+}
+
+pub(super) fn commit_staging_file(file: File, commit: StagedCommit<'_>) -> Result<Entry> {
+    let StagedCommit {
+        part_path,
+        final_path,
+        root,
+        encoding,
+        dst_rel,
+        mtime_ns: src_mtime_ns,
+        precondition,
+        durable,
+        use_in_handle_rename,
+    } = commit;
     let mtime = unix_nanos_to_system_time(src_mtime_ns);
-    let _ = file.set_modified(mtime);
+    if let Err(e) = file.set_modified(mtime) {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        report_mtime_failure(&WARNED, final_path, &e);
+    }
 
     check_dst_precondition(final_path, precondition)?;
 
@@ -251,6 +276,24 @@ pub(super) fn commit_staging_file(
     let raw_override = entry_raw_override(root, final_path, &dst_rel, encoding);
     metadata_to_entry(&meta, raw_override, dst_rel)
         .ok_or_else(|| Error::protocol("committed file disappeared"))
+}
+
+/// Report that a written file's modification time could not be set (e.g. a share that does
+/// not let this user change timestamps). The write still succeeds, but later runs will see
+/// the file as changed and copy it again, so the first failure (per `warned` flag, one per
+/// process) is a warning and the rest are debug lines. Returns whether this call warned.
+pub(super) fn report_mtime_failure(warned: &AtomicBool, path: &Path, err: &std::io::Error) -> bool {
+    if warned.swap(true, Ordering::Relaxed) {
+        tracing::debug!(path = %path.display(), error = %err, "could not set modification time");
+        return false;
+    }
+    tracing::warn!(
+        path = %path.display(),
+        error = %err,
+        "could not set the modification time of a written file; later runs will see such \
+         files as changed and copy them again (further failures are logged at debug level)"
+    );
+    true
 }
 
 /// Verify destination [`DstPrecondition`] immediately before atomic publication.
@@ -472,9 +515,17 @@ pub(super) fn is_windows_reserved_name_strict(seg: &str) -> bool {
     )
 }
 
-pub(super) fn encode_local_segment(mode: EncodingMode, seg: &str) -> String {
+/// On-disk name of the path segment `seg`, the single conversion from path segments to
+/// local names (every path the backend touches is built segment by segment from it).
+///
+/// With [`EncodingMode::Identity`] on non-Windows targets, a name may hold `\`, which
+/// a segment cannot: it is held as `＼`, and a literal `＼` in a name as `‛＼` (see
+/// `common::names`). A segment that is not the encoding of any name is an error.
+/// [`EncodingMode::WindowsSafe`] names never hold `\` (it is escaped as `^5C`), and on
+/// Windows no name can, so neither changes.
+pub(super) fn encode_local_segment(mode: EncodingMode, seg: &str) -> Result<Cow<'_, str>> {
     match mode {
-        EncodingMode::Identity => seg.to_string(),
+        EncodingMode::Identity => identity_segment_to_name(seg),
         EncodingMode::WindowsSafe => {
             let mut out = mode.encode_segment(seg);
             if is_windows_reserved_name_strict(seg)
@@ -485,14 +536,44 @@ pub(super) fn encode_local_segment(mode: EncodingMode, seg: &str) -> String {
                 let escaped = format!("^{:02X}", first as u32);
                 out.replace_range(..first.len_utf8(), &escaped);
             }
-            out
+            Ok(Cow::Owned(out))
         }
     }
 }
 
-pub(super) fn decode_local_rel_path(mode: EncodingMode, disk_rel: &str) -> Result<String> {
+/// `root` joined with the `/`-separated path of segments `rel`, each converted to its
+/// on-disk name by [`encode_local_segment`] (before any Windows `\\?\` conversion).
+pub(super) fn join_segments(root: &Path, encoding: EncodingMode, rel: &str) -> Result<PathBuf> {
+    let mut p = root.to_path_buf();
+    for seg in rel.split('/') {
+        if !seg.is_empty() {
+            p.push(&*encode_local_segment(encoding, seg)?);
+        }
+    }
+    Ok(to_os_path(&p))
+}
+
+#[cfg(not(windows))]
+fn identity_segment_to_name(seg: &str) -> Result<Cow<'_, str>> {
+    NameCodec::Posix.segment_to_name(seg).ok_or_else(|| {
+        Error::invalid_path(format!(
+            "`{seg}` cannot be a local file name: `‛` before `‛` or `＼` is reserved for encoding `\\` in names"
+        ))
+    })
+}
+
+#[cfg(windows)]
+fn identity_segment_to_name(seg: &str) -> Result<Cow<'_, str>> {
+    Ok(Cow::Borrowed(seg))
+}
+
+/// Path segments of the on-disk relative path `disk_rel` (`/`-separated), the single
+/// conversion from local names to path segments: the inverse of
+/// [`encode_local_segment`] for every name. Borrowed when no name needs encoding, which
+/// keeps the directory walk free of an allocation per entry.
+pub(super) fn decode_local_rel_path(mode: EncodingMode, disk_rel: &str) -> Result<Cow<'_, str>> {
     if mode == EncodingMode::Identity || disk_rel.is_empty() {
-        return Ok(disk_rel.to_string());
+        return identity_names_to_segments(disk_rel);
     }
     let mut out = String::with_capacity(disk_rel.len());
     for seg in disk_rel.split('/') {
@@ -514,7 +595,19 @@ pub(super) fn decode_local_rel_path(mode: EncodingMode, disk_rel: &str) -> Resul
         }
         out.push_str(&decoded);
     }
-    Ok(out)
+    Ok(Cow::Owned(out))
+}
+
+#[cfg(not(windows))]
+fn identity_names_to_segments(disk_rel: &str) -> Result<Cow<'_, str>> {
+    NameCodec::Posix
+        .names_to_segments(disk_rel)
+        .ok_or_else(|| Error::invalid_path(format!("local path `{disk_rel}` has an empty name")))
+}
+
+#[cfg(windows)]
+fn identity_names_to_segments(disk_rel: &str) -> Result<Cow<'_, str>> {
+    Ok(Cow::Borrowed(disk_rel))
 }
 
 pub(super) fn entry_raw_override(
@@ -540,23 +633,24 @@ pub(super) fn resolve_existing_spelling(
     encoding: EncodingMode,
     rel: &RelPath,
     leaf_may_exist: bool,
-) -> PathBuf {
+) -> Result<PathBuf> {
     let segs: Vec<&str> = rel.segments().collect();
     let mut p = root.to_path_buf();
     let mut parent_exists = true;
     for (i, seg) in segs.iter().enumerate() {
-        let enc = encode_local_segment(encoding, seg);
+        let enc = encode_local_segment(encoding, seg)?;
+        let enc: &str = &enc;
         let is_leaf = i + 1 == segs.len();
         let lookup = parent_exists && !enc.is_ascii() && (!is_leaf || leaf_may_exist);
         if !lookup {
-            p.push(&enc);
+            p.push(enc);
             continue;
         }
-        let cand = p.join(&enc);
+        let cand = p.join(enc);
         match std::fs::symlink_metadata(to_os_path(&cand)) {
             Ok(_) => p = cand,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                match find_normalization_twin(&p, &enc) {
+                match find_normalization_twin(&p, enc) {
                     Some(twin) => p.push(twin),
                     None => {
                         p = cand;
@@ -567,24 +661,33 @@ pub(super) fn resolve_existing_spelling(
             Err(_) => p = cand,
         }
     }
-    to_os_path(&p)
+    Ok(to_os_path(&p))
 }
 
 /// Find an entry of `dir` whose name differs from `name` only by Unicode normalization.
 fn find_normalization_twin(dir: &Path, name: &str) -> Option<std::ffi::OsString> {
-    let want = RelPath::parse(name).ok()?;
+    let want = name_as_rel_path(name)?;
     let rd = std::fs::read_dir(to_os_path(dir)).ok()?;
     for entry in rd.flatten() {
         let os_name = entry.file_name();
         if let Some(s) = os_name.to_str()
             && !s.is_ascii()
             && s != name
-            && RelPath::parse(s).is_ok_and(|r| r == want)
+            && name_as_rel_path(s).is_some_and(|r| r == want)
         {
             return Some(os_name);
         }
     }
     None
+}
+
+/// The one-segment, NFC-normalized path of the local name `name`. On non-Windows
+/// targets a `\` in the name is encoded first, so that it is not read as a separator
+/// (the names `é\` and `é` would otherwise compare equal).
+fn name_as_rel_path(name: &str) -> Option<RelPath> {
+    #[cfg(not(windows))]
+    let name: &str = &NameCodec::Posix.name_to_segment(name)?;
+    RelPath::parse(name).ok()
 }
 
 /// Strip Windows verbatim prefix (`\\?\UNC\` -> `\\`, `\\?\` -> ``) for prefix comparison.
@@ -638,23 +741,76 @@ pub(super) fn canonicalize_deepest_ancestor(path: &Path) -> PathBuf {
     }
 }
 
-pub(super) fn cache_verified_dir(cache: &StdMutex<HashSet<PathBuf>>, dir: &Path) {
-    let mut g = crate::common::lock_unpoisoned(cache);
-    if g.len() >= 16_384 {
-        g.clear();
-    }
-    g.insert(dir.to_path_buf());
+/// Identity of a directory as the filesystem reports it without following a final
+/// symlink: `(st_dev, st_ino)` on Unix, `(volume serial, file index)` on Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DirIdentity {
+    pub(super) dev: u64,
+    pub(super) ino: u64,
 }
 
+/// Directories under a backend root that [`ensure_no_symlink_escape`] verified, with the
+/// identity each had then. See [`ensure_no_symlink_escape_cached`].
+pub(super) type VerifiedDirs = StdMutex<HashMap<PathBuf, DirIdentity>>;
+
+const VERIFIED_DIRS_CAP: usize = 16_384;
+
+/// Re-verify the parent of `target` (every component from `root` down must be a real
+/// directory) and remember its identity, e.g. after creating it.
+pub(super) fn cache_verified_dir(cache: &VerifiedDirs, root: &Path, target: &Path) -> Result<()> {
+    if ensure_no_symlink_escape(root, target)?
+        && let Some(parent) = target.parent()
+    {
+        remember_verified_dir(cache, parent);
+    }
+    Ok(())
+}
+
+fn remember_verified_dir(cache: &VerifiedDirs, dir: &Path) {
+    let Ok(Some(id)) = platform::dir_identity_nofollow(&to_os_path(dir)) else {
+        return;
+    };
+    let mut g = crate::common::lock_unpoisoned(cache);
+    if g.len() >= VERIFIED_DIRS_CAP {
+        g.clear();
+    }
+    g.insert(dir.to_path_buf(), id);
+}
+
+/// [`ensure_no_symlink_escape`] with a cache of verified parent directories, so writing
+/// thousands of files into one directory does not `lstat` every ancestor each time.
+///
+/// A cached name is never trusted on its own: the parent of `target` is checked again
+/// with one no-follow `lstat` (one handle query on Windows) and must still be a directory
+/// with the identity recorded when it was verified. A directory replaced by a symlink (or
+/// by anything else) fails that check and gets the full walk, which refuses the symlink.
+/// An ancestor swapped for a symlink cannot pass either: resolving through it reaches a
+/// different directory, so the identity differs.
+///
+/// Residual, the same as for the uncached walk: the check and the later `open`/`rename`
+/// are separate path lookups, so a swap that lands between them (a race, not a
+/// deterministic bypass) is not caught. In addition, an identity match only proves the
+/// write lands in the directory that was verified: if someone with write access to both
+/// places moved that directory elsewhere on the same filesystem and left a symlink at
+/// its old name, the write follows it there.
 pub(super) fn ensure_no_symlink_escape_cached(
     root: &Path,
     target: &Path,
-    cache: &StdMutex<HashSet<PathBuf>>,
+    cache: &VerifiedDirs,
     skip_leaf_check: bool,
 ) -> Result<bool> {
-    if let Some(parent) = target.parent()
-        && crate::common::lock_unpoisoned(cache).contains(parent)
-    {
+    let cached = target.parent().and_then(|parent| {
+        let id = crate::common::lock_unpoisoned(cache).get(parent).copied()?;
+        let still_same = matches!(
+            platform::dir_identity_nofollow(&to_os_path(parent)),
+            Ok(Some(now)) if now == id
+        );
+        if !still_same {
+            crate::common::lock_unpoisoned(cache).remove(parent);
+        }
+        still_same.then_some(())
+    });
+    if cached.is_some() {
         if !skip_leaf_check {
             match std::fs::symlink_metadata(to_os_path(target)) {
                 Ok(meta) if meta.file_type().is_symlink() => {
@@ -678,7 +834,7 @@ pub(super) fn ensure_no_symlink_escape_cached(
 
     let parent_exists = ensure_no_symlink_escape(root, target)?;
     if parent_exists && let Some(parent) = target.parent() {
-        cache_verified_dir(cache, parent);
+        remember_verified_dir(cache, parent);
     }
     Ok(parent_exists)
 }
@@ -736,11 +892,16 @@ pub(super) fn ensure_no_symlink_escape(root: &Path, target: &Path) -> Result<boo
     Ok(parent_is_dir)
 }
 
+/// Test hook for [`BatchFlushOptions::device_of`].
+#[cfg(test)]
+pub(super) type DeviceOf = std::sync::Arc<dyn Fn(&Path) -> Option<u64> + Send + Sync>;
+
 /// Options for [`flush_pending_batch`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(super) struct BatchFlushOptions {
-    /// Use one filesystem-wide `syncfs(2)` where the platform has it (Linux). When `false`,
-    /// every pending file and directory is synced individually (the macOS / BSD path).
+    /// Use one filesystem-wide `syncfs(2)` per filesystem where the platform has it (Linux).
+    /// When `false`, every pending file and directory is synced individually (the macOS /
+    /// BSD path).
     // Only Linux has `syncfs(2)`; elsewhere the per-path fallback ignores this flag.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) allow_syncfs: bool,
@@ -748,6 +909,11 @@ pub(super) struct BatchFlushOptions {
     #[cfg(test)]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) syncfs_errno: Option<i32>,
+    /// Test hook: report this device for a pending directory instead of `lstat`ing it, so a
+    /// test can stand in for filesystems mounted below the root.
+    #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(super) device_of: Option<DeviceOf>,
 }
 
 impl Default for BatchFlushOptions {
@@ -756,7 +922,17 @@ impl Default for BatchFlushOptions {
             allow_syncfs: true,
             #[cfg(test)]
             syncfs_errno: None,
+            #[cfg(test)]
+            device_of: None,
         }
+    }
+}
+
+impl std::fmt::Debug for BatchFlushOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BatchFlushOptions")
+            .field("allow_syncfs", &self.allow_syncfs)
+            .finish_non_exhaustive()
     }
 }
 
@@ -767,8 +943,8 @@ pub(super) struct BatchSyncStats {
     pub(super) files: u64,
     /// Directories synced individually.
     pub(super) dirs: u64,
-    /// Whether one filesystem-wide `syncfs(2)` covered the whole batch.
-    pub(super) syncfs: bool,
+    /// Filesystem-wide `syncfs(2)` calls, one per filesystem they covered.
+    pub(super) syncfs: u64,
 }
 
 /// Create `dir` and any missing ancestors, recording every directory this call created in
@@ -823,12 +999,6 @@ impl CreatedDirs {
             return;
         }
         self.dirs.insert(dir);
-    }
-
-    /// Forget every tracked directory (after a filesystem-wide flush made them durable).
-    pub(super) fn clear(&mut self) {
-        self.dirs.clear();
-        self.overflowed = false;
     }
 }
 

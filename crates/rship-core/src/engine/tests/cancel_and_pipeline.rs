@@ -176,6 +176,7 @@ async fn p9_cancel_aborts_hanging_single_shot_and_upload_chunk_and_preserves_jou
                 &src_caps,
                 &dst_caps,
                 t,
+                None,
             )
             .await
         });
@@ -876,7 +877,7 @@ async fn phase3_r16_cancel_aborts_hanging_prepare_operation_id() {
     let handle = tokio::spawn(async move {
         task::execute_transfer_task(
             &src_dyn, &dst, &journal, &pool, &clock, &cancel_c, None, None, None, None, &cfg,
-            "pair-r16", &src_caps, &dst_caps, t,
+            "pair-r16", &src_caps, &dst_caps, t, None,
         )
         .await
     });

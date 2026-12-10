@@ -6,14 +6,27 @@
 //! duplicated option definitions while keeping `[defaults]`'s concrete `transfers` and
 //! `part_concurrency` fields 100% backwards-compatible.
 
-use rship_core::Result;
+use rship_core::filter::{
+    FilterOptions, parse_duration_nanos, parse_exclude_lines, parse_filter_rules,
+};
+use rship_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use super::REDACTED_SECRET;
+use super::{REDACTED_SECRET, parse_byte_size, parse_setting};
+
+/// Read the filter file `path` named by config setting `key`.
+fn read_filter_file(key: &str, path: &Path) -> Result<String> {
+    std::fs::read_to_string(path).map_err(|e| {
+        Error::io(
+            format!("config setting `{key}`: read `{}`", path.display()),
+            e,
+        )
+    })
+}
 
 /// Scrub embedded `user:pass@` credentials from a proxy URL so `Debug` output and
 /// `rship config show` never leak proxy passwords.
@@ -146,6 +159,23 @@ pub struct TransferOptions {
     /// Control-plane metadata/RPC timeout (e.g. `"60s"`, `"2m"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_timeout: Option<String>,
+    /// Timeout for slow control-plane operations such as server-side copy or multipart
+    /// completion (e.g. `"10m"`; default `5m`, never below `control_timeout`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_control_timeout: Option<String>,
+    /// How long an upload may wait for the server to commit after its last byte was sent
+    /// (e.g. `"10m"`; default `5m`, never below `stall_timeout`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finalize_timeout: Option<String>,
+    /// Optional wall-clock cap per data-plane request (e.g. `"12h"`; `"off"` = no cap,
+    /// the default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_total_timeout: Option<String>,
+    /// Largest control-plane response body rship buffers in memory (e.g. `"64M"`; default
+    /// `16M`). Unpaginated listings, such as a WebDAV directory with very many entries, can
+    /// need more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_control_response: Option<String>,
     /// Global proactive API requests-per-second ceiling (`0` = unlimited).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tpslimit: Option<f64>,
@@ -224,9 +254,69 @@ impl TransferOptions {
                 .control_timeout
                 .clone()
                 .or_else(|| self.control_timeout.clone()),
+            long_control_timeout: overlay
+                .long_control_timeout
+                .clone()
+                .or_else(|| self.long_control_timeout.clone()),
+            finalize_timeout: overlay
+                .finalize_timeout
+                .clone()
+                .or_else(|| self.finalize_timeout.clone()),
+            data_total_timeout: overlay
+                .data_total_timeout
+                .clone()
+                .or_else(|| self.data_total_timeout.clone()),
+            max_control_response: overlay
+                .max_control_response
+                .clone()
+                .or_else(|| self.max_control_response.clone()),
             tpslimit: overlay.tpslimit.or(self.tpslimit),
             low_level_retries: overlay.low_level_retries.or(self.low_level_retries),
         }
+    }
+
+    /// The filter these settings describe: the `include` / `exclude` patterns, the patterns
+    /// and rules read from the `exclude_from` / `filter_from` files, and the size and age
+    /// bounds. An unreadable file or an invalid value is an error.
+    pub(crate) fn filter_options(&self) -> Result<FilterOptions> {
+        let mut excludes = self.exclude.clone();
+        for path in &self.exclude_from {
+            excludes.extend(parse_exclude_lines(&read_filter_file(
+                "exclude_from",
+                path,
+            )?));
+        }
+        let mut rules = Vec::new();
+        for path in &self.filter_from {
+            let text = read_filter_file("filter_from", path)?;
+            rules.extend(parse_filter_rules(&text).map_err(|e| {
+                Error::config(format!(
+                    "config setting `filter_from`: invalid rules in `{}`: {}",
+                    path.display(),
+                    e.message
+                ))
+            })?);
+        }
+        let size = |key: &str, raw: &Option<String>| {
+            raw.as_deref()
+                .map(|raw| parse_setting(key, raw, parse_byte_size))
+                .transpose()
+        };
+        let age = |key: &str, raw: &Option<String>| {
+            raw.as_deref()
+                .map(|raw| parse_setting(key, raw, parse_duration_nanos))
+                .transpose()
+        };
+        Ok(FilterOptions {
+            includes: self.include.clone(),
+            excludes,
+            rules,
+            min_size: size("min_size", &self.min_size)?,
+            max_size: size("max_size", &self.max_size)?,
+            min_age_ns: age("min_age", &self.min_age)?,
+            max_age_ns: age("max_age", &self.max_age)?,
+            ..FilterOptions::default()
+        })
     }
 
     pub(crate) fn redact_in_place(&mut self) {
@@ -327,6 +417,10 @@ impl fmt::Debug for TransferOptions {
             .field("connect_timeout", &self.connect_timeout)
             .field("stall_timeout", &self.stall_timeout)
             .field("control_timeout", &self.control_timeout)
+            .field("long_control_timeout", &self.long_control_timeout)
+            .field("finalize_timeout", &self.finalize_timeout)
+            .field("data_total_timeout", &self.data_total_timeout)
+            .field("max_control_response", &self.max_control_response)
             .field("tpslimit", &self.tpslimit)
             .field("low_level_retries", &self.low_level_retries)
             .finish()
@@ -334,10 +428,13 @@ impl fmt::Debug for TransferOptions {
 }
 
 /// Reusable named transfer, filter, safety, and network preset stored under
-/// `[profiles.<name>]` in `config.toml` and selectable via `-p/--profile <NAME>`.
+/// `[profiles.<name>]` in `config.toml` and selectable via `-p/--profile <NAME>`, or
+/// [`TransferBuilder::profile`](crate::TransferBuilder::profile) /
+/// [`BisyncBuilder::profile`](crate::BisyncBuilder::profile) in the SDK.
 ///
 /// Unspecified fields inherit from `[defaults]` and built-in engine defaults; explicit
-/// CLI flags always take highest precedence.
+/// CLI flags and builder options always take highest precedence. The SDK applies the same
+/// settings of a profile as of `[defaults]` (see [`DefaultsConfig`]).
 #[must_use]
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -502,8 +599,38 @@ impl TransferProfile {
 
 /// Default settings stored in `[defaults]` of `config.toml`.
 ///
-/// Applied automatically across CLI commands and `RshipClient` operations unless
-/// overridden by a `-p/--profile <NAME>` preset or an explicit CLI flag.
+/// The CLI applies every setting unless a `-p/--profile <NAME>` preset or an explicit flag
+/// overrides it. [`TransferBuilder`] and [`BisyncBuilder`] apply the settings they have an
+/// option for to the options they leave unset, after the profile chosen with
+/// [`TransferBuilder::profile`] / [`BisyncBuilder::profile`] (precedence: builder call,
+/// then profile, then `[defaults]`, then the built-in default; see
+/// [`TransferBuilder::use_config_defaults`] to opt out). An invalid value fails the builder's
+/// `prepare` or `run` with [`ErrorKind::Config`](rship_core::ErrorKind::Config).
+///
+/// - [`TransferBuilder`] applies `transfers`, `part_concurrency`, `adaptive`, `chunk_size`,
+///   `bwlimit`, `max_delete`, `fsync`, `checksum`, `force_type_replace`, `copy_links`,
+///   `backup_dir`, `delete_mode`, `strict_source`, `strict_source_max_size`,
+///   `no_server_side_copy`, `retries`, `baseline`, `no_lock` (as
+///   [`TransferBuilder::destination_lock`]) and the filter settings (`include`, `exclude`,
+///   `exclude_from`, `filter_from`, `min_size`, `max_size`, `min_age`, `max_age`).
+/// - [`BisyncBuilder`] applies `transfers`, `bwlimit`, `max_delete`, `fsync`, `copy_links`,
+///   `no_lock` (as [`BisyncBuilder::pair_lock`]), `conflict_strategy` and the filter
+///   settings; the other transfer settings have no bisync option, in the CLI too.
+/// - CLI-only: `max_buffer_mem`, `proxy`, `ca_cert`, `connect_timeout`, `stall_timeout`,
+///   `control_timeout`, `long_control_timeout`, `finalize_timeout`, `data_total_timeout`,
+///   `max_control_response`, `tpslimit` and `low_level_retries` configure the client rather
+///   than one transfer, and the SDK does not read them: set them on [`ClientBuilder`]
+///   (`max_buffer_mem`, `proxy`, `ca_cert`, `tps_limit`, `transport_config`,
+///   `gdrive_low_level_retries`) instead.
+///
+/// [`TransferBuilder`]: crate::TransferBuilder
+/// [`TransferBuilder::profile`]: crate::TransferBuilder::profile
+/// [`TransferBuilder::use_config_defaults`]: crate::TransferBuilder::use_config_defaults
+/// [`TransferBuilder::destination_lock`]: crate::TransferBuilder::destination_lock
+/// [`BisyncBuilder`]: crate::BisyncBuilder
+/// [`BisyncBuilder::profile`]: crate::BisyncBuilder::profile
+/// [`BisyncBuilder::pair_lock`]: crate::BisyncBuilder::pair_lock
+/// [`ClientBuilder`]: crate::ClientBuilder
 #[must_use]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]

@@ -21,11 +21,14 @@ pub mod oauth;
 pub mod slots;
 pub mod watchdog;
 
+#[cfg(all(test, unix))]
+mod private_dirs_tests;
+
 pub use client::{
-    HttpDumpMode, HttpTransport, TransportConfig, format_redacted_headers, map_reqwest_error,
-    parse_retry_after, read_bounded_body, read_bounded_body_with_deadlines, read_bounded_json,
-    redact_url_credentials, redact_url_for_dump, redact_urls_in_text, validate_ca_cert_path,
-    validate_proxy_url,
+    BodyStream, HttpDumpMode, HttpTransport, TransportConfig, format_redacted_headers,
+    map_reqwest_error, parse_retry_after, read_bounded_body, read_bounded_body_with_deadlines,
+    read_bounded_json, redact_url_credentials, redact_url_for_dump, redact_urls_in_text,
+    validate_ca_cert_path, validate_proxy_url,
 };
 pub use cooldown::{
     COOLDOWN_CLOCK_SKEW_TOLERANCE_MS, DEFAULT_SHARED_COOLDOWN_MAX, FileCooldownStore,

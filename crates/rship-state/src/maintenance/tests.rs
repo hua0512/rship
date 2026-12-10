@@ -146,6 +146,7 @@ async fn prune_jobs_respects_status_age_keep_recent_active_ops_and_dry_run() {
         max_age: Duration::from_secs(30 * 86_400),
         keep_recent: 3,
         include_non_terminal: false,
+        abandoned_after: None,
     };
 
     // Dry run previews exact count without modifying DB, and `ignore_op_ids` accounts
@@ -182,6 +183,7 @@ async fn prune_jobs_respects_status_age_keep_recent_active_ops_and_dry_run() {
         max_age: Duration::ZERO,
         keep_recent: 0,
         include_non_terminal: true,
+        abandoned_after: None,
     };
     assert_eq!(actor.prune_jobs(&zero_policy, now).await.unwrap(), 4);
     assert!(actor.get_job("old-failed").await.unwrap().is_none());
@@ -203,18 +205,20 @@ async fn prune_expired_operations_is_provider_agnostic_and_preserves_safety_inva
     let actor = StateActor::open(dir.path()).unwrap();
     let now = 2_000_000_000i64;
     let policy = OperationPrunePolicy {
-        expiry_grace: Duration::from_secs(3600),
+        abandoned_after: Duration::from_secs(30 * 86_400),
         stale_intent_age: Duration::from_secs(24 * 3600),
     };
 
+    // Abandoned: neither the row nor a job row was touched for 30+ days, and the local
+    // deadline passed 30+ days ago as well.
     let expired_gcs = make_op(
         "op-gcs-exp",
         "j1",
         "gcs",
         OperationState::Active,
         Some("https://gcs/sess"),
-        now - 10 * 86_400,
-        Some(now - 7200),
+        now - 40 * 86_400,
+        Some(now - 33 * 86_400),
     );
     let expired_dropbox = make_op(
         "op-dbx-exp",
@@ -222,9 +226,11 @@ async fn prune_expired_operations_is_provider_agnostic_and_preserves_safety_inva
         "dropbox",
         OperationState::Active,
         Some("dbx-sess"),
-        now - 10 * 86_400,
-        Some(now - 3601),
+        now - 31 * 86_400,
+        Some(now - 30 * 86_400 - 1),
     );
+    // Locally expired three days ago but not abandoned: a resume may still use it (the
+    // backend decides whether it really expired).
     let expired_onedrive = make_op(
         "op-od-exp",
         "j1",
@@ -348,7 +354,7 @@ async fn prune_expired_operations_is_provider_agnostic_and_preserves_safety_inva
         .unwrap();
 
     let pruned = actor.prune_expired_operations(&policy, now).await.unwrap();
-    assert_eq!(pruned, 5);
+    assert_eq!(pruned, 4);
 
     assert!(
         actor
@@ -380,6 +386,7 @@ async fn prune_expired_operations_is_provider_agnostic_and_preserves_safety_inva
         .map(|o| o.op_id)
         .collect();
     for kept in [
+        "op-od-exp",
         "op-s3-live",
         "op-local-live",
         "op-gdrive-grace",
@@ -637,6 +644,7 @@ async fn clear_inventory_and_vacuum_journal_reclaim_freed_pages() {
                 max_age: Duration::from_secs(30 * 86_400),
                 keep_recent: 0,
                 include_non_terminal: false,
+                abandoned_after: None,
             },
             now,
         )
@@ -743,8 +751,8 @@ async fn throttled_maintenance_sweeps_once_per_interval_heals_clock_jump_and_pro
             "gcs",
             OperationState::Active,
             Some("https://gcs/u"),
-            now - 10 * 86_400,
-            Some(now - 7200),
+            now - 40 * 86_400,
+            Some(now - 35 * 86_400),
         ))
         .await
         .unwrap();
@@ -760,6 +768,7 @@ async fn throttled_maintenance_sweeps_once_per_interval_heals_clock_jump_and_pro
             max_age: Duration::from_secs(30 * 86_400),
             keep_recent: 0,
             include_non_terminal: false,
+            abandoned_after: None,
         },
         operations: OperationPrunePolicy::default(),
         prune_empty_inventories: true,
@@ -988,8 +997,9 @@ async fn throttled_maintenance_with_virtual_clock_preserves_virtual_future_ops_a
         .unwrap();
     assert!(!r2.ran, "must stay throttled within virtual min_interval");
 
-    // Pass 3 at `vstart + 8d`: past both `min_interval` and `expires_at + 1h` grace.
-    clock.advance(Duration::from_secs(8 * 86_400));
+    // Pass 3 at `vstart + 40d`: past `min_interval`, and the session is abandoned (row and
+    // local deadline both older than the 30-day `abandoned_after`).
+    clock.advance(Duration::from_secs(40 * 86_400));
     let r3 = run_throttled_maintenance_with_clock(dir.path(), Some(&actor), &policy, &clock)
         .await
         .unwrap();
@@ -1140,4 +1150,339 @@ async fn phase3_r11_legacy_v1_shard_cleanup_auto_manual_dry_run_and_busy_lock() 
     );
 
     actor.shutdown().await.unwrap();
+}
+
+/// Review 2026-12 finding 2: automatic maintenance must not prune a resumable upload row just
+/// because its locally stamped `expires_at` passed. Backends such as OneDrive extend the
+/// deadline server-side with every fragment, and only the backend can say at resume time
+/// whether the session really expired.
+#[tokio::test]
+async fn r12_automatic_prune_keeps_resumable_session_with_stale_local_expiry() {
+    let dir = TempDir::new().unwrap();
+    let actor = StateActor::open(dir.path()).unwrap();
+    let now = 2_000_000_000i64;
+
+    // A job paused two hours ago; its OneDrive session was stamped with a deadline that has
+    // passed locally (OneDrive extends it server-side with each fragment).
+    actor
+        .upsert_job(&make_job("paused-job", JobStatus::Paused, now - 2 * 3600))
+        .await
+        .unwrap();
+    let paused_op = make_op(
+        "op-paused-onedrive",
+        "paused-job",
+        "onedrive",
+        OperationState::Active,
+        Some("https://od/upload-session"),
+        now - 2 * 3600,
+        Some(now - 2 * 3600),
+    );
+    actor.put_operation(&paused_op).await.unwrap();
+
+    let pruned = actor
+        .prune_expired_operations(&OperationPrunePolicy::default(), now)
+        .await
+        .unwrap();
+    assert_eq!(
+        pruned, 0,
+        "a resumable session must survive automatic pruning"
+    );
+    assert!(
+        actor
+            .get_operation_by_key(&paused_op.session_key)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // A forward wall-clock jump of ten days makes every local deadline look expired; the row
+    // must still survive because nothing says it was abandoned.
+    let pruned_after_jump = actor
+        .prune_expired_operations(&OperationPrunePolicy::default(), now + 10 * 86_400)
+        .await
+        .unwrap();
+    assert_eq!(pruned_after_jump, 0);
+
+    actor.shutdown().await.unwrap();
+}
+
+/// Review 2026-12 finding 4: neither automatic operation pruning nor job pruning may touch a
+/// job whose liveness lock is held by a running process.
+#[tokio::test]
+async fn r12_pruning_never_touches_rows_of_a_running_job() {
+    use crate::liveness::JobLock;
+    let dir = TempDir::new().unwrap();
+    let actor = StateActor::open(dir.path()).unwrap();
+    let now = 2_000_000_000i64;
+
+    actor
+        .upsert_job(&make_job("job-live", JobStatus::Running, now - 60 * 86_400))
+        .await
+        .unwrap();
+    actor
+        .upsert_job(&make_job(
+            "job-live-done",
+            JobStatus::Completed,
+            now - 60 * 86_400,
+        ))
+        .await
+        .unwrap();
+    actor
+        .put_operation(&make_op(
+            "op-live-abandoned",
+            "job-live",
+            "gcs",
+            OperationState::Active,
+            Some("sess"),
+            now - 40 * 86_400,
+            Some(now - 35 * 86_400),
+        ))
+        .await
+        .unwrap();
+    actor
+        .put_operation(&make_op(
+            "op-live-aborted",
+            "job-live",
+            "gcs",
+            OperationState::Aborted,
+            None,
+            now - 2 * 86_400,
+            None,
+        ))
+        .await
+        .unwrap();
+
+    let jobs_policy = JobPrunePolicy {
+        max_age: Duration::from_secs(30 * 86_400),
+        keep_recent: 0,
+        include_non_terminal: true,
+        abandoned_after: None,
+    };
+    let lock_live = JobLock::acquire(dir.path(), "job-live").await.unwrap();
+    let lock_done = JobLock::acquire(dir.path(), "job-live-done").await.unwrap();
+
+    assert_eq!(
+        actor
+            .prune_expired_operations(&OperationPrunePolicy::default(), now)
+            .await
+            .unwrap(),
+        0
+    );
+    let preview = actor
+        .prune_jobs_report(&jobs_policy, now, true, Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(preview.pruned, 0);
+    assert_eq!(preview.skipped_running, vec!["job-live-done".to_string()]);
+    let report = actor
+        .prune_jobs_report(&jobs_policy, now, false, Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(report.pruned, 0);
+    assert_eq!(report.skipped_running, vec!["job-live-done".to_string()]);
+    assert_eq!(actor.list_active_operations().await.unwrap().len(), 2);
+    assert!(actor.get_job("job-live-done").await.unwrap().is_some());
+
+    drop(lock_live);
+    drop(lock_done);
+    assert_eq!(
+        actor
+            .prune_expired_operations(&OperationPrunePolicy::default(), now)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        actor.prune_jobs(&jobs_policy, now).await.unwrap(),
+        2,
+        "once no process runs them, both jobs go"
+    );
+    actor.shutdown().await.unwrap();
+}
+
+/// Review 2026-12 finding 5 (retention gaps): automatic job pruning also removes `failed`,
+/// `paused` and interrupted `running` jobs once they are abandoned, never a running one.
+#[tokio::test]
+async fn r12_automatic_job_pruning_covers_abandoned_non_terminal_jobs() {
+    use crate::liveness::JobLock;
+    let dir = TempDir::new().unwrap();
+    let actor = StateActor::open(dir.path()).unwrap();
+    let now = 2_000_000_000i64;
+    let ancient = now - 100 * 86_400;
+    for (id, status, at) in [
+        ("old-failed", JobStatus::Failed, ancient),
+        ("old-paused", JobStatus::Paused, ancient),
+        ("old-crashed", JobStatus::Running, ancient),
+        ("old-running-live", JobStatus::Running, ancient),
+        ("recent-failed", JobStatus::Failed, now - 10 * 86_400),
+        ("old-done", JobStatus::Completed, now - 40 * 86_400),
+    ] {
+        actor.upsert_job(&make_job(id, status, at)).await.unwrap();
+    }
+    let _live = JobLock::acquire(dir.path(), "old-running-live")
+        .await
+        .unwrap();
+    let policy = JobPrunePolicy {
+        keep_recent: 0,
+        ..JobPrunePolicy::default()
+    };
+    let report = actor
+        .prune_jobs_report(&policy, now, false, Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(report.pruned, 4);
+    assert_eq!(report.skipped_running, vec!["old-running-live".to_string()]);
+    let left: HashSet<String> = actor
+        .list_jobs(100)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|j| j.job_id)
+        .collect();
+    assert_eq!(
+        left,
+        HashSet::from(["old-running-live".to_string(), "recent-failed".to_string()])
+    );
+    actor.shutdown().await.unwrap();
+}
+
+fn r12_backdate_shard(path: &std::path::Path, age: Duration) {
+    let when = SystemTime::now() - age;
+    for suffix in ["", "-wal"] {
+        let p = super::inventory::sqlite_companion_path(path, suffix);
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&p) {
+            f.set_modified(when).unwrap();
+        }
+    }
+}
+
+fn r12_baseline(pair_key: &str, name: &str) -> rship_core::state::BaselineRecord {
+    rship_core::state::BaselineRecord {
+        pair_key: pair_key.into(),
+        nfc_path: RelPath::parse(name).unwrap(),
+        kind: EntryKind::File,
+        size: 3,
+        src_mtime_ns: 1,
+        dst_mtime_ns: 1,
+        src_node_id: None,
+        dst_node_id: None,
+        dst_etag: None,
+        hash_kind: None,
+        hash_hex: None,
+        updated_at: 1,
+    }
+}
+
+/// Review 2026-12 finding 5: explicit baseline pruning selects shards by last use, skips pairs
+/// in use by another process, removes the pair's `bisync_state`, and honours dry run.
+#[tokio::test]
+async fn r12_prune_baselines_by_last_use_skips_pairs_in_use_and_honours_dry_run() {
+    use rship_core::state::{BisyncPairState, compute_pair_key};
+    let dir = TempDir::new().unwrap();
+    let now = now_unix_secs();
+    let pair_old = compute_pair_key("local://a", "s3://backups/2026-01-01");
+    let pair_recent = compute_pair_key("local://a", "s3://backups/2026-12-09");
+    let pair_used = compute_pair_key("local://bisync-a", "local://bisync-b");
+    let pair_orphan = compute_pair_key("local://never", "local://had-shard");
+    let shard = |p: &str| dir.path().join("baselines").join(format!("{p}.db"));
+    // Read `bisync_state` without an actor: actors take a pair lease on access.
+    let has_bisync_state = |p: &str| -> bool {
+        let conn = Connection::open_with_flags(
+            dir.path().join("journal.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM bisync_state WHERE pair_key = ?1",
+            [p],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+            == 1
+    };
+
+    {
+        let writer = StateActor::open(dir.path()).unwrap();
+        for pair in [&pair_old, &pair_recent, &pair_used] {
+            writer
+                .commit_verified_transfer(None, Some(&r12_baseline(pair, "f.txt")), "j", 3)
+                .await
+                .unwrap();
+        }
+        for pair in [&pair_old, &pair_orphan] {
+            writer
+                .upsert_bisync_state(&BisyncPairState {
+                    pair_key: pair.clone(),
+                    filter_hash: "h".into(),
+                    last_a_files: 1,
+                    last_b_files: 1,
+                    updated_at: now - 100 * 86_400,
+                })
+                .await
+                .unwrap();
+        }
+        writer.shutdown().await.unwrap();
+    }
+    assert_eq!(crate::maintenance::baseline_usage(dir.path()).shards, 3);
+
+    // Another process is using `pair_used` (e.g. a long bisync that read its baseline).
+    let user = StateActor::open(dir.path()).unwrap();
+    assert!(
+        user.get_baseline(&pair_used, &RelPath::parse("f.txt").unwrap())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    r12_backdate_shard(&shard(&pair_old), Duration::from_secs(60 * 86_400));
+    r12_backdate_shard(&shard(&pair_used), Duration::from_secs(60 * 86_400));
+
+    let gc = StateActor::open(dir.path()).unwrap();
+    let dry = gc
+        .prune_baselines(Duration::from_secs(30 * 86_400), now, true)
+        .await
+        .unwrap();
+    assert_eq!(dry.scanned, 3);
+    assert_eq!(
+        dry.removed
+            .iter()
+            .map(|p| p.pair_key.clone())
+            .collect::<Vec<_>>(),
+        vec![pair_old.clone()]
+    );
+    assert!(dry.reclaimed_bytes > 0);
+    assert_eq!(dry.skipped_in_use, 1);
+    assert_eq!(dry.removed_orphan_bisync_states, 1);
+    assert!(shard(&pair_old).exists(), "dry run must not delete");
+    assert!(has_bisync_state(&pair_old));
+    assert!(has_bisync_state(&pair_orphan));
+
+    let real = gc
+        .prune_baselines(Duration::from_secs(30 * 86_400), now, false)
+        .await
+        .unwrap();
+    assert_eq!(real.removed.len(), 1);
+    assert_eq!(real.skipped_in_use, 1);
+    assert_eq!(real.removed_orphan_bisync_states, 1);
+    assert!(real.errors.is_empty(), "{:?}", real.errors);
+    assert!(!shard(&pair_old).exists());
+    assert!(shard(&pair_used).exists());
+    assert!(shard(&pair_recent).exists());
+    assert!(!has_bisync_state(&pair_old));
+    assert!(!has_bisync_state(&pair_orphan));
+
+    // Once the user goes idle, its lease is released and the pair can be pruned.
+    user.release_idle_baselines();
+    user.flush().await.unwrap();
+    let after_idle = gc
+        .prune_baselines(Duration::from_secs(30 * 86_400), now, false)
+        .await
+        .unwrap();
+    assert_eq!(after_idle.removed.len(), 1);
+    assert!(!shard(&pair_used).exists());
+    let usage = crate::maintenance::baseline_usage(dir.path());
+    assert_eq!(usage.shards, 1);
+    assert!(usage.bytes > 0);
+
+    user.shutdown().await.unwrap();
+    gc.shutdown().await.unwrap();
 }

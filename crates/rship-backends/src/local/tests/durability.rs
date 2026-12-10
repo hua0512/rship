@@ -5,6 +5,8 @@ use rship_core::clock::SystemClock;
 use rship_core::engine::{CancelFlag, EngineConfig, TransferEngine};
 use rship_core::state::JobMode;
 use rship_state::{SqliteSyncIndex, StateActor};
+#[cfg(target_os = "linux")]
+use std::collections::HashSet;
 use tempfile::TempDir;
 
 #[tokio::test]
@@ -82,14 +84,17 @@ async fn d3_missing_local_root_returns_not_found_and_blocks_deletes() {
         CancelFlag::new(),
     );
     let bcfg = BisyncConfig::new("j-d3-bisync", "missing", "dst").with_resync(true);
-    let brep = bisync.run(&bcfg, bidx).await.unwrap();
-    assert!(
-        !brep.a_observation_complete || !brep.errors.is_empty(),
-        "bisync with missing local root must fail observation: {brep:?}"
-    );
-    assert_eq!(brep.deleted_on_a, 0);
-    assert_eq!(brep.deleted_on_b, 0);
+    // A side that cannot be listed aborts the bisync before anything is changed.
+    let berr = bisync
+        .run(&bcfg, bidx)
+        .await
+        .expect_err("bisync with a missing local root must abort");
+    assert_eq!(berr.kind, ErrorKind::NotFound, "{berr}");
     assert!(dst_dir.join("precious.txt").exists());
+    assert!(
+        !missing_root.exists(),
+        "the missing root must not be created"
+    );
 }
 
 #[tokio::test]
@@ -692,17 +697,19 @@ async fn d2_batch_flush_failure_keeps_every_pending_path() {
     put_small(&dst, "op-y", "a/y.bin", b"y-data").await;
     put_small(&dst, "op-z", "b/z.bin", b"z-data").await;
 
-    // Make `a/x.bin` and `a/y.bin` unopenable (`ENOTDIR`) so the batch fails part-way.
-    std::fs::rename(dst_dir.join("a"), dst_dir.join("a_moved")).unwrap();
-    std::fs::write(dst_dir.join("a"), b"not a directory").unwrap();
+    // Make `a/x.bin` unopenable (a symlink, which `O_NOFOLLOW` refuses with `ELOOP`) so
+    // the batch fails part-way. (A path that no longer exists, `ENOENT` or `ENOTDIR`, is
+    // skipped instead: see `d2_batch_flush_skips_paths_removed_or_shadowed_since_queued`.)
+    std::fs::rename(dst_dir.join("a/x.bin"), dst_dir.join("x_moved.bin")).unwrap();
+    std::os::unix::fs::symlink("y.bin", dst_dir.join("a/x.bin")).unwrap();
     dst.flush_durable_writes()
         .await
         .expect_err("a batch with an unopenable path must fail");
     let after_failure = dst.fsync_count();
 
     // Repair the tree: the retry must sync all three files again, not just what was left.
-    std::fs::remove_file(dst_dir.join("a")).unwrap();
-    std::fs::rename(dst_dir.join("a_moved"), dst_dir.join("a")).unwrap();
+    std::fs::remove_file(dst_dir.join("a/x.bin")).unwrap();
+    std::fs::rename(dst_dir.join("x_moved.bin"), dst_dir.join("a/x.bin")).unwrap();
     dst.flush_durable_writes().await.unwrap();
     assert_eq!(
         dst.fsync_count() - after_failure,
@@ -710,6 +717,36 @@ async fn d2_batch_flush_failure_keeps_every_pending_path() {
         "a failed batch must keep every pending path for the next flush"
     );
     assert_eq!(dst.batch_flush_count(), 1);
+}
+
+/// A queued path that no longer exists has nothing to sync, whether it was removed
+/// (`ENOENT`) or an ancestor directory was replaced by a file (`ENOTDIR`, as when
+/// `--force-type-replace` puts a file where a directory with subdirectories was).
+#[cfg(unix)]
+#[tokio::test]
+async fn d2_batch_flush_skips_paths_removed_or_shadowed_since_queued() {
+    let tmp = TempDir::new().unwrap();
+    let dst_dir = tmp.path().join("dst");
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    let dst = LocalBackend::new("dst", &dst_dir)
+        .unwrap()
+        .with_batch_flush_options(per_path_flush());
+    put_small(&dst, "op-x", "gone/x.bin", b"x-data").await;
+    put_small(&dst, "op-y", "d/sub/y.bin", b"y-data").await;
+    put_small(&dst, "op-z", "kept/z.bin", b"z-data").await;
+
+    std::fs::remove_dir_all(dst_dir.join("gone")).unwrap();
+    std::fs::remove_dir_all(dst_dir.join("d")).unwrap();
+    std::fs::write(dst_dir.join("d"), b"a file where the directory was").unwrap();
+    let before = dst.fsync_count();
+    dst.flush_durable_writes()
+        .await
+        .expect("paths that no longer exist are skipped, not failures");
+    assert_eq!(
+        dst.fsync_count() - before,
+        1,
+        "only `kept/z.bin` is left to sync"
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -721,11 +758,11 @@ fn d2_syncfs_eio_propagates_and_only_unsupported_errors_fall_back() {
     let files: HashSet<PathBuf> = [file].into_iter().collect();
     let dirs: HashSet<PathBuf> = [tmp.path().to_path_buf()].into_iter().collect();
     let with_errno = |errno| fs_util::BatchFlushOptions {
-        allow_syncfs: true,
         syncfs_errno: Some(errno),
+        ..Default::default()
     };
 
-    let err = fs_util::flush_pending_batch(tmp.path(), &files, &dirs, &with_errno(libc::EIO))
+    let err = fs_util::flush_pending_batch(&files, &dirs, &with_errno(libc::EIO))
         .expect_err("syncfs EIO is a write-back failure and must not fall back");
     assert!(
         err.to_string().contains("syncfs"),
@@ -733,21 +770,219 @@ fn d2_syncfs_eio_propagates_and_only_unsupported_errors_fall_back() {
     );
 
     for errno in [libc::ENOSYS, libc::EPERM, libc::EOPNOTSUPP] {
-        let stats = fs_util::flush_pending_batch(tmp.path(), &files, &dirs, &with_errno(errno))
+        let stats = fs_util::flush_pending_batch(&files, &dirs, &with_errno(errno))
             .unwrap_or_else(|e| panic!("errno {errno} must fall back to per-path fsync: {e}"));
-        assert!(!stats.syncfs);
+        assert_eq!(stats.syncfs, 0);
         assert_eq!(stats.files, 1);
         assert_eq!(stats.dirs, 1);
     }
 
-    let stats = fs_util::flush_pending_batch(
-        tmp.path(),
-        &files,
-        &dirs,
-        &fs_util::BatchFlushOptions::default(),
-    )
+    let stats = fs_util::flush_pending_batch(&files, &dirs, &fs_util::BatchFlushOptions::default())
+        .unwrap();
+    assert_eq!(
+        (stats.syncfs, stats.files, stats.dirs),
+        (1, 0, 0),
+        "one working syncfs covers a batch on one filesystem"
+    );
+}
+
+/// A filesystem mounted below the root is not covered by a `syncfs` of the root's
+/// filesystem: every filesystem holding a pending path needs its own. Tests cannot mount
+/// one, so they stand in fake device numbers for pending directories.
+#[cfg(target_os = "linux")]
+#[test]
+fn batch_flush_syncs_every_filesystem_that_holds_a_pending_path() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_path_buf();
+    let mnt = root.join("mnt");
+    let deep = mnt.join("deep");
+    std::fs::create_dir_all(&deep).unwrap();
+    let on_root = root.join("a.bin");
+    let on_mnt = mnt.join("b.bin");
+    let on_deep = deep.join("c.bin");
+    for f in [&on_root, &on_mnt, &on_deep] {
+        std::fs::write(f, b"data").unwrap();
+    }
+    let gone_dir = root.join("gone");
+    let gone_file = gone_dir.join("x.bin");
+    let files: HashSet<PathBuf> = [&on_root, &on_mnt, &on_deep, &gone_file]
+        .into_iter()
+        .cloned()
+        .collect();
+    let dirs: HashSet<PathBuf> = [&root, &mnt, &deep, &gone_dir]
+        .into_iter()
+        .cloned()
+        .collect();
+    // `root` is device 1; `mnt` (and `mnt/deep` below it) is a filesystem mounted there.
+    let fake_dev = {
+        let (root, mnt, gone) = (root.clone(), mnt.clone(), gone_dir.clone());
+        move |dir: &Path| -> Option<u64> {
+            if dir.starts_with(&gone) || !dir.starts_with(&root) {
+                None
+            } else if dir.starts_with(&mnt) {
+                Some(2)
+            } else {
+                Some(1)
+            }
+        }
+    };
+
+    let groups = fs_util::group_by_device(&files, &dirs, fake_dev.clone());
+    let mut by_dev: Vec<(u64, Vec<&Path>, Vec<&Path>)> = groups
+        .devices
+        .iter()
+        .map(|g| {
+            assert_eq!(
+                fake_dev(g.anchor),
+                Some(g.dev),
+                "anchor must be on its device"
+            );
+            let (mut files, mut dirs) = (g.files.clone(), g.dirs.clone());
+            files.sort();
+            dirs.sort();
+            (g.dev, files, dirs)
+        })
+        .collect();
+    by_dev.sort();
+    assert_eq!(
+        by_dev,
+        vec![
+            (1, vec![on_root.as_path()], vec![root.as_path()]),
+            (
+                2,
+                vec![on_mnt.as_path(), on_deep.as_path()],
+                vec![mnt.as_path(), deep.as_path()]
+            ),
+        ]
+    );
+    assert_eq!(groups.unknown_files, vec![gone_file.as_path()]);
+    assert_eq!(groups.unknown_dirs, vec![gone_dir.as_path()]);
+
+    // A flush runs one `syncfs` per filesystem; the unprobeable paths go to the per-path
+    // pass, which skips what no longer exists.
+    let hooked = |errno| fs_util::BatchFlushOptions {
+        syncfs_errno: errno,
+        device_of: Some(Arc::new(fake_dev.clone())),
+        ..Default::default()
+    };
+    let stats = fs_util::flush_pending_batch(&files, &dirs, &hooked(None)).unwrap();
+    assert_eq!((stats.syncfs, stats.files, stats.dirs), (2, 0, 0));
+
+    // Where `syncfs` is unavailable, every path is synced on its own instead.
+    let stats = fs_util::flush_pending_batch(&files, &dirs, &hooked(Some(libc::ENOSYS))).unwrap();
+    assert_eq!((stats.syncfs, stats.files, stats.dirs), (0, 3, 3));
+
+    // Without the hook, the real tree is one filesystem: one `syncfs`.
+    let stats = fs_util::flush_pending_batch(&files, &dirs, &fs_util::BatchFlushOptions::default())
+        .unwrap();
+    assert_eq!((stats.syncfs, stats.files, stats.dirs), (1, 0, 0));
+}
+
+/// A delete or rename changes only a directory, never a file's data. `Batch` mode must still
+/// queue that directory, so a run that only deletes flushes it before the journal trusts
+/// the delete, and `Always` mode must sync it before returning.
+#[cfg(unix)]
+#[tokio::test]
+async fn deletes_and_renames_make_their_parent_directory_durable() {
+    use rship_core::types::FsyncMode;
+
+    let tmp = TempDir::new().unwrap();
+    for (label, opts) in [
+        ("per-path", per_path_flush()),
+        ("default", fs_util::BatchFlushOptions::default()),
+    ] {
+        let dst_dir = tmp.path().join(format!("batch-{label}"));
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        let dst = LocalBackend::new("dst", &dst_dir)
+            .unwrap()
+            .with_batch_flush_options(opts);
+        put_small(&dst, "op-del", "d/gone.bin", b"gone").await;
+        put_small(&dst, "op-ren", "d/old.bin", b"old").await;
+        dst.flush_durable_writes().await.unwrap();
+        let (flushes, files, dirs) = (
+            dst.batch_flush_count(),
+            dst.fsync_count(),
+            dst.dir_fsync_count(),
+        );
+
+        dst.delete(&BackendPath::from_rel(
+            RelPath::parse("d/gone.bin").unwrap(),
+        ))
+        .await
+        .unwrap();
+        dst.flush_durable_writes().await.unwrap();
+        assert_eq!(
+            dst.batch_flush_count(),
+            flushes + 1,
+            "{label}: a run that only deletes must still flush the deleted entry's directory"
+        );
+        if label == "per-path" {
+            assert_eq!(dst.dir_fsync_count(), dirs + 1, "{label}: fsync `d` once");
+            assert_eq!(dst.fsync_count(), files, "{label}: no file data to sync");
+        } else {
+            #[cfg(target_os = "linux")]
+            assert_eq!(dst.fsync_count(), files + 1, "{label}: one syncfs");
+        }
+
+        let flushes = dst.batch_flush_count();
+        dst.rename(
+            &BackendPath::from_rel(RelPath::parse("d/old.bin").unwrap()),
+            "new.bin",
+        )
+        .await
+        .unwrap();
+        dst.flush_durable_writes().await.unwrap();
+        assert_eq!(
+            dst.batch_flush_count(),
+            flushes + 1,
+            "{label}: a rename must flush its directory"
+        );
+        // Deleting what is already gone changes nothing, so it queues nothing.
+        dst.delete(&BackendPath::from_rel(
+            RelPath::parse("d/gone.bin").unwrap(),
+        ))
+        .await
+        .unwrap();
+        let flushes = dst.batch_flush_count();
+        dst.flush_durable_writes().await.unwrap();
+        assert_eq!(dst.batch_flush_count(), flushes);
+    }
+
+    let dst_dir = tmp.path().join("always");
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    let dst = LocalBackend::new("dst", &dst_dir)
+        .unwrap()
+        .with_fsync_mode(FsyncMode::Always);
+    put_small(&dst, "op-del", "d/gone.bin", b"gone").await;
+    put_small(&dst, "op-ren", "d/old.bin", b"old").await;
+    let dirs = dst.dir_fsync_count();
+    dst.delete(&BackendPath::from_rel(
+        RelPath::parse("d/gone.bin").unwrap(),
+    ))
+    .await
     .unwrap();
-    assert!(stats.syncfs, "a working syncfs covers the whole batch");
+    assert_eq!(dst.dir_fsync_count(), dirs + 1, "always: delete syncs `d`");
+    dst.rename(
+        &BackendPath::from_rel(RelPath::parse("d/old.bin").unwrap()),
+        "new.bin",
+    )
+    .await
+    .unwrap();
+    assert_eq!(dst.dir_fsync_count(), dirs + 2, "always: rename syncs `d`");
+
+    let dst_dir = tmp.path().join("never");
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    let dst = LocalBackend::new("dst", &dst_dir)
+        .unwrap()
+        .with_fsync_mode(FsyncMode::Never);
+    put_small(&dst, "op-del", "d/gone.bin", b"gone").await;
+    dst.delete(&BackendPath::from_rel(
+        RelPath::parse("d/gone.bin").unwrap(),
+    ))
+    .await
+    .unwrap();
+    dst.flush_durable_writes().await.unwrap();
+    assert_eq!(dst.dir_fsync_count() + dst.batch_flush_count(), 0);
 }
 
 #[cfg(unix)]
@@ -1428,4 +1663,21 @@ fn fs_name_mtime_granularity_returns_2s_for_fat_variants() {
     assert_eq!(fs_name_mtime_granularity("NTFS"), Duration::from_millis(20));
     #[cfg(not(windows))]
     assert_eq!(fs_name_mtime_granularity("ext4"), Duration::from_millis(10));
+}
+
+#[test]
+fn a_failed_mtime_set_warns_once_then_logs_at_debug() {
+    use std::sync::atomic::AtomicBool;
+    let warned = AtomicBool::new(false);
+    let err = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    assert!(fs_util::report_mtime_failure(
+        &warned,
+        Path::new("/x/a.bin"),
+        &err
+    ));
+    assert!(!fs_util::report_mtime_failure(
+        &warned,
+        Path::new("/x/b.bin"),
+        &err
+    ));
 }

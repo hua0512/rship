@@ -26,13 +26,13 @@ use durability::DurabilityTracker;
 use fs_util::{
     BatchFlushOptions, LocalSeekableFile, canonicalize_deepest_ancestor, clear_readonly_if_windows,
     detect_mtime_granularity, encode_local_segment, ensure_no_symlink_escape, entry_raw_override,
-    local_disk_quota, metadata_to_entry, open_read_sequential_opt, open_read_shared_opt,
-    probe_case_sensitivity, strip_root_prefix,
+    join_segments, local_disk_quota, metadata_to_entry, open_read_sequential_opt,
+    open_read_shared_opt, probe_case_sensitivity, strip_root_prefix,
 };
 use md5::Md5;
 use rship_core::backend::{
-    BackendPath, ChunkAck, ChunkUpload, CompletedPart, EntryStream, ListOptions, ReconcileOutcome,
-    StorageBackend, UploadInit, UploadProgress, UploadSessionInit,
+    BackendPath, ChunkAck, ChunkUpload, CompletedPart, DeleteBatchOutcome, EntryStream,
+    ListOptions, ReconcileOutcome, StorageBackend, UploadInit, UploadProgress, UploadSessionInit,
 };
 use rship_core::encoding::EncodingMode;
 use rship_core::path::RelPath;
@@ -44,7 +44,7 @@ use rship_core::types::{
 };
 use rship_core::{Error, Result};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -233,6 +233,101 @@ fn normalize_abs_root(path: PathBuf) -> PathBuf {
     }
 }
 
+/// Remove one file, symlink or empty directory for `delete`. Returns `Ok(false)` when
+/// nothing was there.
+///
+/// Never `remove_dir_all`: a non-empty directory (e.g. one holding filtered or excluded
+/// files) must never be wiped recursively.
+fn remove_entry(os_path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(os_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+                if meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                    return match std::fs::remove_dir(os_path) {
+                        Ok(()) => Ok(true),
+                        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                            clear_readonly_if_windows(os_path);
+                            std::fs::remove_dir(os_path).map(|()| true).map_err(|e2| {
+                                Error::io(format!("remove dir symlink `{}`", os_path.display()), e2)
+                            })
+                        }
+                        Err(e) => Err(Error::io(
+                            format!("remove dir symlink `{}`", os_path.display()),
+                            e,
+                        )),
+                    };
+                }
+            }
+            match std::fs::remove_file(os_path) {
+                Ok(()) => Ok(true),
+                #[cfg(windows)]
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    clear_readonly_if_windows(os_path);
+                    std::fs::remove_file(os_path).map(|()| true).map_err(|e2| {
+                        Error::io(format!("remove symlink `{}`", os_path.display()), e2)
+                    })
+                }
+                Err(e) => Err(Error::io(
+                    format!("remove symlink `{}`", os_path.display()),
+                    e,
+                )),
+            }
+        }
+        Ok(meta) if meta.is_dir() => match std::fs::remove_dir(os_path) {
+            Ok(()) => Ok(true),
+            #[cfg(windows)]
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                clear_readonly_if_windows(os_path);
+                std::fs::remove_dir(os_path)
+                    .map(|()| true)
+                    .map_err(|e2| Error::io(format!("rmdir `{}`", os_path.display()), e2))
+            }
+            Err(e) => Err(Error::io(format!("rmdir `{}`", os_path.display()), e)),
+        },
+        Ok(_) => {
+            clear_readonly_if_windows(os_path);
+            std::fs::remove_file(os_path)
+                .map(|()| true)
+                .map_err(|e| Error::io(format!("remove `{}`", os_path.display()), e))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(Error::io(
+            format!("stat for delete `{}`", os_path.display()),
+            e,
+        )),
+    }
+}
+
+impl LocalBackend {
+    /// [`StorageBackend::delete`], returning whether there was anything to delete
+    /// (`false`: the path did not exist).
+    async fn delete_reporting_existence(&self, path: &BackendPath) -> Result<bool> {
+        if path.nfc_path.is_root() {
+            return Err(Error::invalid_path("refusing to delete local backend root"));
+        }
+        let root = self.root.clone();
+        let os_path = self.resolve_existing(path)?;
+        let durability = self.durability.clone();
+        crate::common::lock_unpoisoned(&self.verified_dirs).clear();
+        tokio::task::spawn_blocking(move || {
+            // Check parent containment strictly (blocking planted symlink directory escapes
+            // like `pwn/victim.txt`), while allowing unlinking a symlink leaf itself (`move -L`).
+            let parent = os_path.parent().unwrap_or(&root);
+            ensure_no_symlink_escape(&root, parent)?;
+            let existed = remove_entry(&os_path)?;
+            if existed {
+                durability.after_entry_change(parent)?;
+            }
+            Ok(existed)
+        })
+        .await
+        .map_err(|e| Error::protocol(format!("delete task join: {e}")))?
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LocalBackend {
     name: String,
@@ -244,10 +339,11 @@ pub struct LocalBackend {
     single_shot_max_bytes: u64,
     default_chunk_size: u64,
     cached_endpoint_id: Arc<OnceLock<String>>,
-    /// Bounded cache of verified non-symlink parent directories under `root` (and
-    /// source roots during native local fast-copy), eliminating repeated ancestor
-    /// `symlink_metadata` walks on thousands of sibling files. Cleared on `delete`/`rename`.
-    verified_dirs: Arc<StdMutex<HashSet<PathBuf>>>,
+    /// Bounded cache of verified non-symlink parent directories under `root`, with the
+    /// identity each had when verified, so writing thousands of sibling files does not
+    /// `lstat` every ancestor each time. Every hit is re-validated (see
+    /// [`fs_util::ensure_no_symlink_escape_cached`]). Cleared on `delete`/`rename`.
+    verified_dirs: Arc<fs_util::VerifiedDirs>,
     /// `--fsync` policy state: deferred batch flushes, newly created directories, telemetry.
     durability: Arc<DurabilityTracker>,
 }
@@ -278,7 +374,7 @@ impl LocalBackend {
             single_shot_max_bytes: DEFAULT_SINGLE_SHOT_MAX,
             default_chunk_size: DEFAULT_LOCAL_CHUNK,
             cached_endpoint_id,
-            verified_dirs: Arc::new(StdMutex::new(HashSet::new())),
+            verified_dirs: Arc::new(StdMutex::new(HashMap::new())),
             durability: Arc::new(DurabilityTracker::new(
                 abs.clone(),
                 FsyncMode::Batch,
@@ -338,7 +434,7 @@ impl LocalBackend {
     }
 
     /// Number of directory fsyncs performed by this backend (always `0` on Windows, which
-    /// cannot flush directories, and on Linux batches covered by one `syncfs`).
+    /// cannot flush directories, and on Linux batches covered by `syncfs`).
     pub fn dir_fsync_count(&self) -> u64 {
         self.durability.dir_fsync_count()
     }
@@ -361,26 +457,13 @@ impl LocalBackend {
 
     /// Resolve an existing entry's exact native path (preserving raw NFD spelling and
     /// applying `EncodingMode` per segment).
-    fn resolve_existing(&self, bp: &BackendPath) -> PathBuf {
-        let mut p = self.root.clone();
-        let raw = bp.raw_path();
-        if !raw.is_empty() {
-            for seg in raw.split('/') {
-                if !seg.is_empty() {
-                    p.push(encode_local_segment(self.encoding, seg));
-                }
-            }
-        }
-        to_os_path(&p)
+    fn resolve_existing(&self, bp: &BackendPath) -> Result<PathBuf> {
+        join_segments(&self.root, self.encoding, bp.raw_path())
     }
 
     /// Resolve a new destination path (applying `EncodingMode` BEFORE Windows `\\?\`).
-    fn resolve_new(&self, rel: &RelPath) -> PathBuf {
-        let mut p = self.root.clone();
-        for seg in rel.segments() {
-            p.push(encode_local_segment(self.encoding, seg));
-        }
-        to_os_path(&p)
+    fn resolve_new(&self, rel: &RelPath) -> Result<PathBuf> {
+        join_segments(&self.root, self.encoding, rel.as_str())
     }
 
     /// Resolve a destination path for writing, reusing the on-disk spelling of existing
@@ -395,7 +478,7 @@ impl LocalBackend {
     /// leaves (`Absent` precondition) and ASCII-only paths cost no extra I/O.
     async fn resolve_write_path(&self, rel: &RelPath, leaf_may_exist: bool) -> Result<PathBuf> {
         if rel.as_str().is_ascii() {
-            return Ok(self.resolve_new(rel));
+            return self.resolve_new(rel);
         }
         let root = self.root.clone();
         let encoding = self.encoding;
@@ -404,7 +487,7 @@ impl LocalBackend {
             fs_util::resolve_existing_spelling(&root, encoding, &rel, leaf_may_exist)
         })
         .await
-        .map_err(|e| Error::protocol(format!("resolve destination path join: {e}")))
+        .map_err(|e| Error::protocol(format!("resolve destination path join: {e}")))?
     }
 
     fn staging_path(&self, final_path: &Path, op_id: &str) -> PathBuf {
@@ -476,12 +559,13 @@ impl StorageBackend for LocalBackend {
             supports_change_feed: false,
             supports_server_side_copy: true,
             default_write_qps: None,
+            io_profile: rship_core::types::IoProfile::LOCAL_FILESYSTEM,
         }
     }
 
     async fn stat(&self, path: &BackendPath) -> Result<Option<Entry>> {
         let root = self.root.clone();
-        let os_path = self.resolve_existing(path);
+        let os_path = self.resolve_existing(path)?;
         let raw = path.raw_path.clone();
         let nfc = path.nfc_path.clone();
         let follow = self.follow_symlinks;
@@ -539,83 +623,30 @@ impl StorageBackend for LocalBackend {
     }
 
     async fn delete(&self, path: &BackendPath) -> Result<()> {
-        if path.nfc_path.is_root() {
-            return Err(Error::invalid_path("refusing to delete local backend root"));
-        }
-        let root = self.root.clone();
-        let os_path = self.resolve_existing(path);
-        crate::common::lock_unpoisoned(&self.verified_dirs).clear();
-        tokio::task::spawn_blocking(move || {
-            // Check parent containment strictly (blocking planted symlink directory escapes
-            // like `pwn/victim.txt`), while allowing unlinking a symlink leaf itself (`move -L`).
-            let parent = os_path.parent().unwrap_or(&root);
-            ensure_no_symlink_escape(&root, parent)?;
-            match std::fs::symlink_metadata(&os_path) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    #[cfg(windows)]
-                    {
-                        use std::os::windows::fs::MetadataExt;
-                        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-                        if meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 {
-                            return match std::fs::remove_dir(&os_path) {
-                                Ok(()) => Ok(()),
-                                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                                    clear_readonly_if_windows(&os_path);
-                                    std::fs::remove_dir(&os_path).map_err(|e2| {
-                                        Error::io(
-                                            format!("remove dir symlink `{}`", os_path.display()),
-                                            e2,
-                                        )
-                                    })
-                                }
-                                Err(e) => Err(Error::io(
-                                    format!("remove dir symlink `{}`", os_path.display()),
-                                    e,
-                                )),
-                            };
-                        }
-                    }
-                    match std::fs::remove_file(&os_path) {
-                        Ok(()) => Ok(()),
-                        #[cfg(windows)]
-                        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                            clear_readonly_if_windows(&os_path);
-                            std::fs::remove_file(&os_path).map_err(|e2| {
-                                Error::io(format!("remove symlink `{}`", os_path.display()), e2)
-                            })
-                        }
-                        Err(e) => Err(Error::io(
-                            format!("remove symlink `{}`", os_path.display()),
-                            e,
-                        )),
-                    }
-                }
-                // Never execute `remove_dir_all` inside `delete` — non-empty directories
-                // (e.g. containing filtered/excluded files) must NEVER be recursively wiped.
-                Ok(meta) if meta.is_dir() => match std::fs::remove_dir(&os_path) {
-                    Ok(()) => Ok(()),
-                    #[cfg(windows)]
-                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                        clear_readonly_if_windows(&os_path);
-                        std::fs::remove_dir(&os_path)
-                            .map_err(|e2| Error::io(format!("rmdir `{}`", os_path.display()), e2))
-                    }
-                    Err(e) => Err(Error::io(format!("rmdir `{}`", os_path.display()), e)),
-                },
-                Ok(_) => {
-                    clear_readonly_if_windows(&os_path);
-                    std::fs::remove_file(&os_path)
-                        .map_err(|e| Error::io(format!("remove `{}`", os_path.display()), e))
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(Error::io(
-                    format!("stat for delete `{}`", os_path.display()),
-                    e,
-                )),
+        self.delete_reporting_existence(path).await.map(|_| ())
+    }
+
+    async fn delete_batch_detailed(&self, paths: &[BackendPath]) -> Result<DeleteBatchOutcome> {
+        use futures::StreamExt;
+        let results: Vec<(BackendPath, Result<bool>)> =
+            futures::stream::iter(paths.iter().cloned())
+                .map(|bp| async move {
+                    let res = self.delete_reporting_existence(&bp).await;
+                    (bp, res)
+                })
+                .buffer_unordered(16)
+                .collect()
+                .await;
+        let mut failures = Vec::new();
+        let mut already_gone = Vec::new();
+        for (bp, res) in results {
+            match res {
+                Ok(true) => {}
+                Ok(false) => already_gone.push(bp),
+                Err(e) => failures.push((bp, e)),
             }
-        })
-        .await
-        .map_err(|e| Error::protocol(format!("delete task join: {e}")))?
+        }
+        Ok(DeleteBatchOutcome::new(failures, already_gone))
     }
 
     async fn compute_hash(&self, path: &BackendPath, kind: HashKind) -> Result<Option<Checksum>> {
@@ -623,7 +654,7 @@ impl StorageBackend for LocalBackend {
             return Ok(None);
         }
         let root = self.root.clone();
-        let os_path = self.resolve_existing(path);
+        let os_path = self.resolve_existing(path)?;
         let follow = self.follow_symlinks;
         tokio::task::spawn_blocking(move || {
             if !follow {
@@ -668,7 +699,7 @@ impl StorageBackend for LocalBackend {
 
     async fn open_read(&self, path: &BackendPath, range: Option<ByteRange>) -> Result<DataSource> {
         let root = self.root.clone();
-        let os_path = self.resolve_existing(path);
+        let os_path = self.resolve_existing(path)?;
         let inline_small = range.is_some_and(|r| r.offset == 0 && r.len <= SMALL_READ_MAX as u64);
         let follow = self.follow_symlinks;
         tokio::task::spawn_blocking(move || {
@@ -722,7 +753,7 @@ impl StorageBackend for LocalBackend {
             )));
         }
         let root = self.root.clone();
-        let os_path = self.resolve_existing(path);
+        let os_path = self.resolve_existing(path)?;
         let hint_len = entry.size;
         let inline_small = range.is_some_and(|r| r.offset == 0 && r.len <= SMALL_READ_MAX as u64);
         let follow = self.follow_symlinks;
@@ -841,7 +872,7 @@ impl StorageBackend for LocalBackend {
         let os_path = if path.raw_path.is_some()
             || (self.encoding == EncodingMode::Identity && path.nfc_path.as_str().is_ascii())
         {
-            self.resolve_existing(path)
+            self.resolve_existing(path)?
         } else {
             self.resolve_write_path(&path.nfc_path, true).await?
         };
@@ -871,7 +902,7 @@ impl StorageBackend for LocalBackend {
         let src_abs = if path.raw_path.is_some()
             || (self.encoding == EncodingMode::Identity && path.nfc_path.as_str().is_ascii())
         {
-            self.resolve_existing(path)
+            self.resolve_existing(path)?
         } else {
             self.resolve_write_path(&path.nfc_path, true).await?
         };
@@ -879,12 +910,13 @@ impl StorageBackend for LocalBackend {
             Some(parent) => parent.join(new_name)?,
             None => RelPath::parse(new_name)?,
         };
-        let encoded_new = encode_local_segment(self.encoding, new_name);
+        let encoded_new = encode_local_segment(self.encoding, new_name)?;
         let dst_parent = src_abs.parent().unwrap_or(&self.root);
-        let dst_abs = to_os_path(&dst_parent.join(encoded_new));
+        let dst_abs = to_os_path(&dst_parent.join(&*encoded_new));
         let root = self.root.clone();
         let nfc_new = new_rel.clone();
         let encoding = self.encoding;
+        let durability = self.durability.clone();
 
         tokio::task::spawn_blocking(move || {
             ensure_no_symlink_escape(&root, &src_abs)?;
@@ -908,6 +940,8 @@ impl StorageBackend for LocalBackend {
                     ));
                 }
             }
+            // Both names live in one directory; syncing it makes the rename durable.
+            durability.after_entry_change(dst_abs.parent().unwrap_or(&root))?;
             let meta = std::fs::symlink_metadata(&dst_abs)
                 .map_err(|e| Error::io(format!("stat renamed `{}`", dst_abs.display()), e))?;
             let raw_override = entry_raw_override(&root, &dst_abs, &nfc_new, encoding);

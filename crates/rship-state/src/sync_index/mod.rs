@@ -32,10 +32,11 @@ use sqlite::{SpilledReadState, SpilledSide};
 
 pub(crate) use run_dir::ensure_sqlite_tmpdir_exists;
 pub use run_dir::{
-    DEFAULT_RUN_SWEEP_MIN_AGE, LazyRunDir, count_stale_runs, count_stale_runs_async,
-    count_stale_sqlite_tmp_async, sweep_stale_runs, sweep_stale_runs_async,
+    DEDICATED_RUNS_SUBDIR, DEFAULT_RUN_SWEEP_MIN_AGE, LazyRunDir, RUNS_DIR_MARKER,
+    count_stale_runs, count_stale_runs_async, count_stale_sqlite_tmp_async,
+    count_state_dir_runs_async, sweep_stale_runs, sweep_stale_runs_async,
     sweep_stale_runs_with_min_age, sweep_stale_runs_with_min_age_async,
-    sweep_stale_sqlite_tmp_async,
+    sweep_stale_sqlite_tmp_async, sweep_state_dir_runs_async,
 };
 
 /// Total entry ceiling (`src + dst`) kept in RAM before transparently spilling to SQLite.
@@ -99,6 +100,8 @@ pub type AdaptiveHybridDiffIndex = SqliteSyncIndex;
 impl SqliteSyncIndex {
     /// Open an adaptive diff index backed lazily by `<runs_dir>/run-<job_id>/`.
     /// Small runs (`<= 32,768` entries) stay purely in RAM with zero filesystem I/O.
+    ///
+    /// `runs_dir` must be dedicated to rship (see [`LazyRunDir`]).
     ///
     /// Performs no filesystem or locking syscalls on construction; safe to call directly
     /// from async code.

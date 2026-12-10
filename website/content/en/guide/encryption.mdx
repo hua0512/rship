@@ -1,10 +1,10 @@
 ---
 title: Client-Side Encryption (OAE2)
-description: Zero-knowledge, hardware-accelerated XChaCha20-Poly1305 encryption overlay with deterministic SIV filenames and seekable 64 KiB range decryption.
+description: Client-side, hardware-accelerated XChaCha20-Poly1305 encryption overlay with deterministic SIV filenames, seekable 64 KiB range decryption, and a plain statement of what your storage provider can still see.
 section: core
 ---
 
-`rship-crypto` implements a **zero-knowledge, `#![forbid(unsafe_code)]`, seekable encryption overlay** that transparently wraps any local or cloud backend.
+`rship-crypto` is a **client-side, `#![forbid(unsafe_code)]`, seekable encryption overlay** that transparently wraps any local or cloud backend. Files are encrypted on your machine: the storage provider receives only ciphertext and never sees your passphrase, keys, file contents, or (with filename encryption on) file and folder names. It does still see metadata such as sizes and the shape of your tree; read [what the provider can see and do](#what-the-storage-provider-can-see-and-do) before relying on the vault.
 
 ## Interactive Byte-Range X-Ray
 
@@ -16,27 +16,91 @@ Because STREAM OAE2 divides files into independent **64 KiB** authenticated bloc
 
 - **Authenticated Encryption**: 64 KiB seekable **STREAM OAE2** blocks using **`XChaCha20-Poly1305`** (192-bit nonce, 128-bit Poly1305 authentication tag per block).
 - **Hardware Acceleration**: Powered by `aws-lc-rs` (AVX2/NEON) with once-per-file `HChaCha20` subkey derivation and zero-allocation in-place AEAD processing.
-- **Key Derivation & Memory Hygiene**: Passphrases derive master keys via **Argon2id + HKDF-SHA256**, with automatic memory scrubbing via `zeroize`.
-- **Filename Encryption**: Deterministic base32 **SIV filename encryption** (`--filename-encryption standard`, or `off` to preserve plaintext names).
-- **Parallel Multi-Part Encrypted Writes**: Achieves **1,214 MiB/s** on local OAE2 NVMe encryption at **52.9 MiB RSS** (**4.07× faster** and **1.5× lower RAM** than `rclone crypt`), and **up to 12.1 MiB/s upload / 26.2 MiB/s 4-part download** on 1 Gbps Google Drive (**1.35–1.95× faster** with **up to 3.1× lower RSS**).
+- **Key Derivation & Memory Hygiene**: A passphrase is stretched into a 256-bit master key with **Argon2id** (32 MiB, 3 passes, 1 lane by default for new vaults; [stronger settings](#choosing-stronger-key-derivation) can be chosen when the vault is created) using a **random 16-byte salt per vault**; **HKDF-SHA256** then derives separate content and filename keys. Keys and passphrases are wiped from memory with `zeroize`. Alternatively, supply a random 256-bit master key directly.
+- **Filename Encryption**: Deterministic base32 **SIV filename encryption** (`--filename-encryption standard`, or `off` to preserve plaintext names). Each encrypted name is 32 bytes longer before base32 encoding, so with filename encryption a file or folder name can be at most **127 bytes** on backends with a 255-character name limit (local disks, SFTP, WebDAV, OneDrive); rship refuses longer names up front.
+- **Parallel Multi-Part Encrypted Writes**: Achieves **1,214 MiB/s** on local OAE2 NVMe encryption at **52.9 MiB RSS** (**4.07× faster** and **1.5× lower RAM** than `rclone crypt`), and **up to 12.1 MiB/s upload / 26.2 MiB/s 4-part download** on 1 Gbps Google Drive (**1.35–1.95× faster** with **up to 3.1× lower RSS**). These are rship 0.1.0 figures; the local comparison is against `rclone v1.76.0` and the Drive comparison against `rclone v1.60.1-DEV`, a 2022 build (see [Benchmarks](/benchmarks/)).
 
 ## Setup a Vault Over Any Backend
 
-```bash
-# Wrap a Cloudflare R2 prefix with passphrase-derived Argon2id keys
-rship auth crypt vault \
-  --target r2:encrypted-vault \
-  --password "strong-passphrase"
+Run `rship auth crypt` in a terminal and it prompts for the passphrase without echoing it:
 
-# Or supply an explicit 256-bit hex master key (64 hex chars)
-rship auth crypt vault-hex \
-  --target gdrive:vault \
-  --key-hex "<64-HEX-CHARS>" \
+```bash
+# Interactive: prompts for the passphrase (typed twice, never echoed)
+rship auth crypt vault --target r2:encrypted-vault
+```
+
+In scripts and CI, pass secrets through an environment variable or a file. Avoid `--password` and `--key-hex` on the command line: their values end up in your shell history and are visible to other users in `ps`.
+
+```bash
+# Passphrase from an environment variable (fill it from your secret store)
+export RSHIP_AUTH_CRYPT_PASSWORD="$(pass show rship/vault)"
+rship auth crypt vault --target r2:encrypted-vault
+
+# Passphrase from a file, or from stdin with `-`
+rship auth crypt vault --target r2:encrypted-vault --password-file ~/.config/rship/vault.pass
+pass show rship/vault | rship auth crypt vault --target r2:encrypted-vault --password-file -
+
+# A random 256-bit master key (64 hex chars) instead of a passphrase
+rship auth crypt vault-hex --target gdrive:vault --key-hex-file ./vault.key \
   --filename-encryption standard
 
-# Migrate the passphrase/key into your OS Keyring
+# Move the stored passphrase or key from config.toml into your OS keyring
 rship auth keyring-migrate
 ```
+
+If a vault's config stores no passphrase, rship reads it from `RSHIP_CRYPT_PASSWORD` each time the vault is opened.
+
+## Back Up the Vault's Config Entry
+
+For a passphrase vault, `rship auth crypt` generates a **random salt** and records it, together with the Argon2id parameters, in the remote's config entry:
+
+```toml
+[remotes.vault]
+type = "crypt"
+remote = "r2:encrypted-vault"
+filename_encryption = "standard"
+
+[remotes.vault.kdf]
+algorithm = "argon2id"
+salt = "<32 hex characters, unique to this vault>"
+memory_kib = 32768
+iterations = 3
+parallelism = 1
+```
+
+The key is derived from the passphrase **and** this salt. **The passphrase alone cannot decrypt the vault: if you lose this entry, the files are unrecoverable.** Back it up somewhere other than the machine that holds it: copy the `[remotes.vault]` and `[remotes.vault.kdf]` sections, or run `rship auth export vault --output vault.bundle`. The salt is not secret, but an exported bundle also contains the passphrase (or key) in cleartext, so store the bundle like a password.
+
+The parameters are read from the config each time the vault is opened, so later rship versions can choose stronger defaults for new vaults without affecting existing ones. Running `rship auth crypt` again on an existing vault never changes its salt or parameters.
+
+### Choosing Stronger Key Derivation
+
+The default, Argon2id with **32 MiB, 3 passes and 1 lane**, costs about 2.5 times as much to guess as the rship 0.1 derivation and is above the OWASP minimum (19 MiB, 2 passes). It is sized to rship's memory budget: the key is derived once when the vault is opened, and 32 MiB keeps that within the **64 MiB peak RSS** that rship targets for a whole transfer. It uses one lane because rship computes lanes one after another on a single thread: more lanes would not make each unlock do more work in the same time, while an attacker could still compute them in parallel.
+
+The per-vault random salt is what stops one precomputed dictionary from attacking every vault; the memory and pass counts only set how expensive each guess is. A long random passphrase matters more than either. If you want each guess to cost more, choose it when you create the vault:
+
+```bash
+# 64 MiB and 3 passes (RFC 9106's second recommended option)
+rship auth crypt vault --target r2:encrypted-vault --kdf-memory 64M
+
+# 1 GiB and 1 pass, for a machine with memory to spare
+rship auth crypt vault --target r2:encrypted-vault --kdf-memory 1G --kdf-iterations 1
+```
+
+The values are recorded in the vault's `kdf` entry and every open of the vault needs that much memory for a moment, so a 64 MiB or larger setting raises rship's peak memory above 64 MiB on every machine that opens the vault. rship refuses settings weaker than the default, and the parameters of an existing vault cannot be changed: create a new vault and copy the data across instead.
+
+## Vaults Created by rship 0.1
+
+Passphrase vaults created by rship 0.1.x have no `kdf` entry. They keep opening exactly as before, but rship prints a warning each run, because they use the old derivation: Argon2id with 19 MiB and 2 passes, and, unless you set a `salt`, a salt that is the same for every such vault. One precomputed dictionary attack therefore works against all of them at once.
+
+To migrate, create a new vault (which gets a random salt), copy the data across, verify it, then retire the old one:
+
+```bash
+rship auth crypt vault2 --target r2:encrypted-vault-v2
+rship copy vault: vault2:
+rship check vault: vault2:
+```
+
+If you lost the config of a 0.1 vault, re-attach it with the old derivation so you can read it and migrate: `rship auth crypt vault --target r2:encrypted-vault --legacy-kdf`, or `--salt <SALT>` if it was created with a custom salt. A salt shorter than 8 bytes is now an error: rship 0.1 silently ignored such salts, so a vault created with one opens after you delete the `salt` line.
 
 ## Streaming Backup & Seekable Range Decryption
 
@@ -54,10 +118,33 @@ rship cat vault:backups/docs.tar --offset 1048576 --count 4096 | xxd
 rship tree vault: -s -L 3
 ```
 
+## What the Storage Provider Can See and Do
+
+The vault keeps file **contents** and, with filename encryption on, file and folder **names** confidential, and it detects any change inside a file. It does not hide everything, and it cannot detect every change.
+
+**What the provider learns:**
+
+- **Exact file sizes.** The ciphertext is the plaintext size plus a 32-byte header and 16 bytes per 64 KiB block, so every file's exact size is visible.
+- **Name lengths.** An encrypted name grows with the plaintext name, so the length of each file and folder name is visible to within a few bytes.
+- **Which names are equal.** Filename encryption is deterministic: the same name always encrypts to the same string, so identical names in different folders, or a name that comes back later, are recognizable.
+- **The shape of the tree.** The number of folders, their nesting, and how many files each holds.
+- **Timestamps and activity.** Upload and modification times as stored by the provider, and which files and byte ranges you read or write, and when.
+- **All names**, if you use `--filename-encryption off`.
+
+**What the provider can do without rship noticing:**
+
+- **Swap files.** A file's ciphertext is not bound to its path. The provider can put one file's ciphertext in place of another file's in the same vault, and it decrypts cleanly under the second name.
+- **Roll a file back** to an older version of itself.
+- **Move, rename, or delete** files and folders, or hide some of them.
+
+Inside a single file, any modification, reordering, duplication, or truncation of blocks **is** detected, and decryption fails instead of returning altered data.
+
+Encryption also does not protect the machine running rship: anyone who can read your `config.toml` (which may store the passphrase), your OS keyring, or rship's state directory while a transfer runs can read your data.
+
 <Callout type="info" title="Compatibility with rclone crypt">
 Because STREAM OAE2 (`XChaCha20-Poly1305` + SIV filenames) enables hardware-accelerated byte-range seeks and chunk-reordering authentication, it is **not wire-compatible with `rclone crypt`** (`XSalsa20-Poly1305` + EME). See [Migrating from rclone](/guide/migration) before reusing an existing encrypted bucket.
 </Callout>
 
-<Callout type="warning" title="Keep Your Passphrase & Salt Safe">
-`rship` performs all encryption locally and never transmits your passphrase, salt, or master key to any cloud provider. If you lose both your passphrase/key and your config backup, encrypted files cannot be recovered.
+<Callout type="warning" title="Keep Your Passphrase, Key, and Config Entry Safe">
+`rship` performs all encryption locally and never transmits your passphrase, salt, or master key to any cloud provider. Back up both the passphrase (or key) and the vault's config entry: losing either one makes the encrypted files unrecoverable.
 </Callout>

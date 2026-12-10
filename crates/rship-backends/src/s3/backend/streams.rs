@@ -14,6 +14,7 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::common::objstore::check_range_reply;
 use crate::common::{
     Crc32cHasher, Crc64NvmeHasher, ExactDownloadStream, Sha256Hasher, StreamingDigest,
     StreamingMd5, VerifyingDownloadStream, checksum_mismatch_error,
@@ -75,7 +76,7 @@ impl RemoteRangeReadable for S3RangeReader {
         }
         // Version-pinned read: fails with 412 PreconditionFailed if object mutates mid-download!
         // Respects `pin_read_etag` so legacy Swift/S3 gateways with buggy SLO If-Match can opt out.
-        if self.backend.inner.cfg.pin_read_etag
+        let pinned = if self.backend.inner.cfg.pin_read_etag
             && let Some(ref etag) = self.pinned_etag
         {
             base_headers.insert(
@@ -83,7 +84,10 @@ impl RemoteRangeReadable for S3RangeReader {
                 HeaderValue::from_str(etag)
                     .map_err(|e| Error::protocol(format!("invalid If-Match ETag: {e}")))?,
             );
-        }
+            true
+        } else {
+            false
+        };
         self.backend
             .apply_sse_c_headers_if_needed(&mut base_headers)?;
 
@@ -124,6 +128,14 @@ impl RemoteRangeReadable for S3RangeReader {
             if status == StatusCode::PARTIAL_CONTENT
                 || (status == StatusCode::OK && range.offset == 0 && range.len == self.total_len)
             {
+                check_range_reply(
+                    "S3 GetObject(range)",
+                    status,
+                    resp.headers(),
+                    range.offset,
+                    range.len,
+                    self.total_len,
+                )?;
                 break resp;
             }
 
@@ -150,6 +162,22 @@ impl RemoteRangeReadable for S3RangeReader {
                 continue;
             }
             let err = classify_s3_error("S3 GetObject", status, &resp_headers, &body, false);
+            // The pinned version is gone: the object was replaced (`If-Match` -> 412) or
+            // deleted (404) since it was listed. Report it like GCS does so the engine takes
+            // its source-changed path (abort the destination session and clean up).
+            if pinned
+                && matches!(
+                    status,
+                    StatusCode::PRECONDITION_FAILED | StatusCode::NOT_FOUND
+                )
+            {
+                return Err(Error::source_mutated(format!(
+                    "S3 object `{}` changed or was deleted during the transfer (ETag {} no longer current): {}",
+                    self.full_key,
+                    self.pinned_etag.as_deref().unwrap_or_default(),
+                    err.message
+                )));
+            }
             if err.is_throttled() {
                 self.backend
                     .inner
@@ -164,6 +192,7 @@ impl RemoteRangeReadable for S3RangeReader {
 
         self.backend.inner.data_limiter.record_success(false, false);
         let resp_headers = resp.headers().clone();
+        self.backend.note_object_encryption(&resp_headers);
         let watched = self
             .backend
             .inner
@@ -547,7 +576,9 @@ pub(super) async fn prepare_hashed_upload(
     let writer_handle = tokio::task::spawn_blocking(
         move || -> Result<(std::fs::File, Option<Sha256>, u64, u32, StreamingMd5)> {
             let tmp = if let Some(dir) = spool_dir_owned {
-                std::fs::create_dir_all(&dir)
+                // `<state_dir>/runs/s3-spool` (possibly the first to create `runs/`):
+                // owner-only, like the rest of the state directory.
+                rship_core::private_fs::create_private_dir_all(&dir)
                     .map_err(|e| Error::io("create strict-sigv4 spool dir", e))?;
                 tempfile::tempfile_in(dir)
                     .map_err(|e| Error::io("create strict-sigv4 temporary spool file", e))?
@@ -1145,6 +1176,58 @@ mod tests {
         assert_eq!(
             p2.sha256_hex.as_deref(),
             Some(crate::s3::sigv4::sha256_hex(&data).as_str())
+        );
+    }
+
+    /// `<state_dir>/runs/s3-spool` (and any of its ancestors it is first to create) is
+    /// owner-only from `mkdir` on, even under `umask 000`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn strict_sigv4_spool_dir_is_created_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        const NAME: &str = "strict_sigv4_spool_dir_is_created_owner_only";
+        const CHILD_ROOT_ENV: &str = "RSHIP_TEST_S3_SPOOL_DIR_ROOT";
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        if let Some(root) = std::env::var_os(CHILD_ROOT_ENV) {
+            let root = Path::new(&root);
+            let probe = root.join("umask-probe");
+            std::fs::create_dir(&probe).unwrap();
+            assert_eq!(mode(&probe), 0o777, "the child must run under umask 000");
+            let state = root.join("state");
+            let spool = state.join("runs").join("s3-spool");
+            let data = vec![7u8; (IN_MEM_STRICT_HASH_CAP + 1) as usize];
+            let len = data.len() as u64;
+            let body: ByteStream =
+                Box::pin(futures::stream::once(async move { Ok(Bytes::from(data)) }));
+            let budget = Arc::new(Semaphore::new(8));
+            prepare_hashed_upload(body, len, true, None, false, false, &budget, Some(&spool))
+                .await
+                .unwrap();
+            for dir in [&state, &state.join("runs"), &spool] {
+                assert_eq!(mode(dir), 0o700, "`{}`", dir.display());
+            }
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("umask 000 && exec \"$0\" \"$@\"")
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("s3::backend::streams::tests::{NAME}"),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ROOT_ENV, tmp.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "child test run failed ({}):\n--- stdout\n{stdout}\n--- stderr\n{stderr}",
+            out.status
         );
     }
 

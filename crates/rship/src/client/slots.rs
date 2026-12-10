@@ -29,6 +29,7 @@ impl RshipClient {
     /// starts, and can also be cancelled by dropping the future. Slots stay held (at most one
     /// per `quota_group`) until the client is dropped or shut down. Remotes without
     /// `max_concurrent_processes`, custom backends and ephemeral clients need no slots.
+    #[cfg_attr(not(feature = "http"), allow(rustdoc::broken_intra_doc_links))]
     pub async fn reserve_process_slots(
         &self,
         remotes: &[&str],

@@ -1,6 +1,9 @@
 mod conformance_and_reads;
 mod durability_hooks;
+pub(crate) mod legacy_fixture;
 mod multipart_backends;
+mod name_limits;
+mod nonce_reuse;
 mod prop;
 mod tight_pool;
 
@@ -152,6 +155,8 @@ async fn crypto_backend_list_with_options_propagates_prefer_full_sync_under_stan
     }
 
     let tmp = TempDir::new().unwrap();
+    // The vault root must exist: listing a missing root is `NotFound`.
+    std::fs::create_dir(tmp.path().join("vault")).unwrap();
     let local = Arc::new(LocalBackend::new("local", tmp.path()).unwrap());
     let flag = Arc::new(AtomicBool::new(false));
     let spy: Arc<dyn StorageBackend> = Arc::new(SpyListBackend {

@@ -18,14 +18,16 @@ use crate::common::http::{
     Idempotency, PolicyDecision, bearer_header_value, execute_with_auth_policy,
 };
 use crate::gdrive::error::classify_gdrive_error;
+use crate::gdrive::names::segment_to_drive_name;
 use crate::gdrive::query::{
     CHANGES_LIST_FIELDS, FILE_FIELDS, FILE_LIST_FIELDS, FOLDER_MIME, SHORTCUT_MIME,
     escape_query_literal, is_exportable_workspace_doc, parse_rfc3339_nanos,
 };
 
+use super::inventory::FeedCoverage;
 use super::{
-    ChangeListResponse, DriveFile, FileListResponse, GdriveBackend, GenerateIdsResponse,
-    StartPageTokenResponse,
+    ChangeListResponse, DriveFile, ExpectedNode, FileListResponse, GdriveBackend,
+    GenerateIdsResponse, StartPageTokenResponse,
 };
 
 const MAX_SHORTCUT_HOPS: usize = 8;
@@ -46,6 +48,16 @@ pub(super) enum ProbeFileOutcome {
     Found(Box<DriveFile>),
     NotFound,
     Forbidden,
+}
+
+/// The folders one path resolution passed through: those taken from the directory cache
+/// as `(segment index, id)`, and those looked up live as `(segment index, parent id,
+/// segment, id)`. A fresh retry compares the two to heal only cache entries that went
+/// stale.
+#[derive(Default)]
+struct AncestorTrace {
+    cached: Vec<(usize, String)>,
+    live: Vec<(usize, String, String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -114,6 +126,33 @@ impl ResolvedDriveNode {
             checksum,
         }
     }
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChildProbeResponse {
+    #[serde(default)]
+    next_page_token: Option<String>,
+    #[serde(default)]
+    incomplete_search: bool,
+    #[serde(default)]
+    files: Vec<ChildProbe>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ChildProbe {
+    #[serde(default)]
+    name: String,
+}
+
+/// Whether a Drive item named `candidate` is the path segment `wanted`. Drive's
+/// `name = '…'` query matches case-insensitively, while the backend is case-sensitive
+/// (`readme` is not `README`), so every name query result is checked here. Names that
+/// differ only in Unicode normalization (NFD vs NFC) are the same path segment.
+pub(super) fn drive_name_matches(candidate: &str, wanted: &str) -> bool {
+    candidate == wanted
+        || rship_core::path::nfc_normalize_cow(candidate)
+            == rship_core::path::nfc_normalize_cow(wanted)
 }
 
 pub(super) struct RemoteChildrenPage {
@@ -325,30 +364,6 @@ impl GdriveBackend {
         })
     }
 
-    pub(super) async fn list_children_remote(
-        &self,
-        parent_id: &str,
-    ) -> Result<(Vec<DriveFile>, bool)> {
-        let mut all = Vec::new();
-        let mut incomplete_any = false;
-        let mut page_token: Option<String> = None;
-
-        loop {
-            let page = self
-                .list_children_remote_page(parent_id, page_token.as_deref())
-                .await?;
-            if page.incomplete_search {
-                incomplete_any = true;
-            }
-            all.extend(page.files);
-            match page.next_page_token {
-                Some(tok) => page_token = Some(tok),
-                None => break,
-            }
-        }
-        Ok((all, incomplete_any))
-    }
-
     pub(super) async fn find_child_in_parent(
         &self,
         parent_id: &str,
@@ -391,7 +406,9 @@ impl GdriveBackend {
                 .map_err(|e| Error::protocol(format!("decode files.list(find) JSON: {e}")))?;
 
             for f in page.files {
-                if (!self.inner.cfg.trashed_only && f.trashed)
+                // Drive's `name = '…'` is case-insensitive; only an exact name is this path.
+                if !drive_name_matches(&f.name, name)
+                    || (!self.inner.cfg.trashed_only && f.trashed)
                     || is_exportable_workspace_doc(&f.mime_type)
                 {
                     continue;
@@ -470,7 +487,8 @@ impl GdriveBackend {
             })?;
 
             for f in page.files {
-                if (!self.inner.cfg.trashed_only && f.trashed)
+                if !drive_name_matches(&f.name, name)
+                    || (!self.inner.cfg.trashed_only && f.trashed)
                     || f.mime_type == FOLDER_MIME
                     || is_exportable_workspace_doc(&f.mime_type)
                 {
@@ -574,8 +592,11 @@ impl GdriveBackend {
 
     pub(super) async fn get_start_page_token(&self) -> Result<String> {
         let mut params = vec![("supportsAllDrives", "true")];
-        if let Some(drive_id) = &self.inner.cfg.shared_drive_id {
-            params.push(("driveId", drive_id.as_str()));
+        match self.feed_coverage().await? {
+            // The token must come from the same change log `changes.list` reads.
+            FeedCoverage::SharedDrive(drive_id) => params.push(("driveId", drive_id.as_str())),
+            FeedCoverage::Uncovered(reason) => return Err(Self::uncovered_feed_error(reason)),
+            FeedCoverage::MyDrive | FeedCoverage::AppData | FeedCoverage::SharedWithMe => {}
         }
         let url = self.api_url(&["changes", "startPageToken"], &params)?;
         let (_, _, body) = self
@@ -601,15 +622,17 @@ impl GdriveBackend {
             ("supportsAllDrives", "true"),
             ("includeCorpusRemovals", "true"),
         ];
-        if let Some(drive_id) = &self.inner.cfg.shared_drive_id {
-            params.push(("includeItemsFromAllDrives", "true"));
-            params.push(("driveId", drive_id.as_str()));
-        } else if self.inner.cfg.is_app_data_folder() {
-            params.push(("spaces", "appDataFolder"));
-        } else if self.inner.cfg.shared_with_me {
-            params.push(("includeItemsFromAllDrives", "true"));
-        } else {
-            params.push(("restrictToMyDrive", "true"));
+        match self.feed_coverage().await? {
+            // A shared drive's items are only reliably reported by its own change log.
+            FeedCoverage::SharedDrive(drive_id) => {
+                params.push(("includeItemsFromAllDrives", "true"));
+                params.push(("driveId", drive_id.as_str()));
+            }
+            FeedCoverage::AppData => params.push(("spaces", "appDataFolder")),
+            FeedCoverage::SharedWithMe => params.push(("includeItemsFromAllDrives", "true")),
+            // Only used when the root is My Drive or inside its hierarchy.
+            FeedCoverage::MyDrive => params.push(("restrictToMyDrive", "true")),
+            FeedCoverage::Uncovered(reason) => return Err(Self::uncovered_feed_error(reason)),
         }
         let url = self.api_url(&["changes"], &params)?;
         let cfg = self.retry_policy_config(false);
@@ -781,6 +804,9 @@ impl GdriveBackend {
                 prefix.push('/');
             }
             prefix.push_str(seg);
+            // Every lookup, cache key and create below uses the Drive name.
+            let name = segment_to_drive_name(seg)?;
+            let seg: &str = &name;
 
             // Level 0 fast path first, then lazily-validated Level 1 on L0 miss.
             if let Some(dir_id) = self
@@ -877,9 +903,11 @@ impl GdriveBackend {
                     "files.create(folder)",
                     url,
                     &meta,
-                    &folder_id,
-                    None,
-                    true,
+                    ExpectedNode {
+                        id: &folder_id,
+                        op_id: None,
+                        folder: true,
+                    },
                     false,
                     None,
                 )
@@ -1007,6 +1035,17 @@ impl GdriveBackend {
         resolve_terminal_target: bool,
         allow_l1: bool,
     ) -> Result<Option<ResolvedDriveNode>> {
+        // Path segments are encoded Drive names (see `gdrive::names`); a segment that is
+        // not a valid encoding names nothing on Drive.
+        let mut names: Vec<std::borrow::Cow<'_, str>> = Vec::with_capacity(segments.len());
+        for seg in segments {
+            match segment_to_drive_name(seg) {
+                Ok(name) => names.push(name),
+                Err(_) => return Ok(None),
+            }
+        }
+        let names: Vec<&str> = names.iter().map(|n| n.as_ref()).collect();
+        let segments: &[&str] = &names;
         if segments.is_empty() {
             return match self.get_file_by_id(start_id).await? {
                 Some(f) => Ok(Some(ResolvedDriveNode {
@@ -1017,8 +1056,7 @@ impl GdriveBackend {
             };
         }
 
-        let mut cached_ancestors = Vec::new();
-        let mut ignored_live = Vec::new();
+        let mut first_trace = AncestorTrace::default();
         let first_res = self
             .resolve_rel_path_once(
                 start_id,
@@ -1026,10 +1064,10 @@ impl GdriveBackend {
                 resolve_terminal_target,
                 true,
                 allow_l1,
-                &mut cached_ancestors,
-                &mut ignored_live,
+                &mut first_trace,
             )
             .await;
+        let cached_ancestors = first_trace.cached;
         let needs_fresh_retry = !cached_ancestors.is_empty()
             && match &first_res {
                 Ok(None) => true,
@@ -1042,8 +1080,7 @@ impl GdriveBackend {
 
         // Retry bypassing both L0 and L1 caches, then heal only ancestors that actually
         // vanished or changed ID remotely (avoiding false eviction on missing leaf files).
-        let mut ignored_cached = Vec::new();
-        let mut live_ancestors = Vec::new();
+        let mut fresh_trace = AncestorTrace::default();
         let fresh_res = self
             .resolve_rel_path_once(
                 start_id,
@@ -1051,10 +1088,10 @@ impl GdriveBackend {
                 resolve_terminal_target,
                 false,
                 false,
-                &mut ignored_cached,
-                &mut live_ancestors,
+                &mut fresh_trace,
             )
             .await;
+        let live_ancestors = fresh_trace.live;
         let fresh_authoritative = match &fresh_res {
             Ok(_) => true,
             Err(e) => e.is_not_found(),
@@ -1089,7 +1126,6 @@ impl GdriveBackend {
         fresh_res
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn resolve_rel_path_once(
         &self,
         start_id: &str,
@@ -1097,8 +1133,7 @@ impl GdriveBackend {
         resolve_terminal_target: bool,
         use_cache: bool,
         allow_l1: bool,
-        cached_ancestors: &mut Vec<(usize, String)>,
-        live_ancestors: &mut Vec<(usize, String, String, String)>,
+        trace: &mut AncestorTrace,
     ) -> Result<Option<ResolvedDriveNode>> {
         let scope = self.scope();
         let mut use_l1_cached: Option<bool> =
@@ -1131,7 +1166,7 @@ impl GdriveBackend {
                     warn!(dir_id = %cached_id, seg = %seg, "directory shortcut cycle detected");
                     return Ok(None);
                 }
-                cached_ancestors.push((idx, cached_id.clone()));
+                trace.cached.push((idx, cached_id.clone()));
                 parent_id = cached_id;
                 continue;
             }
@@ -1189,7 +1224,9 @@ impl GdriveBackend {
                 target.id
             } else if found.mime_type == FOLDER_MIME {
                 self.insert_dir_cache(&parent_id, seg, &found.id);
-                live_ancestors.push((idx, parent_id.clone(), (*seg).to_string(), found.id.clone()));
+                trace
+                    .live
+                    .push((idx, parent_id.clone(), (*seg).to_string(), found.id.clone()));
                 found.id
             } else {
                 return Ok(None);
@@ -1393,7 +1430,20 @@ impl GdriveBackend {
         Ok(())
     }
 
+    /// Delete one file, shortcut or empty folder.
+    ///
+    /// Drive's folder trash and delete are recursive, so a folder is only removed after
+    /// [`Self::ensure_folder_has_no_children`] found no child at all, including the ones
+    /// listings hide (native Google Docs, shortcuts to them, broken shortcuts, names that
+    /// cannot be represented). Items already in the trash do not count as children. A
+    /// child created between the check and the delete is still removed with the folder;
+    /// Drive offers no conditional folder delete.
     pub(super) async fn delete_impl(&self, path: &BackendPath) -> Result<()> {
+        if path.nfc_path.is_root() && path.node_id.is_none() {
+            return Err(Error::invalid_path(
+                "refusing to delete the Google Drive remote root folder",
+            ));
+        }
         let target = if let Some(nid) = &path.node_id {
             self.get_file_by_id(nid.as_str()).await?
         } else {
@@ -1406,8 +1456,119 @@ impl GdriveBackend {
             return Ok(());
         };
 
-        self.delete_node_by_id(&file.id, file.mime_type == FOLDER_MIME)
-            .await
+        let is_folder = file.mime_type == FOLDER_MIME;
+        if is_folder {
+            if file.id == self.inner.cfg.effective_root_id() {
+                return Err(Error::invalid_path(
+                    "refusing to delete the Google Drive remote root folder",
+                ));
+            }
+            self.ensure_folder_has_no_children(&file.id, path).await?;
+        }
+        self.delete_node_by_id(&file.id, is_folder).await
+    }
+
+    /// Fail with [`rship_core::ErrorKind::DirectoryNotEmpty`] if the folder `folder_id` has
+    /// any child in the current view (not trashed, or any trashed state under
+    /// `trashed_only`). The query carries no MIME-type, name or shortcut filter, so it
+    /// also sees the children listings hide.
+    pub(super) async fn ensure_folder_has_no_children(
+        &self,
+        folder_id: &str,
+        path: &BackendPath,
+    ) -> Result<()> {
+        let q = if self.inner.cfg.trashed_only {
+            format!("'{}' in parents", escape_query_literal(folder_id))
+        } else {
+            format!(
+                "'{}' in parents and trashed = false",
+                escape_query_literal(folder_id)
+            )
+        };
+        let mut page_token: Option<String> = None;
+        loop {
+            let url = self.build_children_probe_url(&q, page_token.as_deref())?;
+            let (_, _, body) = self
+                .control_request("files.list(children)", Method::GET, url, None, false, false)
+                .await?;
+            let page: ChildProbeResponse = serde_json::from_slice(&body)
+                .map_err(|e| Error::protocol(format!("decode files.list(children) JSON: {e}")))?;
+            if let Some(child) = page.files.first() {
+                return Err(Error::directory_not_empty(format!(
+                    "gdrive folder `{}` is not empty (contains `{}`); refusing a recursive delete",
+                    path.nfc_path, child.name
+                )));
+            }
+            if page.incomplete_search {
+                return Err(Error::protocol(format!(
+                    "Google Drive returned incompleteSearch=true while checking that folder `{}` is empty; refusing to delete it",
+                    path.nfc_path
+                )));
+            }
+            match page.next_page_token.filter(|t| !t.is_empty()) {
+                Some(tok) => page_token = Some(tok),
+                None => return Ok(()),
+            }
+        }
+    }
+
+    fn build_children_probe_url(&self, q: &str, page_token: Option<&str>) -> Result<String> {
+        let mut params: Vec<(&str, &str)> = vec![
+            ("q", q),
+            ("fields", "nextPageToken,incompleteSearch,files(id,name)"),
+            ("pageSize", "10"),
+            ("supportsAllDrives", "true"),
+        ];
+        if self.inner.cfg.is_app_data_folder() {
+            params.push(("spaces", "appDataFolder"));
+        } else {
+            params.push(("includeItemsFromAllDrives", "true"));
+        }
+        if let Some(drive_id) = &self.inner.cfg.shared_drive_id {
+            params.push(("corpora", "drive"));
+            params.push(("driveId", drive_id.as_str()));
+        }
+        if let Some(pt) = page_token {
+            params.push(("pageToken", pt));
+        }
+        self.api_url(&["files"], &params)
+    }
+
+    /// Fail with `NotFound` (or `PermissionDenied`) when the configured root folder or
+    /// Shared Drive does not exist, is not a folder, or is in the trash. My Drive
+    /// (`root`), `appDataFolder` and the virtual `shared_with_me` root always exist and
+    /// cost no request. Checked once per backend instance.
+    pub(super) async fn ensure_root_exists(&self) -> Result<()> {
+        let cfg = &self.inner.cfg;
+        let root_id = cfg.effective_root_id();
+        if cfg.shared_with_me || matches!(root_id, "root" | "appDataFolder") {
+            return Ok(());
+        }
+        if self.inner.root_verified.get().is_some() {
+            return Ok(());
+        }
+        match self.get_file_by_id_tolerating_403(root_id).await? {
+            ProbeFileOutcome::Found(f) => {
+                if f.mime_type != FOLDER_MIME {
+                    return Err(Error::not_found(format!(
+                        "gdrive remote root `{root_id}` is not a folder"
+                    )));
+                }
+                if f.trashed && !cfg.trashed_only {
+                    return Err(Error::not_found(format!(
+                        "gdrive remote root folder `{root_id}` is in the trash"
+                    )));
+                }
+                let _ = self.inner.root_verified.set(());
+                Ok(())
+            }
+            ProbeFileOutcome::NotFound => Err(Error::not_found(format!(
+                "gdrive remote root folder `{root_id}` does not exist"
+            ))),
+            ProbeFileOutcome::Forbidden => Err(Error::permission_denied(format!(
+                "gdrive remote root folder `{root_id}` is not accessible"
+            ))),
+        }
     }
 
     pub(super) async fn compute_hash_impl(

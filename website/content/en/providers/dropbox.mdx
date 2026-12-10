@@ -30,19 +30,27 @@ rship auth keyring-migrate
 rship about dbx:
 ```
 
+If your app has an App Secret, let rship prompt for it (run without flags for the full interactive setup) or pass it through `RSHIP_AUTH_DROPBOX_CLIENT_SECRET` or `--client-secret-file`. Avoid `--client-secret <VALUE>` and `--access-token <VALUE>` on the command line: the values end up in your shell history and are visible to other users in `ps`.
+
 ## Flags Reference (`rship auth dropbox`)
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `<REMOTE>` | — | Logical remote name (e.g. `dropbox`, `work-dbx`) |
 | `--client-id` | Interactive prompt | Dropbox App Key from the Dropbox App Console |
-| `--client-secret` | None | Optional App Secret (omit for pure public Desktop PKCE apps) |
+| `--client-secret` / `--client-secret-file` | None | Optional App Secret (omit for pure public Desktop PKCE apps), or a file to read it from (`-` reads stdin); also read from `RSHIP_AUTH_DROPBOX_CLIENT_SECRET` |
 | `--root-path` | `/` | Root folder path inside Dropbox (e.g. `/backups`) |
-| `--access-token` | None | Direct bearer token for non-interactive CI / testing |
+| `--access-token` / `--access-token-file` | None | Direct bearer token for non-interactive CI / testing, or a file to read it from; also read from `RSHIP_AUTH_DROPBOX_ACCESS_TOKEN` |
 
 ## Protocol Internals
 
 - **4 MiB block-aligned sessions**: Files `<= 4 MiB` upload via `/files/upload`. Larger files use `upload_session/start` + `append_v2` + `finish` with `48 MiB` default chunks (`12 × 4 MiB`, below Dropbox's `148 MiB` safe session limit). Every non-final chunk stays strictly aligned to `4 MiB`.
 - **`incorrect_offset` crash-resume recovery**: If an upload session restarts with an offset mismatch after a crash or network drop, `rship` reconciles the server's reported `correct_offset` directly and resumes from exact block boundaries without duplicating data.
 - **Native `dropbox_content_hash`**: Computes Dropbox's 4 MiB-block SHA-256 tree natively so `rship check` and dedupe verify bit-exact integrity without re-downloading files.
-- **Server-side copy & batch delete**: Uses `files/copy_v2` for fast remote copies and batched `delete_batch` calls during `rship sync` / `delete`.
+- **Server-side copy & batch delete**: Uses `files/copy_v2` for remote copies. Batch deletes look every path up first (16 at a time): files go into one `delete_batch` call, folders go through the checked single delete below, and paths that are already gone count as deleted.
+
+## Listing & Delete Safety
+
+- **A missing path is an error**: listing a path that does not exist, including a configured `--root-path`, fails with `NotFound` (exit code `3`) before anything is changed.
+- **Incomplete listings disable deletes**: an entry whose path cannot be represented or lies outside the root is reported as a listing error instead of being dropped. With `shared_folders = true` in the remote's config, a failed shared-folder listing (`sharing/list_folders`, now read past its first 1,000 entries) is also a listing error. Any of these makes `sync` skip deletes for the run.
+- **Folder deletes are never recursive**: Dropbox's `delete_v2` removes a folder with everything in it, while listings leave out files that cannot be downloaded (such as Google Docs and Paper documents). Before deleting a folder, rship lists it with `include_non_downloadable_files = true` and keeps it if anything is there. Dropbox has no non-recursive folder delete, so a file added in the short window between that check and the delete is removed with the folder.

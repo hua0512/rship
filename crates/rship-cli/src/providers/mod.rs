@@ -16,6 +16,7 @@
 mod bundle;
 mod filters;
 mod oauth;
+mod secret_sources;
 mod wizard;
 
 use anyhow::Result;
@@ -98,7 +99,8 @@ macro_rules! define_provider_registry {
             let _ = &*ctx;
             match action {
                 $(
-                    AuthAction::$variant(args) => {
+                    AuthAction::$variant(mut args) => {
+                        secret_sources::resolve_secret_files(&mut args)?;
                         define_provider_registry!(@save_oauth $mode, args, ctx);
                         #[cfg(feature = $feat)]
                         {
@@ -860,6 +862,10 @@ pub(super) fn test_transport_overrides() -> TransportOverrides {
         connect_timeout: None,
         stall_timeout: None,
         control_timeout: None,
+        long_control_timeout: None,
+        finalize_timeout: None,
+        data_total_timeout: None,
+        max_control_response: None,
         tps_limit: None,
         pool_max_idle_per_host: None,
         dump_mode: rship_transport::HttpDumpMode::None,

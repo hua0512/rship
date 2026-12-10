@@ -17,55 +17,138 @@
 //!   conflict exclusion, protected dirs, and `--max-delete` circuit breakers.
 
 use futures::StreamExt;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::warn;
 
-use crate::backend::{BackendPath, ListOptions};
-use crate::error::{ErrorKind, Result};
+use crate::backend::{BackendPath, EntryStream, ListOptions};
+use crate::error::Result;
 use crate::path::RelPath;
-use crate::planner::{PlanOptions, PlannedAction, plan_dst_only_item, plan_source_item};
-use crate::progress::{JobEventEmitter, TransferPhase};
-use crate::state::{
-    ConflictKind, JobRecord, JobStatus, SourceVersion, SyncConflict, SyncDiffIndex,
-};
-use crate::types::{Capabilities, Entry, EntryKind};
+use crate::planner::PlanOptions;
+use crate::state::{ConflictKind, JobRecord, SyncConflict, SyncDiffIndex};
+use crate::types::Entry;
 
-use super::super::diff::{DeleteSpillLog, DeleteTarget};
-use super::super::move_skips::{MoveSkipRunner, submit_move_skips};
-use super::super::pool::TransferWorkerPool;
-use super::super::task::TransferTask;
+use super::super::safety;
 use super::super::{
-    EngineConfig, MAX_OBSERVED_SRC_DIRS, MAX_REPORT_ERRORS, OBSERVE_BATCH_SIZE, PlannedMoveSkip,
-    ProtectedDirs, RunReport, TransferEngine, TransferErrorInfo, join_prefix,
-    needs_baseline_lookup, strip_raw_prefix, strip_rel_prefix,
+    EngineConfig, MAX_REPORT_ERRORS, OBSERVE_BATCH_SIZE, ProtectedDirs, RunReport, TransferEngine,
+    TransferErrorInfo, join_prefix, relative_to_prefix,
 };
-use super::{PageMkdirItem, resolve_final_status};
+use super::consumer::{FinishedPass, SourceItem, SourcePass};
+use super::delete::DeletePlan;
+use super::indexed::IndexObservation;
+use super::{RunCtx, deletes_allowed};
 
-/// Upper bound on in-memory destination entries held by the unordered pipelined fast path
-/// (~10-15 MiB worst case). Larger destinations seamlessly spill into `SyncDiffIndex`.
-const PIPELINE_MAX_DST_ENTRIES: usize = 65_536;
+/// Upper bound on in-memory destination entries held by the unordered pipelined fast path.
+/// Larger destinations spill into `SyncDiffIndex`.
+///
+/// Each entry costs about 300 bytes in the map (key, inline `Entry`, path and node-id
+/// strings), and the table doubles its bucket array at 7/8 load, briefly holding both
+/// arrays. `28_672` is 7/8 of `32_768` buckets, so the snapshot never grows past that
+/// bucket array: about 10 MiB resident. At the old `65_536` the map alone peaked at about
+/// 44 MiB during its last doubling, which pushed a warm local sync of 100,000 files to
+/// 80 MiB peak RSS.
+pub(super) const PIPELINE_MAX_DST_ENTRIES: usize = 28_672;
 /// Maximum immediately-ready source entries coalesced into one baseline/mkdir/transfer batch.
 const PIPELINE_BATCH_SIZE: usize = 128;
 
+/// The destination of a pipelined run, observed in memory.
+pub(super) struct DstSnapshot {
+    /// Destination entries by path; the source pass removes every entry it pairs, so what
+    /// remains at the end is destination-only.
+    map: HashMap<RelPath, Entry>,
+    /// Paths several destination entries share.
+    conflicts: Vec<SyncConflict>,
+    side: DstSide,
+}
+
+/// What observing the destination learned besides its entries.
+#[derive(Default)]
+struct DstSide {
+    ok: bool,
+    errs: Vec<TransferErrorInfo>,
+    /// Destination files that pass the filter (`--max-delete-percent`, high-delete notice).
+    observed_files: u64,
+    /// Directories that hold an entry the filter excluded or pruned.
+    keep: ProtectedDirs,
+}
+
+impl DstSide {
+    fn failed(errs: Vec<TransferErrorInfo>, keep: ProtectedDirs) -> Self {
+        Self {
+            ok: false,
+            errs,
+            observed_files: 0,
+            keep,
+        }
+    }
+
+    /// Admit one listed destination entry (already relative to the sync root), counting
+    /// the files that pass the filter.
+    fn admit(&mut self, cfg: &EngineConfig, scan_started_ns: i64, entry: &Entry) -> bool {
+        if !safety::admit_dst_entry(&cfg.filter, entry, &mut self.keep) {
+            return false;
+        }
+        if safety::is_observed_dst_file(&cfg.filter, entry, scan_started_ns) {
+            self.observed_files += 1;
+        }
+        true
+    }
+
+    /// Record a listing error: the destination was not fully observed.
+    fn listing_error(&mut self, dst_name: &str, err: &crate::Error) {
+        self.ok = false;
+        if self.errs.len() < MAX_REPORT_ERRORS {
+            self.errs.push(TransferErrorInfo::from_error_with_message(
+                None,
+                err,
+                format!("observe `{dst_name}` error: {err}"),
+            ));
+        }
+    }
+
+    /// Record a failed write into the run's index: the destination was not fully observed.
+    fn index_error(&mut self, err: &crate::Error, what: &str) {
+        self.ok = false;
+        self.errs.push(TransferErrorInfo::from_error_with_message(
+            None,
+            err,
+            format!("sync index {what} failed: {err}"),
+        ));
+    }
+}
+
 pub(super) enum DstPipelineLoad {
-    InMemory {
-        dst_map: HashMap<RelPath, Entry>,
-        dst_conflicts: Vec<SyncConflict>,
-        dst_ok: bool,
-        dst_errs: Vec<TransferErrorInfo>,
-        observed_dst_files: u64,
-        protected_dst_dirs: ProtectedDirs,
-    },
-    SpilledToIndex {
-        src_ok: bool,
-        src_errs: Vec<TransferErrorInfo>,
-        dst_ok: bool,
-        dst_errs: Vec<TransferErrorInfo>,
-        observed_dst_files: u64,
-        protected_dst_dirs: ProtectedDirs,
-    },
+    InMemory(DstSnapshot),
+    /// The destination outgrew [`PIPELINE_MAX_DST_ENTRIES`]: both sides were observed into
+    /// the run's index, and the indexed strategy takes over.
+    SpilledToIndex(IndexObservation),
+}
+
+/// The source listing of a pipelined run, as it streams.
+struct SrcListing {
+    ok: bool,
+    /// Listing errors reported so far (at most [`MAX_REPORT_ERRORS`]).
+    err_count: usize,
+    /// Pure-ASCII entries ready for dispatch.
+    batch: Vec<Entry>,
+    /// Non-ASCII / NFD entries waiting for listing EOF (exact NFC collision detection).
+    /// They are buffered in at most `OBSERVE_BATCH_SIZE` entries and then flushed into the
+    /// run's `SyncDiffIndex`, which spills to disk on large trees, so a tree of millions
+    /// of CJK names never sits in RAM.
+    deferred: Vec<Entry>,
+    deferred_total: usize,
+    /// No index write of deferred entries failed.
+    deferred_ok: bool,
+    eof: bool,
+}
+
+/// The state of a pipelined source pass shared by its phases.
+struct PipelineState<'a> {
+    /// Holds the deferred non-ASCII / NFD source entries.
+    index: &'a Arc<dyn SyncDiffIndex>,
+    dst_map: HashMap<RelPath, Entry>,
+    conflict_paths: HashSet<RelPath>,
+    keep: ProtectedDirs,
 }
 
 impl TransferEngine {
@@ -78,56 +161,46 @@ impl TransferEngine {
         scan_started_ns: i64,
         index: &Arc<dyn SyncDiffIndex>,
     ) -> DstPipelineLoad {
-        let mut dst_errs = Vec::new();
-        let mut dst_ok = true;
-        let mut observed_dst_files = 0u64;
-        let mut protected_dst_dirs = ProtectedDirs::default();
-        let list_opts = ListOptions::recursive()
-            .with_prefer_full_sync(crate::engine::mode_prefers_full_sync(cfg.mode))
-            .with_filter_pruning(&cfg.filter, &cfg.dst_prefix);
+        let pruned_dst_dirs = safety::PrunedDirSink::default();
+        let list_opts = pruned_dst_dirs.list_options(
+            &cfg.filter,
+            &cfg.dst_prefix,
+            crate::engine::mode_prefers_full_sync(cfg.mode),
+        );
+        let in_memory = |map, conflicts, side| {
+            DstPipelineLoad::InMemory(DstSnapshot {
+                map,
+                conflicts,
+                side,
+            })
+        };
         let stream_res = tokio::select! {
             biased;
             () = self.cancel.cancelled() => {
-                return DstPipelineLoad::InMemory {
-                    dst_map: HashMap::new(),
-                    dst_conflicts: Vec::new(),
-                    dst_ok: false,
-                    dst_errs,
-                    observed_dst_files: 0,
-                    protected_dst_dirs,
-                };
+                return in_memory(HashMap::new(), Vec::new(), DstSide::failed(Vec::new(), ProtectedDirs::default()));
             }
-            res = self.dst.list_with_options(&cfg.dst_prefix, &list_opts) => res,
+            res = safety::list_dst_root(&self.dst, &cfg.dst_prefix, &list_opts) => res,
         };
         let mut stream = match stream_res {
             Ok(s) => s,
-            Err(e) if self.dst.kind() == "local" && e.kind == ErrorKind::NotFound => {
-                return DstPipelineLoad::InMemory {
-                    dst_map: HashMap::new(),
-                    dst_conflicts: Vec::new(),
-                    dst_ok: true,
-                    dst_errs,
-                    observed_dst_files: 0,
-                    protected_dst_dirs,
-                };
-            }
             Err(e) => {
-                dst_errs.push(TransferErrorInfo::from_error_with_message(
+                let err = TransferErrorInfo::from_error_with_message(
                     None,
                     &e,
                     format!("list `{}` failed: {e}", self.dst.name()),
-                ));
-                return DstPipelineLoad::InMemory {
-                    dst_map: HashMap::new(),
-                    dst_conflicts: Vec::new(),
-                    dst_ok: false,
-                    dst_errs,
-                    observed_dst_files: 0,
-                    protected_dst_dirs,
-                };
+                );
+                return in_memory(
+                    HashMap::new(),
+                    Vec::new(),
+                    DstSide::failed(vec![err], ProtectedDirs::default()),
+                );
             }
         };
 
+        let mut side = DstSide {
+            ok: true,
+            ..DstSide::default()
+        };
         let mut dst_map: HashMap<RelPath, Entry> = HashMap::new();
         let mut dst_dup_counts: HashMap<RelPath, usize> = HashMap::new();
         let mut dst_extra_dups: Vec<Entry> = Vec::new();
@@ -138,7 +211,7 @@ impl TransferEngine {
             let item = tokio::select! {
                 biased;
                 () = &mut cancelled => {
-                    dst_ok = false;
+                    side.ok = false;
                     break;
                 }
                 next = stream.next() => match next {
@@ -146,191 +219,65 @@ impl TransferEngine {
                     None => break,
                 },
             };
-            match item {
-                Ok(mut entry) => {
-                    if !cfg.dst_prefix.is_root() {
-                        let old_raw = entry.raw_path.take();
-                        if let Some(rel) = strip_rel_prefix(&entry.nfc_path, &cfg.dst_prefix) {
-                            entry.nfc_path = rel;
-                        } else {
-                            continue;
-                        }
-                        if let Some(raw_full) = old_raw
-                            && let Some(raw_rel) =
-                                strip_raw_prefix(&raw_full, cfg.dst_prefix.as_str())
-                        {
-                            entry.set_raw_path(&raw_rel);
-                        }
-                    }
-                    if entry.nfc_path.is_root() {
-                        continue;
-                    }
-                    if !cfg.filter.matches_entry(&entry, scan_started_ns) {
-                        protected_dst_dirs.protect_ancestors(&entry.nfc_path);
-                        continue;
-                    }
-                    if entry.kind == EntryKind::File {
-                        observed_dst_files += 1;
-                    }
-                    if dst_map.len() >= PIPELINE_MAX_DST_ENTRIES {
-                        // Destination is large: spill buffered entries + remaining stream into
-                        // `SyncDiffIndex` while concurrently observing `src` into `index`!
-                        let mut initial_spill =
-                            Vec::with_capacity(dst_map.len() + dst_extra_dups.len() + 1);
-                        initial_spill.extend(dst_map.into_values());
-                        initial_spill.extend(dst_extra_dups);
-                        initial_spill.push(entry);
-
-                        let dst_prefix = cfg.dst_prefix.clone();
-                        let filter = cfg.filter.clone();
-                        let index_dst = index.clone();
-                        let dst_name = self.dst.name().to_string();
-                        let cancel_dst = self.cancel.clone();
-
-                        let finish_dst = async move {
-                            let mut batch = Vec::with_capacity(OBSERVE_BATCH_SIZE);
-                            for e in initial_spill {
-                                batch.push(e);
-                                if batch.len() >= OBSERVE_BATCH_SIZE {
-                                    let flush = std::mem::replace(
-                                        &mut batch,
-                                        Vec::with_capacity(OBSERVE_BATCH_SIZE),
-                                    );
-                                    if let Err(err) = index_dst.insert_dst_batch(flush).await {
-                                        dst_errs.push(TransferErrorInfo::from_error_with_message(
-                                            None,
-                                            &err,
-                                            format!("sync index insert failed: {err}"),
-                                        ));
-                                        dst_ok = false;
-                                        return (
-                                            dst_ok,
-                                            observed_dst_files,
-                                            dst_errs,
-                                            protected_dst_dirs,
-                                        );
-                                    }
-                                }
-                            }
-                            while let Some(it) = stream.next().await {
-                                if cancel_dst.is_cancelled() {
-                                    dst_ok = false;
-                                    break;
-                                }
-                                match it {
-                                    Ok(mut e) => {
-                                        if !dst_prefix.is_root() {
-                                            let old_raw = e.raw_path.take();
-                                            if let Some(rel) =
-                                                strip_rel_prefix(&e.nfc_path, &dst_prefix)
-                                            {
-                                                e.nfc_path = rel;
-                                            } else {
-                                                continue;
-                                            }
-                                            if let Some(raw_full) = old_raw
-                                                && let Some(raw_rel) =
-                                                    strip_raw_prefix(&raw_full, dst_prefix.as_str())
-                                            {
-                                                e.set_raw_path(&raw_rel);
-                                            }
-                                        }
-                                        if e.nfc_path.is_root() {
-                                            continue;
-                                        }
-                                        if !filter.matches_entry(&e, scan_started_ns) {
-                                            protected_dst_dirs.protect_ancestors(&e.nfc_path);
-                                            continue;
-                                        }
-                                        if e.kind == EntryKind::File {
-                                            observed_dst_files += 1;
-                                        }
-                                        batch.push(e);
-                                        if batch.len() >= OBSERVE_BATCH_SIZE {
-                                            let flush = std::mem::replace(
-                                                &mut batch,
-                                                Vec::with_capacity(OBSERVE_BATCH_SIZE),
-                                            );
-                                            if let Err(err) =
-                                                index_dst.insert_dst_batch(flush).await
-                                            {
-                                                dst_errs.push(
-                                                    TransferErrorInfo::from_error_with_message(
-                                                        None,
-                                                        &err,
-                                                        format!("sync index insert failed: {err}"),
-                                                    ),
-                                                );
-                                                dst_ok = false;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    Err(err) => {
-                                        dst_ok = false;
-                                        if dst_errs.len() < MAX_REPORT_ERRORS {
-                                            dst_errs.push(
-                                                TransferErrorInfo::from_error_with_message(
-                                                    None,
-                                                    &err,
-                                                    format!("observe `{dst_name}` error: {err}"),
-                                                ),
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                            if !batch.is_empty()
-                                && let Err(err) = index_dst.insert_dst_batch(batch).await
-                            {
-                                dst_errs.push(TransferErrorInfo::from_error_with_message(
-                                    None,
-                                    &err,
-                                    format!("sync index flush failed: {err}"),
-                                ));
-                                dst_ok = false;
-                            }
-                            (dst_ok, observed_dst_files, dst_errs, protected_dst_dirs)
-                        };
-
-                        let ((src_ok, _, src_errs, _), (d_ok, d_files, d_errs, prot_d)) = tokio::join!(
-                            self.observe_side(
-                                &self.src,
-                                &cfg.src_prefix,
-                                cfg,
-                                scan_started_ns,
-                                true,
-                                index,
-                            ),
-                            finish_dst,
-                        );
-                        return DstPipelineLoad::SpilledToIndex {
-                            src_ok,
-                            src_errs,
-                            dst_ok: d_ok,
-                            dst_errs: d_errs,
-                            observed_dst_files: d_files,
-                            protected_dst_dirs: prot_d,
-                        };
-                    }
-
-                    if dst_map.contains_key(&entry.nfc_path) {
-                        *dst_dup_counts.entry(entry.nfc_path.clone()).or_insert(1) += 1;
-                        dst_extra_dups.push(entry);
-                    } else {
-                        dst_map.insert(entry.nfc_path.clone(), entry);
-                    }
-                }
+            let entry = match item {
+                Ok(entry) => entry,
                 Err(e) => {
-                    dst_ok = false;
-                    if dst_errs.len() < MAX_REPORT_ERRORS {
-                        dst_errs.push(TransferErrorInfo::from_error_with_message(
-                            None,
-                            &e,
-                            format!("observe `{}` error: {e}", self.dst.name()),
-                        ));
-                    }
+                    side.listing_error(self.dst.name(), &e);
+                    continue;
                 }
+            };
+            let Some(entry) = relative_to_prefix(entry, &cfg.dst_prefix) else {
+                continue;
+            };
+            // Path rules here; entry-attribute rules after pairing (see
+            // `safety::admit_source_entry` / `safety::plan_dst_only`).
+            if !side.admit(cfg, scan_started_ns, &entry) {
+                continue;
+            }
+            if dst_map.len() >= PIPELINE_MAX_DST_ENTRIES {
+                // Destination is large: spill buffered entries + remaining stream into
+                // `SyncDiffIndex` while concurrently observing `src` into `index`.
+                // The buffered entries are moved out of the map batch by batch, never
+                // copied into a second full-size buffer next to it.
+                let initial_spill = dst_map
+                    .into_values()
+                    .chain(dst_extra_dups)
+                    .chain(std::iter::once(entry));
+                let ((src_ok, _, src_errs, _), mut side) = tokio::join!(
+                    self.observe_side(
+                        &self.src,
+                        &cfg.src_prefix,
+                        cfg,
+                        scan_started_ns,
+                        true,
+                        index
+                    ),
+                    self.spill_dst_into_index(
+                        cfg,
+                        scan_started_ns,
+                        index,
+                        initial_spill,
+                        stream,
+                        side
+                    ),
+                );
+                side.keep.absorb(pruned_dst_dirs.take());
+                return DstPipelineLoad::SpilledToIndex(IndexObservation {
+                    src_ok,
+                    src_errs,
+                    dst_ok: side.ok,
+                    dst_errs: side.errs,
+                    dst_known: side.ok,
+                    observed_dst_files: side.observed_files,
+                    protected_dst_dirs: side.keep,
+                });
+            }
+
+            if dst_map.contains_key(&entry.nfc_path) {
+                *dst_dup_counts.entry(entry.nfc_path.clone()).or_insert(1) += 1;
+                dst_extra_dups.push(entry);
+            } else {
+                dst_map.insert(entry.nfc_path.clone(), entry);
             }
         }
 
@@ -342,515 +289,399 @@ impl TransferEngine {
                 kind: ConflictKind::DuplicateDestinationName,
             })
             .collect();
+        side.keep.absorb(pruned_dst_dirs.take());
+        in_memory(dst_map, dst_conflicts, side)
+    }
 
-        DstPipelineLoad::InMemory {
-            dst_map,
-            dst_conflicts,
-            dst_ok,
-            dst_errs,
-            observed_dst_files,
-            protected_dst_dirs,
+    /// Move the destination entries read so far (`initial`) and the rest of the listing
+    /// into `index`, in batches of [`OBSERVE_BATCH_SIZE`].
+    async fn spill_dst_into_index(
+        &self,
+        cfg: &EngineConfig,
+        scan_started_ns: i64,
+        index: &Arc<dyn SyncDiffIndex>,
+        initial: impl Iterator<Item = Entry>,
+        mut stream: EntryStream,
+        mut side: DstSide,
+    ) -> DstSide {
+        let mut batch = Vec::with_capacity(OBSERVE_BATCH_SIZE);
+        for e in initial {
+            batch.push(e);
+            if batch.len() >= OBSERVE_BATCH_SIZE {
+                let flush = std::mem::replace(&mut batch, Vec::with_capacity(OBSERVE_BATCH_SIZE));
+                if let Err(err) = index.insert_dst_batch(flush).await {
+                    side.index_error(&err, "insert");
+                    return side;
+                }
+            }
         }
+        while let Some(it) = stream.next().await {
+            if self.cancel.is_cancelled() {
+                side.ok = false;
+                break;
+            }
+            let entry = match it {
+                Ok(entry) => entry,
+                Err(err) => {
+                    side.listing_error(self.dst.name(), &err);
+                    continue;
+                }
+            };
+            let Some(entry) = relative_to_prefix(entry, &cfg.dst_prefix) else {
+                continue;
+            };
+            if !side.admit(cfg, scan_started_ns, &entry) {
+                continue;
+            }
+            batch.push(entry);
+            if batch.len() >= OBSERVE_BATCH_SIZE {
+                let flush = std::mem::replace(&mut batch, Vec::with_capacity(OBSERVE_BATCH_SIZE));
+                if let Err(err) = index.insert_dst_batch(flush).await {
+                    side.index_error(&err, "insert");
+                    break;
+                }
+            }
+        }
+        if !batch.is_empty()
+            && let Err(err) = index.insert_dst_batch(batch).await
+        {
+            side.index_error(&err, "flush");
+        }
+        side
     }
 
     /// Pipelined unordered transfer execution: streams source entries directly into
     /// `TransferWorkerPool` against an in-memory destination snapshot so transfers begin
     /// immediately while `src` listing is still running.
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn run_pipelined_unordered(
         &self,
-        cfg: &EngineConfig,
-        pair_key: &str,
-        scan_started_ns: i64,
-        will_delete: bool,
-        base_files_done: u64,
-        base_bytes_done: u64,
-        src_caps: &Capabilities,
-        dst_caps: &Capabilities,
-        mut dst_map: HashMap<RelPath, Entry>,
-        dst_conflicts: Vec<SyncConflict>,
-        dst_ok: bool,
-        dst_errs: Vec<TransferErrorInfo>,
-        observed_dst_files: u64,
-        protected_dst_dirs: ProtectedDirs,
+        ctx: &RunCtx<'_>,
+        snapshot: DstSnapshot,
         index: &Arc<dyn SyncDiffIndex>,
-        emitter: &JobEventEmitter,
         job: &mut JobRecord,
         report: &mut RunReport,
-    ) -> Result<RunReport> {
-        report.dst_observation_complete = dst_ok;
-        for info in dst_errs {
-            if let Some(p) = &self.progress {
-                p.inc_errors();
-            }
-            emitter.emit_error(info.clone());
-            report.push_error(info);
+    ) -> Result<()> {
+        let cfg = ctx.cfg;
+        let DstSnapshot {
+            map: dst_map,
+            conflicts: dst_conflicts,
+            side,
+        } = snapshot;
+        report.dst_observation_complete = side.ok;
+        for info in side.errs {
+            self.report_error(ctx.emitter, report, info);
         }
 
         if self.cancel.is_cancelled() {
-            report.cancelled = true;
-            self.finish_job(job, JobStatus::Paused, cfg.dry_run).await?;
-            return Ok(std::mem::take(report));
+            return self.pause_job(ctx, None, job, report).await;
+        }
+        // Unknown is not absent: a source entry whose destination counterpart the failed
+        // listing missed would be transferred as new, over whatever is there.
+        if !side.ok {
+            warn!("skipping transfers because the destination could not be listed completely");
+            return self.complete_job(ctx, None, job, report).await;
         }
 
-        let mut conflict_paths: HashSet<RelPath> =
-            dst_conflicts.iter().map(|c| c.nfc_path.clone()).collect();
+        let mut state = PipelineState {
+            index,
+            dst_map,
+            conflict_paths: dst_conflicts.iter().map(|c| c.nfc_path.clone()).collect(),
+            keep: side.keep,
+        };
         for c in dst_conflicts {
-            emitter.emit_conflict(c.clone());
+            state.keep.protect_ancestors(&c.nfc_path);
+            ctx.emitter.emit_conflict(c.clone());
             report.push_conflict(c);
         }
 
         let bwlimit = cfg.build_bwlimit(&self.clock)?;
-        let mut active_ops = self.load_active_ops_for_pair(cfg).await?;
-        let worker_pool = TransferWorkerPool::spawn(
-            self,
-            cfg,
-            pair_key,
-            src_caps,
-            dst_caps,
-            emitter,
-            bwlimit.clone(),
-            None,
-            None,
-        )?;
-
-        let mut move_skips = MoveSkipRunner::spawn_for(self, cfg, None, emitter);
-        let planned_files_total = Arc::new(AtomicU64::new(base_files_done));
-        let planned_bytes_total = Arc::new(AtomicU64::new(base_bytes_done));
-        let mut heartbeat_handle = Some(self.spawn_job_heartbeat(
-            job,
-            &worker_pool,
-            planned_files_total.clone(),
-            planned_bytes_total.clone(),
-            base_files_done,
-            base_bytes_done,
-            None,
-        ));
-
+        let plan_opts = PlanOptions {
+            delete: ctx.will_delete,
+            max_delete: cfg.max_delete,
+            checksum_mode: cfg.checksum,
+            force_type_replace: cfg.force_type_replace,
+            scan_started_unix_ns: ctx.scan_started_ns,
+            // Completeness is strictly checked before Phase 3 deletions below.
+            src_observation_complete: true,
+            dst_observation_complete: side.ok,
+        };
+        let mut pass = SourcePass::start(self, ctx, job, plan_opts, bwlimit.clone(), None).await?;
         if let Some(p) = &self.progress {
             p.set_totals_discovered(false);
         }
 
-        let plan_opts = PlanOptions {
-            delete: will_delete,
-            max_delete: cfg.max_delete,
-            checksum_mode: cfg.checksum,
-            force_type_replace: cfg.force_type_replace,
-            scan_started_unix_ns: scan_started_ns,
-            // Completeness is strictly checked before Phase 3 deletions below.
-            src_observation_complete: true,
-            dst_observation_complete: dst_ok,
+        let mut src = SrcListing {
+            ok: true,
+            err_count: 0,
+            batch: Vec::with_capacity(PIPELINE_BATCH_SIZE),
+            deferred: Vec::new(),
+            deferred_total: 0,
+            deferred_ok: true,
+            eof: false,
         };
-
-        let mtime_tolerance_ns =
-            i64::try_from(src_caps.effective_mtime_tolerance(dst_caps).as_nanos())
-                .unwrap_or(i64::MAX);
-        let mkdir_conc = cfg.transfers.clamp(1, 8);
-        let mut observed_src_dirs: BTreeMap<usize, Vec<BackendPath>> = BTreeMap::new();
-        let mut observed_src_dirs_count = 0usize;
-        let mut src_ok = true;
-        let mut src_err_count = 0usize;
-        // Set when the worker pool stops accepting tasks (every worker exited): listing stops
-        // early, so the source was NOT fully observed and Phase 3 deletes must not run.
-        let mut producer_closed = false;
-
         let producer_res: Result<()> = async {
-            let list_opts = ListOptions::recursive()
-                .with_prefer_full_sync(crate::engine::mode_prefers_full_sync(cfg.mode))
-                .with_filter_pruning(&cfg.filter, &cfg.src_prefix);
-            let src_stream_res = tokio::select! {
-                biased;
-                () = self.cancel.cancelled() => {
-                    src_ok = false;
-                    return Ok(());
-                }
-                res = self.src.list_with_options(&cfg.src_prefix, &list_opts) => res,
-            };
-            let mut src_stream = match src_stream_res {
-                Ok(s) => s,
-                Err(e) => {
-                    src_ok = false;
-                    if let Some(p) = &self.progress {
-                        p.inc_errors();
-                    }
-                    let info = TransferErrorInfo::from_error_with_message(
-                        None,
-                        &e,
-                        format!("list `{}` failed: {e}", self.src.name()),
-                    );
-                    emitter.emit_error(info.clone());
-                    report.push_error(info);
-                    return Ok(());
-                }
-            };
-
-            // Non-ASCII / NFD entries wait for listing EOF (exact NFC collision detection).
-            // They are buffered in at most `OBSERVE_BATCH_SIZE` entries and then flushed into
-            // the run's `SyncDiffIndex`, which spills to disk on large trees, so a tree of
-            // millions of CJK names never sits in RAM.
-            let mut deferred_non_ascii: Vec<Entry> = Vec::new();
-            let mut deferred_total = 0usize;
-            let mut deferred_ok = true;
-            let mut batch: Vec<Entry> = Vec::with_capacity(PIPELINE_BATCH_SIZE);
-            let mut src_eof = false;
-
-            let cancelled = self.cancel.cancelled();
-            tokio::pin!(cancelled);
-            while !self.cancel.is_cancelled() && !producer_closed && !src_eof {
-                batch.clear();
-                let first = tokio::select! {
-                    biased;
-                    () = &mut cancelled => {
-                        src_ok = false;
-                        break;
-                    }
-                    item = src_stream.next() => item,
-                };
-                let Some(first_item) = first else {
-                    break;
-                };
-
-                self.ingest_pipelined_src_item(
-                    first_item,
-                    cfg,
-                    scan_started_ns,
-                    &mut batch,
-                    &mut deferred_non_ascii,
-                    &mut src_ok,
-                    &mut src_err_count,
-                    emitter,
-                    report,
-                );
-
-                // Drain additional immediately-ready source entries without blocking when the
-                // underlying listing stream is waiting on network/disk I/O, so transfers begin
-                // immediately while slow listings continue in the background.
-                while batch.len() < PIPELINE_BATCH_SIZE
-                    && deferred_non_ascii.len() < OBSERVE_BATCH_SIZE
-                {
-                    if self.cancel.is_cancelled() {
-                        src_ok = false;
-                        break;
-                    }
-                    tokio::select! {
-                        biased;
-                        item = src_stream.next() => {
-                            match item {
-                                Some(it) => {
-                                    self.ingest_pipelined_src_item(
-                                        it,
-                                        cfg,
-                                        scan_started_ns,
-                                        &mut batch,
-                                        &mut deferred_non_ascii,
-                                        &mut src_ok,
-                                        &mut src_err_count,
-                                        emitter,
-                                        report,
-                                    );
-                                }
-                                None => {
-                                    src_eof = true;
-                                    break;
-                                }
-                            }
-                        }
-                        () = std::future::ready(()) => {
-                            break;
-                        }
-                    }
-                }
-
-                if !batch.is_empty() {
-                    producer_closed = self
-                        .dispatch_pipelined_batch(
-                            &mut batch,
-                            cfg,
-                            pair_key,
-                            scan_started_ns,
-                            mtime_tolerance_ns,
-                            mkdir_conc,
-                            src_caps,
-                            dst_caps,
-                            &plan_opts,
-                            &mut dst_map,
-                            &mut active_ops,
-                            &conflict_paths,
-                            &mut observed_src_dirs,
-                            &mut observed_src_dirs_count,
-                            &worker_pool,
-                            move_skips.as_ref(),
-                            bwlimit.as_ref(),
-                            &planned_files_total,
-                            &planned_bytes_total,
-                            emitter,
-                            job,
-                            report,
-                        )
-                        .await?;
-                }
-                if deferred_non_ascii.len() >= OBSERVE_BATCH_SIZE {
-                    deferred_total += deferred_non_ascii.len();
-                    self.flush_deferred_to_index(
-                        index,
-                        &mut deferred_non_ascii,
-                        &mut deferred_ok,
-                        &mut src_ok,
-                        emitter,
-                        report,
-                    )
-                    .await;
-                }
-            }
-
-            // Reconcile any deferred non-ASCII / NFD entries once source listing has reached EOF,
-            // guaranteeing exact Unicode NFC collision detection before uploading them.
-            deferred_total += deferred_non_ascii.len();
-            if deferred_total > 0 {
-                self.flush_deferred_to_index(
-                    index,
-                    &mut deferred_non_ascii,
-                    &mut deferred_ok,
-                    &mut src_ok,
-                    emitter,
-                    report,
-                )
-                .await;
-            }
-            if deferred_total > 0 && deferred_ok && !self.cancel.is_cancelled() && !producer_closed
-            {
-                // The index only holds deferred source entries (the destination snapshot is
-                // in `dst_map`), so its conflicts are exactly the source NFC/duplicate
-                // collisions among deferred names.
-                for conflict in index
-                    .finalize_and_detect_conflicts(dst_caps.case_sensitive)
-                    .await?
-                {
-                    conflict_paths.insert(conflict.nfc_path.clone());
-                    emitter.emit_conflict(conflict.clone());
-                    report.push_conflict(conflict);
-                }
-
-                let mut after_id = 0i64;
-                loop {
-                    if self.cancel.is_cancelled() || producer_closed {
-                        break;
-                    }
-                    let page = index.next_src_page(after_id, PIPELINE_BATCH_SIZE).await?;
-                    if page.is_empty() {
-                        break;
-                    }
-                    let mut ready: Vec<Entry> = Vec::with_capacity(page.len());
-                    for row in page {
-                        after_id = row.row_id;
-                        let Some(e) = row.src else { continue };
-                        if conflict_paths.contains(&e.nfc_path) {
-                            continue;
-                        }
-                        // Rare singleton contraction to ASCII (e.g., Kelvin `U+212A` -> `'K'`):
-                        // verify no distinct ASCII sibling exists on source before transferring.
-                        if e.has_distinct_raw_path() && e.nfc_path.as_str().is_ascii() {
-                            let ascii_bp =
-                                BackendPath::from_rel(join_prefix(&cfg.src_prefix, &e.nfc_path)?);
-                            if let Ok(Some(live)) = self.src.stat(&ascii_bp).await
-                                && live.raw_path() != e.raw_path()
-                            {
-                                let conflict = SyncConflict {
-                                    detail: format!(
-                                        "source entry `{}` collides under Unicode NFC with `{}`",
-                                        e.raw_path(),
-                                        e.nfc_path
-                                    ),
-                                    nfc_path: e.nfc_path.clone(),
-                                    kind: ConflictKind::UnicodeNfcCollision,
-                                };
-                                conflict_paths.insert(e.nfc_path);
-                                emitter.emit_conflict(conflict.clone());
-                                report.push_conflict(conflict);
-                                continue;
-                            }
-                        }
-                        ready.push(e);
-                    }
-                    if ready.is_empty() {
-                        continue;
-                    }
-                    producer_closed = self
-                        .dispatch_pipelined_batch(
-                            &mut ready,
-                            cfg,
-                            pair_key,
-                            scan_started_ns,
-                            mtime_tolerance_ns,
-                            mkdir_conc,
-                            src_caps,
-                            dst_caps,
-                            &plan_opts,
-                            &mut dst_map,
-                            &mut active_ops,
-                            &conflict_paths,
-                            &mut observed_src_dirs,
-                            &mut observed_src_dirs_count,
-                            &worker_pool,
-                            move_skips.as_ref(),
-                            bwlimit.as_ref(),
-                            &planned_files_total,
-                            &planned_bytes_total,
-                            emitter,
-                            job,
-                            report,
-                        )
-                        .await?;
-                }
-            }
-
-            Ok(())
+            self.stream_source_into_pass(ctx, &mut src, &mut pass, &mut state, job, report)
+                .await?;
+            self.dispatch_deferred_source(ctx, &mut src, &mut pass, &mut state, job, report)
+                .await
         }
         .await;
-
         if let Err(err) = producer_res {
-            if let Some(runner) = move_skips.take() {
-                runner.abort().await;
-            }
-            if let Some(hb) = heartbeat_handle.take() {
-                hb.abort_and_await().await;
-            }
-            let (done_files, done_bytes) = worker_pool.progress_counters();
-            worker_pool.abort_and_join().await;
-            job.files_done = base_files_done.saturating_add(done_files.load(Ordering::Relaxed));
-            job.bytes_done = base_bytes_done.saturating_add(done_bytes.load(Ordering::Relaxed));
+            pass.abort(job).await;
             return Err(err);
         }
 
         if let Some(p) = &self.progress {
             p.set_totals_discovered(true);
         }
-        report.src_observation_complete = src_ok && !producer_closed && !self.cancel.is_cancelled();
+        // Set when the worker pool stops accepting tasks (every worker exited): listing
+        // stopped early, so the source was NOT fully observed and Phase 3 deletes must not
+        // run.
+        report.src_observation_complete =
+            src.ok && !pass.is_closed() && !self.cancel.is_cancelled();
 
-        worker_pool.finish(report).await;
-        if let Some(runner) = move_skips.take() {
-            runner.finish(report).await;
-        }
-        if let Some(hb) = heartbeat_handle.take() {
-            hb.abort_and_await().await;
-        }
-        job.files_done = base_files_done.saturating_add(report.files_transferred);
-        job.bytes_done = base_bytes_done.saturating_add(report.bytes_transferred);
-        self.set_phase(emitter, TransferPhase::Finalizing);
-
-        if !cfg.dry_run {
-            self.fence.drain().await?;
-        }
-
-        self.cleanup_empty_src_dirs(cfg, observed_src_dirs, mkdir_conc, report)
-            .await;
-
-        if self.cancel.is_cancelled() {
-            report.cancelled = true;
-            self.finish_job(job, JobStatus::Paused, cfg.dry_run).await?;
-            return Ok(std::mem::take(report));
+        let FinishedPass {
+            observed_src_dirs, ..
+        } = pass.finish(job, report).await;
+        if !self
+            .end_transfers(ctx, observed_src_dirs, None, job, report)
+            .await?
+        {
+            return Ok(());
         }
 
         // Phase 3: `--delete-after` over remaining unmatched destination entries (STRICTLY gated
         // on complete observation on BOTH sides + zero transfer errors + `--max-delete`).
-        if will_delete
-            && report.src_observation_complete
-            && report.dst_observation_complete
-            && report.errors.is_empty()
-        {
-            let mut delete_files_log = DeleteSpillLog::new(cfg.scratch_dir.clone());
-            let mut delete_dirs_logs: BTreeMap<usize, DeleteSpillLog> = BTreeMap::new();
-            let mut planned_deletes: u64 = 0;
-            let mut planned_file_deletes: u64 = 0;
-            let delete_plan_opts = PlanOptions {
-                delete: true,
-                max_delete: cfg.max_delete,
-                checksum_mode: cfg.checksum,
-                force_type_replace: cfg.force_type_replace,
-                scan_started_unix_ns: scan_started_ns,
-                src_observation_complete: report.src_observation_complete,
-                dst_observation_complete: report.dst_observation_complete,
-            };
+        if ctx.will_delete {
+            if deletes_allowed(report) {
+                self.delete_unpaired_dst(ctx, state, side.observed_files, bwlimit.as_ref(), report)
+                    .await?;
+            } else {
+                warn!("skipping destination deletions because source scan or transfers had errors");
+            }
+        }
+        self.complete_job(ctx, None, job, report).await
+    }
 
-            for (_, dst_entry) in dst_map {
-                if conflict_paths.contains(&dst_entry.nfc_path) {
-                    continue;
+    /// List the source and dispatch its pure-ASCII entries in batches as they arrive,
+    /// deferring the others to the index. Stops at listing EOF, on cancellation, or when
+    /// the pass closes.
+    async fn stream_source_into_pass(
+        &self,
+        ctx: &RunCtx<'_>,
+        src: &mut SrcListing,
+        pass: &mut SourcePass<'_>,
+        state: &mut PipelineState<'_>,
+        job: &mut JobRecord,
+        report: &mut RunReport,
+    ) -> Result<()> {
+        let cfg = ctx.cfg;
+        let list_opts = ListOptions::recursive()
+            .with_prefer_full_sync(crate::engine::mode_prefers_full_sync(cfg.mode))
+            .with_filter_pruning(&cfg.filter, &cfg.src_prefix);
+        let src_stream_res = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => {
+                src.ok = false;
+                return Ok(());
+            }
+            res = self.src.list_with_options(&cfg.src_prefix, &list_opts) => res,
+        };
+        let mut src_stream = match src_stream_res {
+            Ok(s) => s,
+            Err(e) => {
+                src.ok = false;
+                let info = TransferErrorInfo::from_error_with_message(
+                    None,
+                    &e,
+                    format!("list `{}` failed: {e}", self.src.name()),
+                );
+                self.report_error(ctx.emitter, report, info);
+                return Ok(());
+            }
+        };
+
+        let cancelled = self.cancel.cancelled();
+        tokio::pin!(cancelled);
+        while !self.cancel.is_cancelled() && !pass.is_closed() && !src.eof {
+            src.batch.clear();
+            let first = tokio::select! {
+                biased;
+                () = &mut cancelled => {
+                    src.ok = false;
+                    break;
                 }
-                if dst_entry.kind == EntryKind::Directory
-                    && protected_dst_dirs.is_protected(&dst_entry.nfc_path)
-                {
-                    continue;
+                item = src_stream.next() => item,
+            };
+            let Some(first_item) = first else {
+                break;
+            };
+            self.ingest_pipelined_src_item(first_item, ctx, src, report);
+
+            // Drain additional immediately-ready source entries without blocking when the
+            // underlying listing stream is waiting on network/disk I/O, so transfers begin
+            // immediately while slow listings continue in the background.
+            while src.batch.len() < PIPELINE_BATCH_SIZE && src.deferred.len() < OBSERVE_BATCH_SIZE {
+                if self.cancel.is_cancelled() {
+                    src.ok = false;
+                    break;
                 }
-                if let PlannedAction::Delete { dst, kind } =
-                    plan_dst_only_item(&dst_entry, &delete_plan_opts)
-                {
-                    planned_deletes += 1;
-                    if kind != EntryKind::Directory {
-                        planned_file_deletes += 1;
-                    }
-                    if cfg.max_delete.is_none_or(|limit| planned_deletes <= limit) {
-                        match kind {
-                            EntryKind::Directory => {
-                                let depth = dst_entry.nfc_path.segments().count();
-                                delete_dirs_logs
-                                    .entry(depth)
-                                    .or_insert_with(|| DeleteSpillLog::new(cfg.scratch_dir.clone()))
-                                    .push_async(DeleteTarget {
-                                        nfc_path: dst_entry.nfc_path,
-                                        backend_path: dst,
-                                        kind,
-                                        expected_version: None,
-                                    })
-                                    .await?;
-                            }
-                            _ => {
-                                delete_files_log
-                                    .push_async(DeleteTarget {
-                                        nfc_path: dst_entry.nfc_path,
-                                        backend_path: dst,
-                                        kind,
-                                        expected_version: None,
-                                    })
-                                    .await?;
+                tokio::select! {
+                    biased;
+                    item = src_stream.next() => {
+                        match item {
+                            Some(it) => self.ingest_pipelined_src_item(it, ctx, src, report),
+                            None => {
+                                src.eof = true;
+                                break;
                             }
                         }
+                    }
+                    () = std::future::ready(()) => {
+                        break;
                     }
                 }
             }
 
-            self.execute_delete_spill_logs(
-                cfg,
-                pair_key,
-                delete_files_log,
-                delete_dirs_logs,
-                &protected_dst_dirs,
-                planned_deletes,
-                planned_file_deletes,
-                observed_dst_files,
-                0,
-                bwlimit.as_ref(),
-                emitter,
-                report,
-            )
-            .await?;
-        } else if will_delete
-            && (!report.src_observation_complete
-                || !report.dst_observation_complete
-                || !report.errors.is_empty())
+            if !src.batch.is_empty() {
+                self.dispatch_pipelined_batch(&mut src.batch, ctx, pass, state, job, report)
+                    .await?;
+            }
+            if src.deferred.len() >= OBSERVE_BATCH_SIZE {
+                src.deferred_total += src.deferred.len();
+                self.flush_deferred_to_index(state.index, src, ctx, report)
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Once the source listing is done, reconcile the deferred non-ASCII / NFD entries in
+    /// the index (exact Unicode NFC collision detection) and dispatch the ones without a
+    /// collision.
+    async fn dispatch_deferred_source(
+        &self,
+        ctx: &RunCtx<'_>,
+        src: &mut SrcListing,
+        pass: &mut SourcePass<'_>,
+        state: &mut PipelineState<'_>,
+        job: &mut JobRecord,
+        report: &mut RunReport,
+    ) -> Result<()> {
+        src.deferred_total += src.deferred.len();
+        if src.deferred_total == 0 {
+            return Ok(());
+        }
+        self.flush_deferred_to_index(state.index, src, ctx, report)
+            .await;
+        if !src.deferred_ok || self.cancel.is_cancelled() || pass.is_closed() {
+            return Ok(());
+        }
+        // The index only holds deferred source entries (the destination snapshot is in
+        // `dst_map`), so its conflicts are exactly the source NFC/duplicate collisions
+        // among deferred names.
+        for conflict in state
+            .index
+            .finalize_and_detect_conflicts(ctx.dst_caps.case_sensitive)
+            .await?
         {
-            warn!("skipping destination deletions because source scan or transfers had errors");
+            state.conflict_paths.insert(conflict.nfc_path.clone());
+            state.keep.protect_ancestors(&conflict.nfc_path);
+            ctx.emitter.emit_conflict(conflict.clone());
+            report.push_conflict(conflict);
         }
 
-        let final_status = resolve_final_status(report);
-        if !matches!(final_status, JobStatus::Paused | JobStatus::Failed) {
-            job.resume_cursor = None;
+        let mut after_id = 0i64;
+        loop {
+            if self.cancel.is_cancelled() || pass.is_closed() {
+                return Ok(());
+            }
+            let page = state
+                .index
+                .next_src_page(after_id, PIPELINE_BATCH_SIZE)
+                .await?;
+            if page.is_empty() {
+                return Ok(());
+            }
+            let mut ready: Vec<Entry> = Vec::with_capacity(page.len());
+            for row in page {
+                after_id = row.row_id;
+                let Some(e) = row.src else { continue };
+                if state.conflict_paths.contains(&e.nfc_path) {
+                    continue;
+                }
+                if self.contracts_onto_ascii_sibling(ctx, &e).await? {
+                    let conflict = SyncConflict {
+                        detail: format!(
+                            "source entry `{}` collides under Unicode NFC with `{}`",
+                            e.raw_path(),
+                            e.nfc_path
+                        ),
+                        nfc_path: e.nfc_path.clone(),
+                        kind: ConflictKind::UnicodeNfcCollision,
+                    };
+                    state.keep.protect_ancestors(&e.nfc_path);
+                    state.conflict_paths.insert(e.nfc_path);
+                    ctx.emitter.emit_conflict(conflict.clone());
+                    report.push_conflict(conflict);
+                    continue;
+                }
+                ready.push(e);
+            }
+            if ready.is_empty() {
+                continue;
+            }
+            self.dispatch_pipelined_batch(&mut ready, ctx, pass, state, job, report)
+                .await?;
         }
-        job.files_done = base_files_done.saturating_add(report.files_transferred);
-        job.bytes_done = base_bytes_done.saturating_add(report.bytes_transferred);
-        self.finish_job(job, final_status, cfg.dry_run).await?;
-        self.set_phase(emitter, TransferPhase::Completed);
+    }
 
-        Ok(std::mem::take(report))
+    /// Rare singleton contraction to ASCII (e.g., Kelvin `U+212A` -> `'K'`): `true` when a
+    /// distinct ASCII sibling exists on the source under the same NFC path.
+    async fn contracts_onto_ascii_sibling(&self, ctx: &RunCtx<'_>, e: &Entry) -> Result<bool> {
+        if !(e.has_distinct_raw_path() && e.nfc_path.as_str().is_ascii()) {
+            return Ok(false);
+        }
+        let ascii_bp = BackendPath::from_rel(join_prefix(&ctx.cfg.src_prefix, &e.nfc_path)?);
+        Ok(matches!(
+            self.src.stat(&ascii_bp).await,
+            Ok(Some(live)) if live.raw_path() != e.raw_path()
+        ))
+    }
+
+    /// Plan the destination entries the source pass did not pair, and run the deletes.
+    async fn delete_unpaired_dst(
+        &self,
+        ctx: &RunCtx<'_>,
+        state: PipelineState<'_>,
+        observed_dst_files: u64,
+        bwlimit: Option<&Arc<crate::bandwidth::BandwidthLimiter>>,
+        report: &mut RunReport,
+    ) -> Result<()> {
+        let cfg = ctx.cfg;
+        let PipelineState {
+            dst_map,
+            conflict_paths,
+            mut keep,
+            ..
+        } = state;
+        let delete_plan_opts = PlanOptions {
+            delete: true,
+            max_delete: cfg.max_delete,
+            checksum_mode: cfg.checksum,
+            force_type_replace: cfg.force_type_replace,
+            scan_started_unix_ns: ctx.scan_started_ns,
+            src_observation_complete: report.src_observation_complete,
+            dst_observation_complete: report.dst_observation_complete,
+        };
+        let mut plan = DeletePlan::new(cfg);
+        for (_, dst_entry) in dst_map {
+            let conflicted = conflict_paths.contains(&dst_entry.nfc_path);
+            plan.plan(cfg, dst_entry, conflicted, &delete_plan_opts, &mut keep)
+                .await?;
+        }
+        self.execute_delete_plan(ctx, plan, &mut keep, observed_dst_files, bwlimit, report)
+            .await
     }
 
     /// Move the buffered deferred (non-ASCII / NFD) source entries into `index`. On an
@@ -859,340 +690,96 @@ impl TransferEngine {
     async fn flush_deferred_to_index(
         &self,
         index: &Arc<dyn SyncDiffIndex>,
-        deferred: &mut Vec<Entry>,
-        deferred_ok: &mut bool,
-        src_ok: &mut bool,
-        emitter: &JobEventEmitter,
+        src: &mut SrcListing,
+        ctx: &RunCtx<'_>,
         report: &mut RunReport,
     ) {
-        let entries = std::mem::take(deferred);
-        if entries.is_empty() || !*deferred_ok {
+        let entries = std::mem::take(&mut src.deferred);
+        if entries.is_empty() || !src.deferred_ok {
             return;
         }
         if let Err(e) = index.insert_src_batch(entries).await {
-            *deferred_ok = false;
-            *src_ok = false;
-            if let Some(p) = &self.progress {
-                p.inc_errors();
-            }
+            src.deferred_ok = false;
+            src.ok = false;
             let info = TransferErrorInfo::from_error_with_message(
                 None,
                 &e,
                 format!("sync index insert failed: {e}"),
             );
-            emitter.emit_error(info.clone());
-            report.push_error(info);
+            self.report_error(ctx.emitter, report, info);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Take one source listing item: an entry ready for dispatch, a deferred non-ASCII /
+    /// NFD entry, or a listing error (the source is then not fully observed).
     fn ingest_pipelined_src_item(
         &self,
         item: Result<Entry>,
-        cfg: &EngineConfig,
-        scan_started_ns: i64,
-        batch: &mut Vec<Entry>,
-        deferred_non_ascii: &mut Vec<Entry>,
-        src_ok: &mut bool,
-        src_err_count: &mut usize,
-        emitter: &JobEventEmitter,
+        ctx: &RunCtx<'_>,
+        src: &mut SrcListing,
         report: &mut RunReport,
     ) {
         match item {
-            Ok(mut entry) => {
-                if !cfg.src_prefix.is_root() {
-                    let old_raw = entry.raw_path.take();
-                    if let Some(rel) = strip_rel_prefix(&entry.nfc_path, &cfg.src_prefix) {
-                        entry.nfc_path = rel;
-                    } else {
-                        return;
-                    }
-                    if let Some(raw_full) = old_raw
-                        && let Some(raw_rel) = strip_raw_prefix(&raw_full, cfg.src_prefix.as_str())
-                    {
-                        entry.set_raw_path(&raw_rel);
-                    }
-                }
-                if entry.nfc_path.is_root() {
+            Ok(entry) => {
+                let Some(entry) = relative_to_prefix(entry, &ctx.cfg.src_prefix) else {
                     return;
-                }
-                if !cfg.filter.matches_entry(&entry, scan_started_ns) {
+                };
+                // Path rules only: entry-attribute rules apply after pairing, in
+                // `dispatch_pipelined_batch`, so a filtered source still shields its
+                // destination counterpart.
+                if !ctx.cfg.filter.matches_entry_path(&entry) {
                     return;
                 }
                 if !entry.nfc_path.as_str().is_ascii() || entry.has_distinct_raw_path() {
-                    deferred_non_ascii.push(entry);
+                    src.deferred.push(entry);
                 } else {
-                    batch.push(entry);
+                    src.batch.push(entry);
                 }
             }
             Err(e) => {
-                *src_ok = false;
-                if *src_err_count < MAX_REPORT_ERRORS {
-                    *src_err_count += 1;
-                    if let Some(p) = &self.progress {
-                        p.inc_errors();
-                    }
+                src.ok = false;
+                if src.err_count < MAX_REPORT_ERRORS {
+                    src.err_count += 1;
                     let info = TransferErrorInfo::from_error_with_message(
                         None,
                         &e,
                         format!("observe `{}` error: {e}", self.src.name()),
                     );
-                    emitter.emit_error(info.clone());
-                    report.push_error(info);
+                    self.report_error(ctx.emitter, report, info);
                 }
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Pair a batch of source entries with the destination snapshot, admit them
+    /// ([`safety::admit_source_entry`]) and hand them to the pass. A source entry at a
+    /// conflicted path stays unpaired, so its destination entry is kept by the delete plan.
     async fn dispatch_pipelined_batch(
         &self,
         batch: &mut Vec<Entry>,
-        cfg: &EngineConfig,
-        pair_key: &str,
-        scan_started_ns: i64,
-        mtime_tolerance_ns: i64,
-        mkdir_conc: usize,
-        src_caps: &Capabilities,
-        dst_caps: &Capabilities,
-        plan_opts: &PlanOptions,
-        dst_map: &mut HashMap<RelPath, Entry>,
-        active_ops: &mut HashMap<String, crate::state::OperationRecord>,
-        conflict_paths: &HashSet<RelPath>,
-        observed_src_dirs: &mut BTreeMap<usize, Vec<BackendPath>>,
-        observed_src_dirs_count: &mut usize,
-        worker_pool: &TransferWorkerPool,
-        move_skips: Option<&MoveSkipRunner>,
-        bwlimit: Option<&Arc<crate::bandwidth::BandwidthLimiter>>,
-        planned_files_total: &Arc<AtomicU64>,
-        planned_bytes_total: &Arc<AtomicU64>,
-        emitter: &JobEventEmitter,
+        ctx: &RunCtx<'_>,
+        pass: &mut SourcePass<'_>,
+        state: &mut PipelineState<'_>,
         job: &mut JobRecord,
         report: &mut RunReport,
-    ) -> Result<bool> {
-        let mut pairs: Vec<(Entry, Option<Entry>)> = Vec::with_capacity(batch.len());
+    ) -> Result<()> {
+        let mut items = Vec::with_capacity(batch.len());
         for src_entry in batch.drain(..) {
-            if conflict_paths.contains(&src_entry.nfc_path) {
+            if state.conflict_paths.contains(&src_entry.nfc_path) {
                 continue;
             }
-            let dst_opt = dst_map.remove(&src_entry.nfc_path);
-            pairs.push((src_entry, dst_opt));
-        }
-        if pairs.is_empty() {
-            return Ok(false);
-        }
-
-        let baseline_paths: Vec<RelPath> = pairs
-            .iter()
-            .filter_map(|(src_entry, dst_opt)| {
-                let d = dst_opt.as_ref()?;
-                needs_baseline_lookup(
-                    cfg,
-                    src_entry,
-                    d,
-                    dst_caps,
-                    mtime_tolerance_ns,
-                    scan_started_ns,
-                )
-                .then(|| src_entry.nfc_path.clone())
-            })
-            .collect();
-        let mut page_baselines = if baseline_paths.is_empty() {
-            HashMap::new()
-        } else {
-            self.journal
-                .get_baselines_batch(pair_key, &baseline_paths)
-                .await?
-        };
-
-        let mut page_mkdirs: BTreeMap<usize, Vec<PageMkdirItem>> = BTreeMap::new();
-        let mut page_transfers: Vec<TransferTask> = Vec::new();
-        let mut page_move_skips: Vec<PlannedMoveSkip> = Vec::new();
-
-        for (src_entry, dst_opt) in pairs {
-            if src_entry.kind == EntryKind::Directory
-                && cfg.delete_empty_src_dirs
-                && *observed_src_dirs_count < MAX_OBSERVED_SRC_DIRS
-            {
-                let bp = BackendPath::join_prefixed(
-                    &cfg.src_prefix,
-                    src_entry.raw_path(),
-                    &src_entry.nfc_path,
-                    src_entry.node_id.clone(),
-                    Some(EntryKind::Directory),
-                )?;
-                let depth = src_entry.nfc_path.segments().count();
-                observed_src_dirs.entry(depth).or_default().push(bp);
-                *observed_src_dirs_count += 1;
-            }
-            let baseline = page_baselines.remove(&src_entry.nfc_path);
-            let action = plan_source_item(
+            let dst_opt = state.dst_map.remove(&src_entry.nfc_path);
+            if !safety::admit_source_entry(
+                &ctx.cfg.filter,
                 &src_entry,
                 dst_opt.as_ref(),
-                baseline.as_ref(),
-                src_caps,
-                dst_caps,
-                plan_opts,
-            );
-            let action = self.force_transfer_if_integrity_marked(
-                cfg,
-                active_ops,
-                &src_entry,
-                dst_opt.as_ref(),
-                &src_entry.nfc_path,
-                action,
-            )?;
-            let action = self
-                .distrust_unflushed_skip(
-                    cfg,
-                    src_caps,
-                    dst_caps,
-                    active_ops,
-                    &src_entry,
-                    &src_entry.nfc_path,
-                    dst_opt.as_ref(),
-                    action,
-                )
-                .await?;
-            match action {
-                PlannedAction::Skip => {
-                    if src_entry.kind == EntryKind::File {
-                        let src_bp = BackendPath::join_prefixed(
-                            &cfg.src_prefix,
-                            src_entry.raw_path(),
-                            &src_entry.nfc_path,
-                            src_entry.node_id.clone(),
-                            Some(EntryKind::File),
-                        )?;
-                        let dst_full_rel = join_prefix(&cfg.dst_prefix, &src_entry.nfc_path)?;
-                        self.retire_skipped_operation(
-                            cfg,
-                            pair_key,
-                            src_caps,
-                            dst_caps,
-                            active_ops,
-                            &src_entry,
-                            src_bp.raw_path(),
-                            &src_entry.nfc_path,
-                            &dst_full_rel,
-                            dst_opt.as_ref(),
-                        )
-                        .await?;
-                        if cfg.delete_source_after_transfer && !cfg.dry_run {
-                            page_move_skips.push(PlannedMoveSkip {
-                                src_bp,
-                                result_path: src_entry.nfc_path.as_str().to_string(),
-                                expected_ver: SourceVersion::from_entry(&src_entry),
-                                wire_key: None,
-                            });
-                        } else {
-                            self.handle_planned_file_skip(
-                                cfg,
-                                &src_entry,
-                                &src_bp,
-                                src_entry.nfc_path.as_str(),
-                                emitter,
-                                report,
-                            )
-                            .await;
-                        }
-                    } else if src_entry.kind != EntryKind::Directory {
-                        report.files_skipped += 1;
-                        if let Some(p) = &self.progress {
-                            p.add_planned_skip();
-                        }
-                    }
-                }
-                PlannedAction::Mkdir { path } => {
-                    let target = join_prefix(&cfg.dst_prefix, &path)?;
-                    let depth = target.segments().count();
-                    page_mkdirs
-                        .entry(depth)
-                        .or_default()
-                        .push((target, None, None));
-                }
-                PlannedAction::ReplaceWithDir {
-                    path,
-                    dst_to_delete,
-                } => {
-                    let target = join_prefix(&cfg.dst_prefix, &path)?;
-                    let full_del = BackendPath::join_prefixed(
-                        &cfg.dst_prefix,
-                        dst_to_delete.raw_path(),
-                        &dst_to_delete.nfc_path,
-                        dst_to_delete.node_id.clone(),
-                        Some(EntryKind::File),
-                    )?;
-                    let depth = target.segments().count();
-                    page_mkdirs.entry(depth).or_default().push((
-                        target,
-                        Some((path, full_del)),
-                        None,
-                    ));
-                }
-                PlannedAction::Transfer(pt) => {
-                    let crate::planner::PlannedTransfer {
-                        src,
-                        dst_path,
-                        existing_dst_node_id,
-                        precondition,
-                        needs_checksum_verify,
-                        replace_dst_dir,
-                    } = *pt;
-                    let size = src.size;
-                    job.files_total += 1;
-                    job.bytes_total = job.bytes_total.saturating_add(size);
-                    planned_files_total.store(job.files_total, Ordering::Relaxed);
-                    planned_bytes_total.store(job.bytes_total, Ordering::Relaxed);
-                    if let Some(p) = &self.progress {
-                        p.add_planned_file(size);
-                    }
-                    page_transfers.push(TransferTask {
-                        src,
-                        dst_rel: dst_path,
-                        existing_dst_node_id,
-                        precondition,
-                        needs_checksum_verify,
-                        dst_existing: dst_opt,
-                        wire_key: None,
-                        replace_dst_dir,
-                        defer_op_commit: false,
-                    });
-                }
-                PlannedAction::Conflict(c) => {
-                    emitter.emit_conflict(c.clone());
-                    report.push_conflict(c);
-                }
-                PlannedAction::Delete { .. } => {}
+                ctx.scan_started_ns,
+                &mut state.keep,
+            ) {
+                continue;
             }
+            items.push(SourceItem::new(src_entry, dst_opt));
         }
-
-        self.execute_page_mkdirs(
-            cfg,
-            pair_key,
-            page_mkdirs,
-            mkdir_conc,
-            bwlimit,
-            None,
-            emitter,
-            report,
-        )
-        .await;
-
-        let mut producer_closed = false;
-        if !page_transfers.is_empty() {
-            self.set_phase(emitter, TransferPhase::Transferring);
-            for task in page_transfers {
-                if self.cancel.is_cancelled() {
-                    break;
-                }
-                if !worker_pool.send(task).await {
-                    producer_closed = true;
-                    break;
-                }
-            }
-        }
-        submit_move_skips(move_skips, page_move_skips).await;
-        Ok(producer_closed)
+        pass.dispatch(items, &mut state.keep, job, report).await
     }
 }

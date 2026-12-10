@@ -752,12 +752,11 @@ pub(in crate::local) fn sync_file_and_parent(path: &Path, extra_dirs: &[PathBuf]
 /// `FlushFileBuffers` so NVMe/storage flush queues stay saturated instead of serializing
 /// at queue depth 1.
 pub(in crate::local) fn flush_pending_batch(
-    root: &Path,
     files: &HashSet<PathBuf>,
     dirs: &HashSet<PathBuf>,
     opts: &super::BatchFlushOptions,
 ) -> Result<super::BatchSyncStats> {
-    let _ = (root, dirs, opts);
+    let _ = (dirs, opts);
     if files.is_empty() {
         return Ok(super::BatchSyncStats::default());
     }
@@ -780,12 +779,46 @@ pub(in crate::local) fn flush_pending_batch(
     Ok(super::BatchSyncStats {
         files: synced,
         dirs: 0,
-        syncfs: false,
+        syncfs: 0,
     })
 }
 
 pub(super) fn metadata_node_and_ctime(_meta: &std::fs::Metadata) -> (Option<NodeId>, Option<i64>) {
     (None, None)
+}
+
+/// Identity of `path` without following a final reparse point, or `None` when it is not
+/// a plain directory (a symlink or junction included).
+pub(super) fn dir_identity_nofollow(path: &Path) -> std::io::Result<Option<super::DirIdentity>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+    };
+
+    let handle = OpenOptions::new()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+    // SAFETY: `handle.as_raw_handle()` is a live Win32 handle and `info` is valid storage.
+    let ok = unsafe { GetFileInformationByHandle(handle.as_raw_handle(), info.as_mut_ptr()) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `GetFileInformationByHandle` succeeded and initialized `info`.
+    let info = unsafe { info.assume_init() };
+    let attrs = info.dwFileAttributes;
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 || attrs & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Ok(None);
+    }
+    Ok(Some(super::DirIdentity {
+        dev: u64::from(info.dwVolumeSerialNumber),
+        ino: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    }))
 }
 
 pub(super) fn same_file_identity(

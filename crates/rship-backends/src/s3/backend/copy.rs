@@ -13,9 +13,10 @@ use crate::s3::provider::S3Provider;
 use crate::s3::sigv4::{aws_uri_encode, aws_uri_encode_path};
 use crate::s3::xml::{CopyResultBody, parse_copy_result};
 
+use super::listing::s3_listed_mtime_ns;
 use super::streams::{extract_tagged_part_checksum_from_headers, parse_rfc3339_or_http_nanos};
 use super::upload::MultipartCompleteParams;
-use super::{META_OP_ID, S3Backend};
+use super::{META_OP_ID, S3Backend, SignedRequest};
 
 /// Default ceiling for single-request `CopyObject` (512 MiB), clamped by the provider's
 /// `max_part_bytes`. Larger objects automatically switch to parallel multipart `UploadPartCopy`
@@ -171,11 +172,13 @@ impl S3Backend {
         let outcome = self
             .control_signed_request_with_policy(
                 "CopyObject",
-                Method::PUT,
-                dst_full_key,
-                &[],
-                headers,
-                Bytes::new(),
+                SignedRequest {
+                    method: Method::PUT,
+                    full_key: dst_full_key,
+                    query_pairs: &[],
+                    extra_headers: headers,
+                    body: Bytes::new(),
+                },
                 true,
                 idempotency,
                 |resp| {
@@ -286,9 +289,10 @@ impl S3Backend {
                     .as_deref()
                     .and_then(parse_rfc3339_or_http_nanos)
                 {
-                    Some(ns) => ns,
+                    // `<LastModified>` may carry milliseconds; `stat` sees whole seconds.
+                    Some(ns) => s3_listed_mtime_ns(Some(ns)),
                     None => {
-                        self.resolve_committed_mtime_ns(dst_full_key, &resp_headers)
+                        self.resolve_committed_mtime_ns(dst_full_key, &resp_headers, None)
                             .await
                     }
                 };
@@ -383,11 +387,13 @@ impl S3Backend {
 
                     this.control_signed_request_with_policy(
                         "UploadPartCopy",
-                        Method::PUT,
-                        &dst_key_c,
-                        &query,
-                        headers,
-                        Bytes::new(),
+                        SignedRequest {
+                            method: Method::PUT,
+                            full_key: &dst_key_c,
+                            query_pairs: &query,
+                            extra_headers: headers,
+                            body: Bytes::new(),
+                        },
                         true,
                         Idempotency::Idempotent,
                         |resp| {

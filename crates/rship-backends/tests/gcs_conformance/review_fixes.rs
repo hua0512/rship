@@ -1,0 +1,299 @@
+//! Regression tests for the 2026-12 object-store review: missing-bucket and non-recursive
+//! delete contracts, strict listing replies, proof of ownership in `finish_upload`,
+//! ranged-read validation and listed names that cannot be represented as paths.
+
+use crate::common::InjectedFault;
+use crate::mock_server::{make_backend, make_backend_with_config, spawn_mock_gcs};
+use axum::http::StatusCode;
+use futures::StreamExt;
+use rship_backends::gcs::GcsBackend;
+use rship_core::ErrorKind;
+use rship_core::backend::{BackendPath, StorageBackend, UploadInit};
+use rship_core::clock::SystemClock;
+use rship_core::conformance::{
+    assert_dir_delete_is_non_recursive, assert_missing_bucket_is_not_found,
+};
+use rship_core::path::RelPath;
+use rship_core::source::DataSource;
+use rship_core::state::{DstPrecondition, OperationRecord, OperationState, SourceVersion};
+use rship_core::types::{ByteRange, EntryKind};
+use std::sync::Arc;
+use std::time::Duration;
+
+async fn collect(
+    backend: &GcsBackend,
+    prefix: &str,
+) -> rship_core::Result<Vec<rship_core::types::Entry>> {
+    let mut stream = backend
+        .list_stream(&RelPath::parse(prefix).unwrap(), true)
+        .await?;
+    let mut out = Vec::new();
+    while let Some(item) = stream.next().await {
+        out.push(item?);
+    }
+    Ok(out)
+}
+
+fn op_for(
+    backend: &GcsBackend,
+    op_id: &str,
+    key: &str,
+    size: u64,
+    session: Option<String>,
+) -> OperationRecord {
+    let init = UploadInit {
+        op_id: op_id.into(),
+        dst_path: RelPath::parse(key).unwrap(),
+        existing_node_id: None,
+        pregenerated_id: None,
+        total_size: size,
+        src_mtime_ns: 1_700_000_000_000_000_000,
+        planned_chunk_size: 256 * 1024,
+        checksums: vec![],
+        precondition: DstPrecondition::Any,
+        src_etag: None,
+    };
+    OperationRecord {
+        op_id: init.op_id.clone(),
+        session_key: format!("sk-{op_id}"),
+        job_id: "j-gcs-review".into(),
+        src_endpoint: "local://src".into(),
+        dst_endpoint: backend.endpoint_identity(),
+        src_raw_path: key.into(),
+        dst_raw_path: key.into(),
+        dst_nfc_path: init.dst_path.clone(),
+        src_version: SourceVersion {
+            node_id: None,
+            size,
+            mtime_ns: init.src_mtime_ns,
+            ctime_ns: None,
+            etag: None,
+        },
+        dst_precondition: init.precondition.clone(),
+        existing_dst_node_id: None,
+        remote_op_id: None,
+        backend_kind: "gcs".into(),
+        session_token: session,
+        backend_meta: serde_json::json!({ "full_key": key }).to_string(),
+        planned_chunk_size: init.planned_chunk_size,
+        confirmed_offset: 0,
+        state: OperationState::Active,
+        created_at: 0,
+        updated_at: 0,
+        expires_at: None,
+    }
+}
+
+#[tokio::test]
+async fn gcs_contract_missing_bucket_is_not_found_from_the_call() {
+    let (base_url, _) = spawn_mock_gcs().await;
+    let missing = make_backend_with_config(&base_url, |c| c.bucket = "no-such-bucket".into());
+    assert_missing_bucket_is_not_found(missing.clone() as Arc<dyn StorageBackend>).await;
+    let err = missing
+        .list_ordered_page(&RelPath::root(), None, None, 100)
+        .await
+        .expect_err("ordered listing of a missing bucket");
+    assert_eq!(err.kind, ErrorKind::NotFound);
+
+    // An empty prefix in an existing bucket is a valid, empty listing.
+    let real = make_backend(&base_url);
+    assert!(collect(&real, "nothing/here").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn gcs_contract_dir_delete_is_non_recursive() {
+    let (base_url, state) = spawn_mock_gcs().await;
+    let b = make_backend(&base_url);
+    assert_dir_delete_is_non_recursive(b.clone() as Arc<dyn StorageBackend>, SystemClock::shared())
+        .await;
+
+    // A child the listing cannot represent still blocks the delete.
+    b.mkdir(&RelPath::parse("hidden").unwrap()).await.unwrap();
+    state
+        .lock()
+        .unwrap()
+        .seed_object("hidden/../escape.txt", b"x".to_vec());
+    let err = b
+        .delete(
+            &BackendPath::from_rel(RelPath::parse("hidden").unwrap())
+                .with_kind(Some(EntryKind::Directory)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::DirectoryNotEmpty);
+    assert!(state.lock().unwrap().objects.contains_key("hidden/"));
+}
+
+#[tokio::test]
+async fn gcs_list_404_or_garbage_on_any_page_is_an_error() {
+    let (base_url, state) = spawn_mock_gcs().await;
+    {
+        let mut g = state.lock().unwrap();
+        for i in 0..5 {
+            g.seed_object(format!("p/{i}.txt"), b"x".to_vec());
+        }
+    }
+    let b = make_backend_with_config(&base_url, |c| {
+        c.max_retries = 1;
+        c.base_retry_delay = Duration::from_millis(1);
+        c.max_retry_delay = Duration::from_millis(2);
+    });
+    let faults = state.lock().unwrap().faults.clone();
+
+    for body in ["", "{}", "<html>captive portal</html>", "{\"items\": []}"] {
+        faults.clear_queues();
+        faults.push_many(
+            "ListObjects",
+            std::iter::repeat_n(InjectedFault::json_error(StatusCode::OK, body), 4),
+        );
+        assert!(
+            b.list_stream(&RelPath::root(), true).await.is_err(),
+            "200 body {body:?} must not list as empty"
+        );
+    }
+
+    // The mock pages two objects at a time: the second page fails.
+    for fault in [
+        InjectedFault::json_error(
+            StatusCode::NOT_FOUND,
+            r#"{"error":{"code":404,"message":"The specified bucket does not exist."}}"#,
+        ),
+        InjectedFault::json_error(StatusCode::OK, "{}"),
+    ] {
+        faults.clear_queues();
+        faults.push("ListObjects", InjectedFault::slow_finalize(Duration::ZERO));
+        faults.push_many("ListObjects", std::iter::repeat_n(fault, 4));
+        let mut stream = b.list_stream(&RelPath::root(), true).await.unwrap();
+        let mut ok = 0;
+        let mut saw_err = false;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(_) => ok += 1,
+                Err(_) => saw_err = true,
+            }
+        }
+        assert_eq!(ok, 2);
+        assert!(
+            saw_err,
+            "a failed later page must not end the listing cleanly"
+        );
+    }
+    faults.clear_queues();
+    assert_eq!(collect(&b, "").await.unwrap().len(), 5);
+}
+
+/// When the resumable session is gone, the object at the key is only the commit if it
+/// carries this operation's op-id and size: an older object must never be returned.
+#[tokio::test]
+async fn gcs_finish_upload_never_adopts_an_unproven_object() {
+    let (base_url, state) = spawn_mock_gcs().await;
+    let b = make_backend(&base_url);
+    state
+        .lock()
+        .unwrap()
+        .seed_object("dst/file.bin", b"older content".to_vec());
+
+    // No session at all (expired) and the object at the key is somebody else's.
+    let op = op_for(&b, "op-new", "dst/file.bin", 13, None);
+    let err = b.finish_upload(&op, &[]).await.unwrap_err();
+    assert_ne!(err.kind, ErrorKind::NotFound);
+    let gone = op_for(
+        &b,
+        "op-new",
+        "dst/file.bin",
+        13,
+        Some(format!("{base_url}/upload/session/expired-session")),
+    );
+    assert!(b.finish_upload(&gone, &[]).await.is_err());
+
+    // A live session that has not received all bytes is not complete either.
+    let init = UploadInit {
+        op_id: "op-new".into(),
+        dst_path: RelPath::parse("dst/file.bin").unwrap(),
+        existing_node_id: None,
+        pregenerated_id: None,
+        total_size: 13,
+        src_mtime_ns: 1_700_000_000_000_000_000,
+        planned_chunk_size: 256 * 1024,
+        checksums: vec![],
+        precondition: DstPrecondition::Any,
+        src_etag: None,
+    };
+    let sess = b.begin_upload(&init).await.unwrap();
+    let live = op_for(&b, "op-new", "dst/file.bin", 13, Some(sess.session_token));
+    let err = b.finish_upload(&live, &[]).await.unwrap_err();
+    assert!(err.message.contains("not complete"), "{err}");
+
+    // Our own commit (op-id and size match) is recognised.
+    state
+        .lock()
+        .unwrap()
+        .objects
+        .get_mut("dst/file.bin")
+        .unwrap()
+        .metadata
+        .insert("rship-op-id".into(), "op-new".into());
+    let entry = b.finish_upload(&op, &[]).await.unwrap();
+    assert_eq!(entry.size, 13);
+}
+
+#[tokio::test]
+async fn gcs_range_reader_rejects_a_206_for_another_range() {
+    let (base_url, state) = spawn_mock_gcs().await;
+    let data: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+    state.lock().unwrap().seed_object("r.bin", data.clone());
+    let b = make_backend(&base_url);
+    let DataSource::RemoteRangeReadable(reader) = b
+        .open_read(
+            &BackendPath::from_rel(RelPath::parse("r.bin").unwrap()),
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected a range reader");
+    };
+    state.lock().unwrap().shift_next_range_reply = true;
+    let err = reader
+        .open_range(ByteRange {
+            offset: 100,
+            len: 200,
+        })
+        .await
+        .err()
+        .expect("a 206 for another range must be rejected");
+    assert_eq!(err.kind, ErrorKind::Protocol);
+    let mut ok = reader
+        .open_range(ByteRange {
+            offset: 100,
+            len: 200,
+        })
+        .await
+        .unwrap();
+    let mut got = Vec::new();
+    while let Some(c) = ok.next().await {
+        got.extend_from_slice(&c.unwrap());
+    }
+    assert_eq!(got, data[100..300]);
+}
+
+#[tokio::test]
+async fn gcs_unrepresentable_names_are_skipped_without_ending_the_listing() {
+    let (base_url, state) = spawn_mock_gcs().await;
+    {
+        let mut g = state.lock().unwrap();
+        g.seed_object("a/../escape.txt", b"x".to_vec());
+        g.seed_object("a/./self.txt", b"y".to_vec());
+        g.seed_object("a/ok.txt", b"z".to_vec());
+        g.seed_object("b.txt", b"b".to_vec());
+    }
+    let b = make_backend(&base_url);
+    let mut paths: Vec<String> = collect(&b, "")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.nfc_path.as_str().to_string())
+        .collect();
+    paths.sort();
+    assert_eq!(paths, vec!["a/ok.txt", "b.txt"]);
+}

@@ -2361,7 +2361,8 @@ async fn tier2_webdav_xml_filters_non_2xx_propstat_max_depth_0_and_cycle_guard()
         );
     }
 
-    // max_depth(0) returns 0 entries without PROPFIND
+    // max_depth(0) returns 0 entries after one Depth 0 PROPFIND that checks the collection
+    // exists (a missing one is `NotFound`, never an empty listing)
     let hits_before = srv.hit_count();
     let d0 = collect_entries(
         backend
@@ -2375,20 +2376,36 @@ async fn tier2_webdav_xml_filters_non_2xx_propstat_max_depth_0_and_cycle_guard()
     .await
     .unwrap();
     assert!(d0.is_empty());
-    assert_eq!(srv.hit_count(), hits_before);
+    assert_eq!(srv.hit_count(), hits_before + 1);
 
-    // max_depth(2) + recursive(false) returns depth 2 and respects cycle/non-2xx filtering
-    let d2 = collect_entries(
-        backend
-            .list_with_options(
-                &RelPath::parse("tree").unwrap(),
-                &ListOptions::new().with_max_depth(2).with_recursive(false),
-            )
-            .await
-            .unwrap(),
-    )
-    .await
-    .unwrap();
+    // max_depth(2) + recursive(false) returns depth 2. Non-2xx children and hrefs outside
+    // the listed collection (the ancestor cycle, the escape) are never listed, and they are
+    // not dropped silently either: each makes the listing incomplete.
+    let mut stream = backend
+        .list_with_options(
+            &RelPath::parse("tree").unwrap(),
+            &ListOptions::new().with_max_depth(2).with_recursive(false),
+        )
+        .await
+        .unwrap();
+    let (mut d2, mut errs) = (Vec::new(), Vec::new());
+    while let Some(item) = futures::StreamExt::next(&mut stream).await {
+        match item {
+            Ok(entry) => d2.push(entry),
+            Err(err) => errs.push(err.to_string()),
+        }
+    }
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("returned no properties") && e.contains("phantom_40")),
+        "{errs:?}"
+    );
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("lies outside that collection")),
+        "{errs:?}"
+    );
+    assert!(errs.iter().all(|e| !e.contains("mixed_ok")), "{errs:?}");
     let names: Vec<&str> = d2.iter().map(|e| e.nfc_path.as_str()).collect();
     assert!(names.contains(&"tree/a.txt"));
     assert!(names.contains(&"tree/sub"));
@@ -2716,27 +2733,27 @@ async fn tier1_sftp_secret_redaction_in_debug_for_remote_and_backend_config() {
 
 #[cfg(feature = "sftp")]
 #[tokio::test]
-async fn tier1_sftp_list_max_depth_0_short_circuits_without_network() {
+async fn tier1_sftp_max_depth_0_checks_the_root_while_hash_and_root_delete_skip_network() {
     use rship::core::backend::{BackendPath, ListOptions, StorageBackend};
     use rship::core::path::RelPath;
     use rship::core::types::HashKind;
     use sftp_helpers::*;
 
-    // Point at a closed/unbound port — max_depth(0), compute_hash, and delete(root) must not connect
+    // Point at a closed/unbound port — compute_hash and delete(root) must not connect
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let closed_port = listener.local_addr().unwrap().port();
     drop(listener);
 
     let backend = sftp_backend_with_root("127.0.0.1", closed_port, "/");
-    let entries = collect_entries(
-        backend
-            .list_with_options(&RelPath::root(), &ListOptions::new().with_max_depth(0))
-            .await
-            .expect("max_depth(0) must short-circuit"),
-    )
-    .await
-    .unwrap();
-    assert!(entries.is_empty());
+    // Even a max_depth(0) listing must check that its root exists (a missing root is
+    // `NotFound`, never an empty listing), so it needs the server.
+    let Err(err) = backend
+        .list_with_options(&RelPath::root(), &ListOptions::new().with_max_depth(0))
+        .await
+    else {
+        panic!("max_depth(0) against an unreachable server must fail, not list empty");
+    };
+    assert_eq!(err.kind, rship::core::ErrorKind::Network, "{err}");
 
     assert!(
         backend

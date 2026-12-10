@@ -256,7 +256,7 @@ pub(super) async fn open_full_decrypt_stream(
     enc_path: &BackendPath,
     pt_len: u64,
     ct_len: u64,
-    data_key: [u8; 32],
+    keys: Arc<CryptoKeys>,
     pool: &BufferPool,
 ) -> Result<ByteStream> {
     let full_range = ByteRange {
@@ -282,7 +282,8 @@ pub(super) async fn open_full_decrypt_stream(
 
     struct FullDecState {
         stream: ByteStream,
-        data_key: [u8; 32],
+        // Shared, zeroize-on-drop key material: no extra copy of the data key is kept here.
+        keys: Arc<CryptoKeys>,
         cipher: Option<StreamCipher>,
         pending: Bytes,
         block: BytesMut,
@@ -293,7 +294,7 @@ pub(super) async fn open_full_decrypt_stream(
 
     let state = FullDecState {
         stream: ct_stream,
-        data_key,
+        keys,
         cipher: None,
         pending: Bytes::new(),
         block: BytesMut::with_capacity(initial_cap.max(HEADER_LEN)),
@@ -348,7 +349,7 @@ pub(super) async fn open_full_decrypt_stream(
             }
             let hdr_bytes = st.block.split_to(HEADER_LEN);
             let header = StreamHeader::decode(&hdr_bytes)?;
-            let cipher = StreamCipher::new(&st.data_key, &header);
+            let cipher = StreamCipher::new(&st.keys.data_key, &header);
 
             if pt_len == 0 {
                 if !fill_exact(&mut st, TAG_LEN).await? {
@@ -358,7 +359,7 @@ pub(super) async fn open_full_decrypt_stream(
                     )));
                 }
                 let tag_bytes = st.block.split_to(TAG_LEN);
-                let pt = decrypt_chunk(&st.data_key, &header, 0, true, &tag_bytes)?;
+                let pt = decrypt_chunk(&st.keys.data_key, &header, 0, true, &tag_bytes)?;
                 if !pt.is_empty() {
                     return Err(Error::protocol(
                         "expected empty plaintext for 0-byte encrypted file",

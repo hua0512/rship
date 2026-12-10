@@ -7,7 +7,7 @@ section: sdk
 在高吞吐自动化上传或备份服务中，你既可以调用**独立 CLI**，也可以直接引入顶层 **`rship` Rust SDK crate** 来替代 `rclone`。公开库 API 不暴露 `anyhow`，全面开启 `#![warn(missing_docs)]`，默认特性只保留 `default = ["local"]`。
 
 <Callout type="info" title="rship 与 Apache OpenDAL / object_store 的定位区别">
-`Apache OpenDAL` 与 `object_store` 专注于提供底层的统一对象访问原语（`read`、`write`、`list`）。**`rship` 则是构建在 10 种存储驱动之上的完整传输与同步引擎**，开箱自带 SQLite WAL 断点续传、`<= 64 MiB` `BufferPool` 内存背压、Falcon 双通道并发调度、三树双向同步、CUBIC 自适应限流，以及多账号配额自动切换（`FailoverPool`）。
+`Apache OpenDAL` 与 `object_store` 专注于提供底层的统一对象访问原语（`read`、`write`、`list`）。**`rship` 则是构建在 10 种存储驱动之上的完整传输与同步引擎**，开箱自带 SQLite WAL 断点续传、有上限的 `BufferPool` 内存背压、Falcon 双通道并发调度、三树双向同步、CUBIC 自适应限流，以及多账号配额自动切换（`FailoverPool`）。
 </Callout>
 
 ## 方案 A：原生 Rust SDK（推荐）
@@ -21,13 +21,13 @@ section: sdk
 ```toml
 [dependencies]
 # 默认配置：轻量纯本地 SDK（不引入 HTTP、SQLite 与系统密钥环）
-rship = { git = "https://github.com/hua0512/rship", tag = "v0.1.1" }
+rship = { git = "https://github.com/hua0512/rship", tag = "v0.1.2" }
 
 # 常见服务端场景：本地 + Google Drive + SQLite 持久化断点续传
-rship = { git = "https://github.com/hua0512/rship", tag = "v0.1.1", features = ["gdrive", "sqlite"] }
+rship = { git = "https://github.com/hua0512/rship", tag = "v0.1.2", features = ["gdrive", "sqlite"] }
 
 # 全量功能：全部 10 种后端 + SQLite + 系统密钥环
-rship = { git = "https://github.com/hua0512/rship", tag = "v0.1.1", features = ["all-backends", "sqlite", "keyring"] }
+rship = { git = "https://github.com/hua0512/rship", tag = "v0.1.2", features = ["all-backends", "sqlite", "keyring"] }
 ```
 
 ### 2. `RshipClient`：加载 `rclone.conf`、精准 `move_files`、事件回调与优雅退出
@@ -93,7 +93,16 @@ pub async fn run_pipeline() -> Result<()> {
 ```rust
 use rship::prelude::*;
 
-pub async fn sync_encrypted_to_r2() -> Result<RunReport> {
+/// 只在创建加密库时运行一次：新的口令加密库会得到随机 salt 和 Argon2id 参数。
+/// 请把它们和其他配置一起持久保存；之后仅凭口令无法打开加密库，丢失这条记录就会丢失数据。
+pub fn create_vault_record() -> Result<CryptKdfConfig> {
+    CryptKdfConfig::generate()
+}
+
+pub async fn sync_encrypted_to_r2(
+    vault_kdf: CryptKdfConfig, // `create_vault_record` 保存下来的记录
+    passphrase: String,        // 从密钥管理工具读取，不要写在源代码里
+) -> Result<RunReport> {
     let client = RshipClient::builder()
         .ephemeral()
         .remote(
@@ -106,7 +115,8 @@ pub async fn sync_encrypted_to_r2() -> Result<RunReport> {
         .remote(
             "vault",
             CryptRemoteConfig::new("r2:encrypted")
-                .with_password("strong-passphrase"),
+                .with_password(passphrase)
+                .with_kdf(vault_kdf),
         )
         .build()?;
 
@@ -123,7 +133,10 @@ pub async fn sync_encrypted_to_r2() -> Result<RunReport> {
 }
 ```
 
+`CryptKdfConfig` 的序列化格式与 `config.toml` 中的 `[remotes.<name>.kdf]` 表相同；使用配置文件时，可以用 `rship::config::save_config` 写入。没有 `kdf` 记录的 `CryptRemoteConfig` 会被当作 rship 0.1 创建的加密库（使用旧的密钥派生方式，并给出警告）。
+
 - **`HttpTransport` 与 `StateActor` 均按需延迟初始化**：纯本地和 SFTP 任务不会加载 TLS 根证书，也不会分配 HTTP 连接池；只读操作（`stat`、`list`、`resolve_any`）不会打开 `journal.db` 或启动后台 SQLite 线程，只有真正执行传输、`bisync` 或 Google Drive `changes.list` 时才会按需初始化。
+- **与 CLI 使用相同的锁**：传输和 `bisync` 在整个运行期间持有作业的存活锁，因此其他进程中的 `rship gc` 会跳过它们；`client.bisync(..)` 会获取路径对锁，当 CLI 或另一个客户端正在同步同一路径对时，以 `ErrorKind::LockBusy` 失败。
 
 ### 4. 多账号 750 GiB/日配额自动切换（`FailoverPool`）
 
@@ -177,14 +190,17 @@ pub async fn upload_with_account_failover(
 
 ### 5. 纯内存模式与底层模块复用
 
-- `RshipClient::ephemeral()` 让整个客户端完全在内存中运行（`MemoryJournalStore` + `MemorySyncIndex` + 内存加载 `rclone.conf`），不向磁盘写入任何 SQLite 库或配置文件。
+- `RshipClient::ephemeral()` 让整个客户端完全在内存中运行（`MemoryJournalStore` + `MemorySyncIndex` + 内存加载 `rclone.conf`），不向磁盘写入任何 SQLite 库或配置文件。`.ephemeral_index_dir(dir)` 允许大任务把同步索引溢出到 `dir/rship-runs/`；rship 只会清理这个子目录，永远不会动 `dir` 本身。
 - `client.resolve_any(target).await?` 自动区分目标路径是目录前缀还是单个文件，并返回统一的 `ResolvedTarget`（包含 `backend`、`prefix`、`single_file`）。
 - 底层 crate 通过 `rship::core`、`rship::backends`、`rship::transport`、`rship::state` 与 `rship::crypto` 重新导出，方便扩展自定义的 `StorageBackend`、`JournalStore`、`EventSink`，或搭配 `VirtualClock` 和 `ChaosBackend` 编写确定性测试。
 
 ### 6. 事件顺序与结构化错误
 
-- **`TransferEvent`**（`#[non_exhaustive]`）：每次作业都会按严格递增的 `seq >= 1` 推送事件。`JobStarted` 固定为 `seq == 1`，`JobFinished` 保证作为收尾事件发出（即使任务被取消或中途发生致命错误），中间还包含 `PhaseChanged`、`FileStarted`、`FileCompleted` 与 `ConflictDetected`。
-- **`RetryClass` 与 `ErrorKind`**（`#[non_exhaustive]`）：错误会统一归入明确的 `RetryClass`（`Retryable`、`Throttled`、`Permanent`、`SessionExpired`、`SourceMutated`、`Cancelled`）以及结构化的 `ErrorKind`（`QuotaExceeded`、`RateLimited`、`Conflict`、`SourceMutated`、`Cancelled` 等），调用方无需再去解析错误字符串。
+- **`TransferEvent`**（`#[non_exhaustive]`）：每次作业都会按严格递增的 `seq >= 1` 推送事件。`JobStarted` 固定为 `seq == 1`，`JobFinished` 保证作为收尾事件发出（即使任务被取消或中途发生致命错误），中间还包含 `PhaseChanged`、`FileStarted`、`FileCompleted`、`ConflictDetected` 与 `ItemDeleted`（每删除一项发出一次；`dry_run` 为 `true` 时表示计划删除的条目；`bisync` 中的 `side` 为 `"a"` 或 `"b"`）。
+- **`RetryClass` 与 `ErrorKind`**（`#[non_exhaustive]`）：错误会统一归入明确的 `RetryClass`（`Retryable`、`Throttled`、`Permanent`、`SessionExpired`、`SourceMutated`、`Cancelled`）以及结构化的 `ErrorKind`（`QuotaExceeded`、`RateLimited`、`Conflict`、`NotFound`、`DirectoryNotEmpty`、`SourceMutated`、`Cancelled` 等），调用方无需再去解析错误字符串。源路径不存在时返回 `NotFound`，且发生在任何改动之前；请保留通配分支，因为以后还可能新增变体。
+- **报告中的删除记录**：`RunReport` 分别统计 `files_deleted` 和 `dirs_deleted`，并在 `deleted_items` 中列出每一项删除（`DeletedEntry`，包含 `path` 和 `kind`），最多 `MAX_REPORT_DELETED`（10,000）条；超过后计数仍然准确，并设置 `deleted_items_truncated`。计划删除但目标已不存在的条目改计入 `deletes_already_gone`（前提是本次运行能够判断：设置了备份目录，或后端实现了 `delete_batch_detailed`）。`files_skipped` 只统计未变化的文件；`symlinks_skipped` 统计未跟随的符号链接。当一次运行即将删除超过所观察到的目标端文件的一半时，会在第一次删除之前设置 `high_delete_warning` 并发出 `Notice::HighDeleteRatio`，试运行也是如此；它不会中止运行（如需中止请设置 `max_delete`）。`BisyncReport::actions` 以 `BisyncActionRecord` 列出每一次复制、删除和冲突解决，有数量上限，并提供 `actions_truncated` 与 `actions_total`。
+- **私有临时目录**：如果你没有提供自己的临时目录，引擎会为每次运行新建一个名称唯一、只有所有者可访问的临时目录，用来存放 `strict_source` 快照和转存到磁盘的删除日志，运行结束后删除。
+- **自定义后端**：你自行注册的 `StorageBackend` 必须遵守[接入新的存储后端](/architecture/adding-a-provider)中的列举与删除契约（根目录不存在返回 `NotFound`，列举不完整时产出 `Err` 条目，目录删除绝不递归），否则引擎的删除安全保障对它不成立。
 
 ## 方案 B：以子进程方式调用 CLI（服务器 / Docker）
 
@@ -200,4 +216,5 @@ rship --config /app/config/rship.toml --state-dir /app/state \
 - **`--files-from` + `--no-traverse` 免目录扫描**：只对清单中的相对路径直接 `stat`，既不会碰到同目录下还在写入的文件，也省去了全量拉取远端目录的 API 开销。
 - **750 GiB/日配额快速失败**：开启 `--drive-stop-on-upload-limit` 后，上传接口返回的 `403 userRateLimitExceeded` 会立刻转为永久性错误 `QuotaExceeded`（`"error_kind": "quota_exceeded"`）；而短时突发 QPS 触发的 `403 rateLimitExceeded` 仍按 CUBIC 退避正常重试。
 - **结构化日志与进度**：`--json-progress --stats 1s` 持续向 `stderr` 输出 JSONL 进度事件，`--json` 在任务结束时向 `stdout` 输出包含逐文件结果的完整 JSON 报告。
-- **跨重启断点续传**：活跃上传的 `session_uri` 和 `confirmed_offset` 实时写入 `journal.db`。即使进程遭遇 `SIGKILL` / `SIGTERM`，重跑后也能通过 `308` 或 `ListParts` 原地续传，不产生重复文件。
+- **跨重启断点续传**：活跃上传的 `session_uri` 和 `confirmed_offset` 实时写入 `journal.db`。即使进程遭遇 `SIGKILL` / `SIGTERM`，重跑后也能通过 `308` 或 `ListParts` 原地续传，而不是从头开始；提交结果不确定时，会先核对再重试。
+- **密钥**：运行 `rship auth` 时请使用 `RSHIP_AUTH_<PROVIDER>_<FLAG>` 环境变量或 `--<flag>-file` 参数，不要把密钥直接写成参数值；详见[`rship auth` 中的密钥](/guide/cli-reference#secrets-in-rship-auth)。

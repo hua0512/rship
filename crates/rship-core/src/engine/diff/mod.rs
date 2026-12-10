@@ -22,7 +22,7 @@ pub use spill::{DELETE_SPILL_RAM_CAP, DeleteSpillLog, DeleteSpillReader, DeleteT
 pub use watermark::SafeWatermarkTracker;
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -835,9 +835,22 @@ fn spawn_shard_worker(
 #[derive(Debug)]
 pub enum DiffItem {
     SrcOnly(Entry),
-    Both { src: Entry, dst: Entry },
+    Both {
+        src: Entry,
+        dst: Entry,
+    },
     DstOnly(Entry),
     Conflict(SyncConflict),
+    /// The entries (either side may be absent) at a canonical path a [`DiffItem::Conflict`]
+    /// was already yielded for. A conflicted path must never be mutated or deleted, so
+    /// consumers neither transfer `src` nor delete `dst`; `dst` survives the run.
+    ///
+    /// Only yielded after [`StreamingMergeDiffSource::with_conflict_blocking`]; without it
+    /// these entries arrive as `SrcOnly` / `DstOnly` / `Both`.
+    Blocked {
+        src: Option<Entry>,
+        dst: Option<Entry>,
+    },
 }
 
 /// Buffered single-side reader wrapping [`OrderedRangeStream`] with:
@@ -1097,6 +1110,15 @@ pub struct StreamingMergeDiffSource {
     dst: CanonicalSideReader,
     late_resolved: bool,
     late_items: VecDeque<DiffItem>,
+    /// Set by [`Self::with_conflict_blocking`].
+    block_conflicts: bool,
+    /// Canonical paths a conflict was yielded for whose entries may still arrive. Merge
+    /// items come in ascending key order, so keys behind the merge front are dropped.
+    blocked: BTreeSet<SlashMergeKey>,
+    /// The source's first ordered page failed with `NotFound` (missing bucket/root).
+    src_root_missing: bool,
+    /// The destination's first ordered page failed with `NotFound` (missing bucket/root).
+    dst_root_missing: bool,
 }
 
 impl StreamingMergeDiffSource {
@@ -1136,6 +1158,8 @@ impl StreamingMergeDiffSource {
             ),
         );
 
+        let src_root_missing =
+            matches!(&src_res, Err(e) if e.kind == crate::error::ErrorKind::NotFound);
         let src = match src_res {
             Ok(s) => CanonicalSideReader::new(s, src_name),
             Err(err) => {
@@ -1152,6 +1176,8 @@ impl StreamingMergeDiffSource {
                 r
             }
         };
+        let dst_root_missing =
+            matches!(&dst_res, Err(e) if e.kind == crate::error::ErrorKind::NotFound);
         let dst = match dst_res {
             Ok(s) => CanonicalSideReader::new(s, dst_name),
             Err(err) => {
@@ -1174,7 +1200,77 @@ impl StreamingMergeDiffSource {
             dst,
             late_resolved: false,
             late_items: VecDeque::new(),
+            block_conflicts: false,
+            blocked: BTreeSet::new(),
+            src_root_missing,
+            dst_root_missing,
         })
+    }
+
+    /// Yield the entries at every path a [`DiffItem::Conflict`] was reported for as
+    /// [`DiffItem::Blocked`] instead of `SrcOnly` / `DstOnly` / `Both`.
+    ///
+    /// A side drops all of its colliding entries (NFC/NFD twins, same-path file and
+    /// directory, overflow of the bounded NFD buffer) and reports a conflict for the path;
+    /// without blocking, the *other* side's entry at that path would surface as one-sided
+    /// and look deletable or transferable. The conflict is always yielded before any entry
+    /// it blocks.
+    #[must_use]
+    pub fn with_conflict_blocking(mut self) -> Self {
+        self.block_conflicts = true;
+        self
+    }
+
+    /// Treat a destination whose bucket or root does not exist (`NotFound` on the first
+    /// ordered page) as an empty, completely observed destination instead of a failed one.
+    /// For one-way sync destinations only; a sync *source* must keep failing.
+    pub fn treat_missing_dst_root_as_empty(&mut self) {
+        if self.dst_root_missing {
+            self.dst_root_missing = false;
+            self.dst.complete = true;
+            self.dst.errors.clear();
+        }
+    }
+
+    /// Record a yielded conflict and convert items at blocked paths.
+    fn finish_item(&mut self, item: DiffItem, in_merge_order: bool) -> DiffItem {
+        if !self.block_conflicts {
+            return item;
+        }
+        let key = match &item {
+            DiffItem::Conflict(c) => {
+                self.blocked
+                    .insert(SlashMergeKey(c.nfc_path.as_str().to_string()));
+                return item;
+            }
+            DiffItem::SrcOnly(e) | DiffItem::DstOnly(e) | DiffItem::Both { src: e, .. } => {
+                SlashMergeKey(e.nfc_path.as_str().to_string())
+            }
+            DiffItem::Blocked { .. } => return item,
+        };
+        if in_merge_order {
+            // Merge items arrive in ascending key order: nothing behind this key can come
+            // again, so drop those blocked keys to keep the set small.
+            self.blocked = self.blocked.split_off(&key);
+        }
+        if !self.blocked.contains(&key) {
+            return item;
+        }
+        match item {
+            DiffItem::SrcOnly(src) => DiffItem::Blocked {
+                src: Some(src),
+                dst: None,
+            },
+            DiffItem::DstOnly(dst) => DiffItem::Blocked {
+                src: None,
+                dst: Some(dst),
+            },
+            DiffItem::Both { src, dst } => DiffItem::Blocked {
+                src: Some(src),
+                dst: Some(dst),
+            },
+            other => other,
+        }
     }
 
     /// True if BOTH sides fit completely in Gear 1 Page 1 (`<= 1,000` objects each),
@@ -1247,6 +1343,26 @@ impl StreamingMergeDiffSource {
         out
     }
 
+    /// Listing errors so far, split by side: `(source, destination)`.
+    pub fn drain_errors_by_side(&mut self) -> (Vec<TransferErrorInfo>, Vec<TransferErrorInfo>) {
+        (
+            std::mem::take(&mut self.src.errors),
+            std::mem::take(&mut self.dst.errors),
+        )
+    }
+
+    /// The source's first ordered page failed with `NotFound`: its bucket or root does
+    /// not exist.
+    pub fn src_root_missing(&self) -> bool {
+        self.src_root_missing
+    }
+
+    /// The destination's first ordered page failed with `NotFound` (always `false` after
+    /// [`Self::treat_missing_dst_root_as_empty`]).
+    pub fn dst_root_missing(&self) -> bool {
+        self.dst_root_missing
+    }
+
     async fn resolve_late_contractions(&mut self) {
         if self.late_resolved {
             return;
@@ -1271,17 +1387,26 @@ impl StreamingMergeDiffSource {
             }
         }
 
-        let mut seen_src: HashSet<RelPath> = HashSet::new();
-        while let Some(s) = self.src.late_contractions.pop_front() {
-            if !seen_src.insert(s.nfc_path.clone()) {
-                self.late_items.push_back(DiffItem::Conflict(SyncConflict {
-                    nfc_path: s.nfc_path,
-                    kind: ConflictKind::UnicodeNfcCollision,
-                    detail: format!(
-                        "duplicate Unicode contraction key on `{}`",
-                        self.src.backend_name
-                    ),
-                }));
+        // Count first, so both colliding source entries are dropped and the conflict is
+        // queued before any item at its path (never after the first twin was yielded).
+        let src_late: Vec<Entry> = self.src.late_contractions.drain(..).collect();
+        let mut src_counts: HashMap<RelPath, usize> = HashMap::new();
+        for s in &src_late {
+            *src_counts.entry(s.nfc_path.clone()).or_insert(0) += 1;
+        }
+        let mut reported_src: HashSet<RelPath> = HashSet::new();
+        for s in src_late {
+            if src_counts.get(&s.nfc_path).copied().unwrap_or(0) > 1 {
+                if reported_src.insert(s.nfc_path.clone()) {
+                    self.late_items.push_back(DiffItem::Conflict(SyncConflict {
+                        nfc_path: s.nfc_path,
+                        kind: ConflictKind::UnicodeNfcCollision,
+                        detail: format!(
+                            "duplicate Unicode contraction key on `{}`",
+                            self.src.backend_name
+                        ),
+                    }));
+                }
                 continue;
             }
             if let Some(d) = dst_map.remove(&s.nfc_path) {
@@ -1362,11 +1487,18 @@ impl StreamingMergeDiffSource {
 
     /// Pull the next merged [`DiffItem`] (`SrcOnly | Both | DstOnly | Conflict`).
     pub async fn next_item(&mut self) -> Option<DiffItem> {
+        let (item, in_merge_order) = self.next_raw_item().await?;
+        Some(self.finish_item(item, in_merge_order))
+    }
+
+    /// The next item before conflict blocking, and whether it came from the ordered merge
+    /// (as opposed to an out-of-band conflict or an end-of-listing late item).
+    async fn next_raw_item(&mut self) -> Option<(DiffItem, bool)> {
         if let Some(c) = self.src.conflicts.pop_front() {
-            return Some(DiffItem::Conflict(c));
+            return Some((DiffItem::Conflict(c), false));
         }
         if let Some(c) = self.dst.conflicts.pop_front() {
-            return Some(DiffItem::Conflict(c));
+            return Some((DiffItem::Conflict(c), false));
         }
 
         let s_nfc = self
@@ -1375,7 +1507,7 @@ impl StreamingMergeDiffSource {
             .await
             .map(|e| e.nfc_path.as_str().to_string());
         if let Some(c) = self.src.conflicts.pop_front() {
-            return Some(DiffItem::Conflict(c));
+            return Some((DiffItem::Conflict(c), false));
         }
 
         let d_nfc = self
@@ -1384,10 +1516,10 @@ impl StreamingMergeDiffSource {
             .await
             .map(|e| e.nfc_path.as_str().to_string());
         if let Some(c) = self.dst.conflicts.pop_front() {
-            return Some(DiffItem::Conflict(c));
+            return Some((DiffItem::Conflict(c), false));
         }
 
-        match (s_nfc, d_nfc) {
+        let merged = match (s_nfc, d_nfc) {
             (Some(sn), Some(dn)) => match cmp_slash_key(&sn, &dn) {
                 Ordering::Less => self.src.pop_next().await.map(DiffItem::SrcOnly),
                 Ordering::Greater => self.dst.pop_next().await.map(DiffItem::DstOnly),
@@ -1401,9 +1533,10 @@ impl StreamingMergeDiffSource {
             (None, Some(_)) => self.dst.pop_next().await.map(DiffItem::DstOnly),
             (None, None) => {
                 self.resolve_late_contractions().await;
-                self.late_items.pop_front()
+                return self.late_items.pop_front().map(|item| (item, false));
             }
-        }
+        };
+        merged.map(|item| (item, true))
     }
 }
 

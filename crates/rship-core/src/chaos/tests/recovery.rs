@@ -310,6 +310,7 @@ async fn d1_stale_completing_op_after_source_edit_uploads_v2_in_sync_and_move() 
                 replace_dst_dir: None,
                 defer_op_commit: false,
             },
+            None,
         )
         .await;
         assert!(first_res.is_err());
@@ -357,6 +358,7 @@ async fn d1_stale_completing_op_after_source_edit_uploads_v2_in_sync_and_move() 
                 replace_dst_dir: None,
                 defer_op_commit: false,
             },
+            None,
         )
         .await
         .unwrap();

@@ -31,9 +31,9 @@ const COPY: Record<Locale, ComposerCopy> = {
     copied: 'Copied',
     cImport: '# 1. Import existing remotes from rclone.conf (preview with --dry-run)',
     cConnectPrefix: '# 1. Authorize',
-    cCrypt: '# 2. Wrap remote in a seekable STREAM OAE2 encrypted vault',
+    cCrypt: '# 2. Wrap remote in a seekable STREAM OAE2 encrypted vault (prompts for the passphrase)',
     cKeyring: '# Move inline secrets into your OS Keyring',
-    cSync: '# Run adaptive crash-resumable sync (<= 64 MiB RSS)',
+    cSync: '# Run adaptive crash-resumable sync',
   },
   zh: {
     title: '存储后端配置生成器',
@@ -46,9 +46,9 @@ const COPY: Record<Locale, ComposerCopy> = {
     copied: '已复制',
     cImport: '# 1. 从 rclone.conf 导入现有配置（可先加 --dry-run 预览）',
     cConnectPrefix: '# 1. 授权并连接',
-    cCrypt: '# 2. 在目标后端上叠加支持随机读取的 STREAM OAE2 加密库',
+    cCrypt: '# 2. 在目标后端上叠加支持随机读取的 STREAM OAE2 加密库（会提示输入口令）',
     cKeyring: '# 将配置里的明文密钥迁入系统密钥环',
-    cSync: '# 运行自适应并发同步（支持断点续传，峰值内存 <= 64 MiB）',
+    cSync: '# 运行自适应并发同步（支持断点续传）',
   },
 }
 
@@ -79,7 +79,7 @@ const PRESETS: ProviderPreset[] = [
     sub: 'OAuth2 PKCE',
     meta: 'Drive v3 · 256 MiB 308 Resumable · changes.list',
     metaZh: 'Drive v3 · 256 MiB 断点续传 · changes.list 增量缓存',
-    cmd: 'rship auth gdrive gdrive --client-id <CLIENT_ID> --client-secret <CLIENT_SECRET>',
+    cmd: 'rship auth gdrive gdrive --client-id <CLIENT_ID>',
     target: 'gdrive:backups',
   },
   {
@@ -125,7 +125,7 @@ const PRESETS: ProviderPreset[] = [
     sub: 'SharedKey / SAS',
     meta: 'REST 2023-11-03 · Put Block Parallel Resume',
     metaZh: 'REST 2023-11-03 · Put Block 并发分块续传',
-    cmd: 'rship auth azureblob az --account myacct --container backups --key <KEY>',
+    cmd: 'rship auth azureblob az --account myacct --container backups',
     target: 'az:backups',
   },
   {
@@ -164,7 +164,7 @@ export function ProviderComposer() {
     scriptLines.push('')
     scriptLines.push(copyText.cCrypt)
     scriptLines.push(
-      `rship auth crypt vault --target ${active.target}/vault --password "strong-passphrase"`,
+      `rship auth crypt vault --target ${active.target}/vault`,
     )
     dest = 'vault:2026'
   }

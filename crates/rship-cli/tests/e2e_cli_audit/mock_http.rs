@@ -1514,6 +1514,7 @@ fn handle_gcs(st: &Arc<Mutex<MockGcsState>>, req: &RecordedRequest) -> MockRespo
         return MockResponse::json(
             200,
             &serde_json::json!({
+                "kind": "storage#objects",
                 "items": items,
                 "prefixes": prefixes.into_iter().collect::<Vec<_>>(),
             }),
@@ -2922,6 +2923,8 @@ fn handle_dropbox(st: &Arc<Mutex<MockDropboxState>>, req: &RecordedRequest) -> M
                 "allocation": { ".tag": "individual", "allocated": 2_000_000_000u64 }
             }),
         ),
+        // `shared_folders = true` lists unmounted shared folders; none here.
+        "/2/sharing/list_folders" => MockResponse::json(200, &serde_json::json!({ "entries": [] })),
         "/2/files/get_metadata" => {
             let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
             let p = v["path"].as_str().unwrap_or("");

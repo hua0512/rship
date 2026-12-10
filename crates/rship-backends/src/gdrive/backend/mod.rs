@@ -146,16 +146,42 @@ struct ChangeListResponse {
     #[serde(default)]
     new_start_page_token: Option<String>,
     #[serde(default)]
-    changes: Vec<DriveChange>,
+    changes: Vec<RawDriveChange>,
 }
 
+/// One `changes.list` entry as sent. A `changeType: "drive"` entry describes a shared
+/// drive itself (rename, membership, removal) and carries `driveId` but no `fileId`.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct DriveChange {
-    file_id: String,
+struct RawDriveChange {
+    #[serde(default)]
+    change_type: Option<String>,
+    #[serde(default)]
+    file_id: Option<String>,
+    #[serde(default)]
+    drive_id: Option<String>,
     #[serde(default)]
     removed: bool,
     #[serde(default)]
+    file: Option<DriveFile>,
+}
+
+/// A change to one file, folder or shortcut.
+#[derive(Debug)]
+/// The node a [`GdriveBackend::control_create_with_id`] request creates: a reconcile
+/// accepts an existing node under the pre-generated id only if it matches.
+pub(super) struct ExpectedNode<'a> {
+    /// The pre-generated id the request carries.
+    pub id: &'a str,
+    /// The `rship_op_id` app property the node must carry, if any.
+    pub op_id: Option<&'a str>,
+    /// Whether the node must be a folder.
+    pub folder: bool,
+}
+
+struct DriveChange {
+    file_id: String,
+    removed: bool,
     file: Option<DriveFile>,
 }
 
@@ -227,6 +253,11 @@ struct GdriveInner {
     /// (e.g. `"0AI...PVA"`), learned at zero cost from top-level listings/uploads or
     /// queried once via `files.get("root")` when needed by `changes.list`.
     actual_root_id: tokio::sync::OnceCell<String>,
+    /// Set once a custom root folder or Shared Drive was confirmed to exist (see
+    /// `ensure_root_exists`).
+    root_verified: tokio::sync::OnceCell<()>,
+    /// Which change log covers the configured root (see `inventory::coverage`).
+    feed_coverage: tokio::sync::OnceCell<inventory::FeedCoverage>,
     /// Lock-free tracker for observed L1 `validated_at` TTLs, point-op negative backoff,
     /// and rate-limited fallback warnings.
     l1_validation: L1ValidationTracker,
@@ -273,6 +304,8 @@ impl GdriveBackend {
                 generated_id_pool: Mutex::new((String::new(), Vec::new())),
                 sync_lock: Arc::new(Mutex::new(())),
                 actual_root_id: tokio::sync::OnceCell::new(),
+                root_verified: tokio::sync::OnceCell::new(),
+                feed_coverage: tokio::sync::OnceCell::new(),
                 l1_validation: L1ValidationTracker::new(),
             }),
         }
@@ -479,7 +512,7 @@ impl GdriveBackend {
         }
 
         let scope = self.scope();
-        if !self.inner.cfg.effective_use_changes_feed() {
+        if !self.inventory_usable().await.unwrap_or(false) {
             return true;
         }
 
@@ -797,18 +830,20 @@ impl GdriveBackend {
     /// carrying a pre-generated `"id"` under `execute_with_policy_full` (`NonIdempotent`),
     /// reconciling ambiguous failures and `409 Conflict` via `files.get(pregenerated_id)`
     /// so lost responses after server-side commit never create duplicate nodes.
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn control_create_with_id(
         &self,
         context: &str,
         url: String,
         json_body: &serde_json::Value,
-        pregenerated_id: &str,
-        expected_op_id: Option<&str>,
-        expected_folder: bool,
+        expected: ExpectedNode<'_>,
         apply_upload_limit: bool,
         request_timeout: Option<Duration>,
     ) -> Result<DriveFile> {
+        let ExpectedNode {
+            id: pregenerated_id,
+            op_id: expected_op_id,
+            folder: expected_folder,
+        } = expected;
         let body_bytes = serde_json::to_vec(json_body)
             .map_err(|e| Error::protocol(format!("{context}: encode JSON body: {e}")))?;
         let mut cfg = self.retry_policy_config(true);
@@ -1017,6 +1052,7 @@ impl StorageBackend for GdriveBackend {
             supports_change_feed: true,
             supports_server_side_copy: true,
             default_write_qps: self.inner.cfg.write_qps.map(|q| q.ceil().max(1.0) as u32),
+            io_profile: rship_core::types::IoProfile::NETWORK,
         }
     }
 
@@ -1161,7 +1197,7 @@ impl StorageBackend for GdriveBackend {
     }
 
     async fn rename(&self, path: &BackendPath, new_name: &str) -> Result<Entry> {
-        if new_name.is_empty() || new_name.contains('/') || new_name.contains('\\') {
+        if RelPath::root().join(new_name).is_err() {
             return Err(Error::invalid_path(format!(
                 "invalid rename target name `{new_name}`"
             )));
@@ -1177,7 +1213,8 @@ impl StorageBackend for GdriveBackend {
             };
             found.own_id().to_string()
         };
-        let updated = self.rename_node(&file_id, new_name).await?;
+        let drive_name = crate::gdrive::names::segment_to_drive_name(new_name)?;
+        let updated = self.rename_node(&file_id, &drive_name).await?;
         let new_rel = match path.nfc_path.parent() {
             Some(parent) => parent.join(new_name)?,
             None => RelPath::parse(new_name)?,

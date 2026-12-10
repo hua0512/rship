@@ -22,7 +22,7 @@ On Linux, default locations follow XDG conventions: `~/.config/rship/config.toml
 
 ## Desktop → Headless VPS Credential Bundles
 
-For headless servers without an OS keyring or browser, authorize interactively once on your laptop and transfer a self-contained bundle. `rship auth export` automatically resolves `keyring://` references into the bundle, and `rship auth import` writes standalone `0600` files directly on the target host:
+For headless servers without an OS keyring or browser, authorize interactively once on your laptop and transfer a self-contained bundle. `rship auth export` automatically resolves `keyring://` references into the bundle, and `rship auth import` writes standalone `0600` files directly on the target host. A bundle holds credentials in cleartext (for a vault: the passphrase or key and its `kdf` salt), so treat it like a password and delete it after import:
 
 ```bash
 # 1. On desktop (resolves keyring:// secrets automatically):
@@ -55,8 +55,22 @@ services:
 ```
 
 <Callout type="warning" title="Writable State Directory Required">
-Do **not** mount `state/` read-only (`:ro`). `rship` persists refreshed OAuth tokens to `state/tokens/<remote>.json` and checkpoints in-flight uploads in `state/state.db` (SQLite WAL). If your container runs as a non-root user, ensure `/srv/rship/state` is writable by that UID/GID.
+Do **not** mount `state/` read-only (`:ro`). `rship` persists refreshed OAuth tokens to `state/tokens/<remote>.json`, checkpoints in-flight uploads in `state/journal.db` (SQLite WAL), and keeps `bisync` baselines in `state/baselines/`. If your container runs as a non-root user, ensure `/srv/rship/state` is writable by that UID/GID. rship creates new state files owner-only (`0700`/`0600`) on Unix.
 </Callout>
+
+## Passing Secrets on a Server
+
+Without a terminal there is no prompt, so give `rship auth` its secrets through environment variables (`RSHIP_AUTH_<PROVIDER>_<FLAG>`) or `--<flag>-file` options rather than flag values, which end up in shell history and in `ps`:
+
+```bash
+# For example in a provisioning script that reads from your secret store
+RSHIP_AUTH_WEBDAV_PASSWORD="$(cat /run/secrets/nas-password)" \
+  rship --non-interactive auth webdav nas --vendor synology --url https://nas.example.com:5006/backups --username backup-bot
+
+rship --non-interactive auth crypt vault --target nas:vault --password-file /run/secrets/vault-passphrase
+```
+
+See [Secrets in `rship auth`](/guide/cli-reference#secrets-in-rship-auth) for every variable. After creating a vault, back up its `[remotes.<name>]` and `[remotes.<name>.kdf]` entries: the passphrase alone cannot open it.
 
 ## Securing Desktop Secrets with OS Keyring
 
@@ -74,7 +88,7 @@ rship config show
 
 ### 1. Nightly Encrypted Cron / Systemd Backup
 
-Pair `flock -n` (skip overlapping ticks) with `--max-delete` so a partial outage never triggers mass deletion:
+Pair `flock -n` (skip overlapping ticks) with `--max-delete`. A failed or incomplete listing already turns deletes off and a missing source path fails the run, but a source that exists and is empty (a backup job that produced nothing, say) would otherwise delete everything on the destination:
 
 ```bash
 flock -n /tmp/rship-nightly.lock \

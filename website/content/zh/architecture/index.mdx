@@ -1,10 +1,10 @@
 ---
 title: 系统架构与设计约束
-description: 拆解 7-crate Rust 工作区结构，以及将内存占用稳控在 64 MiB RSS 以内并实现零重复崩溃续传的 6 项核心设计约束。
+description: 拆解 7-crate Rust 工作区结构，以及支撑 rship 有界内存、删除安全与崩溃续传的核心设计约束。
 section: sdk
 ---
 
-`rship` 的实现围绕 **6 项明确的系统级设计约束**展开，整个仓库保持在精简的 **7-crate Rust 工作区**内，不为每个存储后端拆出零散子包。
+`rship` 的实现围绕一组**系统级设计约束**展开，整个仓库保持在 **7-crate Rust 工作区**内，不为每个存储后端拆出零散子包。仓库中的 [`ARCHITECTURE.md`](https://github.com/hua0512/rship/blob/main/ARCHITECTURE.md) 是完整版本，并列出了每项说法背后的测试。
 
 ## 7-Crate 工作区结构
 
@@ -15,18 +15,22 @@ section: sdk
 | Crate | 核心职责 |
 | :--- | :--- |
 | **`rship`** | 顶层 Rust SDK 入口：提供 `RshipClient`（惰性初始化 `HttpTransport` 和 `StateActor`）、`ClientBuilder`、`TransferBuilder`、`BisyncBuilder`、`TransferTarget`、`ResolvedTarget`、`#[non_exhaustive]` `*RemoteConfig` 链式构造器、带缓存的后端注册表、共享 `config` / `secrets` / `factory` 以及优雅 `shutdown()`；默认仅启用 `local` 特性。 |
-| **`rship-core`** | 零 I/O 核心传输、同步与双向同步引擎（`engine/run/{mod,streaming,delete}.rs`）：包含 `JoinSet` 并发分片、Falcon 自适应调度器、`BufferPool`、`ChunkStrategy`、`FilterSet`、`FailoverPool`、带 panic 隔离和严格序号的 `TransferEvent` / `EventSink`、`MemoryJournalStore`、`MemorySyncIndex`、`rclone_ini`、`ChaosBackend` 确定性仿真测试（DST）与通用一致性测试套件。 |
-| **`rship-state`** | 内置 SQLite 状态层：`StateActor`（`actor/{mod,worker,baselines,delta}.rs`，`journal.db` 采用 `WAL + FULL`，独立 `rship-inventory-actor` 线程维护 schema v3 租约化 `delta_nodes` 分片、`ActiveOpIndex` 与优雅 `shutdown()`）、临时 `SqliteSyncIndex`、`DeltaInventoryStore` 与跨平台安全锁 `ProcessLock` / `FileScopeLocker`。 |
+| **`rship-core`** | 传输、同步与双向同步引擎，自身不做网络或数据库 I/O：后端、日志库和时钟都由外部注入，只在临时缓存文件、删除溢出日志和内存探测时读写本地文件（`engine/run/{mod,streaming,pipelined,delete}.rs`、`engine/safety.rs`）：包含 `JoinSet` 并发分片、Falcon 自适应调度器、`BufferPool`、`ChunkStrategy`、`FilterSet`、`FailoverPool`、带 panic 隔离和严格序号的 `TransferEvent` / `EventSink`、`MemoryJournalStore`、`MemorySyncIndex`、`rclone_ini`、`ChaosBackend` 确定性仿真测试（DST）与通用一致性测试套件。 |
+| **`rship-state`** | 内置 SQLite 状态层：`StateActor`（`actor/{mod,worker,baselines,delta}.rs`，`journal.db` 采用 `WAL + FULL`，独立 `rship-inventory-actor` 线程维护 schema v3 租约化 `delta_nodes` 分片，以及优雅 `shutdown()`）、作业存活锁与基线租约、临时 `SqliteSyncIndex`、`DeltaInventoryStore` 与跨平台安全锁 `ProcessLock` / `FileScopeLocker`。 |
 | **`rship-transport`** | 传输与协作层：拆分 HTTP/2 控制面与 HTTP/1.1 数据面，统一支持 `--proxy`、`--ca-cert`、无进度停滞看门狗、CUBIC 自适应限流、重试配额、写 QPS 令牌桶、跨进程 `FileCooldownStore`、可选进程并发槽位与受保护 `oauth` PKCE / 刷新引擎。 |
 | **`rship-crypto`** | `#![forbid(unsafe_code)]` 客户端加密层：基于 `aws-lc-rs` 硬件加速与 `HChaCha20` 的 STREAM OAE2 可随机读取 64 KiB `XChaCha20-Poly1305` 加密、Argon2id / HKDF / `zeroize` 密钥管理，以及 SIV base32 文件名加密。 |
 | **`rship-backends`** | 按特性编译的统一存储驱动库：涵盖 `local`、`gdrive`、`s3`（12 个预设）、`dropbox`、`gcs`、`azureblob`、`onedrive`、`webdav`、`sftp`，以及共享的 `common` 辅助层（`rx_to_entry_stream`、`http`、`crc`、`StrictBodyStream`、`ExactDownloadStream`、`google_sa`、`xml`）。 |
 | **`rship-cli`** | 模块化 CLI 入口：包含语义化终端样式（`ui.rs`）、复用 `RshipClient` 的命令实现（`ops/`）、基于 `ProviderAdapter` 的认证/凭据包/GC 注册表（`providers/{mod,bundle,oauth,filters}.rs`）、系统密钥环集成与实时 TUI 看板。 |
 
-## 6 项核心设计约束
+<span id="core-architectural-invariants" className="block scroll-mt-24" aria-hidden="true" />
 
-### 1. 配额受控的零拷贝缓冲（`<= 64 MiB` RSS）
+## 核心设计约束
 
-- `BufferPool` 通过 **4 KiB 粒度的字节信号量**控制内存上限，默认取 `min(25% cgroup_limit, 16 MiB)`，也可通过 `--max-buffer-mem` 显式覆盖。
+### 1. 配额受控的零拷贝缓冲
+
+- `BufferPool` 通过 **4 KiB 粒度的字节信号量**控制内存上限，默认取 `min(25% cgroup_limit, 16 MiB)`，也可通过 `--max-buffer-mem` 显式覆盖；已缓存与正在使用的缓冲合计计算。
+- 隔离子进程测试会为各自的场景断言峰值 RSS 不超过 64 MiB：常规测试套件包含 16 路并发传输、1 GiB 流式传输、10 万个文件的本地二次同步和 10 万行同步索引；每夜 CI 运行 100 万行同步索引；针对模拟服务器的 Google Drive 增量追平测试需手动运行。这些并不是对所有场景都成立的上限：10 万个文件的一对目录首次执行 `bisync` 实测最高 66 MiB，Google Drive 测试在 16 核机器上实测 64–66 MiB（最初在一台较小的机器上记录为 57.75 MiB），`purge` 会把整个列表保存在内存中。缓冲池之外的内存（HTTP 客户端、SQLite 缓存、加密库的密钥派生）不计入 `--max-buffer-mem`。
+- 会随目录树增长的列表都有上限，超过后转存到磁盘：流水线路径的目标端快照为 28,672 条，同步索引的内存部分为 32,768 行，每个删除日志为 16,384 项。运行报告最多保留 10,000 条单文件结果、10,000 个已删除路径、1,000 条错误和 1,000 个冲突；超过后只计数，不再记录。
 - `256 KiB` 流式缓冲区封装在 `PooledSlice` 中，通过 **`Bytes::from_owner(PooledSlice)`** 交给网络栈或磁盘写入队列；只有等底层套接字或文件真正写完，对应的内存配额才会归还。
 - **防死锁规则**：单个任务同一时间最多持有 1 块 `PooledSlice`，持有期间严禁再次调用 `acquire()`。
 - 任务调度采用按需拉取模式（`mpsc::channel(256)` → 固定大小工作池），避免上游无限积压。SQLite 强制开启 `PRAGMA mmap_size = 0; temp_store = FILE;`，并把页缓存限定在可控范围内（`journal.db` 为 `-4096`，临时 `SqliteSyncIndex` 为 `-8192`）。
@@ -34,19 +38,22 @@ section: sdk
 ### 2. I/O 流切片与协议分片解耦
 
 - **I/O 流切片**（缓冲池内 `256 KiB`）：持续从 `SeekableSource::read_at` 或 `RemoteRangeReadable` 流式灌入单次 HTTP 请求体，不增加额外 API 请求。
-- **协议分片**：针对不同云存储按协议特性选择最优分片大小（Google Drive 为 `256 KiB` 对齐的 `256 MiB` 分片；S3 按 10,000 片上限分级选择 `16–512 MiB`；Dropbox 为 `4 MiB` 对齐；OneDrive 为 `320 KiB` 对齐；同时保留单次直传快路径：GDrive `<= 5 MiB`、S3 `<= 16 MiB`）。这样既压低了 API 请求数和 PUT 费用，又**不会增加额外内存占用**。
+- **协议分片**：针对不同云存储按协议特性选择分片大小（Google Drive 为 `256 KiB` 对齐的 `256 MiB` 分片；S3 在 10,000 片上限内（Scaleway 为 1,000 片）分级选择 `16–512 MiB`；Dropbox 为 `4 MiB` 对齐的 `48 MiB`；OneDrive 为 `320 KiB` 对齐的 `10 MiB`；Nextcloud 为 `10 MiB`，并会增大以适配 10,000 块上限；同时保留单次直传快路径：GDrive `<= 5 MiB`、S3 `<= 16 MiB`）。这样既压低了 API 请求数和 PUT 费用，又不需要把整个分片缓冲在内存里。
 
 ### 3. 预写操作日志与异常提交核对
 
 - 每次传输在修改远端状态**之前**，都会先把操作意图 `Intent`（`op_id`、源文件状态指纹、目标前置条件、分片参数和远端幂等键）写入 SQLite WAL。
 - 最终提交前，会先记录待提交状态（`completing`）并复核源文件是否中途被改动（拦截并发修改导致的 TOCTOU 或等长内容改写）。如果提交过程中遇到结果不明的异常（如 `404`、`NoSuchUpload` 或突然断电），重传前会先按目标标识（`fileId` 或 `x-amz-meta-rship-op-id`）与远端核对状态，避免产生重复文件或静默数据损坏。
+- 日志写入采用组提交：`StateActor` 把一批写入合并为一次同步提交，每个写入只有在所属批次提交后才会确认。点查询（`get_operation_by_key`、`get_job`、`list_parts`）由一小组只读连接直接处理，能看到最新已提交的状态（包括其他进程的写入），无需等待正在进行的提交；在收集写入批次期间到达的其他读请求，会在该批次提交后再应答，而不会提前结束批次，因此并发传输可以共用提交。
 
 ### 4. 命名空间标识与三树双向同步（Unison + Dropbox Canopy）
 
 - 每次扫描得到的 `Entry` 都会完整保留 `(node_id, parent_id, raw_path, nfc_path)`。
 - 临时 `SqliteSyncIndex` 使用自增代理行 ID 以及非唯一的 `nfc_path` / `fold_path` 索引，能直接暴露 Unicode NFC 冲突和大小写冲突，绝不静默覆盖。
 - 双端 `sync_baseline` 解决了 S3 等对象存储 `LastModified` / `ETag` 造成的变更误报，也支撑了三树 `bisync` 默认保留冲突副本（`keep-both`）的能力。
-- **目录完整遍历保护**：只要目录列举有任意一页出错，本次同步就会中止全部目标端删除操作（同时叠加默认的 `--delete-after` 与 `--max-delete` 阈值熔断）。
+- **根目录不存在即报错**：所有后端在根目录（或存储桶、容器）不存在时都返回 `NotFound`，因此拼错或没有挂载的源端会在改动任何东西之前失败，而不会被当成空目录。
+- **目录完整遍历保护**：列举失败，或无法表示其中的全部条目时，列举会标记为不完整，本次运行不会删除任何东西（同时叠加默认的 `--delete-after` 与 `--max-delete` 阈值熔断）。`bisync` 会在改动任何一端之前停止。
+- **目录不递归删除**：只要目录里还有内容（包括列举时看不到的条目），`delete` 就会以 `DirectoryNotEmpty` 失败，引擎会保留这样的目录。大小与时间过滤在两端配对之后才生效，被过滤掉的源文件不会让它在目标端的副本变成可删除。
 
 ### 5. OSDI-2014 崩溃一致本地写入与原生快拷
 
@@ -57,5 +64,11 @@ section: sdk
 ### 6. 控制面与数据面分离传输
 
 - **控制面**：多路复用 HTTP/2，默认使用 `rustls-tls-native-roots`，统一支持 `--ca-cert` 与 `--proxy`。
-- **数据面**：默认使用 `.http1_only()`（避免大块上传在 HTTP/2 上发生流合并以及 `h2` 接收缓冲无界膨胀），并由无进度停滞看门狗兜底超时断开。
+- **数据面**：默认使用 `.http1_only()`（避免大块上传在 HTTP/2 上发生流合并以及 `h2` 接收缓冲无界膨胀），由无进度停滞看门狗（`--bwlimit` 限速造成的等待不计为停滞）和上传结束后的提交超时兜底；单个请求的总时长上限为可选项（`--data-total-timeout`）。
+- **重定向**：拒绝从 `https` 跳转到 `http`；跨域重定向会去掉凭据请求头和 `Referer`，并且永远不会把请求体发送到另一个源。
 - 异常恢复全部收口在协议感知状态机中，结合前置 `--tpslimit`、CUBIC 自适应限流和重试配额桶协同工作。
+
+### 7. 客户端加密
+
+- `crypt` 在本机加密文件内容（64 KiB `XChaCha20-Poly1305` 分块），默认也加密文件名。口令通过 Argon2id 拉伸，每个加密库使用随机 salt，参数记录在该加密库的配置中。
+- 存储服务商仍然能看到文件大小、目录结构和时间戳，并且可以整体替换或回滚文件；详见[存储服务商能看到什么、能做什么](/guide/encryption#存储服务商能看到什么能做什么)。

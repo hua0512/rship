@@ -4,7 +4,7 @@ description: russh SFTP transport with .rship.part offset crash-resume, atomic p
 section: providers
 ---
 
-The `sftp` backend (`backend-sftp`) is built on `russh` + `russh-sftp`. Every remote binary transfer uses staged temporary files with byte-offset resume and atomic `posix-rename` commit.
+The `sftp` backend (`backend-sftp`) is built on `russh` + `russh-sftp`. Every remote binary transfer uses staged temporary files with byte-offset resume, committed with an atomic `posix-rename` where the server supports it.
 
 ## Setup Recipes
 
@@ -27,12 +27,19 @@ rship about vps:
 <CodeTab label="Password / Encrypted Key">
 
 ```bash
+# In a terminal, rship asks for the authentication method; choose password
+# authentication and type the password (not echoed)
 rship auth sftp nas \
   --host nas.local \
   --user backup \
-  --password "<SSH_PASSWORD>" \
   --host-key-policy strict \
   --known-hosts ~/.ssh/known_hosts
+
+# In scripts: password (or key passphrase) from the environment or a file
+export RSHIP_AUTH_SFTP_PASSWORD="$(pass show nas/backup)"
+rship auth sftp nas --host nas.local --user backup
+rship auth sftp vps --host 10.0.0.5 --user deploy --key-file ~/.ssh/id_ed25519 \
+  --key-passphrase-file ~/.config/rship/vps-key.pass
 
 # Lock password in OS Keyring
 rship auth keyring-migrate
@@ -40,6 +47,8 @@ rship auth keyring-migrate
 
 </CodeTab>
 </CodeTabs>
+
+Avoid `--password <VALUE>` and `--key-passphrase <VALUE>` on the command line: the values end up in your shell history and are visible to other users in `ps`.
 
 ## Flags Reference (`rship auth sftp`)
 
@@ -51,15 +60,24 @@ rship auth keyring-migrate
 | `--user` | Required | SSH username |
 | `--root-path` | Empty | Remote working root (e.g. `/data/backups` or relative `backups`) |
 | `--key-file` | None | Path to private key (`ed25519`, `ecdsa`, `rsa`) |
-| `--key-passphrase` | None | Passphrase for encrypted private key file |
-| `--password` | None | Password authentication secret |
+| `--key-passphrase` / `--key-passphrase-file` | None | Passphrase for an encrypted private key file, or a file to read it from (`-` reads stdin); also read from `RSHIP_AUTH_SFTP_KEY_PASSPHRASE` |
+| `--password` / `--password-file` | Prompt | Password authentication secret, or a file to read it from. Prompted without echo in a terminal when no key or password is given; also read from `RSHIP_AUTH_SFTP_PASSWORD` |
 | `--host-key-policy` | `accept-new` | `accept-new` (TOFU), `strict` (require match in `known_hosts`), or `insecure` |
 | `--known-hosts` | Default SSH file | Custom `known_hosts` path |
 
 ## Protocol Internals & Crash Resume
 
-- **Single-shot vs. resumable staging**: Files `<= 256 KiB` write cleanly via direct staged transfer; larger uploads checkpoint every `16 MiB` into `.rship.part.*` staging files with byte-offset crash-resume and promote atomically via SFTP `posix-rename`.
-- **Bounded lazy session pooling**: Opens SSH/SFTP channels lazily within `rship`'s concurrency bounds and enforces independent `connect_timeout` (`15s`) and `io_timeout` (`30s`) limits.
+- **Single-shot vs. resumable staging**: Files `<= 256 KiB` write cleanly via direct staged transfer; larger uploads checkpoint every `16 MiB` into a `.rship.part.<op_id>` staging file next to the destination, with byte-offset crash-resume, and are promoted atomically via `posix-rename@openssh.com`. Staging names no longer include the file name, so files with names close to the server's 255-byte limit can be uploaded.
+- **Servers without `posix-rename`**: an overwrite moves the old file to `.rship.bak.<op_id>`, renames the staged file into place, then removes the backup. If the connection or process dies between those renames, the next attempt (or `rship resume`) restores the backup or removes it once the new file is in place.
+- **Bounded lazy session pooling**: Opens SSH/SFTP channels lazily within `rship`'s concurrency bounds and enforces independent `connect_timeout` (`15s`) and `io_timeout` (`30s`) limits. Directories are read in batches as the server sends them, so `io_timeout` applies to each request rather than to a whole directory, and memory does not grow with directory size.
+- **Host keys**: with `--host-key-policy accept-new`, a newly seen host key is appended to `known_hosts` in place under a file lock, so entries other processes (or OpenSSH) add at the same time are kept and a symlinked `known_hosts` stays a symlink.
 - **Storage quota**: Queries remote `statvfs` extension for `rship about <remote>:` without spawning an SSH shell.
-- **No server-side copy**: Like rclone's SFTP backend, `sftp -> sftp` transfers stream through the local `BufferPool` (`<= 64 MiB` RSS cap).
+- **No server-side copy**: Like rclone's SFTP backend, `sftp -> sftp` transfers stream through the local `BufferPool` (bounded by `--max-buffer-mem`) without staging on local disk.
+- **Encrypted vaults**: SFTP servers usually limit a name to 255 bytes, so with filename encryption a `crypt` vault on SFTP accepts names of at most 127 bytes and refuses longer ones up front (see [Client-Side Encryption](/guide/encryption)).
 - **rclone migration**: Imports `host`, `port`, `user`, obscured `pass`, `key_file`, and `key_file_pass` cleanly with `rship config import-rclone`.
+
+## Listing & Delete Safety
+
+- **A missing path is an error**: the start directory is checked before the walk, so a missing root path or prefix fails with `NotFound` (exit code `3`) instead of listing as empty. `rship sync nas:photso /backup` stops before anything is changed.
+- **Incomplete listings disable deletes**: a subdirectory that disappears after its parent listed it, a name the server sends as invalid UTF-8, a name containing `/` or NUL, and a leftover `.rship.bak.<op_id>` backup are reported as listing errors, so `sync` deletes nothing on that run. A leftover backup is reported as a conflict until rship reconciles that transfer.
+- **Directory deletes are never recursive**: SFTP reports `rmdir` of a non-empty directory only as a generic failure, so rship looks inside first (staging files and backups count) and keeps a directory that is not empty.

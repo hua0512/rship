@@ -12,16 +12,24 @@ The `gdrive` backend (`backend-gdrive`) speaks Google Drive REST API v3 directly
 <CodeTab label="Desktop PKCE Loopback">
 
 ```bash
-# Opens browser on http://127.0.0.1:<ephemeral-port>/callback
+# Prompts for the client secret (not echoed), then opens the browser on
+# http://127.0.0.1:<port>/callback
 rship auth gdrive gdrive \
   --client-id "<YOUR_CLIENT_ID>.apps.googleusercontent.com" \
-  --client-secret "<YOUR_CLIENT_SECRET>" \
   --scope drive
 
-# Move tokens into macOS/Windows/Linux OS Keyring
+# In scripts: read the secret from an environment variable or a file (`-` = stdin)
+export RSHIP_AUTH_GDRIVE_CLIENT_SECRET="$(pass show rship/gdrive-client-secret)"
+rship auth gdrive gdrive --client-id "<YOUR_CLIENT_ID>.apps.googleusercontent.com"
+rship auth gdrive gdrive --client-id "<YOUR_CLIENT_ID>.apps.googleusercontent.com" \
+  --client-secret-file ~/.config/rship/gdrive-client-secret
+
+# Move the stored secret into the macOS/Windows/Linux OS keyring
 rship auth keyring-migrate
 rship about gdrive:
 ```
+
+Avoid `--client-secret <VALUE>` on the command line: the value ends up in your shell history and is visible to other users in `ps`.
 
 </CodeTab>
 <CodeTab label="Shared Drive (Service Account)">
@@ -71,7 +79,7 @@ You can also print this setup guide in your terminal anytime with `rship auth gd
    - `https://www.googleapis.com/auth/drive.readonly` (`--scope drive.readonly`) — Read-only backup/mirror.
    Add every Google email you will authorize under **Audience → Test users**.
 4. **Create Desktop App Credentials**: Under **Google Auth Platform → Clients → Create Client**, pick **Desktop app** (required so Google permits `http://127.0.0.1:<port>/callback` loopback redirects) and copy the generated **Client ID** and **Client Secret**.
-5. **Authorize & Verify**: Run `rship auth gdrive gdrive --client-id ... --client-secret ...`, then verify with `rship config test gdrive` and `rship about gdrive:`. Running on a headless server? See [Headless VPS, Docker & Keyring](/guide/deployment).
+5. **Authorize & Verify**: Run `rship auth gdrive gdrive --client-id ...` (it prompts for the client secret), then verify with `rship config test gdrive` and `rship about gdrive:`. Running on a headless server? See [Headless VPS, Docker & Keyring](/guide/deployment).
 
 <Callout type="tip" title="Avoiding 7-Day Refresh Token Expiry">
 For *External* apps left in **Testing** mode, Google expires refresh tokens after **7 days**. For long-running unattended jobs, either select **Internal** (Workspace), click **Publish app** (switches to *In production*; personal users click *Advanced → Continue* once during sign-in), or switch to **Path C (Service Account)** for Shared Drives.
@@ -99,13 +107,15 @@ Google Drive Service Accounts have **0 bytes of personal My Drive quota** on mod
 | :--- | :--- | :--- |
 | `<REMOTE>` | — | Logical remote name (e.g. `gdrive`, `work-drive`) |
 | `--client-id` | None | Google Cloud OAuth 2.0 **Desktop app** `client_id` |
-| `--client-secret` | None | OAuth 2.0 `client_secret` (required by Google Desktop OAuth token exchange) |
+| `--client-secret` | Prompt | OAuth 2.0 `client_secret` (required by Google's Desktop token exchange). Prompted without echo when omitted in a terminal; also read from `RSHIP_AUTH_GDRIVE_CLIENT_SECRET` |
+| `--client-secret-file` | None | Read the client secret from a file (`-` reads stdin) |
 | `--scope` | `drive` | Alias (`drive`, `drive.file`, `drive.readonly`) or full scope URL |
 | `--root-folder-id` | `root` | Pin operations to a specific folder ID inside My Drive |
 | `--shared-drive-id` | None | Shared Drive (`team_drive`) ID; enables `corpora=drive` & `supportsAllDrives=true` |
 | `--service-account-file` | None | Non-interactive RS256 JWT key file for CI / servers |
 | `--impersonate` | None | Domain-Wide Delegation subject email (`sub`) |
 | `--guide` | `false` | Print complete Cloud Console setup instructions and exit |
+| `--manual` / `--no-browser` | `false` | Headless login: print the auth URL and paste the redirected callback URL back, or just do not open a browser |
 
 ## Metadata Cache Modes & Tuning
 
@@ -125,6 +135,7 @@ Configure `metadata_cache` in `[remotes.<name>]`, via `--metadata-cache <auto|sp
 - **Legacy `use_changes_feed` mapping**: `use_changes_feed = true` now maps to `metadata_cache = "auto"`, and `use_changes_feed = false` maps to `metadata_cache = "sparse"`. Setting `metadata_cache` explicitly overrides `use_changes_feed`; passing global `--no-changes-feed` always forces `sparse`.
 - **Non-blocking bootstrap leases**: Full bootstraps acquire a SQLite lease (`120s` TTL, `30s` heartbeat) rather than a long-held file lock. If another `rship` process is already bootstrapping the same scope, peers never wait — they stream live immediately.
 - **L1 TTL for point operations (`l1_validation_ttl`)**: Point operations (`stat`, `mkdir`, `delete`, single-file reads/uploads) trust an existing L1 mirror with zero locks and zero RPCs while `now - validated_at <= l1_validation_ttl` (default `"60s"`; set `"0s"` to disable L1 trust for point ops). When stale, point ops perform at most one non-blocking try-lock and up to `10` incremental `changes.list` pages (never rebuilding), falling back immediately to live lookup + L0 LRU on contention or large backlogs.
+- **Which change log keeps the cache current**: rship checks once per run where the configured root lives. My Drive, or a folder in it, uses your own change log. A shared drive, or a folder inside one, uses that shared drive's change log, whether or not `shared_drive_id` is set. When no change log covers the root (a folder someone shared with you that lives in their drive and was not added to yours, or a `root_folder_id` that is not inside the configured `shared_drive_id`), rship never uses the cached inventory for that remote and always lists live; an inventory an earlier version built for such a root is cleared with a warning.
 
 ### Remote Tuning & Multi-Process Coordination Keys
 
@@ -148,10 +159,32 @@ stop_on_upload_limit = true
 | `metadata_cache` | `"auto"` | Cache mode (`auto`, `sparse`, `full`, `off`). Propagates through `crypt` wrappers. |
 | `max_inventory_nodes` | `500000` | Node cap for cold `auto` bootstrap; exceeding it aborts staging, records `overflowed_at`, and falls back to streaming. |
 | `overflow_cooldown` | `"7d"` | Duration (`>= 1s` or `"0s"`) to skip repeat `auto` bootstraps after hitting `max_inventory_nodes`. |
-| `sync_changes_mem_cap` | `20000` | Max in-RAM changes / moved-in nodes during incremental catch-up before switching to a bounded streaming rebuild (keeps release Peak RSS `<= 64 MiB`). |
+| `sync_changes_mem_cap` | `20000` | Max in-RAM changes / moved-in nodes during incremental catch-up before switching to a bounded streaming rebuild (a worst-case test at `20000` checks 64 MiB peak RSS and is run by hand; its result depends on the machine: 57.75 MiB on the smaller machine where it was first recorded, 67–68 MiB on a 16-core machine with v0.1.1 and 64–66 MiB with 0.1.2. At `50000` that test exceeded 100 MiB). |
 | `l1_validation_ttl` | `"60s"` | How long `scope_meta.validated_at` is trusted by point operations without re-checking `changes.list`. |
 | `quota_group` | remote name | Logical account group shared across remote aliases for `<state_dir>/cooldowns/*.json` and process slots (supported on all 7 HTTP backends). |
 | `max_concurrent_processes` | unset | Opt-in limit on concurrent `rship` processes per `quota_group` using `<state_dir>/locks/slots/`. Every remote in a `quota_group` must use the same value. Zero filesystem activity when unset. |
+
+## Listing & Delete Safety
+
+- **A missing path is an error**: if a path you pass does not exist, is not a folder, is in the trash, or goes through a broken shortcut, the listing fails with `NotFound` (exit code `3`) instead of looking like an empty folder. The same applies to a configured `root_folder_id` or `shared_drive_id` that does not exist. A typo such as `rship sync gdrive:photso ./backup` stops before anything is changed.
+- **Incomplete listings disable deletes**: a folder shortcut whose target cannot be opened (`403`/`404` on its first page) is skipped as one entry. Any other failure while listing (a folder below an opened shortcut target, a later page, the listed folder itself, or an item with an empty name) is reported as a listing error, so `sync` deletes nothing on that run.
+- **Folder deletes are never recursive**: Drive's trash and delete remove everything inside a folder, including native Google Docs and shortcuts that rship does not list. Before deleting a folder, rship asks Drive for any child that is not in the trash (with no type or name filter) and keeps the folder if there is one. The Drive API has no non-recursive folder delete, so a child created in the short window between that check and the delete is removed with the folder. Deleting the configured root itself is refused.
+
+## File Names
+
+Drive allows `/`, `\` and NUL in names, and the names `.` and `..`, which a path cannot hold. rship lists such items under an encoded name and maps it back to the exact Drive name on upload, `mkdir`, rename and lookup, following rclone's convention:
+
+| Drive name contains | Listed as |
+| :--- | :--- |
+| `/` | `／` (U+FF0F) |
+| `\` | `＼` (U+FF3C) |
+| NUL | `␀` (U+2400) |
+| the name `.` / `..` | `．` / `．．` (U+FF0E) |
+
+A stand-in that is literally part of a Drive name is quoted with `‛` (U+201B): the Drive name `a／b` is listed as `a‛／b`, and `a/b` as `a／b`. An item with an empty name cannot be represented and is reported as a listing error.
+
+- **One-time change when upgrading from 0.1.x**: items with `/`, `\` or NUL in their names, or named `.` or `..`, were left out of listings before; they now appear and are copied. Items whose Drive names already contain `／`, `＼` or `␀` (or are exactly `．` or `．．`) now get a `‛` in their listed name, so the next `sync` copies them under that name and removes the copy under the old name from the destination.
+- **Exact names only**: Drive's name search ignores case, but rship accepts only an exact match (names equal after Unicode NFC normalization still match). A local `Docs/` no longer adopts a remote `docs/` folder, and an upload to `README` no longer overwrites an existing `readme`.
 
 ## Protocol Internals, Lock-Wait Notices, Quota Failover & Dedupe
 

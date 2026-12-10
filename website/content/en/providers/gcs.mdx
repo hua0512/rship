@@ -25,11 +25,16 @@ rship ls gcs-prod:
 <CodeTab label="OAuth2 PKCE / Public Bucket">
 
 ```bash
-# Interactive Desktop PKCE login
+# Fully interactive: run without flags and rship asks for everything
+# (secrets are not echoed)
+rship auth gcs gcs-personal
+
+# Desktop PKCE login with flags: pass the client secret through an
+# environment variable or a file (`-` reads stdin), never on the command line
+export RSHIP_AUTH_GCS_CLIENT_SECRET="$(pass show rship/gcs-client-secret)"
 rship auth gcs gcs-personal \
   --bucket my-bucket \
   --client-id "<CLIENT_ID>" \
-  --client-secret "<CLIENT_SECRET>" \
   --scope read_write
 
 # Anonymous access to public GCS buckets
@@ -49,6 +54,8 @@ rship auth gcs gcs-dev \
 </CodeTab>
 </CodeTabs>
 
+Avoid `--client-secret <VALUE>` and `--access-token <VALUE>` on the command line: the values end up in your shell history and are visible to other users in `ps`.
+
 ## Flags Reference (`rship auth gcs`)
 
 | Flag | Default | Description |
@@ -60,7 +67,9 @@ rship auth gcs gcs-dev \
 | `--storage-class` | Bucket default | `STANDARD`, `NEARLINE`, `COLDLINE`, or `ARCHIVE` |
 | `--service-account-file` | None | Path to GCP Service Account JSON key |
 | `--impersonate` | None | Domain-Wide Delegation impersonated subject (`sub`) |
-| `--client-id` / `--client-secret` | None | Google OAuth 2.0 Desktop credentials for PKCE flow |
+| `--client-id` | None | Google OAuth 2.0 Desktop client ID for the PKCE flow |
+| `--client-secret` / `--client-secret-file` | None | Client secret, or a file to read it from (`-` reads stdin); also read from `RSHIP_AUTH_GCS_CLIENT_SECRET` |
+| `--access-token` / `--access-token-file` | None | Static bearer token for non-interactive use or testing; also read from `RSHIP_AUTH_GCS_ACCESS_TOKEN` |
 | `--scope` | `full` | Alias `full`, `read_write`, `read_only`, `cloud-platform`, or scope URL |
 | `--anonymous` | `false` | Access public buckets without credentials |
 | `--endpoint` | GCS default | Custom root URL (derives `/storage/v1` and `/upload/storage/v1`) |
@@ -69,4 +78,12 @@ rship auth gcs gcs-dev \
 
 - **Chunk alignment & crash resume**: Files `<= 8 MiB` use single-shot `uploadType=multipart`; larger objects stream via `256 KiB`-aligned resumable upload sessions (`16 MiB` default chunk = `64 × 256 KiB`).
 - **Strict RFC 3986 path encoding**: Encodes `/`, `+`, `#`, `?`, `%`, spaces, and multi-byte UTF-8 segments accurately for GCS JSON `/b/{bucket}/o/{object}` routes.
-- **Checksums & server-side rewrite**: Verifies native `MD5` and `CRC32C` object hashes and uses GCS `rewriteTo` for instant intra-GCS copies.
+- **Checksums & server-side rewrite**: Verifies native `MD5` and `CRC32C` object hashes and uses GCS `rewriteTo` for intra-GCS copies.
+- **Range reads**: every ranged reply must carry a `Content-Range` naming exactly the requested bytes; a different total length fails the read as "source changed".
+- **Finishing an expired upload session**: if a resumable session is gone when rship completes an upload, it adopts the object at the key only if that object carries this operation's `rship-op-id` metadata and the expected size; otherwise the upload is reported as expired and sent again.
+
+## Listing & Delete Safety
+
+- **A missing bucket is an error**: listing a bucket that does not exist fails with `NotFound` (exit code `3`) before anything is changed. A prefix with no objects inside an existing bucket is still an empty listing.
+- **Incomplete listings disable deletes**: a list reply must be JSON with `"kind": "storage#objects"`; an empty object or an HTML page is retried and then fails the listing. A failed later page, a repeated page token, or an object without a valid size also fails the listing, so `sync` skips deletes for the run. Object names with a `.` or `..` segment or a NUL byte cannot be paths: they are skipped with one warning per listing giving the count.
+- **Directory deletes are never recursive**: deleting a directory marker fails with `DirectoryNotEmpty` while any other object exists under its prefix, so the directory is kept.

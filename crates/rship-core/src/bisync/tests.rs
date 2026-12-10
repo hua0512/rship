@@ -1459,3 +1459,1267 @@ async fn phase3_r10_cancel_during_last_chunk_mkdir_records_paused_and_skips_bisy
         "cancelled bisync run must NOT update bisync_state"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Review 2026-12: "unknown is not absent". A path whose state on a side is not known
+// (the side failed to list, the entry fails an attribute filter, the entry collides with
+// a twin) is never mutated on either side and keeps its baseline.
+// ---------------------------------------------------------------------------
+
+mod review {
+    use super::*;
+    use crate::backend::{
+        ChunkAck, ChunkUpload, CompletedPart, EntryStream, OrderedListPage, ReconcileOutcome,
+        UploadInit, UploadProgress, UploadSessionInit,
+    };
+    use crate::chaos::{FailingJournalStore, FailpointCoordinator, FaultSchedule};
+    use crate::engine::{EngineConfig, TransferEngine, make_prefixed_pair_key};
+    use crate::error::ErrorKind;
+    use crate::filter::FilterOptions;
+    use crate::source::{ByteStream, DataSource};
+    use crate::state::{
+        BaselineMode, DiffRow, JobMode, JournalStore, OperationRecord, SourceVersion, SyncDiffIndex,
+    };
+    use crate::types::{ByteRange, Checksum, HashKind};
+    use async_trait::async_trait;
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    pub(super) const T0: i64 = 1_700_000_000_000_000_000;
+
+    pub(super) fn rel(p: &str) -> RelPath {
+        RelPath::parse(p).unwrap()
+    }
+
+    pub(super) fn ordered(name: &str) -> Arc<ChaosBackend> {
+        Arc::new(
+            ChaosBackend::parallel_s3_like(name, 64 * 1024)
+                .with_caps(|c| c.supports_ordered_utf8_list = true),
+        )
+    }
+
+    pub(super) fn indexed(name: &str) -> Arc<ChaosBackend> {
+        Arc::new(ChaosBackend::sequential_gdrive_like(name, 256 * 1024))
+    }
+
+    pub(super) fn engine(
+        a: Arc<dyn StorageBackend>,
+        b: Arc<dyn StorageBackend>,
+        journal: Arc<dyn JournalStore>,
+        clock: &Arc<VirtualClock>,
+    ) -> BisyncEngine {
+        BisyncEngine::new(
+            a,
+            b,
+            journal,
+            BufferPool::new(2 * 1024 * 1024, 64 * 1024).unwrap(),
+            clock.clone(),
+            CancelFlag::new(),
+        )
+    }
+
+    pub(super) async fn run(engine: &BisyncEngine, cfg: &BisyncConfig) -> Result<BisyncReport> {
+        engine
+            .run(cfg, Arc::new(InMemorySyncIndex::default()))
+            .await
+    }
+
+    pub(super) async fn run_ok(engine: &BisyncEngine, cfg: &BisyncConfig) -> BisyncReport {
+        let r = run(engine, cfg).await.unwrap();
+        assert!(r.is_success(), "{:?} {:?}", r.errors, r.conflicts);
+        r
+    }
+
+    pub(super) fn root_pair_key(a: &dyn StorageBackend, b: &dyn StorageBackend) -> String {
+        make_prefixed_pair_key(
+            &a.endpoint_identity(),
+            &RelPath::root(),
+            &b.endpoint_identity(),
+            &RelPath::root(),
+        )
+    }
+
+    pub(super) async fn baseline_paths(journal: &dyn JournalStore, pair_key: &str) -> Vec<String> {
+        let mut after: Option<String> = None;
+        let mut out = Vec::new();
+        loop {
+            let page = journal
+                .next_baseline_page(pair_key, after.as_deref(), 100)
+                .await
+                .unwrap();
+            let Some(last) = page.last() else { break };
+            after = Some(last.nfc_path.as_str().to_string());
+            out.extend(page.into_iter().map(|b| b.nfc_path.as_str().to_string()));
+        }
+        out.sort();
+        out
+    }
+
+    /// [`ChaosBackend`] wrapper with switchable misbehaviour.
+    pub(super) struct TestSide {
+        pub(super) inner: Arc<ChaosBackend>,
+        /// `list_ordered_page` fails once the listing cursor reaches this key (a listing
+        /// that dies at page N); `Some("")` fails the first page too.
+        pub(super) fail_ordered_from: StdMutex<Option<(String, ErrorKind)>>,
+        /// `stat` reports mtimes truncated to whole seconds, like S3 `HEAD` returning
+        /// `Last-Modified` while the listing carries a fractional `LastModified`.
+        pub(super) stat_whole_seconds: AtomicBool,
+        /// Report `defers_durable_writes` (like `LocalBackend` in `--fsync=batch`).
+        pub(super) defers: AtomicBool,
+        pub(super) coordinator: StdMutex<Option<FailpointCoordinator>>,
+    }
+
+    impl TestSide {
+        pub(super) fn new(inner: Arc<ChaosBackend>) -> Self {
+            Self {
+                inner,
+                fail_ordered_from: StdMutex::new(None),
+                stat_whole_seconds: AtomicBool::new(false),
+                defers: AtomicBool::new(false),
+                coordinator: StdMutex::new(None),
+            }
+        }
+
+        fn hit(&self, label: &'static str) {
+            if let Some(c) = self.coordinator.lock().unwrap().as_ref() {
+                let _ = c.hit(label);
+            }
+        }
+    }
+
+    #[async_trait]
+    impl StorageBackend for TestSide {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn kind(&self) -> &'static str {
+            self.inner.kind()
+        }
+        fn endpoint_identity(&self) -> String {
+            self.inner.endpoint_identity()
+        }
+        fn capabilities(&self) -> Capabilities {
+            self.inner.capabilities()
+        }
+        fn defers_durable_writes(&self) -> bool {
+            self.defers.load(Ordering::SeqCst)
+        }
+        async fn flush_durable_writes(&self) -> Result<()> {
+            if self.defers.load(Ordering::SeqCst) {
+                self.hit("remote:flush_durable_writes");
+            }
+            Ok(())
+        }
+        async fn sync_durable_file(&self, _path: &BackendPath) -> Result<()> {
+            self.hit("remote:sync_durable_file");
+            Ok(())
+        }
+        async fn stat(&self, path: &BackendPath) -> Result<Option<Entry>> {
+            let mut e = self.inner.stat(path).await?;
+            if self.stat_whole_seconds.load(Ordering::SeqCst)
+                && let Some(ref mut e) = e
+            {
+                e.mtime_ns -= e.mtime_ns.rem_euclid(1_000_000_000);
+            }
+            Ok(e)
+        }
+        async fn list_stream(&self, prefix: &RelPath, recursive: bool) -> Result<EntryStream> {
+            self.inner.list_stream(prefix, recursive).await
+        }
+        async fn list_ordered_page(
+            &self,
+            prefix: &RelPath,
+            start_after: Option<&str>,
+            continuation: Option<&str>,
+            max_keys: u32,
+        ) -> Result<OrderedListPage> {
+            if let Some((from, kind)) = self.fail_ordered_from.lock().unwrap().clone() {
+                let cursor = continuation.or(start_after).unwrap_or("");
+                if cursor >= from.as_str() {
+                    return Err(Error::new(
+                        kind,
+                        crate::error::RetryClass::Permanent,
+                        format!("injected ordered listing failure after `{cursor}`"),
+                    ));
+                }
+            }
+            self.inner
+                .list_ordered_page(prefix, start_after, continuation, max_keys)
+                .await
+        }
+        async fn mkdir(&self, path: &RelPath) -> Result<()> {
+            self.inner.mkdir(path).await
+        }
+        async fn delete(&self, path: &BackendPath) -> Result<()> {
+            self.inner.delete(path).await
+        }
+        async fn compute_hash(
+            &self,
+            path: &BackendPath,
+            kind: HashKind,
+        ) -> Result<Option<Checksum>> {
+            self.inner.compute_hash(path, kind).await
+        }
+        async fn open_read(
+            &self,
+            path: &BackendPath,
+            range: Option<ByteRange>,
+        ) -> Result<DataSource> {
+            self.inner.open_read(path, range).await
+        }
+        async fn put_single_shot(&self, init: &UploadInit, body: ByteStream) -> Result<Entry> {
+            self.inner.put_single_shot(init, body).await
+        }
+        async fn begin_upload(&self, init: &UploadInit) -> Result<UploadSessionInit> {
+            self.inner.begin_upload(init).await
+        }
+        async fn query_upload(&self, op: &OperationRecord) -> Result<UploadProgress> {
+            self.inner.query_upload(op).await
+        }
+        async fn upload_chunk(&self, op: &OperationRecord, chunk: ChunkUpload) -> Result<ChunkAck> {
+            self.inner.upload_chunk(op, chunk).await
+        }
+        async fn finish_upload(
+            &self,
+            op: &OperationRecord,
+            parts: &[CompletedPart],
+        ) -> Result<Entry> {
+            self.inner.finish_upload(op, parts).await
+        }
+        async fn abort_upload(&self, op: &OperationRecord) -> Result<()> {
+            self.inner.abort_upload(op).await
+        }
+        async fn reconcile_operation(&self, op: &OperationRecord) -> Result<ReconcileOutcome> {
+            self.inner.reconcile_operation(op).await
+        }
+    }
+
+    /// Index that runs `hook` once, right after Phase 1 observation finished.
+    pub(super) struct AfterObserveIndex {
+        pub(super) inner: InMemorySyncIndex,
+        pub(super) hook: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl AfterObserveIndex {
+        pub(super) fn new(hook: impl FnOnce() + Send + 'static) -> Self {
+            Self {
+                inner: InMemorySyncIndex::default(),
+                hook: StdMutex::new(Some(Box::new(hook))),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl SyncDiffIndex for AfterObserveIndex {
+        async fn insert_src_batch(&self, entries: Vec<Entry>) -> Result<()> {
+            self.inner.insert_src_batch(entries).await
+        }
+        async fn insert_dst_batch(&self, entries: Vec<Entry>) -> Result<()> {
+            self.inner.insert_dst_batch(entries).await
+        }
+        async fn finalize_and_detect_conflicts(&self, cs: bool) -> Result<Vec<SyncConflict>> {
+            let out = self.inner.finalize_and_detect_conflicts(cs).await?;
+            if let Some(hook) = self.hook.lock().unwrap().take() {
+                hook();
+            }
+            Ok(out)
+        }
+        async fn list_conflicts(&self) -> Result<Vec<SyncConflict>> {
+            self.inner.list_conflicts().await
+        }
+        async fn next_src_page(&self, after_id: i64, limit: usize) -> Result<Vec<DiffRow>> {
+            self.inner.next_src_page(after_id, limit).await
+        }
+        async fn next_dst_only_page(&self, after_id: i64, limit: usize) -> Result<Vec<DiffRow>> {
+            self.inner.next_dst_only_page(after_id, limit).await
+        }
+    }
+
+    // ----- Finding 1: a side that failed to list is never written to --------------------
+
+    /// Side A's root vanishes (unmounted disk) while B gains new files: the run aborts
+    /// before Phase 2 (no copy into A, no directory created, no baseline written), and a
+    /// rerun keeps refusing instead of deleting B's copies of A's old files.
+    #[tokio::test]
+    async fn f1_vanished_root_aborts_before_any_mutation_on_either_side() {
+        let clock = Arc::new(VirtualClock::new(1_700_000_000));
+        let side_a = indexed("f1-a");
+        let side_b = indexed("f1-b");
+        side_b.insert_dir("PB");
+        let journal = Arc::new(InMemoryJournal::default());
+        for i in 0..5 {
+            side_a.insert_file(
+                &format!("PA/old{i}.txt"),
+                format!("old{i}").into_bytes(),
+                T0,
+            );
+        }
+        let engine = engine(side_a.clone(), side_b.clone(), journal.clone(), &clock);
+        let cfg =
+            |job: &str| BisyncConfig::new(job, "PA", "PB").with_prefixes(rel("PA"), rel("PB"));
+        run_ok(&engine, &cfg("f1-1")).await;
+        assert_eq!(side_b.file_count(), 5);
+        let pair_key = make_prefixed_pair_key(
+            &side_a.endpoint_identity(),
+            &rel("PA"),
+            &side_b.endpoint_identity(),
+            &rel("PB"),
+        );
+        let baselines_before = baseline_paths(journal.as_ref(), &pair_key).await;
+        assert_eq!(baselines_before.len(), 5);
+
+        for i in 0..5 {
+            side_a
+                .delete(&BackendPath::from_rel(rel(&format!("PA/old{i}.txt"))))
+                .await
+                .unwrap();
+        }
+        for i in 0..10 {
+            side_b.insert_file(
+                &format!("PB/new{i}.txt"),
+                format!("new{i}").into_bytes(),
+                T0,
+            );
+        }
+
+        for job in ["f1-2", "f1-3"] {
+            let err = run(&engine, &cfg(job)).await.unwrap_err();
+            assert_eq!(err.kind, ErrorKind::NotFound, "{err}");
+            assert!(
+                err.message.contains("side A") && err.message.contains("does not exist"),
+                "{err}"
+            );
+            assert_eq!(
+                side_a.file_count(),
+                0,
+                "nothing may be copied into the vanished side"
+            );
+            assert!(!side_a.has_entry("PA", EntryKind::Directory));
+            assert_eq!(
+                side_b.file_count(),
+                15,
+                "the surviving side keeps every file"
+            );
+            assert_eq!(
+                baseline_paths(journal.as_ref(), &pair_key).await,
+                baselines_before
+            );
+        }
+    }
+
+    /// The first bisync into a root that does not exist fails before copying anything.
+    #[tokio::test]
+    async fn f1_first_run_into_a_missing_root_fails_before_copying() {
+        let clock = Arc::new(VirtualClock::new(1_700_000_000));
+        let side_a = indexed("f1-first-a");
+        let side_b = indexed("f1-first-b");
+        side_a.insert_file("x.txt", b"x".to_vec(), T0);
+        let journal = Arc::new(InMemoryJournal::default());
+        let engine = engine(side_a.clone(), side_b.clone(), journal.clone(), &clock);
+        let cfg =
+            BisyncConfig::new("f1-first", "FA", "FB").with_prefixes(RelPath::root(), rel("FB"));
+        let err = run(&engine, &cfg).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound, "{err}");
+        assert!(err.message.contains("side B"), "{err}");
+        assert_eq!(side_b.file_count(), 0);
+        assert!(!side_b.has_entry("FB", EntryKind::Directory));
+    }
+
+    /// A listing that fails part-way is incomplete: no copy in either direction.
+    #[tokio::test]
+    async fn f1_partial_listing_error_aborts_before_phase_2() {
+        let clock = Arc::new(VirtualClock::new(1_700_000_000));
+        let side_a = indexed("f1-part-a");
+        let side_b = indexed("f1-part-b");
+        for i in 0..4 {
+            side_a.insert_file(&format!("k{i}.txt"), b"k".to_vec(), T0);
+        }
+        let journal = Arc::new(InMemoryJournal::default());
+        let engine = engine(side_a.clone(), side_b.clone(), journal.clone(), &clock);
+        run_ok(&engine, &BisyncConfig::new("f1-part-1", "a", "b")).await;
+
+        side_a.insert_file("a_new.txt", b"a".to_vec(), T0);
+        side_b.insert_file("b_new.txt", b"b".to_vec(), T0);
+        side_b.set_faults(FaultSchedule {
+            inject_list_error: true,
+            ..Default::default()
+        });
+        let err = run(&engine, &BisyncConfig::new("f1-part-2", "a", "b"))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("side B"), "{err}");
+        assert!(side_b.get_file_bytes("a_new.txt").is_none());
+        assert!(side_a.get_file_bytes("b_new.txt").is_none());
+    }
+
+    /// Streaming path: once side B's listing fails at page N, nothing yielded after the
+    /// failure is acted on (it would look absent on B), so B's unobserved edits survive.
+    #[tokio::test]
+    async fn f1_streaming_listing_failure_mid_run_never_acts_on_later_items() {
+        let clock = Arc::new(VirtualClock::new(1_700_000_000));
+        let side_a = ordered("f1-stream-a");
+        let raw_b = ordered("f1-stream-b");
+        let side_b = Arc::new(TestSide::new(raw_b.clone()));
+        for i in 0..1500 {
+            side_a.insert_file(&format!("f{i:04}.txt"), format!("v-{i}").into_bytes(), T0);
+        }
+        let journal = Arc::new(InMemoryJournal::default());
+        let engine = engine(side_a.clone(), side_b.clone(), journal.clone(), &clock);
+        run_ok(&engine, &BisyncConfig::new("f1-stream-1", "a", "b")).await;
+        assert_eq!(raw_b.file_count(), 1500);
+
+        let t1 = T0 + 60_000_000_000;
+        upsert_chaos(&side_a, "f1200.txt", b"edited-on-a", t1).await;
+        upsert_chaos(&raw_b, "f1200.txt", b"edited-on-b-unobserved", t1).await;
+        side_a.insert_file("f1300_new.txt", b"new-on-a".to_vec(), t1);
+        raw_b.insert_file("f1300_new.txt", b"new-on-b-unobserved".to_vec(), t1);
+        *side_b.fail_ordered_from.lock().unwrap() =
+            Some(("f0999.txt".to_string(), ErrorKind::Network));
+
+        let res = run(&engine, &BisyncConfig::new("f1-stream-2", "a", "b")).await;
+        assert!(
+            res.is_err(),
+            "an incomplete listing must fail the run: {res:?}"
+        );
+        assert_eq!(
+            raw_b.get_file_bytes("f1200.txt").as_deref(),
+            Some(b"edited-on-b-unobserved".as_slice())
+        );
+        assert_eq!(
+            raw_b.get_file_bytes("f1300_new.txt").as_deref(),
+            Some(b"new-on-b-unobserved".as_slice())
+        );
+        assert_eq!(side_a.file_count(), 1501);
+    }
+
+    /// Streaming path: a bucket that does not exist fails before the first mutation.
+    #[tokio::test]
+    async fn f1_streaming_missing_bucket_fails_before_copying() {
+        let clock = Arc::new(VirtualClock::new(1_700_000_000));
+        let side_a = ordered("f1-bucket-a");
+        let raw_b = ordered("f1-bucket-b");
+        let side_b = Arc::new(TestSide::new(raw_b.clone()));
+        *side_b.fail_ordered_from.lock().unwrap() = Some((String::new(), ErrorKind::NotFound));
+        side_a.insert_file("x.txt", b"x".to_vec(), T0);
+        let journal = Arc::new(InMemoryJournal::default());
+        let engine = engine(side_a.clone(), side_b.clone(), journal.clone(), &clock);
+        let err = run(&engine, &BisyncConfig::new("f1-bucket", "a", "b"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound, "{err}");
+        assert!(err.message.contains("side B"), "{err}");
+        assert_eq!(raw_b.file_count(), 0);
+    }
+
+    // ----- Finding 2: one-way baselines are not a bisync merge base ---------------------
+
+    /// One-way `copy` history, then local clean-ups, then the first bisync: the archived
+    /// objects are copied back instead of deleted, and files unchanged on both sides since
+    /// the copy are recognised as converged (no keep-both storm).
+    async fn one_way_then_bisync(side_a: Arc<ChaosBackend>, side_b: Arc<ChaosBackend>) {
+        let clock = Arc::new(VirtualClock::new(1_700_000_000));
+        let journal = Arc::new(InMemoryJournal::default());
+        for i in 0..6 {
+            side_a.insert_file(&format!("p{i}.jpg"), format!("photo-{i}").into_bytes(), T0);
+        }
+        let copy = TransferEngine::new(
+            side_a.clone(),
+            side_b.clone(),
+            journal.clone(),
+            BufferPool::new(2 * 1024 * 1024, 64 * 1024).unwrap(),
+            clock.clone(),
+            CancelFlag::new(),
+        );
+        let mut ccfg = EngineConfig::new("f2-copy", JobMode::Copy, "a", "b");
+        ccfg.baseline_mode = BaselineMode::All;
+        let crep = copy
+            .run(&ccfg, Arc::new(InMemorySyncIndex::default()))
+            .await
+            .unwrap();
+        assert!(crep.is_success(), "{:?}", crep.errors);
+        // Like S3, B's mtime is the upload time, not A's mtime.
+        for i in 0..6 {
+            upsert_chaos(
+                &side_b,
+                &format!("p{i}.jpg"),
+                format!("photo-{i}").as_bytes(),
+                T0 + 3_600_000_000_000,
+            )
+            .await;
+        }
+        let pair_key = root_pair_key(side_a.as_ref(), side_b.as_ref());
+        assert_eq!(baseline_paths(journal.as_ref(), &pair_key).await.len(), 6);
+        // Local clean-up of half the library.
+        for i in 0..3 {
+            side_a
+                .delete(&BackendPath::from_rel(rel(&format!("p{i}.jpg"))))
+                .await
+                .unwrap();
+        }
+
+        let engine = engine(side_a.clone(), side_b.clone(), journal.clone(), &clock);
+        let r = run_ok(&engine, &BisyncConfig::new("f2-bisync-1", "a", "b")).await;
+        assert_eq!(
+            r.deleted_on_b, 0,
+            "one-way baselines may not authorise deletes"
+        );
+        assert_eq!(side_b.file_count(), 6);
+        assert_eq!(r.copied_b_to_a, 3, "the archived objects are merged back");
+        assert_eq!(side_a.file_count(), 6);
+        assert_eq!(r.converged_skipped, 3, "{r:?}");
+        assert!(r.conflicts.is_empty() && r.conflicts_resolved == 0, "{r:?}");
+
+        // From now on the pair is a real bisync pair: a delete propagates.
+        clock.advance(Duration::from_secs(10));
+        run_ok(&engine, &BisyncConfig::new("f2-bisync-2", "a", "b")).await;
+        side_a
+            .delete(&BackendPath::from_rel(rel("p5.jpg")))
+            .await
+            .unwrap();
+        let r3 = run_ok(&engine, &BisyncConfig::new("f2-bisync-3", "a", "b")).await;
+        assert_eq!(r3.deleted_on_b, 1);
+        assert!(side_b.get_file_bytes("p5.jpg").is_none());
+    }
+
+    #[tokio::test]
+    async fn f2_first_bisync_after_one_way_copy_merges_instead_of_deleting_indexed() {
+        one_way_then_bisync(
+            Arc::new(
+                ChaosBackend::sequential_gdrive_like("f2-ix-a", 256 * 1024)
+                    .without_listing_checksums(),
+            ),
+            Arc::new(ChaosBackend::parallel_s3_like("f2-ix-b", 64 * 1024)),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn f2_first_bisync_after_one_way_copy_merges_instead_of_deleting_streaming() {
+        one_way_then_bisync(
+            Arc::new(
+                ChaosBackend::parallel_s3_like("f2-st-a", 64 * 1024)
+                    .with_caps(|c| c.supports_ordered_utf8_list = true)
+                    .without_listing_checksums(),
+            ),
+            ordered("f2-st-b"),
+        )
+        .await;
+    }
+
+    /// An implicit resync that did not complete cleanly stays pending: the next run merges
+    /// again instead of trusting rows that predate it, and only a clean run retires the
+    /// leftover rows and arms the pair as a regular bisync pair.
+    #[tokio::test]
+    async fn f2_resync_stays_pending_until_it_completes_cleanly() {
+        let clock = Arc::new(VirtualClock::new(1_700_000_000));
+        let side_a = indexed("f2-pend-a");
+        let side_b = indexed("f2-pend-b");
+        let journal = Arc::new(InMemoryJournal::default());
+        for n in ["p0.jpg", "p1.jpg", "p2.jpg", "p3.jpg", "gone.jpg"] {
+            side_a.insert_file(n, n.as_bytes().to_vec(), T0);
+        }
+        let copy = TransferEngine::new(
+            side_a.clone(),
+            side_b.clone(),
+            journal.clone(),
+            BufferPool::new(2 * 1024 * 1024, 64 * 1024).unwrap(),
+            clock.clone(),
+            CancelFlag::new(),
+        );
+        let mut ccfg = EngineConfig::new("f2-pend-copy", JobMode::Copy, "a", "b");
+        ccfg.baseline_mode = BaselineMode::All;
+        assert!(
+            copy.run(&ccfg, Arc::new(InMemorySyncIndex::default()))
+                .await
+                .unwrap()
+                .is_success()
+        );
+        // `gone.jpg` left both sides (its one-way row is stale); A cleaned up `p0.jpg`.
+        for side in [&side_a, &side_b] {
+            side.delete(&BackendPath::from_rel(rel("gone.jpg")))
+                .await
+                .unwrap();
+        }
+        side_a
+            .delete(&BackendPath::from_rel(rel("p0.jpg")))
+            .await
+            .unwrap();
+        let pair_key = root_pair_key(side_a.as_ref(), side_b.as_ref());
+        let engine = engine(side_a.clone(), side_b.clone(), journal.clone(), &clock);
+
+        // Run 1: copying `p0.jpg` back to A fails.
+        side_a.set_faults(FaultSchedule {
+            fail_put_paths: ["p0.jpg".to_string()].into_iter().collect(),
+            ..Default::default()
+        });
+        let r1 = run(&engine, &BisyncConfig::new("f2-pend-1", "a", "b"))
+            .await
+            .unwrap();
+        assert!(r1.implicit_resync && r1.has_errors(), "{r1:?}");
+        let state = journal.get_bisync_state(&pair_key).await.unwrap().unwrap();
+        assert!(is_resync_pending(&state.filter_hash), "{state:?}");
+        assert!(
+            baseline_paths(journal.as_ref(), &pair_key)
+                .await
+                .contains(&"gone.jpg".to_string())
+        );
+        assert_eq!(r1.deleted_on_b, 0);
+
+        // Run 2: still a resync (not trusted yet), now clean.
+        side_a.set_faults(FaultSchedule::default());
+        let r2 = run_ok(&engine, &BisyncConfig::new("f2-pend-2", "a", "b")).await;
+        assert!(r2.implicit_resync, "{r2:?}");
+        assert_eq!(r2.deleted_on_b, 0);
+        assert_eq!(
+            side_a.get_file_bytes("p0.jpg").as_deref(),
+            Some(b"p0.jpg".as_slice())
+        );
+        let state = journal.get_bisync_state(&pair_key).await.unwrap().unwrap();
+        assert!(!is_resync_pending(&state.filter_hash), "{state:?}");
+        assert!(
+            !baseline_paths(journal.as_ref(), &pair_key)
+                .await
+                .contains(&"gone.jpg".to_string())
+        );
+
+        // Run 3: a regular bisync.
+        let r3 = run_ok(&engine, &BisyncConfig::new("f2-pend-3", "a", "b")).await;
+        assert!(!r3.implicit_resync, "{r3:?}");
+    }
+
+    // ----- Finding 3: streaming retire cursor walks in merge (slash) order --------------
+
+    #[tokio::test]
+    async fn f3_streaming_clean_runs_keep_baselines_of_prefix_named_files() {
+        let clock = Arc::new(VirtualClock::new(1_700_000_000));
+        let side_a = ordered("f3-a");
+        let side_b = ordered("f3-b");
+        let names = [".env", ".env.local", "README", "README.md", "src/main.rs"];
+        for n in names {
+            side_a.insert_file(n, n.as_bytes().to_vec(), T0);
+        }
+        let journal = Arc::new(InMemoryJournal::default());
+        let engine = engine(side_a.clone(), side_b.clone(), journal.clone(), &clock);
+        let pair_key = root_pair_key(side_a.as_ref(), side_b.as_ref());
+        run_ok(&engine, &BisyncConfig::new("f3-1", "a", "b")).await;
+        let mut expected: Vec<String> = names.iter().map(|s| s.to_string()).collect();
+        expected.sort();
+        for job in ["f3-2", "f3-3"] {
+            run_ok(&engine, &BisyncConfig::new(job, "a", "b")).await;
+            assert_eq!(
+                baseline_paths(journal.as_ref(), &pair_key).await,
+                expected,
+                "a clean run must not retire baselines ({job})"
+            );
+        }
+        // A deletion on A now propagates instead of being resurrected from B.
+        for n in [".env", "README"] {
+            side_a.delete(&BackendPath::from_rel(rel(n))).await.unwrap();
+        }
+        let r = run_ok(&engine, &BisyncConfig::new("f3-4", "a", "b")).await;
+        assert_eq!(r.deleted_on_b, 2, "{r:?}");
+        assert_eq!(r.copied_b_to_a, 0, "{r:?}");
+        assert!(side_a.get_file_bytes(".env").is_none());
+        assert!(side_b.get_file_bytes(".env").is_none());
+        assert!(side_b.get_file_bytes("README").is_none());
+    }
+
+    // ----- Finding 4: one-sided attribute filters leave the path alone ------------------
+
+    async fn min_age_edit_keeps_both_sides(
+        side_a: Arc<ChaosBackend>,
+        side_b: Arc<ChaosBackend>,
+        force: bool,
+    ) {
+        // Two days after the files were written.
+        let clock = Arc::new(VirtualClock::new(1_700_000_000 + 2 * 86_400));
+        let journal = Arc::new(InMemoryJournal::default());
+        for i in 0..4 {
+            side_a.insert_file(&format!("f{i}.txt"), format!("f{i}").into_bytes(), T0);
+        }
+        let filter = FilterOptions::new()
+            .with_min_age_ns(3_600_000_000_000)
+            .build()
+            .unwrap();
+        let cfg = |job: &str| {
+            BisyncConfig::new(job, "a", "b")
+                .with_filter(filter.clone())
+                .with_force_empty_side(force)
+        };
+        let engine = engine(side_a.clone(), side_b.clone(), journal.clone(), &clock);
+        run_ok(&engine, &cfg("f4-1")).await;
+        assert_eq!(side_b.file_count(), 4);
+        let pair_key = root_pair_key(side_a.as_ref(), side_b.as_ref());
+        let base_f1 = journal
+            .get_baseline(&pair_key, &rel("f1.txt"))
+            .await
+            .unwrap();
+        assert!(base_f1.is_some());
+
+        let now = clock.now_unix_nanos();
+        upsert_chaos(&side_a, "f1.txt", b"fresh edit on a", now).await;
+        upsert_chaos(&side_b, "f2.txt", b"fresh edit on b", now).await;
+        let r = run(&engine, &cfg("f4-2")).await.unwrap();
+        assert!(!r.has_errors(), "{:?}", r.errors);
+        assert_eq!(r.deleted_on_a + r.deleted_on_b, 0, "{r:?}");
+        assert_eq!(
+            side_b.get_file_bytes("f1.txt").as_deref(),
+            Some(b"f1".as_slice())
+        );
+        assert_eq!(
+            side_a.get_file_bytes("f1.txt").as_deref(),
+            Some(b"fresh edit on a".as_slice())
+        );
+        assert_eq!(
+            side_a.get_file_bytes("f2.txt").as_deref(),
+            Some(b"f2".as_slice())
+        );
+        assert_eq!(
+            side_b.get_file_bytes("f2.txt").as_deref(),
+            Some(b"fresh edit on b".as_slice())
+        );
+        assert_eq!(
+            journal
+                .get_baseline(&pair_key, &rel("f1.txt"))
+                .await
+                .unwrap(),
+            base_f1,
+            "the baseline of a held path is untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn f4_one_sided_min_age_match_is_left_alone_indexed() {
+        min_age_edit_keeps_both_sides(indexed("f4-ix-a"), indexed("f4-ix-b"), false).await;
+    }
+
+    #[tokio::test]
+    async fn f4_one_sided_min_age_match_is_left_alone_streaming() {
+        min_age_edit_keeps_both_sides(ordered("f4-st-a"), ordered("f4-st-b"), true).await;
+    }
+
+    // ----- Finding 5: creates are verified on targets without conditional create --------
+
+    #[tokio::test]
+    async fn f5_create_on_target_without_conditional_write_never_overwrites_unseen_object() {
+        let clock = Arc::new(VirtualClock::new(1_700_000_000));
+        let side_a = indexed("f5-a");
+        let side_b = indexed("f5-b");
+        assert!(!side_b.capabilities().supports_conditional_write);
+        for i in 0..4 {
+            side_a.insert_file(&format!("k{i}.txt"), b"k".to_vec(), T0);
+        }
+        let journal = Arc::new(InMemoryJournal::default());
+        let engine = engine(side_a.clone(), side_b.clone(), journal.clone(), &clock);
+        run_ok(&engine, &BisyncConfig::new("f5-1", "a", "b")).await;
+
+        side_a.insert_file("new.txt", b"from-a".to_vec(), T0 + 1);
+        let b = side_b.clone();
+        let index = Arc::new(AfterObserveIndex::new(move || {
+            b.insert_file("new.txt", b"created-on-b-after-listing".to_vec(), T0 + 2);
+        }));
+        let r = engine
+            .run(&BisyncConfig::new("f5-2", "a", "b"), index)
+            .await
+            .unwrap();
+        assert_eq!(
+            side_b.get_file_bytes("new.txt").as_deref(),
+            Some(b"created-on-b-after-listing".as_slice())
+        );
+        assert_eq!(
+            side_a.get_file_bytes("new.txt").as_deref(),
+            Some(b"from-a".as_slice())
+        );
+        assert!(
+            r.error_details
+                .iter()
+                .any(|e| e.kind == ErrorKind::PreconditionFailed),
+            "{:?}",
+            r.error_details
+        );
+    }
+
+    // ----- Finding 6: a file baseline never authorises removing a directory -------------
+
+    async fn file_replaced_by_folder(side_a: Arc<ChaosBackend>, side_b: Arc<ChaosBackend>) {
+        let clock = Arc::new(VirtualClock::new(1_700_000_000));
+        side_a.insert_file("report", b"report-v1".to_vec(), T0);
+        side_a.insert_file("archive", b"archive-v1".to_vec(), T0);
+        for i in 0..4 {
+            side_a.insert_file(&format!("k{i}.txt"), b"k".to_vec(), T0);
+        }
+        let journal = Arc::new(InMemoryJournal::default());
+        let engine = engine(side_a.clone(), side_b.clone(), journal.clone(), &clock);
+        run_ok(&engine, &BisyncConfig::new("f6-1", "a", "b")).await;
+        let pair_key = root_pair_key(side_a.as_ref(), side_b.as_ref());
+
+        // A replaces both files with folders; the user resolves the type flip by deleting
+        // B's files.
+        for n in ["report", "archive"] {
+            side_a.delete(&BackendPath::from_rel(rel(n))).await.unwrap();
+            side_b.delete(&BackendPath::from_rel(rel(n))).await.unwrap();
+            side_a.mkdir(&rel(n)).await.unwrap();
+        }
+        side_a.insert_file("report/notes.txt", b"notes".to_vec(), T0 + 1);
+
+        let r = run_ok(&engine, &BisyncConfig::new("f6-2", "a", "b")).await;
+        assert_eq!(r.deleted_on_a, 0, "{r:?}");
+        assert!(side_a.has_entry("report", EntryKind::Directory));
+        assert!(side_a.has_entry("archive", EntryKind::Directory));
+        assert_eq!(
+            side_a.get_file_bytes("report/notes.txt").as_deref(),
+            Some(b"notes".as_slice())
+        );
+        assert_eq!(
+            side_b.get_file_bytes("report/notes.txt").as_deref(),
+            Some(b"notes".as_slice())
+        );
+        assert!(side_b.has_entry("archive", EntryKind::Directory));
+        // The file rows at the paths that are now folders are stale and retired.
+        for n in ["report", "archive"] {
+            assert!(
+                journal
+                    .get_baseline(&pair_key, &rel(n))
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "stale file baseline at `{n}`"
+            );
+        }
+        run_ok(&engine, &BisyncConfig::new("f6-3", "a", "b")).await;
+        assert!(side_a.has_entry("archive", EntryKind::Directory));
+    }
+
+    #[tokio::test]
+    async fn f6_file_baseline_never_authorises_deleting_a_directory_indexed() {
+        file_replaced_by_folder(indexed("f6-ix-a"), indexed("f6-ix-b")).await;
+    }
+
+    #[tokio::test]
+    async fn f6_file_baseline_never_authorises_deleting_a_directory_streaming() {
+        file_replaced_by_folder(ordered("f6-st-a"), ordered("f6-st-b")).await;
+    }
+
+    // ----- Finding 7: a same-side collision blocks the path on both sides ---------------
+
+    #[tokio::test]
+    async fn f7_streaming_nfd_twin_blocks_the_peer_instead_of_deleting_it() {
+        let clock = Arc::new(VirtualClock::new(1_700_000_000));
+        let side_a = ordered("f7-a");
+        let side_b = ordered("f7-b");
+        side_a.insert_file("caf\u{e9}.txt", b"nfc".to_vec(), T0);
+        for i in 0..4 {
+            side_a.insert_file(&format!("k{i}.txt"), b"k".to_vec(), T0);
+        }
+        let journal = Arc::new(InMemoryJournal::default());
+        let engine = engine(side_a.clone(), side_b.clone(), journal.clone(), &clock);
+        run_ok(&engine, &BisyncConfig::new("f7-1", "a", "b")).await;
+        let pair_key = root_pair_key(side_a.as_ref(), side_b.as_ref());
+        let base = journal
+            .get_baseline(&pair_key, &rel("caf\u{e9}.txt"))
+            .await
+            .unwrap();
+        assert!(base.is_some());
+
+        side_a.insert_file("cafe\u{301}.txt", b"nfd twin".to_vec(), T0 + 1);
+        let r = run(&engine, &BisyncConfig::new("f7-2", "a", "b"))
+            .await
+            .unwrap();
+        assert!(!r.conflicts.is_empty(), "{r:?}");
+        assert_eq!(r.deleted_on_b, 0, "{r:?}");
+        assert_eq!(
+            side_b.get_file_bytes("caf\u{e9}.txt").as_deref(),
+            Some(b"nfc".as_slice())
+        );
+        assert_eq!(
+            journal
+                .get_baseline(&pair_key, &rel("caf\u{e9}.txt"))
+                .await
+                .unwrap(),
+            base
+        );
+    }
+
+    // ----- Finding 8: indexed path retires baselines of files deleted on both sides -----
+
+    #[tokio::test]
+    async fn f8_indexed_retires_baselines_deleted_on_both_sides_so_a_restore_is_kept() {
+        let clock = Arc::new(VirtualClock::new(1_700_000_000));
+        let side_a = indexed("f8-a");
+        let side_b = indexed("f8-b");
+        side_a.insert_file("dir/a.txt", b"a".to_vec(), T0);
+        side_a.insert_file("dir/b.txt", b"b".to_vec(), T0);
+        for i in 0..4 {
+            side_a.insert_file(&format!("k{i}.txt"), b"k".to_vec(), T0);
+        }
+        let journal = Arc::new(InMemoryJournal::default());
+        let engine = engine(side_a.clone(), side_b.clone(), journal.clone(), &clock);
+        run_ok(&engine, &BisyncConfig::new("f8-1", "a", "b")).await;
+        let pair_key = root_pair_key(side_a.as_ref(), side_b.as_ref());
+
+        for side in [&side_a, &side_b] {
+            for n in ["dir/a.txt", "dir/b.txt"] {
+                side.delete(&BackendPath::from_rel(rel(n))).await.unwrap();
+            }
+        }
+        run_ok(&engine, &BisyncConfig::new("f8-2", "a", "b")).await;
+        let left = baseline_paths(journal.as_ref(), &pair_key).await;
+        assert!(
+            !left.iter().any(|p| p.starts_with("dir/")),
+            "baselines of files deleted on both sides must be retired: {left:?}"
+        );
+
+        // Restored from a backup with mtimes preserved.
+        side_a.insert_file("dir/a.txt", b"a".to_vec(), T0);
+        let r = run_ok(&engine, &BisyncConfig::new("f8-3", "a", "b")).await;
+        assert_eq!(r.deleted_on_a, 0, "{r:?}");
+        assert_eq!(
+            side_a.get_file_bytes("dir/a.txt").as_deref(),
+            Some(b"a".as_slice())
+        );
+        assert_eq!(
+            side_b.get_file_bytes("dir/a.txt").as_deref(),
+            Some(b"a".as_slice())
+        );
+    }
+
+    // ----- Finding 9: copies are durable before their baseline in every fsync mode ------
+
+    async fn durable_copy_trace(defers: bool) -> Vec<&'static str> {
+        let clock = Arc::new(VirtualClock::new(1_700_000_000));
+        let side_a = indexed("f9-a");
+        for i in 0..3 {
+            side_a.insert_file(&format!("f{i}.txt"), format!("f{i}").into_bytes(), T0);
+        }
+        let raw_b = indexed("f9-b");
+        let side_b = Arc::new(TestSide::new(raw_b.clone()));
+        side_b.defers.store(defers, Ordering::SeqCst);
+        let coordinator = FailpointCoordinator::new(None);
+        raw_b.set_failpoints(Some(coordinator.clone()));
+        *side_b.coordinator.lock().unwrap() = Some(coordinator.clone());
+        let journal = Arc::new(FailingJournalStore::with_coordinator(
+            Arc::new(InMemoryJournal::default()),
+            coordinator.clone(),
+        ));
+        let engine = engine(side_a, side_b, journal, &clock);
+        run_ok(
+            &engine,
+            &BisyncConfig::new("f9", "a", "b").with_transfers(1),
+        )
+        .await;
+        assert_eq!(raw_b.file_count(), 3);
+        coordinator.trace().into_iter().map(|(_, l)| l).collect()
+    }
+
+    #[tokio::test]
+    async fn f9_copy_is_synced_and_committed_durably_when_not_batched() {
+        let trace = durable_copy_trace(false).await;
+        let durable: Vec<usize> = trace
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| **l == "journal:commit_verified_transfer_durable:before")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(durable.len(), 3, "{trace:#?}");
+        assert!(
+            !trace.contains(&"journal:commit_verified_transfer:before"),
+            "no copy may be recorded by a non-durable commit: {trace:#?}"
+        );
+        for i in durable {
+            let since_write = trace[..i]
+                .iter()
+                .rposition(|l| *l == "remote:put_single_shot:after")
+                .expect("a write precedes each record");
+            assert!(
+                trace[since_write..i].contains(&"remote:sync_durable_file"),
+                "the written file is synced before its record: {trace:#?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn f9_batch_mode_relies_on_the_fence_without_double_sync() {
+        let trace = durable_copy_trace(true).await;
+        assert!(!trace.contains(&"remote:sync_durable_file"), "{trace:#?}");
+        assert!(trace.contains(&"remote:flush_durable_writes"), "{trace:#?}");
+    }
+
+    // ----- Finding 10: list-vs-stat version checks honour the mtime granularity ---------
+
+    #[test]
+    fn f10_live_version_match_tolerates_only_reporting_precision() {
+        let listed = Entry {
+            node_id: None,
+            parent_id: None,
+            raw_path: None,
+            nfc_path: rel("x.bin"),
+            kind: EntryKind::File,
+            size: 10,
+            mtime_ns: T0 + 789_000_000,
+            ctime_ns: None,
+            etag: Some("\"e1\"".into()),
+            checksum: None,
+        };
+        let expected = SourceVersion::from_entry(&listed);
+        let sec = Duration::from_secs(1);
+        let stat = |f: &dyn Fn(&mut Entry)| {
+            let mut e = listed.clone();
+            f(&mut e);
+            e
+        };
+        // Whole-second `HEAD` of the same object.
+        assert!(live_version_matches(
+            &expected,
+            &stat(&|e| e.mtime_ns = T0),
+            sec
+        ));
+        // A real change: other ETag, size, or a later second.
+        assert!(!live_version_matches(
+            &expected,
+            &stat(&|e| {
+                e.mtime_ns = T0;
+                e.etag = Some("\"e2\"".into())
+            }),
+            sec
+        ));
+        assert!(!live_version_matches(
+            &expected,
+            &stat(&|e| e.size = 11),
+            sec
+        ));
+        assert!(!live_version_matches(
+            &expected,
+            &stat(&|e| e.mtime_ns = T0 + 1_789_000_000),
+            sec
+        ));
+        // A backend whose listing and stat agree keeps an exact comparison.
+        assert!(!live_version_matches(
+            &expected,
+            &stat(&|e| e.mtime_ns = T0),
+            Duration::from_nanos(1)
+        ));
+        assert!(live_version_matches(
+            &expected,
+            &listed,
+            Duration::from_nanos(1)
+        ));
+        // Identity fields only count when both sides carry them.
+        let with_node = |id: &str| stat(&|e| e.node_id = Some(crate::types::NodeId(id.into())));
+        assert!(live_version_matches(&expected, &with_node("n-1"), sec));
+        let expected_node = SourceVersion::from_entry(&with_node("n-1"));
+        assert!(!live_version_matches(
+            &expected_node,
+            &with_node("n-2"),
+            sec
+        ));
+    }
+
+    #[tokio::test]
+    async fn f10_fractional_listing_mtime_vs_whole_second_stat_does_not_block_deletes_or_overwrites()
+     {
+        let clock = Arc::new(VirtualClock::new(1_700_000_000));
+        let side_a = indexed("f10-a");
+        let raw_b = Arc::new(
+            ChaosBackend::parallel_s3_like("f10-b", 64 * 1024)
+                .with_caps(|c| c.supports_conditional_write = false),
+        );
+        let side_b = Arc::new(TestSide::new(raw_b.clone()));
+        side_b.stat_whole_seconds.store(true, Ordering::SeqCst);
+        let frac = T0 + 789_000_000;
+        for n in [
+            "edit.txt", "gone.txt", "k0.txt", "k1.txt", "k2.txt", "k3.txt",
+        ] {
+            side_a.insert_file(n, n.as_bytes().to_vec(), frac);
+        }
+        let journal = Arc::new(InMemoryJournal::default());
+        let engine = engine(side_a.clone(), side_b.clone(), journal.clone(), &clock);
+        run_ok(&engine, &BisyncConfig::new("f10-1", "a", "b")).await;
+
+        upsert_chaos(&side_a, "edit.txt", b"edited on a", frac + 5_000_000_000).await;
+        side_a
+            .delete(&BackendPath::from_rel(rel("gone.txt")))
+            .await
+            .unwrap();
+        let r = run_ok(&engine, &BisyncConfig::new("f10-2", "a", "b")).await;
+        assert_eq!(r.deleted_on_b, 1, "{r:?}");
+        assert_eq!(r.copied_a_to_b, 1, "{r:?}");
+        assert!(raw_b.get_file_bytes("gone.txt").is_none());
+        assert_eq!(
+            raw_b.get_file_bytes("edit.txt").as_deref(),
+            Some(b"edited on a".as_slice())
+        );
+    }
+}
+
+/// Review 2026-12 finding 1: a bisync report names every copy, deletion and conflict
+/// resolution, and a dry run names exactly what the real run then does.
+#[tokio::test]
+async fn r12_bisync_report_names_each_action_and_a_dry_run_matches_the_real_run() {
+    let clock = Arc::new(VirtualClock::new(1_700_000_000));
+    let side_a = Arc::new(ChaosBackend::sequential_gdrive_like("r12-a", 256 * 1024));
+    let side_b = Arc::new(ChaosBackend::sequential_gdrive_like("r12-b", 256 * 1024));
+    let journal = Arc::new(InMemoryJournal::default());
+    let t0 = 1_700_000_000_000_000_000;
+    for f in ["only_a.txt", "shared.txt", "gone_b.txt", "edit_b.txt"] {
+        side_a.insert_file(f, f.as_bytes().to_vec(), t0);
+    }
+    let engine = review::engine(side_a.clone(), side_b.clone(), journal, &clock);
+    let r1 = review::run(&engine, &BisyncConfig::new("r12-bs-1", "a", "b"))
+        .await
+        .unwrap();
+    assert!(r1.errors.is_empty(), "{:?}", r1.errors);
+    assert_eq!(r1.actions_total, 4);
+
+    clock.advance(Duration::from_secs(10));
+    let t2 = clock.now_unix_nanos();
+    let rm = |p: &str| BackendPath::from_rel(RelPath::parse(p).unwrap());
+    side_a.delete(&rm("only_a.txt")).await.unwrap();
+    side_b.delete(&rm("gone_b.txt")).await.unwrap();
+    upsert_chaos(&side_b, "edit_b.txt", b"edited on b", t2).await;
+    side_a.insert_file("new_a.txt", b"new".to_vec(), t2);
+    upsert_chaos(&side_a, "shared.txt", b"a-side", t2).await;
+    upsert_chaos(&side_b, "shared.txt", b"b-side-longer", t2 + 1_000_000_000).await;
+
+    let records = |r: &BisyncReport| {
+        let mut v: Vec<_> = r
+            .actions
+            .iter()
+            .map(|a| (a.path.clone(), a.action, a.kind, a.detail.clone()))
+            .collect();
+        v.sort_by(|x, y| x.0.cmp(&y.0));
+        v
+    };
+    let mut dry_cfg = BisyncConfig::new("r12-bs-dry", "a", "b");
+    dry_cfg.dry_run = true;
+    let dry = review::run(&engine, &dry_cfg).await.unwrap();
+    assert!(dry.errors.is_empty(), "{:?}", dry.errors);
+    assert!(
+        side_b.get_file_bytes("only_a.txt").is_some(),
+        "dry run deleted"
+    );
+    let conflict_copy = format!("shared.conflict-{}.txt", clock.now_unix_secs());
+    let expected = vec![
+        ("edit_b.txt".into(), BisyncActionKind::CopyBToA, None, None),
+        (
+            "gone_b.txt".into(),
+            BisyncActionKind::DeleteOnA,
+            Some(EntryKind::File),
+            None,
+        ),
+        ("new_a.txt".into(), BisyncActionKind::CopyAToB, None, None),
+        (
+            "only_a.txt".into(),
+            BisyncActionKind::DeleteOnB,
+            Some(EntryKind::File),
+            None,
+        ),
+        (
+            "shared.txt".into(),
+            BisyncActionKind::ConflictResolved,
+            None,
+            Some(format!(
+                "keep-both: side B's version is kept as `{conflict_copy}` on both sides"
+            )),
+        ),
+    ];
+    assert_eq!(records(&dry), expected);
+    assert_eq!(dry.actions_total, 5);
+    assert!(!dry.actions_truncated);
+
+    let real = review::run(&engine, &BisyncConfig::new("r12-bs-real", "a", "b"))
+        .await
+        .unwrap();
+    assert!(real.errors.is_empty(), "{:?}", real.errors);
+    assert_eq!(
+        records(&real),
+        expected,
+        "the dry run named what the run did"
+    );
+    assert!(side_b.get_file_bytes("only_a.txt").is_none());
+    assert_eq!(
+        side_a.get_file_bytes(&conflict_copy).as_deref(),
+        Some(b"b-side-longer".as_slice())
+    );
+}
+
+/// A dry run reports the copies a conflict resolution makes exactly like the real run of
+/// the same situation: keep-both counts its conflict copy to side A and the canonical copy
+/// to side B, a revived file counts as a copy, and prefer-a / prefer-b count the winner.
+#[tokio::test]
+async fn r12_dry_run_counts_conflict_resolution_copies_like_the_real_run() {
+    let counters = |r: &BisyncReport| {
+        (
+            r.copied_a_to_b,
+            r.copied_b_to_a,
+            r.deleted_on_a,
+            r.deleted_on_b,
+            r.conflicts_resolved,
+            r.bytes_transferred,
+            r.converged_skipped,
+            r.actions_total,
+        )
+    };
+    let cases = [
+        (ConflictStrategy::KeepBoth, (2, 2, 0, 0, 3)),
+        (ConflictStrategy::PreferA, (2, 0, 0, 1, 3)),
+        (ConflictStrategy::PreferB, (0, 2, 1, 0, 3)),
+    ];
+    for streaming in [false, true] {
+        for (strategy, (a_to_b, b_to_a, del_a, del_b, resolved)) in cases {
+            let clock = Arc::new(VirtualClock::new(1_700_000_000));
+            let (side_a, side_b) = if streaming {
+                (review::ordered("dc-a"), review::ordered("dc-b"))
+            } else {
+                (review::indexed("dc-a"), review::indexed("dc-b"))
+            };
+            let t0 = review::T0;
+            for i in 0..8 {
+                side_a.insert_file(&format!("f{i}.txt"), vec![b'x'; 4], t0);
+            }
+            for f in ["shared.txt", "gone_a.txt", "gone_b.txt"] {
+                side_a.insert_file(f, b"base".to_vec(), t0);
+            }
+            let journal = Arc::new(InMemoryJournal::default());
+            let engine = review::engine(side_a.clone(), side_b.clone(), journal, &clock);
+            review::run_ok(&engine, &BisyncConfig::new("dc-1", "a", "b")).await;
+
+            clock.advance(Duration::from_secs(10));
+            let t2 = clock.now_unix_nanos();
+            // Edited on both sides; deleted on A but edited on B; the reverse.
+            upsert_chaos(&side_a, "shared.txt", b"a-side", t2).await;
+            upsert_chaos(&side_b, "shared.txt", b"b-side-longer", t2 + 1_000_000_000).await;
+            let rm = |p: &str| BackendPath::from_rel(RelPath::parse(p).unwrap());
+            side_a.delete(&rm("gone_a.txt")).await.unwrap();
+            upsert_chaos(&side_b, "gone_a.txt", b"b-edit", t2).await;
+            side_b.delete(&rm("gone_b.txt")).await.unwrap();
+            upsert_chaos(&side_a, "gone_b.txt", b"a-edit-x", t2).await;
+
+            let cfg = |job: &str, dry_run: bool| {
+                BisyncConfig::new(job, "a", "b")
+                    .with_conflict_strategy(strategy)
+                    .with_dry_run(dry_run)
+            };
+            let dry = review::run(&engine, &cfg("dc-dry", true)).await.unwrap();
+            assert!(dry.errors.is_empty(), "{:?}", dry.errors);
+            let real = review::run(&engine, &cfg("dc-real", false)).await.unwrap();
+            assert!(real.errors.is_empty(), "{:?}", real.errors);
+            let what = format!("{strategy}, streaming {streaming}");
+            assert_eq!(
+                (
+                    real.copied_a_to_b,
+                    real.copied_b_to_a,
+                    real.deleted_on_a,
+                    real.deleted_on_b,
+                    real.conflicts_resolved,
+                ),
+                (a_to_b, b_to_a, del_a, del_b, resolved),
+                "{what}: the real run"
+            );
+            assert_eq!(
+                counters(&dry),
+                counters(&real),
+                "{what}: the dry run reports what the real run does"
+            );
+        }
+    }
+}

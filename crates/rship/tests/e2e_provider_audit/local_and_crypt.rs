@@ -1322,8 +1322,10 @@ mod crypt_tests {
 
     #[tokio::test]
     async fn tier2_crypt_delete_batch_and_key_passphrase_derivation() {
-        let k1 = MasterKey::from_passphrase("correct horse battery", Some(b"rship-salt")).unwrap();
-        let k2 = MasterKey::from_passphrase("correct horse battery", Some(b"rship-salt")).unwrap();
+        let k1 = MasterKey::from_passphrase_legacy("correct horse battery", Some(b"rship-salt"))
+            .unwrap();
+        let k2 = MasterKey::from_passphrase_legacy("correct horse battery", Some(b"rship-salt"))
+            .unwrap();
         assert_eq!(k1.to_hex(), k2.to_hex());
         assert!(MasterKey::from_hex("deadbeef").is_err());
 

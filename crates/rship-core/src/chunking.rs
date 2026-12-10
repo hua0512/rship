@@ -107,6 +107,74 @@ pub fn plan_upload(
             })
         }
 
+        ChunkAlignment::MultipleOfMaxParts {
+            align_bytes,
+            max_chunk_bytes,
+            max_parts,
+        } => {
+            if align_bytes == 0 || max_parts == 0 || max_chunk_bytes < align_bytes {
+                return Err(Error::invalid_geometry("invalid backend chunk constraints"));
+            }
+            let max_chunk = (max_chunk_bytes / align_bytes) * align_bytes;
+            let capacity = max_chunk.saturating_mul(u64::from(max_parts));
+            if file_size > capacity {
+                return Err(Error::invalid_geometry(format!(
+                    "file size ({file_size} bytes) exceeds what this backend can upload in \
+                     chunks: at most {max_parts} chunks of at most {max_chunk} bytes \
+                     ({capacity} bytes)"
+                )));
+            }
+            // Smallest aligned chunk that keeps the part count within `max_parts`.
+            let min_for_part_cap = file_size
+                .div_ceil(u64::from(max_parts))
+                .div_ceil(align_bytes)
+                * align_bytes;
+            let chunk_size = match user_chunk_override {
+                Some(u) => {
+                    if u == 0 || !u.is_multiple_of(align_bytes) {
+                        return Err(Error::invalid_geometry(format!(
+                            "chunk_size ({u}) must be a positive multiple of {align_bytes} bytes"
+                        )));
+                    }
+                    if u > max_chunk {
+                        return Err(Error::invalid_geometry(format!(
+                            "chunk_size ({u}) exceeds backend max_chunk_bytes ({max_chunk})"
+                        )));
+                    }
+                    if u < min_for_part_cap {
+                        return Err(Error::invalid_geometry(format!(
+                            "chunk_size ({u}) would split this {file_size}-byte file into more \
+                             than the backend's {max_parts} chunks; use at least \
+                             {min_for_part_cap} bytes"
+                        )));
+                    }
+                    u
+                }
+                None => {
+                    let default =
+                        (caps.default_chunk_size.min(max_chunk) / align_bytes) * align_bytes;
+                    if default == 0 {
+                        return Err(Error::invalid_geometry(
+                            "default_chunk_size smaller than alignment",
+                        ));
+                    }
+                    default.max(min_for_part_cap)
+                }
+            };
+            let parts = file_size.div_ceil(chunk_size);
+            if parts > u64::from(max_parts) {
+                return Err(Error::invalid_geometry(format!(
+                    "computed part count ({parts}) exceeds max_parts ({max_parts})"
+                )));
+            }
+            Ok(UploadPlan::Resumable {
+                total_size: file_size,
+                chunk_size,
+                total_parts: parts as u32,
+                topology: caps.upload_topology,
+            })
+        }
+
         ChunkAlignment::MinSizeWithMaxParts {
             min_bytes,
             max_bytes,
@@ -230,6 +298,7 @@ mod tests {
             supports_change_feed: true,
             supports_server_side_copy: true,
             default_write_qps: Some(3),
+            io_profile: crate::types::IoProfile::NETWORK,
         }
     }
 
@@ -259,6 +328,7 @@ mod tests {
             supports_change_feed: false,
             supports_server_side_copy: true,
             default_write_qps: None,
+            io_profile: crate::types::IoProfile::NETWORK,
         }
     }
 
@@ -315,6 +385,57 @@ mod tests {
         assert!(plan_upload(five_tib + 1, &r2, None).is_err());
     }
 
+    fn nextcloud_caps() -> Capabilities {
+        let mut c = gdrive_caps();
+        c.chunk_alignment = ChunkAlignment::MultipleOfMaxParts {
+            align_bytes: 1,
+            max_chunk_bytes: 100 * MIB,
+            max_parts: 10_000,
+        };
+        c.single_shot_max_bytes = 10 * MIB;
+        c.default_chunk_size = 10 * MIB;
+        c
+    }
+
+    #[test]
+    fn part_capped_chunks_grow_to_fit_and_reject_what_cannot_fit() {
+        let nc = nextcloud_caps();
+        // Small files keep the default chunk size.
+        assert_eq!(
+            plan_upload(GIB, &nc, None).unwrap(),
+            UploadPlan::Resumable {
+                total_size: GIB,
+                chunk_size: 10 * MIB,
+                total_parts: 103,
+                topology: UploadTopology::Sequential,
+            }
+        );
+        // 120 GiB at the 10 MiB default would need 12,288 chunks: the chunk grows instead.
+        let big = 120 * GIB;
+        match plan_upload(big, &nc, None).unwrap() {
+            UploadPlan::Resumable {
+                chunk_size,
+                total_parts,
+                ..
+            } => {
+                assert!(total_parts <= 10_000, "{total_parts}");
+                assert!(chunk_size > 10 * MIB && chunk_size <= 100 * MIB);
+                assert_eq!(chunk_size, big.div_ceil(10_000));
+            }
+            other => panic!("{other:?}"),
+        }
+        // The largest file that fits, and one byte more.
+        let capacity = 100 * MIB * 10_000;
+        assert!(plan_upload(capacity, &nc, None).is_ok());
+        let err = plan_upload(capacity + 1, &nc, None).unwrap_err();
+        assert!(err.message().contains("10000 chunks"), "{err}");
+        // An explicit chunk size that cannot fit is rejected up front, naming the minimum.
+        let err = plan_upload(big, &nc, Some(10 * MIB)).unwrap_err();
+        assert!(err.message().contains("use at least"), "{err}");
+        assert!(plan_upload(big, &nc, Some(20 * MIB)).is_ok());
+        assert!(plan_upload(big, &nc, Some(101 * MIB)).is_err());
+    }
+
     mod prop_tests {
         use super::*;
         use proptest::prelude::*;
@@ -348,6 +469,25 @@ mod tests {
                         c.chunk_alignment = ChunkAlignment::MultipleOf {
                             align_bytes: align,
                             max_chunk_bytes: max_mult.map(|m| m * align),
+                        };
+                        c.default_chunk_size = mult * align;
+                        c.single_shot_max_bytes = single_shot;
+                        c
+                    }),
+                // MultipleOfMaxParts (Nextcloud-like)
+                (
+                    prop::sample::select(vec![1u64, 4 * 1024, MIB]),
+                    1u64..=32,
+                    1u64..=128,
+                    prop::sample::select(vec![1u32, 10, 10_000]),
+                    0u64..=(8 * MIB),
+                )
+                    .prop_map(|(align, mult, max_mult, max_parts, single_shot)| {
+                        let mut c = gdrive_caps();
+                        c.chunk_alignment = ChunkAlignment::MultipleOfMaxParts {
+                            align_bytes: align,
+                            max_chunk_bytes: max_mult * align * 1024,
+                            max_parts,
                         };
                         c.default_chunk_size = mult * align;
                         c.single_shot_max_bytes = single_shot;
@@ -391,6 +531,20 @@ mod tests {
                 override_choice in prop::option::of(0u64..=(256 * MIB)),
             ) {
                 let res = plan_upload(file_size, &caps, override_choice);
+                // A part-capped backend plans every file that fits when no chunk size is
+                // forced, and rejects exactly the ones that do not.
+                if override_choice.is_none()
+                    && file_size > caps.single_shot_max_bytes
+                    && let ChunkAlignment::MultipleOfMaxParts {
+                        align_bytes,
+                        max_chunk_bytes,
+                        max_parts,
+                    } = caps.chunk_alignment
+                {
+                    let capacity =
+                        (max_chunk_bytes / align_bytes) * align_bytes * u64::from(max_parts);
+                    prop_assert_eq!(res.is_ok(), file_size <= capacity);
+                }
                 if file_size == 0 || file_size <= caps.single_shot_max_bytes {
                     prop_assert_eq!(res.unwrap(), UploadPlan::SingleShot { total_size: file_size });
                     return Ok(());
@@ -421,6 +575,15 @@ mod tests {
                                     if let Some(max_c) = max_chunk_bytes {
                                         prop_assert!(chunk_size <= max_c);
                                     }
+                                }
+                                ChunkAlignment::MultipleOfMaxParts {
+                                    align_bytes,
+                                    max_chunk_bytes,
+                                    max_parts,
+                                } => {
+                                    prop_assert_eq!(chunk_size % align_bytes, 0);
+                                    prop_assert!(chunk_size <= max_chunk_bytes);
+                                    prop_assert!(total_parts <= max_parts);
                                 }
                                 ChunkAlignment::MinSizeWithMaxParts {
                                     min_bytes,

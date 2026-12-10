@@ -14,28 +14,45 @@ Most naive two-way sync tools compare only side `A` against side `B`, making it 
 
 1. **Tree A** — Current observed snapshot of `path_a` loaded into the ephemeral disk-backed `SqliteSyncIndex`.
 2. **Tree B** — Current observed snapshot of `path_b` loaded concurrently into the same bounded index.
-3. **Merge-Base O** — The dual-side `sync_baseline` table stored in `state.db`, recording the last agreed state of both sides after a successful run.
+3. **Merge-Base O** — The dual-side `sync_baseline` rows stored per pair under `<state_dir>/baselines/`, recording the last agreed state of both sides after a successful run. The pair's bisync state lives in `journal.db`.
 
 Because `rship` retains baseline fingerprints for both sides, it also eliminates false diffs on object stores like S3 where `LastModified` reflects upload time rather than source mtime.
 
-## Initial Bootstrap (`--resync`)
+## First Run and `--resync`
 
-When syncing two existing non-empty directories for the first time (with no prior `sync_baseline` for that pair), pass `--resync` so `rship` safely merges the union instead of inferring deletions from an empty baseline:
+A pair with no completed bisync on record is merged like `--resync`: each file that exists on only one side is copied to the other, files on both sides are compared, and **nothing is deleted on either side**. This applies to the very first run, to a pair whose baselines were removed (for example with `rship gc --prune-baselines`), and to a pair you have only ever synced one way (months of `rship copy`, say), whose one-way baselines are not trusted as a merge base. rship prints a notice when this happens, and `--json` reports `"implicit_resync": true`. If such a run is interrupted, the next run merges again.
 
 ```bash
-# 1. Preview planned actions on the first bootstrap run without modifying either side
-rship bisync ./notes gdrive:notes --resync --dry-run
+# 1. Preview the first run without modifying either side
+rship bisync ./notes gdrive:notes --dry-run
 
-# 2. Establish the baseline and converge both sides cleanly
-rship bisync ./notes gdrive:notes --resync
+# 2. First run: union merge, nothing deleted; records the merge base
+rship bisync ./notes gdrive:notes
 
-# 3. Subsequent runs automatically diff against the persisted Merge-Base O
+# 3. Later runs diff both sides against the recorded merge base
 rship bisync ./notes gdrive:notes
 ```
 
-<Callout type="tip" title="Safe Dry-Run Verification">
-Add `--dry-run` before `--resync` (or after changing filter rules) to inspect planned transfers, conflict renames, and deletions before any remote mutation runs.
+Pass `--resync` yourself after you change filter rules (bisync refuses to run with different filters than last time, exit code `2`), or to rebuild the merge base. An explicit `--resync` merges the same way and no longer discards the pair's baselines first: a baseline row is reused only where both sides still match it.
+
+<Callout type="warning" title="A merge brings deletions back">
+A merge cannot tell "deleted on A" from "never existed on A". If you deleted files on one side since the last completed run and the merge base is gone, the merge copies them back from the other side. Run with `--dry-run` first after removing baselines.
 </Callout>
+
+## Preview with `--dry-run`
+
+`--dry-run` changes nothing on either side and lists what the run would do: copies in each direction, deletes on each side and how each conflict would be resolved.
+
+```text
+▲ bisync (dry-run)  2 a→b · 2 b→a · del 1/0 · …
+  dry run: nothing was copied, deleted or resolved; this run would:
+    copy a→b     one
+    copy b→a     three
+    delete on a  two
+    conflict     conf  (keep-both: side B's version is kept as `conf.conflict-1796919177` on both sides)
+```
+
+With `--json`, the same list is in `actions`, one object per action with `action` (`copy_a_to_b`, `copy_b_to_a`, `delete_on_a`, `delete_on_b` or `conflict_resolved`), `path`, and `kind` for deletes or `detail` for conflicts. `actions_truncated` is `true` when the list was cut short. A real run reports the same fields with the actions it performed.
 
 ## Conflict Strategies (`--conflict-strategy`)
 
@@ -58,11 +75,17 @@ rship bisync ./contracts s3:bucket/contracts --conflict-strategy abort
 
 ## Built-In Safety Guarantees
 
+- **Incomplete or missing side**: If either side cannot be listed completely (a listing error, an entry the backend cannot represent, a root that does not exist), bisync stops **before changing anything on either side**, names the side, and exits with an error (exit code `3` for a missing root). It never creates a missing root, also on a first run: create the directory (or fix the path) and run again.
+- **Empty-side guard**: If a side that held files last time now lists as empty (an unmounted disk, say), bisync refuses to run instead of deleting everything on the other side. Pass `--force-empty-side` only if the side really was emptied on purpose.
+- **Delete cap**: `bisync` aborts when the planned deletions exceed `--max-delete`, which defaults to `50%`.
+- **Concurrent changes**: Before deleting or overwriting a file, bisync checks that it still matches what was listed. On a side that cannot do conditional writes, a new file is also checked first: if something appeared at that path since the listing, the copy fails with a precondition error and the next run resolves the two versions as a conflict.
+- **Directories**: A directory is deleted only when its baseline is a directory, and never recursively: if it still holds anything, it is kept.
+- **Durable copies**: Every copied file is flushed to disk before its baseline is recorded, whatever the `--fsync` mode, so a power loss cannot leave a baseline for data that is gone.
 - **File vs. Directory Type Flips**: If a regular file on one side becomes a directory on the other, `rship` always surfaces an explicit conflict rather than wiping a subtree to replace it.
-- **Observation Completeness Gate**: If directory listing or scanning fails partway on **either** side `A` or side `B`, `rship` automatically disables **all deletions on both sides** for that run.
 - **Overlapping Root Rejection**: Passing overlapping or nested local directories (for example `./repo` and `./repo/docs`) is rejected up front before planning starts.
-- **NFC & Case Collision Detection**: Using non-unique `nfc_path` and case-folded indexes, mixed-case or macOS NFD/NFC sibling collisions are flagged before either tree can silently overwrite the other.
-- **Unified Filters & Delete Circuit Breaker**: Shared `--exclude`, `--filter-from`, `--min-size`, `--max-size`, `--max-age`, `--bwlimit`, `--max-buffer-mem`, and `--max-delete` flags work identically to `rship sync`:
+- **NFC & Case Collision Detection**: Mixed-case or macOS NFD/NFC sibling collisions are flagged as conflicts, and the colliding paths are left alone on both sides.
+- **One run per pair**: A bisync holds a lock for its pair; a second `rship bisync` of the same pair, or an SDK client running it, fails with exit code `9` instead of planning against the same baselines.
+- **Filters**: `--exclude`, `--include`, `--filter-from`, `--min-size`, `--max-size`, `--min-age` and `--max-age` work as in `rship sync`. A path that matches a size or age rule on only one side (for example a file edited a minute ago on one side under `--min-age 1h`) is left alone on both sides until it matches on both.
 
 ```bash
 rship bisync ./projects nextcloud:projects \
@@ -73,9 +96,9 @@ rship bisync ./projects nextcloud:projects \
 ```
 
 <Callout type="warning" title="Per-Pair Baseline Isolation">
-Baselines are keyed by the canonical `(side_a, side_b)` pair identity inside `state.db`. Keep `--state-dir` writable across runs (see [Headless VPS, Docker & Keyring](/guide/deployment)); deleting `state.db` resets the merge-base and requires re-bootstrapping with `--resync`.
+Baselines are keyed by the canonical `(side_a, side_b)` pair identity, one shard per pair under `<state_dir>/baselines/`. Keep `--state-dir` writable and persistent across runs (see [Headless VPS, Docker & Keyring](/guide/deployment)). If the baselines are lost or pruned, the next run is a first-run merge (see above). `rship status` and `rship gc` report how many baseline shards exist and their size.
 </Callout>
 
 ## Interruption & Crash Recovery
 
-Every `bisync` run tracks job progress and checkpointed multi-part uploads in `state.db` (SQLite WAL). If a run is interrupted by `Ctrl+C`, `SIGTERM`, or power loss, re-running `rship bisync` (or `rship status` to inspect recent jobs) recovers in-flight multipart uploads and cleanly re-evaluates remaining paths against committed baseline records.
+Every `bisync` run tracks job progress and checkpointed multi-part uploads in `journal.db` (SQLite WAL). If a run is interrupted by `Ctrl+C`, `SIGTERM`, or power loss, re-running `rship bisync` (or `rship status` to inspect recent jobs) recovers in-flight multipart uploads and re-evaluates remaining paths against committed baseline records. An interrupted first-run merge or `--resync` is done again on the next run.

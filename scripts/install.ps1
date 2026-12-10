@@ -2,6 +2,24 @@
 .SYNOPSIS
 Universal installer for rship on Windows (x86_64).
 
+.DESCRIPTION
+Downloads the release archive and verifies it before installing:
+
+1. Integrity: the archive's SHA-256 must match SHA256SUMS.txt from the same release.
+   That file is published next to the archive, so this catches a corrupted or
+   truncated download, not a release whose files were replaced together.
+2. Build provenance (releases after v0.1.1): if the GitHub CLI `gh` is installed and
+   logged in, `gh attestation verify` checks the Sigstore-signed attestation that
+   hua0512/rship's release workflow (.github/workflows/release.yml) created for the
+   archive when it built the release tag. If that check fails, nothing is installed.
+   If `gh` is missing, too old, or not logged in, the installer says that provenance
+   was not checked and continues, unless RSHIP_REQUIRE_ATTESTATION=1 is set.
+
+Environment variables (for `irm | iex`, which cannot pass parameters):
+  RSHIP_VERSION, RSHIP_INSTALL_DIR, RSHIP_NO_VERIFY=1 (skip all verification),
+  RSHIP_NO_ATTESTATION=1 (skip the provenance check, keep the checksum),
+  RSHIP_REQUIRE_ATTESTATION=1 (fail unless provenance is verified), RSHIP_NO_MODIFY_PATH=1.
+
 .EXAMPLE
 irm https://hua0512.github.io/rship/install.ps1 | iex
 #>
@@ -10,6 +28,8 @@ param(
   [string]$Version = $env:RSHIP_VERSION,
   [string]$InstallDir = $env:RSHIP_INSTALL_DIR,
   [switch]$NoVerify = ($env:RSHIP_NO_VERIFY -eq '1'),
+  [switch]$NoAttestation = ($env:RSHIP_NO_ATTESTATION -eq '1'),
+  [switch]$RequireAttestation = ($env:RSHIP_REQUIRE_ATTESTATION -eq '1'),
   [switch]$NoModifyPath = ($env:RSHIP_NO_MODIFY_PATH -eq '1')
 )
 
@@ -23,6 +43,9 @@ try {
 }
 
 $Repo = 'hua0512/rship'
+# Releases up to and including this version were published before the release workflow
+# signed build provenance, so they have no attestation to check.
+$LastUnattestedVersion = [version]'0.1.1'
 
 function Write-Info([string]$Message) {
   Write-Host "[rship] $Message"
@@ -84,6 +107,94 @@ function Resolve-LatestTag {
   throw "Could not resolve latest release tag from https://github.com/$Repo/releases/latest"
 }
 
+# True if release tag $Tag is newer than $LastUnattestedVersion, i.e. it was published with a
+# signed build-provenance attestation. A tag that does not parse counts as attested, so an
+# odd tag name cannot be used to skip the check.
+function Test-ReleaseIsAttested([string]$Tag) {
+  $core = ($Tag.TrimStart('v') -split '[-+]', 2)[0]
+  if ($core -notmatch '^\d+\.\d+\.\d+$') {
+    return $true
+  }
+  return ([version]$core -gt $LastUnattestedVersion)
+}
+
+# Provenance could not be checked (as opposed to failing the check).
+function Write-ProvenanceUnchecked([string]$Reason, [bool]$Attested) {
+  if ($RequireAttestation) {
+    throw "Build provenance of $Archive could not be verified: $Reason (RSHIP_REQUIRE_ATTESTATION=1 / -RequireAttestation is set)"
+  }
+  Write-Info "Build provenance NOT verified: $Reason."
+  Write-Info 'Only the SHA-256 checksum was verified. SHA256SUMS.txt comes from the same release as the'
+  Write-Info 'archive, so this proves the download is intact, not who built it.'
+  if ($Attested) {
+    Write-Info 'To check provenance yourself (needs the GitHub CLI):'
+    Write-Info "  gh attestation verify $Archive --repo $Repo --signer-workflow $Repo/.github/workflows/release.yml"
+  }
+}
+
+function Test-BuildProvenance([string]$ArchivePath) {
+  if ($NoAttestation) {
+    Write-ProvenanceUnchecked 'skipped by RSHIP_NO_ATTESTATION=1 / -NoAttestation' $true
+    return
+  }
+  if (-not (Test-ReleaseIsAttested $Version)) {
+    Write-ProvenanceUnchecked "$Version was published before rship releases carried signed build provenance" $false
+    return
+  }
+  if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
+    Write-ProvenanceUnchecked 'the GitHub CLI (gh) is not installed' $true
+    return
+  }
+
+  # Native stderr must not become a terminating error under $ErrorActionPreference = 'Stop'
+  # (Windows PowerShell 5.1), and gh must talk to github.com whatever GH_HOST says.
+  $prevEap = $ErrorActionPreference
+  $prevGhHost = $env:GH_HOST
+  $ErrorActionPreference = 'Continue'
+  $env:GH_HOST = 'github.com'
+  try {
+    $help = (& gh attestation verify --help 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    foreach ($flag in @('--signer-workflow', '--source-ref', '--deny-self-hosted-runners')) {
+      if (-not $help.Contains($flag)) {
+        $ErrorActionPreference = $prevEap
+        Write-ProvenanceUnchecked "the installed gh does not support 'gh attestation verify $flag' (update gh)" $true
+        return
+      }
+    }
+
+    Write-Info 'Verifying build provenance with gh attestation verify...'
+    $ghOutput = & gh attestation verify $ArchivePath `
+      --repo $Repo `
+      --signer-workflow "$Repo/.github/workflows/release.yml" `
+      --source-ref "refs/tags/$Version" `
+      --deny-self-hosted-runners 2>&1 | ForEach-Object { "$_" }
+    $ghStatus = $LASTEXITCODE
+  } finally {
+    $ErrorActionPreference = $prevEap
+    if ($null -eq $prevGhHost) {
+      Remove-Item Env:GH_HOST -ErrorAction SilentlyContinue
+    } else {
+      $env:GH_HOST = $prevGhHost
+    }
+  }
+
+  if ($ghStatus -eq 0) {
+    Write-Info "Verified build provenance: $Archive was built by $Repo's release workflow from tag $Version."
+  } elseif ($ghStatus -eq 4) {
+    # gh exits 4 when it has no credentials; the attestation API needs a login.
+    Write-ProvenanceUnchecked "gh is not logged in (run 'gh auth login' or set GH_TOKEN)" $true
+  } else {
+    foreach ($line in $ghOutput) {
+      Write-Host "[rship]   gh: $line"
+    }
+    throw "Build provenance verification FAILED for $Archive; nothing was installed. The archive may have been tampered with. If you are sure this is a gh or network problem, set RSHIP_NO_ATTESTATION=1 to install with checksum verification only."
+  }
+}
+
+if ($RequireAttestation -and ($NoVerify -or $NoAttestation)) {
+  throw 'RSHIP_REQUIRE_ATTESTATION cannot be combined with RSHIP_NO_VERIFY or RSHIP_NO_ATTESTATION'
+}
+
 $Target = Resolve-WindowsArch
 
 if ([string]::IsNullOrWhiteSpace($Version)) {
@@ -126,6 +237,9 @@ try {
     if ($ActualSha -ne $ExpectedSha) {
       throw "Checksum mismatch for $Archive (expected $ExpectedSha, got $ActualSha)"
     }
+    Test-BuildProvenance $ArchivePath
+  } else {
+    Write-Info "WARNING: RSHIP_NO_VERIFY set; neither the checksum nor the build provenance of $Archive was verified."
   }
 
   Expand-Archive -Path $ArchivePath -DestinationPath $ExtractDir -Force

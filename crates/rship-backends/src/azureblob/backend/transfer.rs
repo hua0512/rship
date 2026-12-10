@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use crate::azureblob::config::append_rfc3986_query;
 use crate::azureblob::xml::{build_block_list_xml, normalize_azure_etag, parse_block_list};
 use crate::common::http::send_watched_sized_upload_with_capture;
+use crate::common::objstore::check_range_reply;
 use crate::common::{
     ExactDownloadStream, StreamingHashStream, StreamingMd5, StrictBodyStream,
     VerifyingDownloadStream, checksum_mismatch_error, lock_unpoisoned,
@@ -211,6 +212,7 @@ impl RemoteRangeReadable for AzureBlobRangeReader {
             HeaderValue::from_str(&format!("bytes={}-{}", range.offset, end_inclusive))
                 .map_err(|e| Error::protocol(format!("Range header: {e}")))?,
         );
+        let mut pinned = false;
         if let Some(etag) = &self.etag
             && !etag.is_empty()
         {
@@ -219,6 +221,7 @@ impl RemoteRangeReadable for AzureBlobRangeReader {
                 HeaderValue::from_str(etag)
                     .map_err(|e| Error::protocol(format!("If-Match header: {e}")))?,
             );
+            pinned = true;
         }
         let now = self.inner.now_utc();
         self.inner
@@ -249,6 +252,22 @@ impl RemoteRangeReadable for AzureBlobRangeReader {
                 Some(&resp_headers),
                 &body,
             );
+            // With If-Match pinned to the listed ETag, a 412 (or a 404 once the blob is
+            // gone) means the source changed after it was observed: report it as such so
+            // the engine takes its source-changed path, like S3 and GCS.
+            if pinned
+                && matches!(
+                    status,
+                    StatusCode::PRECONDITION_FAILED | StatusCode::NOT_FOUND
+                )
+            {
+                return Err(Error::source_mutated(format!(
+                    "Azure blob `{}` changed or was deleted during the transfer (ETag {} no longer current): {}",
+                    self.full_key,
+                    self.etag.as_deref().unwrap_or_default(),
+                    err.message
+                )));
+            }
             if err.is_throttled() {
                 self.inner.data_limiter.record_throttle_with_cooldown(
                     err.retry_after,
@@ -257,6 +276,14 @@ impl RemoteRangeReadable for AzureBlobRangeReader {
             }
             return Err(err);
         }
+        check_range_reply(
+            "Azure Blob range download",
+            status,
+            resp.headers(),
+            range.offset,
+            range.len,
+            self.total_len,
+        )?;
         self.inner.data_limiter.record_success(false, false);
 
         let is_full_object = range.offset == 0 && range.len == self.total_len;

@@ -10,6 +10,10 @@
 //!    units so 1 KiB files never waste 256 KiB slabs.
 //! 3. **Anti-deadlock lock ordering**: a task holds at most ONE `PooledSlice` at
 //!    a time and NEVER calls `BufferPool::acquire*().await` while holding one.
+//! 4. **Allocated memory never exceeds the configured size**: buffers rented out plus idle
+//!    recycled slabs (both sizes together) stay within `max_bytes`. A fresh allocation
+//!    first evicts idle slabs it would push over the limit, and a returned slab is only
+//!    kept for reuse while it fits.
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -28,6 +32,8 @@ pub struct BufferPoolStats {
     pub peak_units: usize,
     pub slab_allocations: usize,
     pub slab_recycles: usize,
+    /// Units held by idle recycled slabs (allocated memory not currently rented out).
+    pub cached_units: usize,
 }
 
 impl BufferPoolStats {
@@ -42,19 +48,49 @@ impl BufferPoolStats {
     pub fn peak_bytes(self) -> usize {
         self.peak_units * BUFFER_UNIT_BYTES
     }
+
+    /// Bytes held by idle recycled slabs.
+    pub fn cached_bytes(self) -> usize {
+        self.cached_units * BUFFER_UNIT_BYTES
+    }
 }
 
 pub const LARGE_STREAM_SLICE_BYTES: usize = 1024 * 1024; // 1 MiB coalesced slab for multi-MiB streams
+
+/// Idle recycled slabs of both sizes plus the units of allocated buffers rented out,
+/// accounted together (under one lock) against the pool's limit.
+#[derive(Debug, Default)]
+struct FreeSlabs {
+    standard: Vec<Box<[u8]>>,
+    large: Vec<Box<[u8]>>,
+    /// Units held by `standard` and `large`.
+    cached_units: usize,
+    /// Units of buffers currently rented out (allocated and not yet dropped).
+    rented_units: usize,
+}
+
+impl FreeSlabs {
+    /// Drop idle slabs (the larger kind first) until `extra` more rented units fit.
+    fn evict_for(&mut self, extra: usize, max_units: usize, standard_units: usize) {
+        let large_units = LARGE_STREAM_SLICE_BYTES / BUFFER_UNIT_BYTES;
+        while self.rented_units + extra + self.cached_units > max_units {
+            if self.large.pop().is_some() {
+                self.cached_units -= large_units;
+            } else if self.standard.pop().is_some() {
+                self.cached_units -= standard_units;
+            } else {
+                break;
+            }
+        }
+    }
+}
 
 #[derive(Debug)]
 struct PoolInner {
     max_units: usize,
     slab_size: usize,
-    max_cached_slabs: usize,
-    max_cached_large_slabs: usize,
     semaphore: Arc<Semaphore>,
-    free_slabs: Mutex<Vec<Box<[u8]>>>,
-    free_large_slabs: Mutex<Vec<Box<[u8]>>>,
+    free: Mutex<FreeSlabs>,
     in_use_units: AtomicUsize,
     peak_units: AtomicUsize,
     slab_allocations: AtomicUsize,
@@ -82,18 +118,12 @@ impl BufferPool {
                 "buffer pool max_bytes ({max_bytes}) must be >= slab_size ({slab_size})"
             )));
         }
-        let max_cached_slabs = max_units / slab_units;
-        let large_units = LARGE_STREAM_SLICE_BYTES / BUFFER_UNIT_BYTES;
-        let max_cached_large_slabs = max_units / large_units;
         Ok(Self {
             inner: Arc::new(PoolInner {
                 max_units,
                 slab_size,
-                max_cached_slabs,
-                max_cached_large_slabs,
                 semaphore: Arc::new(Semaphore::new(max_units)),
-                free_slabs: Mutex::new(Vec::with_capacity(max_cached_slabs.min(64))),
-                free_large_slabs: Mutex::new(Vec::with_capacity(max_cached_large_slabs.min(16))),
+                free: Mutex::new(FreeSlabs::default()),
                 in_use_units: AtomicUsize::new(0),
                 peak_units: AtomicUsize::new(0),
                 slab_allocations: AtomicUsize::new(0),
@@ -141,20 +171,7 @@ impl BufferPool {
             .clone()
             .try_acquire_many_owned(units as u32)
             .ok()?;
-        let buf = {
-            let mut guard = self
-                .inner
-                .free_large_slabs
-                .lock()
-                .expect("large pool mutex poisoned");
-            if let Some(reused) = guard.pop() {
-                self.inner.slab_recycles.fetch_add(1, Ordering::Relaxed);
-                reused
-            } else {
-                self.inner.slab_allocations.fetch_add(1, Ordering::Relaxed);
-                vec![0u8; LARGE_STREAM_SLICE_BYTES].into_boxed_slice()
-            }
-        };
+        let buf = self.inner.take_slab(LARGE_STREAM_SLICE_BYTES);
         self.record_acquire(units);
         Some(PooledSlice {
             buf: Some(buf),
@@ -180,16 +197,7 @@ impl BufferPool {
             .clone()
             .try_acquire_many_owned(units as u32)
             .ok()?;
-        let buf = {
-            let mut guard = self.inner.free_slabs.lock().expect("pool mutex poisoned");
-            if let Some(reused) = guard.pop() {
-                self.inner.slab_recycles.fetch_add(1, Ordering::Relaxed);
-                reused
-            } else {
-                self.inner.slab_allocations.fetch_add(1, Ordering::Relaxed);
-                vec![0u8; self.inner.slab_size].into_boxed_slice()
-            }
-        };
+        let buf = self.inner.take_slab(self.inner.slab_size);
         self.record_acquire(units);
         Some(PooledSlice {
             buf: Some(buf),
@@ -232,6 +240,7 @@ impl BufferPool {
             .clone()
             .try_acquire_many_owned(units as u32)
             .ok()?;
+        self.inner.reserve_exact(units);
         self.record_acquire(units);
         Some(PooledSlice {
             buf: Some(vec![0u8; size].into_boxed_slice()),
@@ -254,16 +263,7 @@ impl BufferPool {
             .await
             .map_err(|_| Error::cancelled("buffer pool closed"))?;
 
-        let buf = {
-            let mut guard = self.inner.free_slabs.lock().expect("pool mutex poisoned");
-            if let Some(reused) = guard.pop() {
-                self.inner.slab_recycles.fetch_add(1, Ordering::Relaxed);
-                reused
-            } else {
-                self.inner.slab_allocations.fetch_add(1, Ordering::Relaxed);
-                vec![0u8; self.inner.slab_size].into_boxed_slice()
-            }
-        };
+        let buf = self.inner.take_slab(self.inner.slab_size);
 
         self.record_acquire(units);
         Ok(PooledSlice {
@@ -314,6 +314,7 @@ impl BufferPool {
             .await
             .map_err(|_| Error::cancelled("buffer pool closed"))?;
 
+        self.inner.reserve_exact(units);
         self.record_acquire(units);
         Ok(PooledSlice {
             buf: Some(vec![0u8; size].into_boxed_slice()),
@@ -337,6 +338,67 @@ impl BufferPool {
             peak_units: self.inner.peak_units.load(Ordering::SeqCst),
             slab_allocations: self.inner.slab_allocations.load(Ordering::Relaxed),
             slab_recycles: self.inner.slab_recycles.load(Ordering::Relaxed),
+            cached_units: self.inner.lock_free().cached_units,
+        }
+    }
+}
+
+impl PoolInner {
+    fn lock_free(&self) -> std::sync::MutexGuard<'_, FreeSlabs> {
+        self.free.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Reuse an idle slab of `len` bytes, or allocate one after evicting idle slabs so
+    /// rented plus cached memory stays within the pool's limit. The caller already holds
+    /// the slab's permit.
+    fn take_slab(&self, len: usize) -> Box<[u8]> {
+        let units = len / BUFFER_UNIT_BYTES;
+        {
+            let mut free = self.lock_free();
+            let reused = if len == self.slab_size {
+                free.standard.pop()
+            } else {
+                free.large.pop()
+            };
+            if let Some(reused) = reused {
+                free.cached_units -= units;
+                free.rented_units += units;
+                self.slab_recycles.fetch_add(1, Ordering::Relaxed);
+                return reused;
+            }
+            free.evict_for(units, self.max_units, self.slab_size / BUFFER_UNIT_BYTES);
+            free.rented_units += units;
+        }
+        self.slab_allocations.fetch_add(1, Ordering::Relaxed);
+        vec![0u8; len].into_boxed_slice()
+    }
+
+    /// Account a fresh exact-size allocation of `units` (permit already held), evicting
+    /// idle slabs it would push over the limit.
+    fn reserve_exact(&self, units: usize) {
+        let mut free = self.lock_free();
+        free.evict_for(units, self.max_units, self.slab_size / BUFFER_UNIT_BYTES);
+        free.rented_units += units;
+    }
+
+    /// A rented buffer of `units` came back: keep it for reuse if it is a slab and fits.
+    fn release(&self, units: usize, slab: Option<Box<[u8]>>) {
+        let mut free = self.lock_free();
+        free.rented_units = free.rented_units.saturating_sub(units);
+        let Some(buf) = slab else {
+            return;
+        };
+        let len = buf.len();
+        if (len != self.slab_size && len != LARGE_STREAM_SLICE_BYTES)
+            || free.rented_units + free.cached_units + units > self.max_units
+        {
+            return;
+        }
+        free.cached_units += units;
+        if len == self.slab_size {
+            free.standard.push(buf);
+        } else {
+            free.large.push(buf);
         }
     }
 }
@@ -400,26 +462,12 @@ impl AsRef<[u8]> for PooledSlice {
 
 impl Drop for PooledSlice {
     fn drop(&mut self) {
-        if let Some(inner) = self.pool.upgrade() {
-            if self.units > 0 {
-                inner.in_use_units.fetch_sub(self.units, Ordering::SeqCst);
-            }
-            if self.is_slab
-                && let Some(buf) = self.buf.take()
-            {
-                if buf.len() == inner.slab_size {
-                    if let Ok(mut guard) = inner.free_slabs.lock()
-                        && guard.len() < inner.max_cached_slabs
-                    {
-                        guard.push(buf);
-                    }
-                } else if buf.len() == LARGE_STREAM_SLICE_BYTES
-                    && let Ok(mut guard) = inner.free_large_slabs.lock()
-                    && guard.len() < inner.max_cached_large_slabs
-                {
-                    guard.push(buf);
-                }
-            }
+        if self.units > 0
+            && let Some(inner) = self.pool.upgrade()
+        {
+            inner.in_use_units.fetch_sub(self.units, Ordering::SeqCst);
+            let slab = if self.is_slab { self.buf.take() } else { None };
+            inner.release(self.units, slab);
         }
         // `_permit` drops immediately after, releasing `self.units` permits.
     }
@@ -468,6 +516,52 @@ mod tests {
         assert_eq!(&b[..], b"hello");
         drop(b);
         assert_eq!(pool.stats().in_use_units, 0);
+    }
+
+    /// Allocated pool memory (rented out plus idle recycled slabs) never exceeds the
+    /// configured size, whichever mix of standard, 1 MiB and exact buffers is used.
+    #[tokio::test]
+    async fn cached_plus_in_use_never_exceeds_configured_size() {
+        fn check(pool: &BufferPool, step: &str) {
+            let st = pool.stats();
+            assert!(
+                st.in_use_units + st.cached_units <= st.max_units,
+                "{step}: in use {} + cached {} units exceeds the pool's {} units",
+                st.in_use_units,
+                st.cached_units,
+                st.max_units
+            );
+        }
+        let pool = BufferPool::new(2 * 1024 * 1024, 256 * 1024).unwrap(); // 8 standard slabs
+
+        // Fill the standard free list to the full pool size.
+        let slabs: Vec<_> = (0..8).map(|_| pool.try_acquire_slab().unwrap()).collect();
+        drop(slabs);
+        check(&pool, "after recycling 8 standard slabs");
+
+        // A 1 MiB slab is a fresh allocation on top of the cached standard slabs.
+        let large = pool
+            .try_acquire_large_slab()
+            .expect("2 MiB pool has headroom");
+        check(&pool, "while a 1 MiB slab is rented");
+        drop(large);
+        check(&pool, "after recycling the 1 MiB slab");
+
+        // Exact buffers are fresh allocations too.
+        let exact: Vec<_> = (0..4)
+            .map(|_| pool.try_acquire_exact(100 * 1024).unwrap())
+            .collect();
+        check(&pool, "while exact buffers are rented");
+        drop(exact);
+        check(&pool, "after dropping exact buffers");
+
+        // Recycled slabs are still reused after evictions.
+        let again: Vec<_> = (0..8).map(|_| pool.try_acquire_slab().unwrap()).collect();
+        check(&pool, "after renting 8 standard slabs again");
+        drop(again);
+        let st = pool.stats();
+        assert_eq!(st.in_use_units, 0);
+        check(&pool, "at rest");
     }
 
     #[tokio::test]

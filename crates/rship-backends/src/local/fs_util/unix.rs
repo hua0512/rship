@@ -5,6 +5,8 @@
 
 use rship_core::types::NodeId;
 use rship_core::{Error, Result};
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -424,15 +426,146 @@ pub(in crate::local) fn syncfs_unsupported(errno: i32) -> bool {
         || errno == libc::EOPNOTSUPP
 }
 
+/// Pending paths of one batch that live on one filesystem, plus a directory on that
+/// filesystem to open for `syncfs(2)`.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub(in crate::local) struct DeviceBatch<'a> {
+    pub(in crate::local) dev: u64,
+    pub(in crate::local) anchor: &'a Path,
+    pub(in crate::local) files: Vec<&'a Path>,
+    pub(in crate::local) dirs: Vec<&'a Path>,
+}
+
+/// A batch split by the filesystem that holds each path (see [`group_by_device`]).
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default)]
+pub(in crate::local) struct DeviceGroups<'a> {
+    /// One entry per filesystem that holds a pending path.
+    pub(in crate::local) devices: Vec<DeviceBatch<'a>>,
+    /// Files whose parent directory could not be probed (gone, or no longer a directory).
+    pub(in crate::local) unknown_files: Vec<&'a Path>,
+    /// Directories that could not be probed.
+    pub(in crate::local) unknown_dirs: Vec<&'a Path>,
+}
+
+/// Split pending files and directories by the filesystem that holds them. One `syncfs` on
+/// the backend root covers only the root's filesystem, not one mounted below it, so a flush
+/// needs one `syncfs` per filesystem.
+///
+/// `dev_of` returns a directory's device without following a final symlink, or `None` when
+/// it is missing or not a directory. Only directories are probed: a committed file always
+/// sits on its parent directory's filesystem, because it was renamed into place there and
+/// `rename(2)` never crosses filesystems.
+#[cfg(target_os = "linux")]
+pub(in crate::local) fn group_by_device<'a>(
+    files: &'a HashSet<PathBuf>,
+    dirs: &'a HashSet<PathBuf>,
+    mut dev_of: impl FnMut(&Path) -> Option<u64>,
+) -> DeviceGroups<'a> {
+    let mut groups = DeviceGroups::default();
+    let mut slot_of_dev: HashMap<u64, usize> = HashMap::new();
+    let mut probed: HashMap<&'a Path, Option<u64>> = HashMap::new();
+    let mut place = |groups: &mut DeviceGroups<'a>, dir: &'a Path| -> Option<usize> {
+        let dev = (*probed.entry(dir).or_insert_with(|| dev_of(dir)))?;
+        Some(*slot_of_dev.entry(dev).or_insert_with(|| {
+            groups.devices.push(DeviceBatch {
+                dev,
+                anchor: dir,
+                files: Vec::new(),
+                dirs: Vec::new(),
+            });
+            groups.devices.len() - 1
+        }))
+    };
+    for dir in dirs {
+        match place(&mut groups, dir) {
+            Some(slot) => groups.devices[slot].dirs.push(dir),
+            None => groups.unknown_dirs.push(dir),
+        }
+    }
+    for file in files {
+        match file.parent().and_then(|parent| place(&mut groups, parent)) {
+            Some(slot) => groups.devices[slot].files.push(file),
+            None => groups.unknown_files.push(file),
+        }
+    }
+    groups
+}
+
+/// `syncfs(2)` the filesystem of `group`. `Ok(false)` means `syncfs` cannot cover it (the
+/// call is unavailable, or the anchor directory is gone or was swapped for one on another
+/// filesystem) and its paths need the per-path pass.
+#[cfg(target_os = "linux")]
+fn syncfs_device(group: &DeviceBatch<'_>, opts: &super::BatchFlushOptions) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::AsRawFd;
+
+    let Ok(anchor) = open_nofollow_readonly(group.anchor) else {
+        return Ok(false);
+    };
+    #[cfg(test)]
+    let (forced, fake_devices) = (opts.syncfs_errno, opts.device_of.is_some());
+    #[cfg(not(test))]
+    let (forced, fake_devices): (Option<i32>, bool) = {
+        let _ = opts;
+        (None, false)
+    };
+    if !fake_devices
+        && !anchor
+            .metadata()
+            .is_ok_and(|m| m.is_dir() && m.dev() == group.dev)
+    {
+        return Ok(false);
+    }
+    let errno = match forced {
+        Some(errno) => Some(errno),
+        None => {
+            // SAFETY: `anchor.as_raw_fd()` is an open, valid descriptor owned by `anchor`.
+            let rc = unsafe { libc::syncfs(anchor.as_raw_fd()) };
+            if rc == 0 {
+                None
+            } else {
+                Some(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+            }
+        }
+    };
+    match errno {
+        None => Ok(true),
+        Some(errno) if syncfs_unsupported(errno) => Ok(false),
+        Some(errno) => Err(Error::io(
+            format!("syncfs `{}`", group.anchor.display()),
+            std::io::Error::from_raw_os_error(errno),
+        )),
+    }
+}
+
+/// Device of the directory `dir` for [`group_by_device`].
+#[cfg(target_os = "linux")]
+fn batch_device_of(dir: &Path, opts: &super::BatchFlushOptions) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+
+    #[cfg(test)]
+    if let Some(device_of) = &opts.device_of {
+        return device_of(dir);
+    }
+    #[cfg(not(test))]
+    let _ = opts;
+    std::fs::symlink_metadata(dir)
+        .ok()
+        .filter(std::fs::Metadata::is_dir)
+        .map(|m| m.dev())
+}
+
 /// Flush a batch of deferred local writes (`FsyncMode::Batch`):
-/// - Linux: single `syncfs(2)` on the root directory fd, falling back to per-file/dir `fsync`
-///   only when `syncfs` is unavailable (`ENOSYS`, `EPERM`, `EOPNOTSUPP`). Real failures such
-///   as `EIO` are returned.
-/// - macOS / other Unix: `fsync` each pending written file, then each parent directory.
+/// - Linux: one `syncfs(2)` per filesystem that holds a pending path (see
+///   [`group_by_device`]). A filesystem `syncfs` cannot cover (the call is unavailable:
+///   `ENOSYS`, `EPERM`, `EOPNOTSUPP`), and a path whose directory cannot be probed, falls
+///   back to per-file/dir `fsync`. Real failures such as `EIO` are returned.
+/// - macOS / other Unix: `fsync` each pending written file, then each directory.
 ///
 /// The sets are borrowed so a caller can keep every path pending when this returns an error.
 pub(in crate::local) fn flush_pending_batch(
-    root: &Path,
     files: &HashSet<PathBuf>,
     dirs: &HashSet<PathBuf>,
     opts: &super::BatchFlushOptions,
@@ -443,80 +576,76 @@ pub(in crate::local) fn flush_pending_batch(
 
     #[cfg(target_os = "linux")]
     if opts.allow_syncfs {
-        use std::os::unix::io::AsRawFd;
-        if let Ok(dir) = File::open(to_os_path(root)) {
-            #[cfg(test)]
-            let forced = opts.syncfs_errno;
-            #[cfg(not(test))]
-            let forced: Option<i32> = None;
-            let errno = match forced {
-                Some(errno) => Some(errno),
-                None => {
-                    // SAFETY: `dir.as_raw_fd()` is an open valid file descriptor owned by `dir`.
-                    let rc = unsafe { libc::syncfs(dir.as_raw_fd()) };
-                    if rc == 0 {
-                        None
-                    } else {
-                        Some(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
-                    }
-                }
-            };
-            match errno {
-                None => {
-                    return Ok(super::BatchSyncStats {
-                        syncfs: true,
-                        ..Default::default()
-                    });
-                }
-                Some(errno) if syncfs_unsupported(errno) => {}
-                Some(errno) => {
-                    return Err(Error::io(
-                        format!("syncfs `{}`", root.display()),
-                        std::io::Error::from_raw_os_error(errno),
-                    ));
-                }
+        let groups = group_by_device(files, dirs, |dir| batch_device_of(dir, opts));
+        let mut syncfs = 0u64;
+        let mut rest_files = groups.unknown_files;
+        let mut rest_dirs = groups.unknown_dirs;
+        for group in groups.devices {
+            if syncfs_device(&group, opts)? {
+                syncfs += 1;
+            } else {
+                rest_files.extend(group.files);
+                rest_dirs.extend(group.dirs);
             }
         }
+        let (files, dirs) = sync_paths_individually(&rest_files, &rest_dirs)?;
+        return Ok(super::BatchSyncStats {
+            files,
+            dirs,
+            syncfs,
+        });
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (root, opts);
+    let _ = opts;
 
     let file_list: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
-    let synced_files = super::parallel_sync_paths(&file_list, |file_path| {
-        match open_nofollow_readonly(file_path) {
+    let dir_list: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+    let (files, dirs) = sync_paths_individually(&file_list, &dir_list)?;
+    Ok(super::BatchSyncStats {
+        files,
+        dirs,
+        syncfs: 0,
+    })
+}
+
+/// The queued path no longer exists: it was removed, or one of its ancestors was (or was
+/// replaced by a file, e.g. `--force-type-replace` putting a file where a directory was).
+fn removed_since_queued(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
+/// `fsync` every file, then every directory; paths removed since they were queued are
+/// skipped. Returns how many files and directories were synced.
+fn sync_paths_individually(files: &[&Path], dirs: &[&Path]) -> Result<(u64, u64)> {
+    let synced_files =
+        super::parallel_sync_paths(files, |file_path| match open_nofollow_readonly(file_path) {
             Ok(f) => {
                 sync_file_durable(&f)
                     .map_err(|e| Error::io(format!("batch fsync `{}`", file_path.display()), e))?;
                 Ok(true)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) if removed_since_queued(&e) => Ok(false),
             Err(e) => Err(Error::io(
                 format!("open `{}` for batch fsync", file_path.display()),
                 e,
             )),
-        }
-    })?;
-
-    // Sync parent directories strictly AFTER file data flushes complete (OSDI-2014 order).
-    // A directory removed since the write (e.g. by a later delete pass) has nothing to sync.
-    let dir_list: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
-    let synced_dirs =
-        super::parallel_sync_paths(&dir_list, |dir_path| {
-            match open_nofollow_readonly(dir_path) {
-                Ok(handle) => sync_open_dir(&handle, dir_path),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(e) => Err(Error::io(
-                    format!("open directory `{}` for batch fsync", dir_path.display()),
-                    e,
-                )),
-            }
         })?;
 
-    Ok(super::BatchSyncStats {
-        files: synced_files,
-        dirs: synced_dirs,
-        syncfs: false,
-    })
+    // Sync directories strictly AFTER file data flushes complete (OSDI-2014 order).
+    // A directory removed since the write (e.g. by a later delete pass) has nothing to sync.
+    let synced_dirs =
+        super::parallel_sync_paths(dirs, |dir_path| match open_nofollow_readonly(dir_path) {
+            Ok(handle) => sync_open_dir(&handle, dir_path),
+            Err(e) if removed_since_queued(&e) => Ok(false),
+            Err(e) => Err(Error::io(
+                format!("open directory `{}` for batch fsync", dir_path.display()),
+                e,
+            )),
+        })?;
+    Ok((synced_files, synced_dirs))
 }
 
 pub(super) fn metadata_node_and_ctime(meta: &std::fs::Metadata) -> (Option<NodeId>, Option<i64>) {
@@ -527,6 +656,17 @@ pub(super) fn metadata_node_and_ctime(meta: &std::fs::Metadata) -> (Option<NodeI
         .saturating_mul(1_000_000_000)
         .saturating_add(meta.ctime_nsec());
     (nid, Some(ct))
+}
+
+/// Identity of `path` without following a final symlink, or `None` when it is not a
+/// directory (a symlink to one included).
+pub(super) fn dir_identity_nofollow(path: &Path) -> std::io::Result<Option<super::DirIdentity>> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path)?;
+    Ok(meta.is_dir().then(|| super::DirIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    }))
 }
 
 pub(super) fn same_file_identity(

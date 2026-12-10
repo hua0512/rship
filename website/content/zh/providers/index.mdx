@@ -4,7 +4,9 @@ description: 内置 10 种存储驱动总览、交互式配置生成器、各驱
 section: providers
 ---
 
-`rship` 内置的所有存储驱动都遵循同一套工程标准：**全链路流式传输、按特性按需编译、原生支持崩溃断点续传**，并且全部通过了统一的一致性测试套件验证。
+`rship` 内置 10 种后端：8 个云存储服务（Google Drive、S3 兼容存储、Dropbox、Google Cloud Storage、Azure Blob、OneDrive/SharePoint、WebDAV、SFTP）、本地文件系统和 `crypt` 加密层。所有后端都遵循同一套工程标准：**全链路流式传输、按特性按需编译、原生支持崩溃断点续传**，并且全部通过了统一的一致性测试套件验证。
+
+所有后端还遵循同样的列举与删除规则，并由一致性测试套件检查：列举不存在的存储桶或容器，或在有真实文件夹的后端上列举不存在的文件夹，会直接报错（`NotFound`，退出码 `3`），而不是返回空列表；后端无法完整列举的任何内容都会让列举报告自身不完整（因此该次 `sync` 不会删除任何内容）；删除目录时绝不会连带删除其中的内容。各后端页面列出了具体细节。除本地文件系统、SFTP（进程内 SSH 服务器）和 S3（CI 中还会对接真实的 S3 兼容服务器）外，这些测试都是针对模拟服务器而非线上服务运行的，详见 [`CONTRIBUTING.md`](https://github.com/hua0512/rship/blob/main/CONTRIBUTING.md#provider-test-verification-matrix) 中的验证矩阵。
 
 ## 存储驱动目录
 

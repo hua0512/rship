@@ -10,7 +10,7 @@ use http::{HeaderMap, HeaderValue, StatusCode};
 use rship_core::source::ByteStream;
 use rship_core::{Error, ErrorKind, Result, RetryClass};
 use rship_transport::{
-    HttpTransport, ProgressHandle, ProgressWatchdog, ScopedLimiter, WatchedByteStream,
+    BodyStream, HttpTransport, ProgressHandle, ProgressWatchdog, ScopedLimiter, WatchedByteStream,
     parse_retry_after,
 };
 use std::future::Future;
@@ -59,6 +59,10 @@ pub struct RetryPolicyConfig {
     /// When `true` (e.g. for `HEAD`), skips [`HttpTransport::read_control_body`] and
     /// supplies `Bytes::new()` to the response classifier.
     pub skip_response_body: bool,
+    /// Optional per-request byte cap for the buffered response body, replacing the
+    /// transport's `max_control_response_bytes` (e.g. for an unpaginated listing). For
+    /// [`execute_streaming_with_policy`], caps the streamed body instead (unset = no cap).
+    pub max_response_bytes: Option<usize>,
 }
 
 impl Default for RetryPolicyConfig {
@@ -70,6 +74,7 @@ impl Default for RetryPolicyConfig {
             request_timeout: None,
             is_write: false,
             skip_response_body: false,
+            max_response_bytes: None,
         }
     }
 }
@@ -102,6 +107,13 @@ impl RetryPolicyConfig {
 
     pub fn with_skip_response_body(mut self, skip: bool) -> Self {
         self.skip_response_body = skip;
+        self
+    }
+
+    /// Set a per-request byte cap for the response body (see
+    /// [`RetryPolicyConfig::max_response_bytes`]).
+    pub fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_response_bytes = Some(max_bytes);
         self
     }
 }
@@ -250,6 +262,29 @@ pub enum ReconcileAction<T> {
 enum SendStepError {
     Build(Error),
     Transport(Error),
+}
+
+/// What one send step produced: a buffered response for the classifier, or (for
+/// [`execute_streaming_with_policy`]) a value the body consumer already produced.
+enum SendOutcome<T, AuthCtx> {
+    Response(HttpResponse, AuthCtx),
+    Consumed(T),
+}
+
+/// Response head plus body stream handed to an [`execute_streaming_with_policy`] consumer.
+pub struct StreamedResponse {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    /// Body chunks, guarded by the data-plane idle (`data_stall_timeout`) and optional total
+    /// (`data_total_timeout`) watchdogs, and by `RetryPolicyConfig::max_response_bytes`
+    /// when set.
+    pub body: BodyStream,
+}
+
+/// Prefix the request context onto an error raised while reading a response body.
+fn with_context(context: &str, mut err: Error) -> Error {
+    err.message = format!("{context}: {}", err.message);
+    err
 }
 
 /// Execute a control-plane HTTP request under the shared retry/rate-limit policy
@@ -415,11 +450,13 @@ where
     ReconcileFn: FnMut(Error) -> ReconcileFut,
     ReconcileFut: Future<Output = Result<ReconcileAction<T>>>,
 {
-    execute_policy_loop(
-        limiter,
-        context,
-        cfg,
-        idempotency,
+    run_policy_loop(
+        PolicyScope {
+            limiter,
+            context,
+            cfg,
+            idempotency,
+        },
         || {
             let req_fut = build_req();
             async move {
@@ -439,12 +476,15 @@ where
                 let body = if cfg.skip_response_body {
                     Bytes::new()
                 } else {
+                    let max = cfg
+                        .max_response_bytes
+                        .unwrap_or(transport.config().max_control_response_bytes);
                     transport
-                        .read_control_body(resp)
+                        .read_control_body_limited(resp, max)
                         .await
-                        .map_err(SendStepError::Transport)?
+                        .map_err(|e| SendStepError::Transport(with_context(context, e)))?
                 };
-                Ok((
+                Ok(SendOutcome::Response(
                     HttpResponse {
                         status,
                         headers,
@@ -461,6 +501,9 @@ where
     .await
 }
 
+/// Policy loop over send steps that return a buffered `(response, auth context)` pair;
+/// the form the policy unit tests drive directly.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn execute_policy_loop<
     T,
@@ -478,9 +521,9 @@ async fn execute_policy_loop<
     cfg: &RetryPolicyConfig,
     idempotency: Idempotency,
     mut send_once: SendFn,
-    mut on_auth_refresh: RefreshFn,
-    mut classify: ClassifyFn,
-    mut reconcile: ReconcileFn,
+    on_auth_refresh: RefreshFn,
+    classify: ClassifyFn,
+    reconcile: ReconcileFn,
 ) -> Result<T>
 where
     SendFn: FnMut() -> SendFut,
@@ -491,6 +534,68 @@ where
     ReconcileFn: FnMut(Error) -> ReconcileFut,
     ReconcileFut: Future<Output = Result<ReconcileAction<T>>>,
 {
+    run_policy_loop(
+        PolicyScope {
+            limiter,
+            context,
+            cfg,
+            idempotency,
+        },
+        || {
+            let fut = send_once();
+            async move {
+                fut.await
+                    .map(|(resp, auth_ctx)| SendOutcome::Response(resp, auth_ctx))
+            }
+        },
+        on_auth_refresh,
+        classify,
+        reconcile,
+    )
+    .await
+}
+
+/// What every attempt of one policy-driven request shares: the limiter it is paced and
+/// throttled by, its error context, its retry configuration and its idempotency.
+struct PolicyScope<'a> {
+    limiter: &'a ScopedLimiter,
+    context: &'a str,
+    cfg: &'a RetryPolicyConfig,
+    idempotency: Idempotency,
+}
+
+async fn run_policy_loop<
+    T,
+    AuthCtx,
+    SendFn,
+    SendFut,
+    RefreshFn,
+    RefreshFut,
+    ClassifyFn,
+    ReconcileFn,
+    ReconcileFut,
+>(
+    scope: PolicyScope<'_>,
+    mut send_once: SendFn,
+    mut on_auth_refresh: RefreshFn,
+    mut classify: ClassifyFn,
+    mut reconcile: ReconcileFn,
+) -> Result<T>
+where
+    SendFn: FnMut() -> SendFut,
+    SendFut: Future<Output = std::result::Result<SendOutcome<T, AuthCtx>, SendStepError>>,
+    RefreshFn: FnMut(AuthCtx) -> RefreshFut,
+    RefreshFut: Future<Output = Result<bool>>,
+    ClassifyFn: FnMut(HttpResponse) -> PolicyDecision<T>,
+    ReconcileFn: FnMut(Error) -> ReconcileFut,
+    ReconcileFut: Future<Output = Result<ReconcileAction<T>>>,
+{
+    let PolicyScope {
+        limiter,
+        context,
+        cfg,
+        idempotency,
+    } = scope;
     let mut attempt = 0u32;
     let mut had_timeout = false;
     let mut auth_refreshed = false;
@@ -502,7 +607,11 @@ where
         }
 
         let (err, must_reconcile, retry_after) = match send_once().await {
-            Ok((response, auth_ctx)) => {
+            Ok(SendOutcome::Consumed(val)) => {
+                limiter.record_success(attempt > 0, had_timeout);
+                return Ok(val);
+            }
+            Ok(SendOutcome::Response(response, auth_ctx)) => {
                 let status = response.status;
                 let header_retry_after = parse_retry_after(&response.headers);
                 match classify(response) {
@@ -659,6 +768,124 @@ where
         }
         return Err(err_for_exhausted.with_retries_exhausted());
     }
+}
+
+/// Execute an idempotent control-plane request whose success body is consumed as a
+/// stream, under the same retry/rate-limit policy as [`execute_with_policy`].
+///
+/// Use it for responses too large to buffer, such as an unpaginated listing parsed
+/// incrementally. The response headers must arrive within `cfg.request_timeout` (default
+/// `control_timeout`); the body is then bounded by the data-plane idle and optional total
+/// watchdogs instead of the control-plane total deadline, and by
+/// `cfg.max_response_bytes` when set.
+///
+/// - When `stream_body(status, headers)` is `true`, `consume` receives the
+///   [`StreamedResponse`] and its result is the call's result. A retryable error from
+///   `consume` (a stalled or reset body) retries the whole request, so `consume` must be
+///   safe to run again from the start; a permanent error (e.g. malformed XML) is returned.
+/// - Otherwise the body is buffered (capped by the transport's `max_control_response_bytes`)
+///   and passed to `classify`, exactly as in [`execute_with_policy`]: use it for error
+///   statuses, redirects, `404`, and so on.
+///
+/// The request is always treated as [`Idempotency::Idempotent`].
+///
+/// ```ignore
+/// let items = execute_streaming_with_policy(
+///     transport, limiter, "PROPFIND", &policy_cfg,
+///     || async { Ok(build_propfind(&url)) },
+///     |status, _headers| status == StatusCode::MULTI_STATUS,
+///     |resp| dav_error_decision("PROPFIND", resp.status, &resp.headers, &resp.body, false),
+///     |streamed| parse_multistatus_stream(streamed.body),
+/// )
+/// .await?;
+/// ```
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_streaming_with_policy<
+    T,
+    BuildFn,
+    BuildFut,
+    StreamFn,
+    ClassifyFn,
+    ConsumeFn,
+    ConsumeFut,
+>(
+    transport: &HttpTransport,
+    limiter: &ScopedLimiter,
+    context: &str,
+    cfg: &RetryPolicyConfig,
+    mut build_req: BuildFn,
+    stream_body: StreamFn,
+    classify: ClassifyFn,
+    consume: ConsumeFn,
+) -> Result<T>
+where
+    BuildFn: FnMut() -> BuildFut,
+    BuildFut: Future<Output = Result<reqwest::RequestBuilder>>,
+    StreamFn: Fn(StatusCode, &HeaderMap) -> bool,
+    ClassifyFn: FnMut(HttpResponse) -> PolicyDecision<T>,
+    ConsumeFn: Fn(StreamedResponse) -> ConsumeFut,
+    ConsumeFut: Future<Output = Result<T>>,
+{
+    let (stream_body, consume) = (&stream_body, &consume);
+    run_policy_loop(
+        PolicyScope {
+            limiter,
+            context,
+            cfg,
+            idempotency: Idempotency::Idempotent,
+        },
+        || {
+            let req_fut = build_req();
+            async move {
+                let req = req_fut.await.map_err(SendStepError::Build)?;
+                let resp = transport
+                    .send_control_request_streaming(context, req, cfg.request_timeout)
+                    .await
+                    .map_err(SendStepError::Transport)?;
+                let status = resp.status();
+                let headers = resp.headers().clone();
+                if stream_body(status, &headers) {
+                    let max = cfg.max_response_bytes.map(|n| n as u64);
+                    let body = transport.control_body_stream(context, resp, max);
+                    return consume(StreamedResponse {
+                        status,
+                        headers,
+                        body,
+                    })
+                    .await
+                    .map(SendOutcome::Consumed)
+                    .map_err(SendStepError::Transport);
+                }
+                // The total deadline was lifted for the streamed case: bound this (small)
+                // body by the idle timeout and the ordinary control timeout instead.
+                let tcfg = transport.config();
+                let body = if cfg.skip_response_body {
+                    Bytes::new()
+                } else {
+                    rship_transport::read_bounded_body_with_deadlines(
+                        resp,
+                        tcfg.max_control_response_bytes,
+                        Some(tcfg.data_stall_timeout),
+                        Some(cfg.request_timeout.unwrap_or(tcfg.control_timeout)),
+                    )
+                    .await
+                    .map_err(|e| SendStepError::Transport(with_context(context, e)))?
+                };
+                Ok(SendOutcome::Response(
+                    HttpResponse {
+                        status,
+                        headers,
+                        body,
+                    },
+                    (),
+                ))
+            }
+        },
+        |()| async { Ok(false) },
+        classify,
+        |err| async move { Ok(ReconcileAction::Fail(err)) },
+    )
+    .await
 }
 
 /// Cooldown window broadcast for a throttle signal: the server hint (or `1s` floor so peers

@@ -112,7 +112,16 @@ impl DeltaInventoryStore for InMemoryGdriveStore {
         let active_gen = st.active_generation;
         let bucket = st.generations.entry(active_gen).or_default();
 
-        // 1. Recursive cycle-safe subtree eviction.
+        // 1. Upserts first, so the subtree evictions below walk the parent pointers this
+        // batch establishes: a node re-parented by this batch is not evicted with its former
+        // ancestor. A node both upserted and evicted or removed ends up removed. Mirrors
+        // the SQLite store (`rship_state` `apply_change_batch_cas_impl`).
+        for mut rec in batch.upserts {
+            rec.generation = active_gen;
+            bucket.insert(rec.file_id.clone(), rec);
+        }
+
+        // 2. Recursive cycle-safe subtree eviction.
         for root_id in &batch.evict_subtree_root_ids {
             let mut to_remove = HashSet::new();
             let mut queue = VecDeque::new();
@@ -134,15 +143,9 @@ impl DeltaInventoryStore for InMemoryGdriveStore {
             }
         }
 
-        // 2. Individual removals.
+        // 3. Individual removals.
         for fid in &batch.remove_file_ids {
             bucket.remove(fid);
-        }
-
-        // 3. Upserts.
-        for mut rec in batch.upserts {
-            rec.generation = active_gen;
-            bucket.insert(rec.file_id.clone(), rec);
         }
 
         // 4. Atomic token + validation timestamp update.
@@ -639,6 +642,21 @@ pub(crate) fn join_raw_seg(base: &str, seg: &str) -> String {
     }
 }
 
+/// Raw and NFC paths of `node` below `dir_raw`/`dir_nfc`, its Drive names encoded as
+/// path segments (see `gdrive::names`); `None` for a name no segment can represent.
+fn encoded_child_paths(
+    dir_raw: &str,
+    dir_nfc: &RelPath,
+    node: &DeltaNodeRecord,
+) -> Option<(String, RelPath)> {
+    let raw_seg = crate::gdrive::names::drive_name_to_segment(&node.raw_name)?;
+    let nfc_seg = crate::gdrive::names::drive_name_to_segment(&node.nfc_name)?;
+    Some((
+        join_raw_seg(dir_raw, &raw_seg),
+        dir_nfc.join(&nfc_seg).ok()?,
+    ))
+}
+
 pub(crate) fn delta_node_to_entry(
     node: DeltaNodeRecord,
     raw_path: impl AsRef<str>,
@@ -807,6 +825,10 @@ pub fn project_graph_to_entries(
         let mut found = true;
         for (idx, seg) in segs.iter().enumerate() {
             let is_last = idx + 1 == segs.len();
+            let Ok(drive_name) = crate::gdrive::names::segment_to_drive_name(seg) else {
+                return Vec::new();
+            };
+            let seg: &str = &drive_name;
             let next = children_by_parent
                 .get(current_id.as_str())
                 .and_then(|kids| {
@@ -817,14 +839,14 @@ pub fn project_graph_to_entries(
                                     && resolve_graph_shortcut(&by_id, k)
                                         .is_some_and(|(is_d, _, _)| is_d));
                             (is_last || is_dir_or_dir_sc)
-                                && (k.nfc_name == *seg || k.raw_name == *seg)
+                                && (k.nfc_name == seg || k.raw_name == seg)
                         })
                         .copied()
                 });
             match next {
                 Some(node) if is_last && node.kind == EntryKind::File => {
-                    let raw_path = join_raw_seg(&raw_acc, &node.raw_name);
-                    let Ok(nfc_path) = nfc_acc.join(&node.nfc_name) else {
+                    let Some((raw_path, nfc_path)) = encoded_child_paths(&raw_acc, &nfc_acc, node)
+                    else {
                         return Vec::new();
                     };
                     return vec![delta_node_to_entry(node.clone(), raw_path, nfc_path)];
@@ -835,11 +857,10 @@ pub fn project_graph_to_entries(
                     else {
                         return Vec::new();
                     };
-                    raw_acc = join_raw_seg(&raw_acc, &node.raw_name);
-                    let Ok(joined) = nfc_acc.join(&node.nfc_name) else {
+                    let Some((raw, nfc)) = encoded_child_paths(&raw_acc, &nfc_acc, node) else {
                         return Vec::new();
                     };
-                    nfc_acc = joined;
+                    (raw_acc, nfc_acc) = (raw, nfc);
                     if is_last && !is_folder {
                         return vec![shortcut_target_to_entry(
                             &node.file_id,
@@ -858,10 +879,10 @@ pub fn project_graph_to_entries(
                     current_id = target_id.to_string();
                 }
                 Some(dir) => {
-                    raw_acc = join_raw_seg(&raw_acc, &dir.raw_name);
-                    if let Ok(joined) = nfc_acc.join(&dir.nfc_name) {
-                        nfc_acc = joined;
-                    }
+                    let Some((raw, nfc)) = encoded_child_paths(&raw_acc, &nfc_acc, dir) else {
+                        return Vec::new();
+                    };
+                    (raw_acc, nfc_acc) = (raw, nfc);
                     if ancestors.iter().any(|a| a == &dir.file_id) {
                         return Vec::new();
                     }
@@ -889,10 +910,10 @@ pub fn project_graph_to_entries(
             continue;
         };
         for child in children {
-            let Ok(child_nfc) = dir_nfc.join(&child.nfc_name) else {
+            let Some((child_raw, child_nfc)) = encoded_child_paths(&dir_raw, &dir_nfc, child)
+            else {
                 continue;
             };
-            let child_raw = join_raw_seg(&dir_raw, &child.raw_name);
 
             if child.kind == EntryKind::Symlink {
                 let Some((is_folder, target_id, target_rec)) =
@@ -940,6 +961,66 @@ pub fn project_graph_to_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Twin of the SQLite store test: a folder moved out of a directory evicted in the
+    /// same batch keeps its unchanged descendants.
+    #[tokio::test]
+    async fn in_memory_store_eviction_spares_nodes_reparented_in_the_same_batch() {
+        let store = InMemoryGdriveStore::new();
+        let scope = DeltaScope::new("gd-mem", "alice@example.com", "root", "root");
+        let node = |id: &str, parent: &str, kind: EntryKind| DeltaNodeRecord {
+            file_id: id.into(),
+            parent_id: Some(parent.into()),
+            raw_name: id.into(),
+            nfc_name: id.into(),
+            kind,
+            size: 0,
+            mtime_ns: 1,
+            md5: None,
+            trashed: false,
+            generation: 0,
+            updated_at: 1,
+        };
+        store
+            .apply_change_batch(
+                &scope,
+                DeltaChangeBatch {
+                    upserts: vec![
+                        node("A", "root", EntryKind::Directory),
+                        node("T", "root", EntryKind::Directory),
+                        node("B", "A", EntryKind::Directory),
+                        node("C", "B", EntryKind::Directory),
+                        node("deep", "C", EntryKind::File),
+                    ],
+                    new_start_page_token: Some("tok-1".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .apply_change_batch(
+                &scope,
+                DeltaChangeBatch {
+                    expected_token: Some("tok-1".into()),
+                    upserts: vec![node("B", "T", EntryKind::Directory)],
+                    evict_subtree_root_ids: vec!["A".into()],
+                    new_start_page_token: Some("tok-2".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let mut ids: Vec<String> = store
+            .list_all_nodes(&scope)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|n| n.file_id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec!["B", "C", "T", "deep"]);
+    }
 
     #[tokio::test]
     async fn in_memory_gdrive_store_mirrors_v3_lease_validation_prune_and_try_lock() {

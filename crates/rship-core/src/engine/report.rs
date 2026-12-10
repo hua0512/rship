@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::error::{Error, ErrorCategory, ErrorKind, Result, RetryClass};
 use crate::progress::JobEventEmitter;
 use crate::state::SyncConflict;
+use crate::types::EntryKind;
 
 /// Hard ceiling on per-file result entries retained in [`RunReport::file_results`]
 /// so million-file syncs stay within low-memory bounds while batch jobs get exact attribution.
@@ -15,6 +16,27 @@ pub const MAX_REPORT_FILE_RESULTS: usize = 10_000;
 pub const MAX_REPORT_ERRORS: usize = 1_000;
 /// Unified ceiling on retained [`SyncConflict`] entries in [`RunReport`].
 pub const MAX_REPORT_CONFLICTS: usize = 1_000;
+/// Ceiling on [`DeletedEntry`] records retained in [`RunReport::deleted_items`] (the counts
+/// stay exact past it; see [`RunReport::deleted_items_truncated`]).
+pub const MAX_REPORT_DELETED: usize = MAX_REPORT_FILE_RESULTS;
+
+/// One destination entry a run deleted, or would delete in a dry run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct DeletedEntry {
+    /// Path relative to the destination root.
+    pub path: String,
+    pub kind: EntryKind,
+}
+
+impl DeletedEntry {
+    pub fn new(path: impl Into<String>, kind: EntryKind) -> Self {
+        Self {
+            path: path.into(),
+            kind,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -24,6 +46,8 @@ pub enum FileTransferStatus {
     ServerSideCopied,
     Skipped,
     Failed,
+    /// A dry run would transfer this file; nothing was written.
+    Planned,
 }
 
 impl FileTransferStatus {
@@ -33,6 +57,7 @@ impl FileTransferStatus {
             Self::ServerSideCopied => "server_side_copied",
             Self::Skipped => "skipped",
             Self::Failed => "failed",
+            Self::Planned => "planned",
         }
     }
 
@@ -42,6 +67,7 @@ impl FileTransferStatus {
             "server_side_copied" => Some(Self::ServerSideCopied),
             "skipped" => Some(Self::Skipped),
             "failed" => Some(Self::Failed),
+            "planned" => Some(Self::Planned),
             _ => None,
         }
     }
@@ -147,6 +173,22 @@ impl FileTransferResult {
         }
     }
 
+    /// A file a dry run would transfer (`bytes` long; `source_deleted` when the run is a
+    /// `move`, whose source would then be deleted).
+    pub fn planned(path: impl Into<String>, bytes: u64, source_deleted: bool) -> Self {
+        Self {
+            path: path.into(),
+            status: FileTransferStatus::Planned,
+            bytes,
+            source_deleted,
+            error: None,
+            error_kind: None,
+            error_category: None,
+            retry_class: None,
+            retry_after_ms: None,
+        }
+    }
+
     pub fn skipped(path: impl Into<String>, source_deleted: bool) -> Self {
         Self {
             path: path.into(),
@@ -209,7 +251,32 @@ pub struct RunReport {
     pub server_side_copies: u64,
     pub sources_deleted: u64,
     pub dirs_created: u64,
+    /// Destination entries deleted (or that would be in a dry run):
+    /// [`Self::files_deleted`] + [`Self::dirs_deleted`].
     pub items_deleted: u64,
+    /// Destination files (and symlinks) deleted, or that would be in a dry run.
+    #[serde(default)]
+    pub files_deleted: u64,
+    /// Destination directories deleted, or that would be in a dry run.
+    #[serde(default)]
+    pub dirs_deleted: u64,
+    /// The deleted (or would-be-deleted) entries with their paths, in deletion order, at
+    /// most [`MAX_REPORT_DELETED`].
+    #[serde(default)]
+    pub deleted_items: Vec<DeletedEntry>,
+    /// More entries were deleted than [`Self::deleted_items`] holds.
+    #[serde(default)]
+    pub deleted_items_truncated: bool,
+    /// Planned destination deletions whose target no longer existed when the delete phase
+    /// reached it (someone else removed it). Not an error, and not counted as deleted.
+    /// Detected where the run can tell: a `--backup-dir` run checks each file before
+    /// archiving it, and backends that report it (the local filesystem) say so on delete.
+    #[serde(default)]
+    pub deletes_already_gone: u64,
+    /// Source symlinks skipped because links are not followed (no `--copy-links`). Not part
+    /// of [`Self::files_skipped`], which counts unchanged files only.
+    #[serde(default)]
+    pub symlinks_skipped: u64,
     pub bytes_transferred: u64,
     pub conflicts: Vec<SyncConflict>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
@@ -227,14 +294,33 @@ pub struct RunReport {
     pub cancelled: bool,
     pub final_small_concurrency: Option<usize>,
     pub final_large_concurrency: Option<usize>,
-    /// Non-fatal safety warning emitted when a `sync` run deletes more than 50% of
-    /// observed destination files (without aborting).
+    /// Non-fatal safety warning set when a `sync` run plans to delete more than 50% of the
+    /// observed destination files (without aborting). Computed before the delete phase
+    /// starts (also in dry runs) and announced then through
+    /// [`crate::notice::Notice::HighDeleteRatio`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub high_delete_warning: Option<String>,
 }
 
 fn is_zero_u64(v: &u64) -> bool {
     *v == 0
+}
+
+/// Text of [`RunReport::high_delete_warning`] and of the matching
+/// [`crate::notice::Notice::HighDeleteRatio`]: `planned` of `observed` destination files
+/// are about to be (or, in a dry run, would be) deleted.
+pub fn high_delete_warning_message(planned: u64, observed: u64, dry_run: bool) -> String {
+    let pct = if observed == 0 {
+        0.0
+    } else {
+        (planned as f64 / observed as f64) * 100.0
+    };
+    let verb = if dry_run {
+        "would delete"
+    } else {
+        "will delete"
+    };
+    format!("sync {verb} {planned} of {observed} observed destination files ({pct:.1}% > 50%)")
 }
 
 impl RunReport {
@@ -252,6 +338,31 @@ impl RunReport {
             self.conflicts.push(conflict);
         } else {
             self.conflicts_truncated = self.conflicts_truncated.saturating_add(1);
+        }
+    }
+
+    /// Count one deleted (or, in a dry run, planned) destination entry, keep its path while
+    /// [`Self::deleted_items`] has room, and announce it to the event sink.
+    pub(crate) fn record_deleted(
+        &mut self,
+        emitter: Option<&JobEventEmitter>,
+        path: &str,
+        kind: EntryKind,
+        dry_run: bool,
+    ) {
+        self.items_deleted += 1;
+        if kind == EntryKind::Directory {
+            self.dirs_deleted += 1;
+        } else {
+            self.files_deleted += 1;
+        }
+        if let Some(em) = emitter {
+            em.emit_item_deleted(path, kind, dry_run, None);
+        }
+        if self.deleted_items.len() < MAX_REPORT_DELETED {
+            self.deleted_items.push(DeletedEntry::new(path, kind));
+        } else {
+            self.deleted_items_truncated = true;
         }
     }
 

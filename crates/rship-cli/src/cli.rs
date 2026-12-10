@@ -141,6 +141,42 @@ pub struct Cli {
     )]
     pub control_timeout: Option<String>,
 
+    /// Timeout for slow control-plane operations: server-side copy, multipart completion, chunk assembly (e.g. `10m`; default `5m`, never below `--control-timeout`)
+    #[arg(
+        long,
+        global = true,
+        hide_short_help = true,
+        help_heading = HEADING_NETWORK
+    )]
+    pub long_control_timeout: Option<String>,
+
+    /// How long an upload may wait for the server to commit after its last byte was sent (e.g. `10m`; default `5m`, never below `--stall-timeout`)
+    #[arg(
+        long,
+        global = true,
+        hide_short_help = true,
+        help_heading = HEADING_NETWORK
+    )]
+    pub finalize_timeout: Option<String>,
+
+    /// Optional wall-clock cap per data-plane request, on top of the stall timeout (e.g. `12h`; `off` = no cap, the default)
+    #[arg(
+        long,
+        global = true,
+        hide_short_help = true,
+        help_heading = HEADING_NETWORK
+    )]
+    pub data_total_timeout: Option<String>,
+
+    /// Largest control-plane response body buffered in memory, e.g. for a large unpaginated WebDAV listing (e.g. `64M`; default `16M`)
+    #[arg(
+        long,
+        global = true,
+        hide_short_help = true,
+        help_heading = HEADING_NETWORK
+    )]
+    pub max_control_response: Option<String>,
+
     /// Override per-HTTP-request low-level retry count on cloud backends (e.g. `3`, `6`)
     #[arg(
         long,
@@ -267,24 +303,34 @@ pub enum Command {
         #[arg(long, help_heading = HEADING_OUTPUT)]
         json: bool,
     },
-    /// Garbage-collect stale operations, old jobs, locks, runs, inventory shards, or remote multipart uploads
+    /// Garbage-collect stale operations, old jobs, locks, runs, inventory shards, or remote multipart uploads.
+    /// Without `--all`, a resumable upload session is removed (and aborted remotely) only once
+    /// it is abandoned: no activity, and its deadline passed, for 30 days (or `--older-than`)
     Gc {
         /// Force-delete all stored active/completing/reconciling operations (aborts active
         /// remote/staging sessions; still preserves `IntegrityFailed` markers), prune old
-        /// non-terminal jobs without active operations, and prune orphan inventory shards
+        /// non-terminal jobs without active operations, and prune orphan inventory shards.
+        /// Jobs running in another process are always skipped
         #[arg(long)]
         all: bool,
         /// Abort stale incomplete multipart uploads on a remote bucket/prefix (e.g. `r2:my-bucket` or `aws:bucket/prefix`)
-        #[arg(long, conflicts_with_all = ["all", "prune_inventory", "vacuum"])]
+        #[arg(long, conflicts_with_all = ["all", "prune_inventory", "prune_baselines", "vacuum"])]
         remote_multipart: Option<String>,
         /// Minimum age threshold (e.g. `7d`, `24h`, `0s`; defaults to `7d` for `--remote-multipart`;
-        /// for local GC filters idle inventory shards with `--prune-inventory`, narrows `--all`
-        /// operations, and overrides job/lock retention when `--prune-inventory` is not set)
+        /// for local GC filters idle inventory shards with `--prune-inventory` and unused
+        /// baselines with `--prune-baselines`, narrows `--all` operations, and otherwise
+        /// replaces the 30-day abandonment window for resumable sessions and overrides
+        /// job/lock retention)
         #[arg(long)]
         older_than: Option<String>,
         /// Prune orphaned (removed-remote), empty, or idle (`--older-than`) inventory cache shards
         #[arg(long)]
         prune_inventory: bool,
+        /// Remove per-pair baseline shards (and their bisync state) not used for `--older-than`;
+        /// pairs in use by a running process are kept. The next `bisync` of a removed pair
+        /// starts over with a union merge, like `--resync`: nothing is deleted on either side
+        #[arg(long, requires = "older_than")]
+        prune_baselines: bool,
         /// Reclaim fragmented SQLite free pages in `journal.db` via `VACUUM`
         #[arg(long)]
         vacuum: bool,
@@ -347,8 +393,9 @@ pub enum AuthAction {
         /// Path to an exported bundle file (reads stdin if both --input and --bundle are omitted)
         #[arg(short, long)]
         input: Option<PathBuf>,
-        /// Inline `rship-auth-v1:...` or JSON bundle string
-        #[arg(long)]
+        /// Inline `rship-auth-v1:...` or JSON bundle string. Bundles carry credentials and
+        /// command-line values show up in `ps` and shell history: prefer `--input` or stdin.
+        #[arg(long, env = "RSHIP_AUTH_BUNDLE", hide_env_values = true)]
         bundle: Option<String>,
         /// Optional override for the imported remote name
         #[arg(long)]
@@ -374,9 +421,20 @@ pub struct GdriveAuthArgs {
     /// User-owned Google Cloud OAuth 2.0 Desktop client_id
     #[arg(long)]
     pub client_id: Option<String>,
-    /// User-owned Google Cloud OAuth 2.0 Desktop client_secret
-    #[arg(long)]
+    /// User-owned Google Cloud OAuth 2.0 Desktop client_secret.
+    ///
+    /// Command-line values show up in `ps` and shell history: prefer the prompt,
+    /// `RSHIP_AUTH_GDRIVE_CLIENT_SECRET`, or `--client-secret-file`.
+    #[arg(long, env = "RSHIP_AUTH_GDRIVE_CLIENT_SECRET", hide_env_values = true)]
     pub client_secret: Option<String>,
+    /// Read --client-secret from a file (`-` reads stdin)
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "client_secret",
+        hide_short_help = true
+    )]
+    pub client_secret_file: Option<PathBuf>,
     /// Google Drive OAuth scope or alias (`drive`, `drive.file`, `drive.readonly`, or full URL)
     #[arg(long)]
     pub scope: Option<String>,
@@ -414,18 +472,44 @@ pub struct OnedriveAuthArgs {
     /// Azure App Registration (Entra ID) OAuth2 Application (client) ID
     #[arg(long)]
     pub client_id: Option<String>,
-    /// Optional Azure OAuth2 client secret (omit for public Desktop PKCE app)
-    #[arg(long)]
+    /// Optional Azure OAuth2 client secret (omit for public Desktop PKCE app).
+    ///
+    /// Command-line values show up in `ps` and shell history: prefer the prompt,
+    /// `RSHIP_AUTH_ONEDRIVE_CLIENT_SECRET`, or `--client-secret-file`.
+    #[arg(
+        long,
+        env = "RSHIP_AUTH_ONEDRIVE_CLIENT_SECRET",
+        hide_env_values = true
+    )]
     pub client_secret: Option<String>,
+    /// Read --client-secret from a file (`-` reads stdin)
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "client_secret",
+        hide_short_help = true
+    )]
+    pub client_secret_file: Option<PathBuf>,
     /// Optional Graph Drive ID (for SharePoint Document Libraries)
     #[arg(long)]
     pub drive_id: Option<String>,
     /// Optional OAuth scope override
     #[arg(long)]
     pub scope: Option<String>,
-    /// Optional direct bearer token (non-interactive / testing)
-    #[arg(long)]
+    /// Optional direct bearer token (non-interactive / testing).
+    ///
+    /// Command-line values show up in `ps` and shell history: prefer the prompt,
+    /// `RSHIP_AUTH_ONEDRIVE_ACCESS_TOKEN`, or `--access-token-file`.
+    #[arg(long, env = "RSHIP_AUTH_ONEDRIVE_ACCESS_TOKEN", hide_env_values = true)]
     pub access_token: Option<String>,
+    /// Read --access-token from a file (`-` reads stdin)
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "access_token",
+        hide_short_help = true
+    )]
+    pub access_token_file: Option<PathBuf>,
     /// Do not automatically open the system browser during OAuth2 login
     #[arg(long)]
     pub no_browser: bool,
@@ -450,10 +534,34 @@ pub struct WebdavAuthArgs {
     pub vendor: Option<String>,
     #[arg(long)]
     pub username: Option<String>,
-    #[arg(long)]
+    /// Basic auth password.
+    ///
+    /// Command-line values show up in `ps` and shell history: prefer the prompt,
+    /// `RSHIP_AUTH_WEBDAV_PASSWORD`, or `--password-file`.
+    #[arg(long, env = "RSHIP_AUTH_WEBDAV_PASSWORD", hide_env_values = true)]
     pub password: Option<String>,
-    #[arg(long)]
+    /// Read --password from a file (`-` reads stdin)
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "password",
+        hide_short_help = true
+    )]
+    pub password_file: Option<PathBuf>,
+    /// Static bearer token.
+    ///
+    /// Command-line values show up in `ps` and shell history: prefer the prompt,
+    /// `RSHIP_AUTH_WEBDAV_BEARER_TOKEN`, or `--bearer-token-file`.
+    #[arg(long, env = "RSHIP_AUTH_WEBDAV_BEARER_TOKEN", hide_env_values = true)]
     pub bearer_token: Option<String>,
+    /// Read --bearer-token from a file (`-` reads stdin)
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "bearer_token",
+        hide_short_help = true
+    )]
+    pub bearer_token_file: Option<PathBuf>,
     /// Optional explicit Nextcloud/OwnCloud chunked v2 upload root URL
     #[arg(long)]
     pub chunked_upload_root: Option<String>,
@@ -473,12 +581,36 @@ pub struct SftpAuthArgs {
     /// Optional remote root directory
     #[arg(long)]
     pub root_path: Option<String>,
-    #[arg(long)]
+    /// SSH password.
+    ///
+    /// Command-line values show up in `ps` and shell history: prefer the prompt,
+    /// `RSHIP_AUTH_SFTP_PASSWORD`, or `--password-file`.
+    #[arg(long, env = "RSHIP_AUTH_SFTP_PASSWORD", hide_env_values = true)]
     pub password: Option<String>,
+    /// Read --password from a file (`-` reads stdin)
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "password",
+        hide_short_help = true
+    )]
+    pub password_file: Option<PathBuf>,
     #[arg(long)]
     pub key_file: Option<PathBuf>,
-    #[arg(long)]
+    /// Passphrase of an encrypted SSH private key.
+    ///
+    /// Command-line values show up in `ps` and shell history: prefer the prompt,
+    /// `RSHIP_AUTH_SFTP_KEY_PASSPHRASE`, or `--key-passphrase-file`.
+    #[arg(long, env = "RSHIP_AUTH_SFTP_KEY_PASSPHRASE", hide_env_values = true)]
     pub key_passphrase: Option<String>,
+    /// Read --key-passphrase from a file (`-` reads stdin)
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "key_passphrase",
+        hide_short_help = true
+    )]
+    pub key_passphrase_file: Option<PathBuf>,
     /// Host-key verification policy: `accept-new` (default), `strict`, or `insecure`
     #[arg(long)]
     pub host_key_policy: Option<String>,
@@ -508,10 +640,34 @@ pub struct S3AuthArgs {
     pub endpoint: Option<String>,
     #[arg(long)]
     pub access_key_id: Option<String>,
-    #[arg(long)]
+    /// Secret access key.
+    ///
+    /// Command-line values show up in `ps` and shell history: prefer the prompt,
+    /// `RSHIP_AUTH_S3_SECRET_ACCESS_KEY`, or `--secret-access-key-file`.
+    #[arg(long, env = "RSHIP_AUTH_S3_SECRET_ACCESS_KEY", hide_env_values = true)]
     pub secret_access_key: Option<String>,
-    #[arg(long)]
+    /// Read --secret-access-key from a file (`-` reads stdin)
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "secret_access_key",
+        hide_short_help = true
+    )]
+    pub secret_access_key_file: Option<PathBuf>,
+    /// Temporary session token.
+    ///
+    /// Command-line values show up in `ps` and shell history: prefer the prompt,
+    /// `RSHIP_AUTH_S3_SESSION_TOKEN`, or `--session-token-file`.
+    #[arg(long, env = "RSHIP_AUTH_S3_SESSION_TOKEN", hide_env_values = true)]
     pub session_token: Option<String>,
+    /// Read --session-token from a file (`-` reads stdin)
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "session_token",
+        hide_short_help = true
+    )]
+    pub session_token_file: Option<PathBuf>,
     /// Resolve AWS credentials dynamically (env vars, ~/.aws/credentials, ECS, EC2 IMDSv2)
     #[arg(long)]
     pub env_auth: bool,
@@ -551,15 +707,37 @@ pub struct DropboxAuthArgs {
     /// Dropbox App Key (`client_id`)
     #[arg(long)]
     pub client_id: Option<String>,
-    /// Optional Dropbox App Secret (omit for PKCE-only public apps)
-    #[arg(long)]
+    /// Optional Dropbox App Secret (omit for PKCE-only public apps).
+    ///
+    /// Command-line values show up in `ps` and shell history: prefer the prompt,
+    /// `RSHIP_AUTH_DROPBOX_CLIENT_SECRET`, or `--client-secret-file`.
+    #[arg(long, env = "RSHIP_AUTH_DROPBOX_CLIENT_SECRET", hide_env_values = true)]
     pub client_secret: Option<String>,
+    /// Read --client-secret from a file (`-` reads stdin)
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "client_secret",
+        hide_short_help = true
+    )]
+    pub client_secret_file: Option<PathBuf>,
     /// Optional root folder path inside Dropbox (e.g. `/backups`)
     #[arg(long)]
     pub root_path: Option<String>,
-    /// Optional direct access token (non-interactive / testing)
-    #[arg(long)]
+    /// Optional direct access token (non-interactive / testing).
+    ///
+    /// Command-line values show up in `ps` and shell history: prefer the prompt,
+    /// `RSHIP_AUTH_DROPBOX_ACCESS_TOKEN`, or `--access-token-file`.
+    #[arg(long, env = "RSHIP_AUTH_DROPBOX_ACCESS_TOKEN", hide_env_values = true)]
     pub access_token: Option<String>,
+    /// Read --access-token from a file (`-` reads stdin)
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "access_token",
+        hide_short_help = true
+    )]
+    pub access_token_file: Option<PathBuf>,
     /// Do not automatically open the system browser during OAuth2 login
     #[arg(long)]
     pub no_browser: bool,
@@ -597,9 +775,20 @@ pub struct GcsAuthArgs {
     /// Google OAuth2 client_id (for interactive Desktop PKCE flow)
     #[arg(long)]
     pub client_id: Option<String>,
-    /// Google OAuth2 client_secret
-    #[arg(long)]
+    /// Google OAuth2 client_secret.
+    ///
+    /// Command-line values show up in `ps` and shell history: prefer the prompt,
+    /// `RSHIP_AUTH_GCS_CLIENT_SECRET`, or `--client-secret-file`.
+    #[arg(long, env = "RSHIP_AUTH_GCS_CLIENT_SECRET", hide_env_values = true)]
     pub client_secret: Option<String>,
+    /// Read --client-secret from a file (`-` reads stdin)
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "client_secret",
+        hide_short_help = true
+    )]
+    pub client_secret_file: Option<PathBuf>,
     /// GCS OAuth scope alias (`full`, `read_write`, `read_only`, `cloud-platform`, or full URL)
     #[arg(long)]
     pub scope: Option<String>,
@@ -609,9 +798,20 @@ pub struct GcsAuthArgs {
     /// Optional custom GCS endpoint URL (e.g. `http://127.0.0.1:4443` for `fake-gcs-server`)
     #[arg(long)]
     pub endpoint: Option<String>,
-    /// Optional static bearer token (non-interactive / testing)
-    #[arg(long)]
+    /// Optional static bearer token (non-interactive / testing).
+    ///
+    /// Command-line values show up in `ps` and shell history: prefer the prompt,
+    /// `RSHIP_AUTH_GCS_ACCESS_TOKEN`, or `--access-token-file`.
+    #[arg(long, env = "RSHIP_AUTH_GCS_ACCESS_TOKEN", hide_env_values = true)]
     pub access_token: Option<String>,
+    /// Read --access-token from a file (`-` reads stdin)
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "access_token",
+        hide_short_help = true
+    )]
+    pub access_token_file: Option<PathBuf>,
     /// Do not automatically open the system browser during OAuth2 login
     #[arg(long)]
     pub no_browser: bool,
@@ -637,12 +837,34 @@ pub struct AzureblobAuthArgs {
     /// Optional default blob prefix inside the container
     #[arg(long)]
     pub prefix: Option<String>,
-    /// Base64 Storage Account Shared Key
-    #[arg(long)]
+    /// Base64 Storage Account Shared Key.
+    ///
+    /// Command-line values show up in `ps` and shell history: prefer the prompt,
+    /// `RSHIP_AUTH_AZUREBLOB_KEY`, or `--key-file`.
+    #[arg(long, env = "RSHIP_AUTH_AZUREBLOB_KEY", hide_env_values = true)]
     pub key: Option<String>,
-    /// Azure SAS token (`?sv=...`) or full SAS URL (`https://acct.blob.core.windows.net?sv=...`)
-    #[arg(long)]
+    /// Read --key from a file (`-` reads stdin)
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "key",
+        hide_short_help = true
+    )]
+    pub key_file: Option<PathBuf>,
+    /// Azure SAS token (`?sv=...`) or full SAS URL (`https://acct.blob.core.windows.net?sv=...`).
+    ///
+    /// Command-line values show up in `ps` and shell history: prefer the prompt,
+    /// `RSHIP_AUTH_AZUREBLOB_SAS_URL`, or `--sas-url-file`.
+    #[arg(long, env = "RSHIP_AUTH_AZUREBLOB_SAS_URL", hide_env_values = true)]
     pub sas_url: Option<String>,
+    /// Read --sas-url from a file (`-` reads stdin)
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "sas_url",
+        hide_short_help = true
+    )]
+    pub sas_url_file: Option<PathBuf>,
     /// Optional custom service endpoint (e.g. Azure China or Azurite `http://127.0.0.1:10000/devstoreaccount1`)
     #[arg(long)]
     pub endpoint: Option<String>,
@@ -665,15 +887,59 @@ pub struct CryptAuthArgs {
     /// Underlying target (`my-s3:bucket/enc`, `gdrive:vault`, or local path)
     #[arg(long)]
     pub target: Option<String>,
-    /// Passphrase for Argon2id key derivation (or supply `--key-hex`)
-    #[arg(long)]
+    /// Vault passphrase for Argon2id key derivation (or supply `--key-hex`).
+    ///
+    /// Command-line values show up in `ps` and shell history: prefer the prompt,
+    /// `RSHIP_AUTH_CRYPT_PASSWORD`, or `--password-file`.
+    #[arg(long, env = "RSHIP_AUTH_CRYPT_PASSWORD", hide_env_values = true)]
     pub password: Option<String>,
-    /// Raw 256-bit hex master key (64 hex chars)
-    #[arg(long)]
+    /// Read --password from a file (`-` reads stdin)
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "password",
+        hide_short_help = true
+    )]
+    pub password_file: Option<PathBuf>,
+    /// Raw 256-bit hex master key (64 hex chars).
+    ///
+    /// Command-line values show up in `ps` and shell history: prefer the prompt,
+    /// `RSHIP_AUTH_CRYPT_KEY_HEX`, or `--key-hex-file`.
+    #[arg(long, env = "RSHIP_AUTH_CRYPT_KEY_HEX", hide_env_values = true)]
     pub key_hex: Option<String>,
-    /// Optional Argon2id salt string
-    #[arg(long)]
+    /// Read --key-hex from a file (`-` reads stdin)
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "key_hex",
+        hide_short_help = true
+    )]
+    pub key_hex_file: Option<PathBuf>,
+    /// Legacy rship 0.1 salt string (at least 8 bytes). Only to re-attach a 0.1 vault that
+    /// was created with a custom salt; implies `--legacy-kdf`. New vaults get a random salt.
+    #[arg(long, hide_short_help = true)]
     pub salt: Option<String>,
+    /// Re-attach a vault created by rship 0.1 (built-in or `--salt` salt, 19 MiB Argon2id).
+    /// Never use this for a new vault.
+    #[arg(long, hide_short_help = true)]
+    pub legacy_kdf: bool,
+    /// Argon2id memory for a new passphrase vault (default `32M`; e.g. `64M`, `1G`).
+    /// Recorded in the vault's config and needed every time the vault is opened.
+    #[arg(
+        long,
+        value_name = "SIZE",
+        hide_short_help = true,
+        conflicts_with_all = ["legacy_kdf", "salt", "key_hex", "key_hex_file"]
+    )]
+    pub kdf_memory: Option<String>,
+    /// Argon2id passes for a new passphrase vault (default `3`)
+    #[arg(
+        long,
+        value_name = "N",
+        hide_short_help = true,
+        conflicts_with_all = ["legacy_kdf", "salt", "key_hex", "key_hex_file"]
+    )]
+    pub kdf_iterations: Option<u32>,
     /// Filename encryption mode: `standard` (default) or `off`
     #[arg(long)]
     pub filename_encryption: Option<String>,
@@ -1025,7 +1291,7 @@ pub struct BisyncArgs {
     /// Conflict resolution strategy: `keep-both` (default), `abort`, `prefer-a`, `prefer-b`
     #[arg(long, help_heading = HEADING_SAFETY)]
     pub conflict_strategy: Option<String>,
-    /// Allow merging two existing non-empty trees with no prior baseline
+    /// Merge both sides as a union without deleting anything, then rebuild the baseline (automatic for a pair's first bisync); also skips the empty-side and filter-change checks
     #[arg(long, help_heading = HEADING_SAFETY)]
     pub resync: bool,
     /// Abort deletions if planned deletes exceed this count (`100`), percentage (`50%`; default `50%`), or `off`
@@ -1090,70 +1356,6 @@ pub struct TreeArgs {
     pub sizes: bool,
     #[command(flatten)]
     pub filters: FilterArgs,
-}
-
-/// Parse human byte sizes (`512`, `64K`, `16M`, `2G`, `64MiB`, `256KiB`).
-pub fn parse_byte_size(input: &str) -> anyhow::Result<u64> {
-    let s = input.trim();
-    if s.is_empty() {
-        return Err(rship_core::Error::config("empty byte size").into());
-    }
-    let split_idx = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
-    let num_str = &s[..split_idx];
-    let unit = s[split_idx..].trim().to_ascii_lowercase();
-    let num: u64 = num_str
-        .parse()
-        .map_err(|_| rship_core::Error::config(format!("invalid byte size `{input}`")))?;
-    let mult: u64 = match unit.as_str() {
-        "" | "b" => 1,
-        "k" | "kb" | "kib" => 1024,
-        "m" | "mb" | "mib" => 1024 * 1024,
-        "g" | "gb" | "gib" => 1024 * 1024 * 1024,
-        "t" | "tb" | "tib" => 1024 * 1024 * 1024 * 1024,
-        _ => {
-            return Err(rship_core::Error::config(format!(
-                "unknown size unit `{unit}` in `{input}`"
-            ))
-            .into());
-        }
-    };
-    num.checked_mul(mult).ok_or_else(|| {
-        rship_core::Error::config(format!("byte size `{input}` overflows u64")).into()
-    })
-}
-
-/// Parse `--max-delete` accepting an integer deletion count (`100`), a percentage of
-/// observed files (`50%`, `12.5%`), or `off` / `unlimited` to explicitly disable any
-/// default or profile cap.
-pub fn parse_max_delete(input: &str) -> anyhow::Result<(Option<u64>, Option<f64>)> {
-    let s = input.trim();
-    if s.is_empty() {
-        return Err(rship_core::Error::config("--max-delete cannot be empty").into());
-    }
-    if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("unlimited") {
-        return Ok((None, None));
-    }
-    if let Some(pct_str) = s.strip_suffix('%') {
-        let pct: f64 = pct_str.trim().parse().map_err(|_| {
-            rship_core::Error::config(format!(
-                "invalid --max-delete percentage `{input}` (expected e.g. `50%`)"
-            ))
-        })?;
-        if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
-            return Err(rship_core::Error::config(format!(
-                "invalid --max-delete percentage `{input}` (must be between 0% and 100%)"
-            ))
-            .into());
-        }
-        Ok((None, Some(pct)))
-    } else {
-        let count: u64 = s.parse().map_err(|_| {
-            rship_core::Error::config(format!(
-                "invalid --max-delete `{input}` (expected integer count like `100`, percentage like `50%`, or `off`)"
-            ))
-        })?;
-        Ok((Some(count), None))
-    }
 }
 
 impl Command {
@@ -1294,28 +1496,5 @@ mod tests {
         assert!(long_help.contains("Backend Overrides:"));
         assert!(long_help.contains("--drive-stop-on-upload-limit"));
         assert!(long_help.contains("--strict-source-max-size"));
-    }
-
-    #[test]
-    fn parses_human_byte_sizes() {
-        assert_eq!(parse_byte_size("256K").unwrap(), 256 * 1024);
-        assert_eq!(parse_byte_size("128M").unwrap(), 128 * 1024 * 1024);
-        assert_eq!(parse_byte_size("16MiB").unwrap(), 16 * 1024 * 1024);
-        assert_eq!(parse_byte_size("2G").unwrap(), 2 * 1024 * 1024 * 1024);
-        assert!(parse_byte_size("12X").is_err());
-    }
-
-    #[test]
-    fn parses_max_delete_count_and_percent() {
-        assert_eq!(parse_max_delete("100").unwrap(), (Some(100), None));
-        assert_eq!(parse_max_delete("0").unwrap(), (Some(0), None));
-        assert_eq!(parse_max_delete("50%").unwrap(), (None, Some(50.0)));
-        assert_eq!(parse_max_delete("12.5%").unwrap(), (None, Some(12.5)));
-        assert_eq!(parse_max_delete("off").unwrap(), (None, None));
-        assert_eq!(parse_max_delete("unlimited").unwrap(), (None, None));
-        assert!(parse_max_delete("").is_err());
-        assert!(parse_max_delete("-5%").is_err());
-        assert!(parse_max_delete("101%").is_err());
-        assert!(parse_max_delete("abc").is_err());
     }
 }

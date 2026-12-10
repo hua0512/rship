@@ -1138,6 +1138,14 @@ fn build_onedrive(
         })?;
         cfg = cfg.with_drive_type(dt);
     }
+    if rcfg.accept_rewritten_office_uploads == Some(true) {
+        if cfg.drive_type == Some(OnedriveDriveType::Personal) {
+            return Err(Error::config(format!(
+                "`accept_rewritten_office_uploads` does not apply to remote `{remote}` with drive_type `personal` (personal OneDrive stores uploads unchanged)"
+            )));
+        }
+        cfg = cfg.with_accept_rewritten_office_uploads(true);
+    }
     if let Some(cs) = rcfg.chunk_size {
         if !(ONEDRIVE_CHUNK_ALIGN_BYTES..=MAX_ONEDRIVE_CHUNK_BYTES).contains(&cs)
             || !cs.is_multiple_of(ONEDRIVE_CHUNK_ALIGN_BYTES)
@@ -1576,23 +1584,11 @@ fn build_crypt(
     ccfg: &crate::config::CryptRemoteConfig,
     sub_path: RelPath,
 ) -> Result<(Arc<dyn StorageBackend>, RelPath)> {
-    use crate::secrets::resolve_opt_secret;
-    use rship_crypto::{CryptoBackend, CryptoConfig, FilenameEncryption, MasterKey};
+    use rship_crypto::{CryptoBackend, CryptoConfig, FilenameEncryption};
 
     let nested_ctx = ctx.nested();
     let (inner_backend, inner_prefix) = resolve_backend(&ccfg.remote, &nested_ctx)?;
-    let resolved_hex = resolve_opt_secret(ccfg.key_hex.as_deref())?;
-    let resolved_pw = resolve_opt_secret(ccfg.password.as_deref())?
-        .or_else(|| std::env::var("RSHIP_CRYPT_PASSWORD").ok());
-    let master = if let Some(hex_k) = resolved_hex {
-        MasterKey::from_hex(&hex_k)?
-    } else if let Some(pw) = resolved_pw {
-        MasterKey::from_passphrase(&pw, ccfg.salt.as_deref().map(str::as_bytes))?
-    } else {
-        return Err(Error::permission_denied(format!(
-            "crypt remote `{remote_name}` requires `key_hex`, `password`, or `RSHIP_CRYPT_PASSWORD`"
-        )));
-    };
+    let master = crypt_master_key(remote_name, ccfg, |var| std::env::var(var).ok())?;
     let fname_mode = match ccfg
         .filename_encryption
         .as_deref()
@@ -1616,6 +1612,142 @@ fn build_crypt(
         crypto = crypto.with_buffer_pool(pool.clone());
     }
     Ok((Arc::new(crypto), sub_path))
+}
+
+/// Environment variable supplying a crypt passphrase when the remote config stores none.
+#[cfg(feature = "crypt")]
+const CRYPT_PASSWORD_ENV: &str = "RSHIP_CRYPT_PASSWORD";
+
+/// Derive the master key of crypt remote `remote_name`.
+///
+/// `key_hex` wins when present. Otherwise the passphrase (config, keyring, or
+/// [`CRYPT_PASSWORD_ENV`] via `env`) is stretched with the remote's recorded `kdf` salt and
+/// parameters or, for a vault without a `kdf` record, with the legacy rship 0.1 derivation
+/// (which emits [`rship_core::notice::Notice::LegacyCryptKdf`] once per remote per process).
+#[cfg(feature = "crypt")]
+fn crypt_master_key(
+    remote_name: &str,
+    ccfg: &crate::config::CryptRemoteConfig,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<rship_crypto::MasterKey> {
+    use crate::secrets::resolve_opt_secret;
+    use rship_crypto::MasterKey;
+    use zeroize::Zeroizing;
+
+    if let Some(hex_k) = resolve_opt_secret(ccfg.key_hex.as_deref())?.map(Zeroizing::new) {
+        return MasterKey::from_hex(&hex_k);
+    }
+    let passphrase = match resolve_opt_secret(ccfg.password.as_deref())? {
+        Some(pw) => Zeroizing::new(pw),
+        None => Zeroizing::new(env(CRYPT_PASSWORD_ENV).ok_or_else(|| {
+            Error::permission_denied(format!(
+                "crypt remote `{remote_name}` requires `key_hex`, `password`, or `{CRYPT_PASSWORD_ENV}`"
+            ))
+        })?),
+    };
+    match (&ccfg.kdf, ccfg.salt.as_deref()) {
+        (Some(_), Some(_)) => Err(Error::config(format!(
+            "crypt remote `{remote_name}` sets both `kdf` and the legacy `salt`; `salt` applies \
+             only to rship 0.1 vaults without a `kdf` record, so remove one of them"
+        ))),
+        (Some(kdf), None) => {
+            let (salt, params) = crypt_kdf_params(remote_name, kdf)?;
+            MasterKey::from_passphrase_argon2id(&passphrase, &salt, params)
+        }
+        (None, salt) => {
+            if let Some(s) = salt
+                && s.len() < rship_crypto::keys::LEGACY_MIN_SALT_LEN
+            {
+                return Err(Error::config(format!(
+                    "crypt remote `{remote_name}` has a {}-byte `salt`; salts must be at least {} \
+                     bytes. rship 0.1 ignored shorter salts and used its built-in salt, so a vault \
+                     created that way opens after you delete the `salt` line",
+                    s.len(),
+                    rship_crypto::keys::LEGACY_MIN_SALT_LEN
+                )));
+            }
+            let key = MasterKey::from_passphrase_legacy(&passphrase, salt.map(str::as_bytes))?;
+            note_legacy_crypt_kdf(remote_name, salt.is_none());
+            Ok(key)
+        }
+    }
+}
+
+/// Validate a recorded `kdf` and decode it into Argon2id inputs.
+#[cfg(feature = "crypt")]
+fn crypt_kdf_params(
+    remote_name: &str,
+    kdf: &crate::config::CryptKdfConfig,
+) -> Result<(Vec<u8>, rship_crypto::Argon2idParams)> {
+    if !kdf
+        .algorithm
+        .trim()
+        .eq_ignore_ascii_case(crate::config::CryptKdfConfig::ARGON2ID)
+    {
+        return Err(Error::config(format!(
+            "crypt remote `{remote_name}` has unsupported kdf algorithm `{}` (expected `argon2id`)",
+            kdf.algorithm
+        )));
+    }
+    let salt = decode_hex(kdf.salt.trim()).ok_or_else(|| {
+        Error::config(format!(
+            "crypt remote `{remote_name}` has a `kdf.salt` that is not valid hex"
+        ))
+    })?;
+    if salt.len() < rship_crypto::MIN_SALT_LEN {
+        return Err(Error::config(format!(
+            "crypt remote `{remote_name}` has a {}-byte `kdf.salt`; it must be at least {} bytes",
+            salt.len(),
+            rship_crypto::MIN_SALT_LEN
+        )));
+    }
+    let params = rship_crypto::Argon2idParams {
+        memory_kib: kdf.memory_kib,
+        iterations: kdf.iterations,
+        parallelism: kdf.parallelism,
+    };
+    params
+        .validate()
+        .map_err(|e| Error::config(format!("crypt remote `{remote_name}` kdf: {}", e.message)))?;
+    Ok((salt, params))
+}
+
+#[cfg(feature = "crypt")]
+fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    s.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            let hi = (pair[0] as char).to_digit(16)?;
+            let lo = (pair[1] as char).to_digit(16)?;
+            Some((hi * 16 + lo) as u8)
+        })
+        .collect()
+}
+
+/// Emit [`rship_core::notice::Notice::LegacyCryptKdf`] the first time `remote_name` is opened
+/// with the legacy derivation in this process.
+#[cfg(feature = "crypt")]
+fn note_legacy_crypt_kdf(remote_name: &str, shared_salt: bool) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+
+    static WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let first = WARNED
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(remote_name.to_string());
+    if first {
+        rship_core::notice::emit_notice(&rship_core::notice::Notice::LegacyCryptKdf {
+            remote: remote_name.to_string(),
+            shared_salt,
+        });
+    }
 }
 
 #[cfg(test)]
@@ -2041,6 +2173,29 @@ mod tests {
             .kind,
             ErrorKind::Config
         );
+        assert_eq!(
+            build_onedrive(
+                &ctx,
+                "bad",
+                &crate::config::OnedriveRemoteConfig::new()
+                    .with_drive_type("personal")
+                    .with_accept_rewritten_office_uploads(true)
+                    .with_access_token("t"),
+            )
+            .err()
+            .expect("accepting rewritten uploads on a personal drive must fail")
+            .kind,
+            ErrorKind::Config
+        );
+        build_onedrive(
+            &ctx,
+            "sp",
+            &crate::config::OnedriveRemoteConfig::new()
+                .with_drive_type("documentLibrary")
+                .with_accept_rewritten_office_uploads(true)
+                .with_access_token("t"),
+        )
+        .expect("documentLibrary remote accepts the setting");
         assert_eq!(
             build_onedrive(
                 &ctx,
@@ -2681,5 +2836,290 @@ access_token = "tok-bad"
         client.shutdown().await.unwrap();
         client_full.shutdown().await.unwrap();
         sparse_client.shutdown().await.unwrap();
+    }
+
+    #[cfg(feature = "crypt")]
+    mod crypt_kdf {
+        use super::super::{crypt_kdf_params, crypt_master_key};
+        use crate::config::{CryptKdfConfig, CryptRemoteConfig};
+        use rship_crypto::{Argon2idParams, MasterKey};
+
+        const SALT_HEX: &str = "00112233445566778899aabbccddeeff";
+
+        fn small_kdf(salt_hex: &str) -> CryptKdfConfig {
+            CryptKdfConfig::argon2id(salt_hex, 64, 1, 1)
+        }
+
+        fn no_env(_: &str) -> Option<String> {
+            None
+        }
+
+        #[test]
+        fn passphrase_vault_with_kdf_uses_recorded_salt_and_params() {
+            let cfg = CryptRemoteConfig::new("loc:")
+                .with_password("pw")
+                .with_kdf(small_kdf(SALT_HEX));
+            let got = crypt_master_key("vault", &cfg, no_env).unwrap();
+            let salt: Vec<u8> = (0u8..16).map(|i| i * 0x11).collect();
+            let small = Argon2idParams {
+                memory_kib: 64,
+                iterations: 1,
+                parallelism: 1,
+            };
+            let want = MasterKey::from_passphrase_argon2id("pw", &salt, small).unwrap();
+            assert_eq!(got.to_hex(), want.to_hex());
+
+            let other = CryptRemoteConfig::new("loc:")
+                .with_password("pw")
+                .with_kdf(small_kdf("ffeeddccbbaa99887766554433221100"));
+            assert_ne!(
+                crypt_master_key("vault", &other, no_env).unwrap().to_hex(),
+                got.to_hex(),
+                "two vaults with the same passphrase must not share a key"
+            );
+            let legacy = CryptRemoteConfig::new("loc:").with_password("pw");
+            assert_ne!(
+                crypt_master_key("vault-legacy-cmp", &legacy, no_env)
+                    .unwrap()
+                    .to_hex(),
+                got.to_hex()
+            );
+        }
+
+        #[test]
+        fn generated_kdf_has_random_salt_and_default_params() {
+            let a = CryptKdfConfig::generate().unwrap();
+            let b = CryptKdfConfig::generate().unwrap();
+            assert_eq!(a.algorithm, "argon2id");
+            assert_ne!(a.salt, b.salt);
+            let (salt, params) = crypt_kdf_params("vault", &a).unwrap();
+            assert_eq!(salt.len(), 16);
+            assert_eq!(params, Argon2idParams::DEFAULT);
+            assert_eq!(
+                (a.memory_kib, a.iterations, a.parallelism),
+                (32 * 1024, 3, 1)
+            );
+
+            let custom = CryptKdfConfig::generate_with(128 * 1024, 4, 1).unwrap();
+            assert_eq!(
+                crypt_kdf_params("vault", &custom).unwrap().1,
+                Argon2idParams {
+                    memory_kib: 128 * 1024,
+                    iterations: 4,
+                    parallelism: 1,
+                }
+            );
+            assert!(
+                CryptKdfConfig::generate_with(Argon2idParams::MAX_MEMORY_KIB + 1, 3, 1).is_err()
+            );
+            assert!(CryptKdfConfig::generate_with(32 * 1024, 0, 1).is_err());
+        }
+
+        #[test]
+        fn short_or_conflicting_salts_are_errors_not_fallbacks() {
+            let err = |cfg: &CryptRemoteConfig| {
+                crypt_master_key("vault", cfg, no_env)
+                    .expect_err("must fail")
+                    .to_string()
+            };
+            let legacy_short = CryptRemoteConfig::new("loc:")
+                .with_password("pw")
+                .with_salt("abc");
+            let msg = err(&legacy_short);
+            assert!(
+                msg.contains("3-byte `salt`") && msg.contains("delete the `salt` line"),
+                "{msg}"
+            );
+            let legacy_empty = CryptRemoteConfig::new("loc:")
+                .with_password("pw")
+                .with_salt("");
+            assert!(err(&legacy_empty).contains("0-byte `salt`"));
+
+            let kdf_short = CryptRemoteConfig::new("loc:")
+                .with_password("pw")
+                .with_kdf(small_kdf("00112233445566778899aabbccddee"));
+            assert!(err(&kdf_short).contains("15-byte `kdf.salt`"));
+            let kdf_not_hex = CryptRemoteConfig::new("loc:")
+                .with_password("pw")
+                .with_kdf(small_kdf("zz112233445566778899aabbccddeeff"));
+            assert!(err(&kdf_not_hex).contains("not valid hex"));
+
+            let both = CryptRemoteConfig::new("loc:")
+                .with_password("pw")
+                .with_salt("legacy-salt-0001")
+                .with_kdf(small_kdf(SALT_HEX));
+            assert!(err(&both).contains("both `kdf` and the legacy `salt`"));
+
+            let mut bad_alg = small_kdf(SALT_HEX);
+            bad_alg.algorithm = "scrypt".into();
+            let bad_alg = CryptRemoteConfig::new("loc:")
+                .with_password("pw")
+                .with_kdf(bad_alg);
+            assert!(err(&bad_alg).contains("unsupported kdf algorithm"));
+
+            let huge = CryptRemoteConfig::new("loc:")
+                .with_password("pw")
+                .with_kdf(CryptKdfConfig::argon2id(SALT_HEX, u32::MAX, 1, 1));
+            assert!(err(&huge).contains("memory_kib"));
+        }
+
+        #[test]
+        fn env_password_follows_the_same_kdf_rules() {
+            let env = |var: &str| (var == "RSHIP_CRYPT_PASSWORD").then(|| "pw".to_string());
+            let with_kdf = CryptRemoteConfig::new("loc:").with_kdf(small_kdf(SALT_HEX));
+            let stored = CryptRemoteConfig::new("loc:")
+                .with_password("pw")
+                .with_kdf(small_kdf(SALT_HEX));
+            assert_eq!(
+                crypt_master_key("vault", &with_kdf, env).unwrap().to_hex(),
+                crypt_master_key("vault", &stored, no_env).unwrap().to_hex()
+            );
+            let short = CryptRemoteConfig::new("loc:").with_salt("short");
+            assert!(crypt_master_key("vault", &short, env).is_err());
+            assert!(
+                crypt_master_key("vault", &CryptRemoteConfig::new("loc:"), no_env)
+                    .expect_err("no passphrase")
+                    .to_string()
+                    .contains("RSHIP_CRYPT_PASSWORD")
+            );
+        }
+
+        #[test]
+        fn key_hex_ignores_kdf_fields() {
+            let hex = "5a".repeat(32);
+            let cfg = CryptRemoteConfig::new("loc:")
+                .with_key_hex(hex.clone())
+                .with_salt("x");
+            assert_eq!(
+                crypt_master_key("vault", &cfg, no_env).unwrap().to_hex(),
+                hex
+            );
+        }
+
+        #[test]
+        fn kdf_record_round_trips_through_toml() {
+            let toml_src = r#"
+[remotes.vault]
+type = "crypt"
+remote = "loc:"
+password = "pw"
+
+[remotes.vault.kdf]
+algorithm = "argon2id"
+salt = "00112233445566778899aabbccddeeff"
+memory_kib = 65536
+iterations = 3
+parallelism = 4
+"#;
+            let app: crate::config::AppConfig = toml::from_str(toml_src).unwrap();
+            let Some(crate::config::RemoteConfig::Crypt(c)) = app.remotes.get("vault") else {
+                panic!("expected crypt remote");
+            };
+            assert_eq!(c.kdf, Some(CryptKdfConfig::argon2id(SALT_HEX, 65536, 3, 4)));
+            let encoded = toml::to_string_pretty(&app).unwrap();
+            let again: crate::config::AppConfig = toml::from_str(&encoded).unwrap();
+            let Some(crate::config::RemoteConfig::Crypt(c2)) = again.remotes.get("vault") else {
+                panic!("expected crypt remote");
+            };
+            assert_eq!(c2.kdf, c.kdf);
+        }
+    }
+
+    /// A vault written by rship 0.1.1 (fixture from `rship-crypto`) opens through a config
+    /// with a passphrase and no `kdf`, and the legacy notice fires once per remote.
+    #[cfg(all(feature = "crypt", feature = "local"))]
+    #[tokio::test]
+    async fn legacy_crypt_config_opens_rship_0_1_vault_and_notices_once() {
+        use rship_core::backend::BackendPath;
+        use rship_core::notice::{Notice, set_notice_hook};
+        use rship_core::source::DataSource;
+        use rship_core::types::ByteRange;
+        use std::sync::{Arc, Mutex};
+
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../rship-crypto/tests/fixtures/legacy-v0.1/default-salt");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("vault");
+        copy_tree(&fixture, &root);
+
+        let remote = "legacy_fixture_vault_notice";
+        let toml_src = format!(
+            "[remotes.fixture_root]\ntype = \"local\"\nroot = {:?}\n\n\
+             [remotes.{remote}]\ntype = \"crypt\"\nremote = \"fixture_root:\"\n\
+             password = \"rship-legacy-fixture-passphrase\"\n",
+            root
+        );
+        let app_cfg: AppConfig = toml::from_str(&toml_src).unwrap();
+
+        let seen: Arc<Mutex<Vec<Notice>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = Arc::clone(&seen);
+        set_notice_hook(Arc::new(move |n| seen_c.lock().unwrap().push(n.clone())));
+
+        let client = crate::RshipClient::builder()
+            .config(app_cfg)
+            .state_dir(tmp.path().join("state"))
+            .build()
+            .unwrap();
+        let (backend, _) = client.resolve(format!("{remote}:")).unwrap();
+        let path = BackendPath::from_rel(RelPath::parse("docs/hello.bin").unwrap());
+        let DataSource::RemoteRangeReadable(reader) = backend.open_read(&path, None).await.unwrap()
+        else {
+            panic!("expected RemoteRangeReadable");
+        };
+        let mut s = reader
+            .open_range(ByteRange {
+                offset: 0,
+                len: 70_000,
+            })
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        while let Some(c) = futures::StreamExt::next(&mut s).await {
+            got.extend_from_slice(&c.unwrap());
+        }
+        let want: Vec<u8> = (0..70_000usize)
+            .map(|i| (i as u8).wrapping_mul(31).wrapping_add(7))
+            .collect();
+        assert_eq!(got, want);
+
+        // Re-resolving in the same process does not repeat the notice.
+        let fresh = crate::RshipClient::builder()
+            .config(toml::from_str::<AppConfig>(&toml_src).unwrap())
+            .state_dir(tmp.path().join("state2"))
+            .build()
+            .unwrap();
+        let _ = fresh.resolve(format!("{remote}:")).unwrap();
+        rship_core::notice::clear_notice_hook();
+
+        let ours: Vec<Notice> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|n| matches!(n, Notice::LegacyCryptKdf { remote: r, .. } if r == remote))
+            .cloned()
+            .collect();
+        assert_eq!(
+            ours,
+            vec![Notice::LegacyCryptKdf {
+                remote: remote.to_string(),
+                shared_salt: true,
+            }]
+        );
+        client.shutdown().await.unwrap();
+        fresh.shutdown().await.unwrap();
+    }
+
+    #[cfg(all(feature = "crypt", feature = "local"))]
+    fn copy_tree(src: &std::path::Path, dst: &std::path::Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let to = dst.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &to);
+            } else {
+                std::fs::copy(entry.path(), &to).unwrap();
+            }
+        }
     }
 }

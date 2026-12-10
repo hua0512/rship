@@ -25,6 +25,7 @@ pub mod memory;
 pub mod notice;
 pub mod path;
 pub mod planner;
+pub mod private_fs;
 pub mod progress;
 pub mod rclone_ini;
 pub mod source;

@@ -1447,6 +1447,11 @@ async fn gdrive_computes_sha256_sha1_md5_and_shared_drive_about_is_none() {
     let quota = backend.about().await.unwrap().expect("personal quota");
     assert_eq!(quota.total_bytes, Some(107_374_182_400));
 
+    srv.state
+        .lock()
+        .unwrap()
+        .shared_drive_ids
+        .insert("0ASharedDrive".into());
     let shared_cfg = srv.config("gd-sd").with_shared_drive_id("0ASharedDrive");
     let transport = HttpTransport::new(TransportConfig::default()).unwrap();
     let auth = Arc::new(StaticBearerAuth::new("test-user", "tok"));

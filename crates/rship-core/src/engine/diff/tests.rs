@@ -173,6 +173,58 @@ async fn delete_spill_log_async_methods_roundtrip_ram_and_spilled_batches() {
     }
 }
 
+/// Without a scratch dir, a spilled delete log lives in its own private, uniquely named temp
+/// dir, never the fixed shared `<tmp>/rship-delete-spill` another local user could plant (the
+/// log is read back by path and decides what gets deleted), and that dir goes with the reader.
+#[tokio::test]
+async fn delete_spill_log_without_scratch_dir_spills_into_a_private_unique_dir() {
+    let mut log = DeleteSpillLog::with_ram_cap(None, 1);
+    for i in 0..3 {
+        let p = RelPath::parse(&format!("f{i}")).unwrap();
+        let bp = BackendPath::from_rel(p.clone()).with_kind(Some(EntryKind::File));
+        log.push_async(DeleteTarget {
+            nfc_path: p,
+            backend_path: bp,
+            kind: EntryKind::File,
+            expected_version: None,
+        })
+        .await
+        .unwrap();
+    }
+    let dir = log
+        .spill_path()
+        .and_then(|p| p.parent())
+        .expect("spilled")
+        .to_path_buf();
+    assert_ne!(dir, std::env::temp_dir().join("rship-delete-spill"));
+    assert!(
+        dir.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("rship-delete-spill-") && n.len() > 20),
+        "{}",
+        dir.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    let mut reader = log.into_reader_async().await.unwrap();
+    let mut chunk = Vec::new();
+    assert_eq!(reader.next_chunk_async(10, &mut chunk).await.unwrap(), 3);
+    assert!(dir.is_dir(), "the reader keeps the spill dir alive");
+    drop(reader);
+    for _ in 0..50 {
+        if !dir.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(!dir.exists(), "`{}` should be removed", dir.display());
+}
+
 #[test]
 fn pruned_dir_prefix_uses_raw_nfd_wire_bytes_and_sentinel_clears_emoji() {
     // P0-1: macOS NFD key "cafe\u{0301}/img_0001.jpg" pruned via NFC rule "café/".
@@ -538,6 +590,7 @@ mod prop_tests {
                             assert!(bo.insert(src.nfc_path.clone(), (src.size, dst.size)).is_none());
                         }
                         DiffItem::Conflict(c) => confs.push(c),
+                        DiffItem::Blocked { .. } => unreachable!("blocking is not enabled"),
                     }
                 }
                 assert!(diff.drain_errors().is_empty());

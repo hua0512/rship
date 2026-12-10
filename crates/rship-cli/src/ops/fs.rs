@@ -8,7 +8,7 @@ use rship_core::backend::{BackendPath, ChunkUpload, CompletedPart, ListOptions, 
 use rship_core::buffer::BufferPool;
 use rship_core::chunking::{UploadPlan, part_byte_range, plan_upload};
 use rship_core::clock::SystemClock;
-use rship_core::engine::TransferErrorInfo;
+use rship_core::engine::{DeletedEntry, MAX_REPORT_DELETED, TransferErrorInfo};
 use rship_core::filter::FilterSet;
 use rship_core::memory::MemoryBudget;
 use rship_core::path::TargetPath;
@@ -21,10 +21,47 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::cli::{CatArgs, DeleteArgs, PurgeArgs, RcatArgs, parse_byte_size};
+use crate::cli::{CatArgs, DeleteArgs, PurgeArgs, RcatArgs};
 use crate::errors::{EXIT_OK, exit_code_for_category};
 use crate::ops::CliRuntime;
-use crate::ui::Style;
+use crate::ui::{Style, print_planned_deletions};
+use rship::config::parse_byte_size;
+
+/// The paths a `delete` or `purge` removed, or would remove in a dry run, relative to its
+/// target and capped like a sync report's `deleted_items`.
+#[derive(Default)]
+struct DeletedPaths {
+    items: Vec<DeletedEntry>,
+    truncated: bool,
+}
+
+impl DeletedPaths {
+    fn push(&mut self, path: &str, kind: EntryKind) {
+        if self.items.len() < MAX_REPORT_DELETED {
+            self.items.push(DeletedEntry::new(path, kind));
+        } else {
+            self.truncated = true;
+        }
+    }
+
+    /// Record every `(path, reported path)` of `chunk` that is not among `failures`.
+    fn push_succeeded<'a>(
+        &mut self,
+        chunk: impl IntoIterator<Item = (&'a BackendPath, String)>,
+        failures: &[(BackendPath, rship_core::Error)],
+        kind: EntryKind,
+    ) {
+        let failed: std::collections::HashSet<&str> = failures
+            .iter()
+            .map(|(bp, _)| bp.nfc_path.as_str())
+            .collect();
+        for (bp, rel) in chunk {
+            if !failed.contains(bp.nfc_path.as_str()) {
+                self.push(&rel, kind);
+            }
+        }
+    }
+}
 
 pub async fn execute_ls(
     target: &str,
@@ -115,8 +152,9 @@ pub async fn execute_delete(args: DeleteArgs, rt: &mut CliRuntime<'_>) -> Result
     let now_ns = SystemClock::shared().now_unix_nanos();
 
     const DELETE_CHUNK: usize = 1000;
-    let mut targets: Vec<BackendPath> = Vec::new();
+    let mut targets: Vec<(BackendPath, String)> = Vec::new();
     let mut deleted = 0u64;
+    let mut deleted_paths = DeletedPaths::default();
     let mut errors: Vec<String> = Vec::new();
     let mut error_details: Vec<TransferErrorInfo> = Vec::new();
 
@@ -148,17 +186,27 @@ pub async fn execute_delete(args: DeleteArgs, rt: &mut CliRuntime<'_>) -> Result
         } else {
             continue;
         };
-        if !rel.is_root() {
+        // The path reported for this file, relative to the target (its name when the target
+        // is the file itself).
+        let rel = if rel.is_root() {
+            entry
+                .nfc_path
+                .file_name()
+                .unwrap_or(entry.nfc_path.as_str())
+                .to_string()
+        } else {
             entry.nfc_path = rel;
             if !filter.matches_entry(&entry, now_ns) {
                 continue;
             }
-        }
+            entry.nfc_path.as_str().to_string()
+        };
         if args.max_delete.is_none() && args.dry_run {
             deleted += 1;
+            deleted_paths.push(&rel, EntryKind::File);
             continue;
         }
-        targets.push(bp);
+        targets.push((bp, rel));
         if let Some(limit) = args.max_delete {
             if (targets.len() as u64) > limit {
                 return Err(rship_core::Error::precondition_failed(format!(
@@ -168,7 +216,13 @@ pub async fn execute_delete(args: DeleteArgs, rt: &mut CliRuntime<'_>) -> Result
             }
         } else if targets.len() >= DELETE_CHUNK {
             let chunk = std::mem::replace(&mut targets, Vec::with_capacity(DELETE_CHUNK));
-            let failures = backend.delete_batch(&chunk).await?;
+            let paths: Vec<BackendPath> = chunk.iter().map(|(bp, _)| bp.clone()).collect();
+            let failures = backend.delete_batch(&paths).await?;
+            deleted_paths.push_succeeded(
+                chunk.iter().map(|(bp, rel)| (bp, rel.clone())),
+                &failures,
+                EntryKind::File,
+            );
             let failed_count = failures.len() as u64;
             for (fbp, e) in failures {
                 let msg = format!("delete `{}`: {e}", fbp.nfc_path);
@@ -186,9 +240,18 @@ pub async fn execute_delete(args: DeleteArgs, rt: &mut CliRuntime<'_>) -> Result
     if !targets.is_empty() {
         if args.dry_run {
             deleted += targets.len() as u64;
+            for (_, rel) in &targets {
+                deleted_paths.push(rel, EntryKind::File);
+            }
         } else {
             for chunk in targets.chunks(DELETE_CHUNK) {
-                let failures = backend.delete_batch(chunk).await?;
+                let paths: Vec<BackendPath> = chunk.iter().map(|(bp, _)| bp.clone()).collect();
+                let failures = backend.delete_batch(&paths).await?;
+                deleted_paths.push_succeeded(
+                    chunk.iter().map(|(bp, rel)| (bp, rel.clone())),
+                    &failures,
+                    EntryKind::File,
+                );
                 let failed_count = failures.len() as u64;
                 for (fbp, e) in failures {
                     let msg = format!("delete `{}`: {e}", fbp.nfc_path);
@@ -223,6 +286,8 @@ pub async fn execute_delete(args: DeleteArgs, rt: &mut CliRuntime<'_>) -> Result
                 "error_category": error_category,
                 "deleted": deleted,
                 "dry_run": args.dry_run,
+                "deleted_items": deleted_paths.items,
+                "deleted_items_truncated": deleted_paths.truncated,
                 "errors": errors,
                 "error_details": error_details,
             }))?
@@ -255,12 +320,27 @@ pub async fn execute_delete(args: DeleteArgs, rt: &mut CliRuntime<'_>) -> Result
                 )
             }
         )?;
+        if args.dry_run && deleted > 0 {
+            outln!(
+                "  {}",
+                st.dim("dry run: nothing was deleted; this run would:")
+            )?;
+            print_planned_deletions(&st, &deleted_paths.items, deleted)?;
+        }
         for e in &errors {
             eprintln!("{} {}", err_st.sym_err(), e);
         }
     }
 
     Ok(ExitCode::from(exit_code))
+}
+
+/// How many directories of one depth `purge` deletes at a time.
+const PURGE_DIR_DELETE_CONCURRENCY: usize = 8;
+
+/// Number of segments in a listed path; a directory is always deeper than its ancestors.
+fn path_depth(bp: &BackendPath) -> usize {
+    bp.nfc_path.as_str().split('/').count()
 }
 
 pub async fn execute_purge(args: PurgeArgs, rt: &mut CliRuntime<'_>) -> Result<ExitCode> {
@@ -286,17 +366,39 @@ pub async fn execute_purge(args: PurgeArgs, rt: &mut CliRuntime<'_>) -> Result<E
             .into());
         }
     }
-    dirs.sort_by_key(|a| std::cmp::Reverse(a.nfc_path.as_str().len()));
+    dirs.sort_by_key(|a| std::cmp::Reverse(path_depth(a)));
     let total_planned = (files.len() + dirs.len()) as u64;
+    // Reported paths are relative to the purged directory.
+    let rel_of = |bp: &BackendPath| -> String {
+        bp.nfc_path
+            .strip_prefix(&prefix)
+            .filter(|r| !r.is_root())
+            .map_or_else(
+                || bp.nfc_path.as_str().to_string(),
+                |r| r.as_str().to_string(),
+            )
+    };
 
     let mut deleted = 0u64;
+    let mut deleted_paths = DeletedPaths::default();
     let mut errors: Vec<String> = Vec::new();
     let mut error_details: Vec<TransferErrorInfo> = Vec::new();
     if args.dry_run {
         deleted = total_planned;
+        for bp in &files {
+            deleted_paths.push(&rel_of(bp), EntryKind::File);
+        }
+        for bp in &dirs {
+            deleted_paths.push(&rel_of(bp), EntryKind::Directory);
+        }
     } else {
         if !files.is_empty() {
             let failures = backend.delete_batch(&files).await?;
+            deleted_paths.push_succeeded(
+                files.iter().map(|bp| (bp, rel_of(bp))),
+                &failures,
+                EntryKind::File,
+            );
             let failed_count = failures.len() as u64;
             for (bp, e) in failures {
                 let msg = format!("purge `{}`: {e}", bp.nfc_path);
@@ -309,20 +411,44 @@ pub async fn execute_purge(args: PurgeArgs, rt: &mut CliRuntime<'_>) -> Result<E
             }
             deleted += (files.len() as u64).saturating_sub(failed_count);
         }
-        for bp in dirs {
-            if let Err(e) = backend.delete(&bp).await {
-                let msg = format!("purge `{}`: {e}", bp.nfc_path);
-                error_details.push(TransferErrorInfo::from_error_with_message(
-                    Some(bp.nfc_path.as_str().to_string()),
-                    &e,
-                    msg.clone(),
-                ));
-                errors.push(msg);
-            } else {
-                deleted += 1;
+        // Deepest level first, so a directory is deleted after its children. Directories
+        // at one depth cannot contain each other, so their deletes run concurrently; each
+        // is still a non-recursive delete that fails if anything remains inside.
+        let mut start = 0;
+        while start < dirs.len() {
+            let depth = path_depth(&dirs[start]);
+            let end = start
+                + dirs[start..]
+                    .iter()
+                    .take_while(|bp| path_depth(bp) == depth)
+                    .count();
+            let level = &dirs[start..end];
+            let results: Vec<_> = futures::stream::iter(level)
+                .map(|bp| {
+                    let backend = &backend;
+                    async move { backend.delete(bp).await }
+                })
+                .buffered(PURGE_DIR_DELETE_CONCURRENCY)
+                .collect()
+                .await;
+            for (bp, res) in level.iter().zip(results) {
+                if let Err(e) = res {
+                    let msg = format!("purge `{}`: {e}", bp.nfc_path);
+                    error_details.push(TransferErrorInfo::from_error_with_message(
+                        Some(bp.nfc_path.as_str().to_string()),
+                        &e,
+                        msg.clone(),
+                    ));
+                    errors.push(msg);
+                } else {
+                    deleted_paths.push(&rel_of(bp), EntryKind::Directory);
+                    deleted += 1;
+                }
             }
+            start = end;
         }
     }
+    let removes_target_dir = !prefix.is_root();
     if !args.dry_run && errors.is_empty() && !prefix.is_root() {
         let _ = backend.delete(&BackendPath::from_rel(prefix)).await;
     }
@@ -346,6 +472,8 @@ pub async fn execute_purge(args: PurgeArgs, rt: &mut CliRuntime<'_>) -> Result<E
                 "error_category": error_category,
                 "purged": deleted,
                 "dry_run": args.dry_run,
+                "deleted_items": deleted_paths.items,
+                "deleted_items_truncated": deleted_paths.truncated,
                 "errors": errors,
                 "error_details": error_details,
             }))?
@@ -378,6 +506,20 @@ pub async fn execute_purge(args: PurgeArgs, rt: &mut CliRuntime<'_>) -> Result<E
                 )
             }
         )?;
+        if args.dry_run {
+            outln!(
+                "  {}",
+                st.dim("dry run: nothing was deleted; this run would:")
+            )?;
+            print_planned_deletions(&st, &deleted_paths.items, deleted)?;
+            if removes_target_dir {
+                outln!(
+                    "    {}  {}",
+                    st.warn(&format!("{:<8}", "delete")),
+                    st.dim(&format!("{} (the directory itself)", args.target))
+                )?;
+            }
+        }
         for e in &errors {
             eprintln!("{} {}", err_st.sym_err(), e);
         }
