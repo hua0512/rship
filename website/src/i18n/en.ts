@@ -43,7 +43,7 @@ export const en: Dictionary = {
       {
         index: '01',
         title: 'Tiny Memory',
-        desc: '54.8 MiB vs 374.5 MiB for rclone v1.60.1 (a 2022 build) on 1 Gbps Drive uploads, measured with rship 0.1.0. Every workload in these rclone comparisons peaked under 64 MiB RSS.',
+        desc: '39 MiB against 172 MiB for rclone v1.76.1 (default 8M chunks) uploading 4 × 64 MiB to Google Drive over 1 Gbps, measured with rship 0.1.2. rship peaked under 64 MiB RSS in every workload of these rclone comparisons.',
         to: '/benchmarks/',
       },
       {

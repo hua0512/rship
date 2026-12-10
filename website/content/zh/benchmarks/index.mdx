@@ -1,75 +1,60 @@
 ---
 title: 性能基准与验收测试
-description: 在 1 Gbps Linux VPS（真实 Google Drive）与 Windows 11 NVMe 环境下与 rclone 同台实测吞吐与峰值内存，附交互式 VPS 内存对比图。
+description: rship 0.1.2 与 rclone v1.76.1 的对比实测：1 Gbps Linux VPS 上的真实 Google Drive，以及本地 Linux NVMe 固态硬盘，包括吞吐、峰值内存、测试保证的内存上限和交互式 VPS 内存对比图。
 section: performance
 ---
 
-以下数据均在同等条件下实测并经过 MD5 逐字节校验，采用默认 **`rship 0.1.0`** Release 构建（调优后的 `mimalloc` v3 + 关闭透明大页 `no_thp` + `2..=8` 个受控 Tokio 工作线程）。在两张对比表的每个 rship 测试场景中，峰值 RSS 都低于 64 MiB。
+本页对比的是 **`rship 0.1.2`** 和 **`rclone v1.76.1`**，数据于 2026-12-10 在两种环境下测得。在两张对比表的所有场景中，rship 的峰值 RSS 都低于 64 MiB（最高 56 MiB），也都低于 rclone。
 
-- **1 Gbps Linux VPS（真实 Google Drive）**：Debian 13 · 4 vCPU AMD EPYC · 本地文件放在内存盘 `tmpfs` 上，因此这些数据与磁盘速度无关 · Linux 内核 `wait4` `ru_maxrss` 统计 — **`rship 0.1.0`** 对比同机同账号下的 **`rclone v1.60.1-DEV`**。
-- **本地 Windows 11 NVMe**：文件放在 NVMe 固态硬盘上 · 交替执行多轮取中位数 · Win32 `PeakWorkingSetSize` — **`rship 0.1.0`** 对比 **`rclone v1.76.0`**。
+- **真实 Google Drive**：Debian 13 VPS，4 vCPU、7.8 GB 内存、1 Gbps 带宽。两个工具使用同一个 OAuth 客户端和同一个 Drive 账号，交替运行；每个数字取最后一列所示次数的中位数。峰值 RSS 取自 `wait4` 的 `ru_maxrss`。本地文件放在内存盘 `tmpfs` 上，只有 1.3 GiB 那组文件放在磁盘上。上传结果与 Drive 上的 MD5 核对，下载结果与源文件核对。
+- **本地 Linux**：16 核 x86_64 机器，NVMe 固态硬盘上的 ext4，页缓存已预热。每个数字取 3 次交替运行的中位数。rship 默认的 `--fsync batch` 会把每个复制的文件记入日志并刷入磁盘；rclone 不刷盘。
 
-<Callout type="warning" title="这些对比数据的时效">
-Google Drive 场景的对比已于 2026-12-10 用 **rship 0.1.2** 和 **`rclone v1.76.1`** 重新测量，新表格排在下方最前面。本页其余 rship 数据来自 **rship 0.1.0**，之后没有重新测量：较早的 Google Drive 表格对比的是 **`rclone v1.60.1-DEV`，一个 2022 年的开发版构建**，Windows 场景对比的是 `rclone v1.76.0`。真实 Drive 的测试需手动运行，不在 CI 中执行。
-</Callout>
-
-这些是实测过的场景，并不是对所有场景都成立的上限。哪些场景由测试保证不超过 64 MiB、有哪些已知例外，见[64 MiB 在哪些场景下成立](#where-the-64-mib-figure-holds)。
+真实 Drive 的测试是手动运行的，不在 CI 中：每个场景跑一到五次，都在同一台主机上、同一天内完成。这些是实测过的场景，并不是对所有场景都成立的上限。哪些场景由测试保证不超过 64 MiB、有哪些已知例外，见[64 MiB 在哪些场景下成立](#where-the-64-mib-figure-holds)。
 
 ## VPS 内存阈值对比
 
-切换 VPS 或容器的内存预算（`128 MiB`、`256 MiB`、`512 MiB`），在 1 Gbps 真实 Google Drive 与本地 NVMe 负载之间对比峰值 RSS 和传输速度：
+切换 VPS 或容器的内存预算（`128 MiB`、`256 MiB`、`512 MiB`），对比下方 Google Drive 和本地 Linux 场景的峰值 RSS 与速度：
 
 <VpsMemoryLab />
 
-## 真实 Google Drive，针对 0.1.2 重新测量（rclone v1.76.1）
+## 真实 Google Drive（1 Gbps Linux VPS）
 
-2026-12-10 在同一台 VPS（Debian 13，4 vCPU，1 Gbps）上测量，对比 **`rship 0.1.2`** 与 **`rclone v1.76.1`**，两者使用同一个 OAuth 客户端和同一个 Google Drive 账号。每个数字是最后一列所示次数的中位数，两个工具交替运行；峰值 RSS 取自 `wait4` 的 `ru_maxrss`。本地文件放在 `tmpfs` 上，1.3 GiB 的那组文件放在磁盘上。上传结果与 Drive 上的 MD5 核对，下载结果与源文件核对。
+| 测试场景 | `rship 0.1.2` | `rclone v1.76.1` | 谁更快 | 次数 |
+| :--- | :--- | :--- | :--- | :--- |
+| 128 MiB 单文件上传 | 17.6 MiB/s · 28 MiB RSS | 13.3 MiB/s · 95 MiB（默认 8M 分片）<br />14.7 MiB/s · 150 MiB（`--drive-chunk-size 64M`） | rship 快 1.2–1.3 倍 | 2 |
+| 128 MiB 下载 | 44.2 MiB/s · 32 MiB | 20.8 MiB/s · 72 MiB（`--multi-thread-streams 4`） | rship 快 2.1 倍 | 2 |
+| 4 × 64 MiB 上传（`--transfers 4`） | 42.6 MiB/s · 39 MiB | 29.6 MiB/s · 172 MiB（8M 分片）<br />29.5 MiB/s · 333 MiB（`--drive-chunk-size 64M`） | rship 快 1.4 倍 | 2 |
+| 64 MiB 加密库上传 | 10.3 MiB/s · 56 MiB | 8.9 MiB/s · 139 MiB（`--drive-chunk-size 64M`） | rship 快 1.2 倍 | 2 |
+| 64 MiB 加密库下载 | 15.4 MiB/s · 56 MiB | 14.7 MiB/s · 98 MiB | 基本持平 | 2 |
+| 2 个文件共 1.3 GiB，128M 分片，4 路并发 | 51.0 MiB/s · 34 MiB | 51.1 MiB/s · 623 MiB（`--drive-chunk-size 128M`） | 基本持平 | 1 |
+| 1.3 GiB 下载 | 128.5 MiB/s · 47 MiB | 126.0 MiB/s · 72 MiB（`--multi-thread-streams 4`） | 基本持平 | 1 |
+| 300 × 100 KB 上传，4 路并发 | 132.1 s · 27 MiB | 130.5 s · 73 MiB | 基本持平 | 1 |
+| 300 × 100 KB 上传，16 路并发 | 41.7 s · 29 MiB | 55.0 s · 78 MiB | rship 快 1.3 倍 | 1 |
+| 300 × 100 KB 下载，4 路并发 | 52.1 s · 30 MiB | 55.1 s · 73 MiB | 基本持平 | 1 |
+| 二次同步，300 个文件，无需传输 | 1.48 s · 25 MiB | 1.84 s · 72 MiB（加 `--fast-list` 为 1.75 s） | rship 快 1.2 倍 | 5 |
 
-| 测试场景 | `rship 0.1.2` | `rclone v1.76.1` | 次数 |
+如何解读：大文件场景下两个工具都受带宽和 Drive 限制，耗时相同，差别在内存。小文件上传受 Drive 本身限制：从这台主机创建一个文件约需 1.5 秒，与文件大小无关，所以总耗时取决于并发传输数。“基本持平”表示两者相差不超过 6%：只跑了一两次的数据，几个百分点的差异应视为噪声。每一行中 rship 的峰值 RSS 都更低，rclone 的峰值是 rship 的 1.5 倍（1.3 GiB 下载）到 18.3 倍（128M 分片上传 1.3 GiB）。
+
+同一天还单独用 rship 0.1.2 测了以下几项：
+
+- 上传一个 2.44 GiB 的文件，在传到约 1.3 GiB 时用 `SIGKILL` 杀掉进程；续传后 26 秒完成（完整上传一次需要 54 秒），Drive 上的 MD5 与源文件一致。
+- 下载 1.3 GiB 时，`--part-concurrency 4` 的峰值内存为 46 MiB，`--part-concurrency 8` 为 53 MiB。
+- 用 `move --files-from --no-traverse --chunk-size 128M` 移动 2 个共 1.5 GiB 的文件，速度为 52.8 MiB/s。
+
+## 本地 Linux（NVMe 上的 ext4）
+
+| 测试场景 | `rship 0.1.2` | `rclone v1.76.1` | 谁更快 |
 | :--- | :--- | :--- | :--- |
-| 128 MiB 单文件上传 | 17.6 MiB/s · 28 MiB RSS | 13.3 MiB/s · 95 MiB（默认 8M 分片）<br />14.7 MiB/s · 150 MiB（`--drive-chunk-size 64M`） | 2 |
-| 128 MiB 下载 | 44.2 MiB/s · 32 MiB | 20.8 MiB/s · 72 MiB（`--multi-thread-streams 4`） | 2 |
-| 4 × 64 MiB 上传（`--transfers 4`） | 42.6 MiB/s · 39 MiB | 29.6 MiB/s · 172 MiB（8M 分片）<br />29.5 MiB/s · 333 MiB（`--drive-chunk-size 64M`） | 2 |
-| 64 MiB 加密保险库上传 | 10.3 MiB/s · 56 MiB | 8.9 MiB/s · 139 MiB（`--drive-chunk-size 64M`） | 2 |
-| 64 MiB 加密保险库下载 | 15.4 MiB/s · 56 MiB | 14.7 MiB/s · 98 MiB | 2 |
-| 2 个文件共 1.3 GiB，128M 分片，4 路并发 | 51.0 MiB/s · 34 MiB | 51.1 MiB/s · 623 MiB（`--drive-chunk-size 128M`） | 1 |
-| 1.3 GiB 下载 | 128.5 MiB/s · 47 MiB | 126.0 MiB/s · 72 MiB（`--multi-thread-streams 4`） | 1 |
-| 300 × 100 KB 上传，4 路并发 | 132.1 s · 27 MiB | 130.5 s · 73 MiB | 1 |
-| 300 × 100 KB 上传，16 路并发 | 41.7 s · 29 MiB | 55.0 s · 78 MiB | 1 |
-| 300 × 100 KB 下载，4 路并发 | 52.1 s · 30 MiB | 55.1 s · 73 MiB | 1 |
-| 二次同步，300 个文件，无需传输 | 1.48 s · 25 MiB | 1.84 s · 72 MiB（加 `--fast-list` 为 1.75 s） | 5 |
+| 1 GiB 文件拷贝 | 1.31 s · 19 MiB RSS | 1.88 s · 83 MiB | rship 快 1.4 倍 |
+| 1 GiB 计算 MD5（`hashsum md5` / `md5sum`） | 2.22 s · 14 MiB | 1.75 s · 68 MiB | **rclone 快 1.3 倍** |
+| 1 GiB 写入加密库（加密） | 1.27 s · 47 MiB | 5.44 s · 100 MiB | rship 快 4.3 倍 |
+| 1 GiB 读取加密库（解密） | 1.40 s · 47 MiB | 0.56 s · 85 MiB | **rclone 快 2.5 倍** |
+| 5,000 × 2 KiB 拷贝（`--transfers 16`） | 0.59 s · 31 MiB<br />0.21 s · 24 MiB（`--fsync never`） | 0.32 s · 80 MiB | **rclone 快 1.8 倍**<br />（加 `--fsync never` 时 rship 快 1.5 倍） |
+| 5,000 个文件二次同步 | 0.02 s · 23 MiB | 0.12 s · 80 MiB | rship |
+| 5,000 个文件 `check` | 0.07 s · 21 MiB | 0.18 s · 85 MiB | rship |
+| 5,000 个文件递归列举（`ls -r` / `lsf -R`） | 0.01 s · 13 MiB | 0.05 s · 71 MiB | rship |
 
-如何解读：大文件场景下两个工具都受带宽和 Drive 限制，耗时相同，差别在内存。小文件上传受 Drive 本身限制：从这台主机创建一个文件约需 1.5 秒，与文件大小无关。这些数据只是同一天在一台主机上的一到两次测量，几个百分点的差异应视为噪声。
-
-## 真实 Google Drive（1 Gbps Linux VPS），rship 0.1.0
-
-对比对象为 `rclone v1.60.1-DEV`，一个 2022 年的构建（见上方说明）。
-
-| 测试场景 | `rship 0.1.0`（调优 `mimalloc`） | `rclone v1.60.1-DEV`（2022） | 对比结果 |
-| :--- | :--- | :--- | :--- |
-| **128 MiB 单文件上传** | **最高 27.6 MiB/s** · **29.4 MiB RSS** | `17.9 MiB/s` · `75.8 MiB`（默认 8M）<br />`23.2 MiB/s` · `132.5 MiB`（`--drive-chunk-size 64M`） | **最高快 1.54 倍 · 内存仅为 1/2.6–1/4.5** |
-| **128 MiB 4 线程并行下载** | **最高 77.1 MiB/s**（约 647 Mbps） · **31.6 MiB RSS** | `14.5–21.1 MiB/s` · `55.6–59.6 MiB`（`--multi-thread-streams 4`） | **最高快 3.66 倍 · 内存仅为 1/1.8 · MD5 一致** |
-| **4 × 64 MiB 并行上传（`--transfers 4`）** | **最高 32.1 MiB/s** · **54.8 MiB RSS** | `27.9 MiB/s` · `149.4 MiB`（默认 8M）<br />`28.9 MiB/s` · `374.5 MiB`（`--drive-chunk-size 64M`） | **内存仅为 1/2.7–1/6.8** |
-| **64 MiB 加密上传（STREAM OAE2）** | **11.2–12.1 MiB/s** · **47.1 MiB RSS** | `7.6–8.3 MiB/s` · `147.9 MiB`（`64M`） | **快 1.35–1.58 倍 · 内存仅为 1/3.1** |
-| **64 MiB 加密下载（4 分片并行 OAE2）** | **13.0–26.2 MiB/s** · **45.5 MiB RSS** | `9.5–13.4 MiB/s` · `70.8 MiB` | **快 1.37–1.95 倍 · 内存仅为 1/1.6 · MD5 一致** |
-| **增量同步（`changes.list` 缓存）** | **285–304 ms** · **31.1 MiB RSS** | `1,239–1,305 ms` · `52.7 MiB` | **快 4.1–4.6 倍 · 内存仅为 1/1.7** |
-| **16 MiB 崩溃断点续传** | 在 4.0 MiB 处 `SIGKILL` → **逐字节一致**续传 | — | **零重复文件** |
-
-## 本地 Windows 11 NVMe 与大规模验收
-
-| 测试场景 | `rship 0.1.0`（调优 `mimalloc`） | `rclone v1.76.0` | 对比结果 |
-| :--- | :--- | :--- | :--- |
-| **本地 1 GiB 拷贝（NVMe）** | **905 ms**（`1,131 MiB/s`） · **17.5 MiB RSS** | `1,323 ms`（`774 MiB/s`） · `64.7 MiB RSS` | **快 1.46 倍 · 内存仅为 1/3.7** |
-| **本地 1 GiB 硬件加速 `hashsum crc32c`** | **230 ms**（`4,448 MiB/s`） · **14.6 MiB RSS** | `306 ms`（`3,350 MiB/s`） · `46.7 MiB RSS` | **快 1.33 倍 · 内存仅为 1/3.2** |
-| **本地 1 GiB 加密写入（STREAM OAE2）** | **844 ms**（`1,214 MiB/s`） · **52.9 MiB RSS**（解密 `1,100 MiB/s` · `63.1 MiB`） | `3,436 ms`（`298 MiB/s`） · `79.7 MiB RSS` | **快 4.07 倍 · 内存仅为 1/1.5** |
-| **本地 5,000 × 2 KiB 小文件拷贝（`--transfers 16`）** | **1,435 ms** · **26.7 MiB RSS** | `2,205 ms` · `61.8 MiB RSS` | **快 1.54 倍 · 内存仅为 1/2.3** |
-| **本地 5,000 文件二次增量同步** | **27.6 ms** · **26.3 MiB RSS** | `132.0 ms` · `65.8 MiB RSS` | **快 4.78 倍 · 内存仅为 1/2.5** |
-| **本地 5,000 文件二次双向同步（`--transfers 16`）** | **42.5 ms** · **25.3 MiB RSS** | `206.9 ms` · `58.9 MiB RSS` | **快 4.87 倍 · 内存仅为 1/2.3** |
-| **本地 5,000 文件一致性校验（`--checkers 8`）** | **215 ms** · **23.5 MiB RSS** | `318 ms` · `67.3 MiB RSS` | **快 1.48 倍 · 内存仅为 1/2.9** |
-| **本地 5,000 文件只读 `ls -r`（零 DB 开销）** | **23.7 ms** · **15.5 MiB RSS**（不创建 SQLite 库） | `103.4 ms` · `51.1 MiB RSS` | **快 4.36 倍 · 内存仅为 1/3.3** |
-| **百万行同步差异比对（`SqliteSyncIndex`）** | **1.55 s**（Release） · **25.2 MiB RSS** | — | **约为 64 MiB 的 `~39%`（系统分配器为 `16.6 MiB`）** |
-
-最后一行来自 `acceptance_sqlite_sync_index_1m_rows_rss_under_64mib` 测试，并非与 rclone 的对比；测试所用的存储没有记录。
+有三行是 rclone 更快：计算 MD5、解密加密库，以及在 rship 默认设置下复制小文件。最后这一项的差别在于 rship 默认会把每个复制的文件刷入磁盘，而 rclone 不刷盘；改用同样不刷盘的 `--fsync never` 后，rship 复制这 5,000 个文件只用 0.21 秒。不到 0.1 秒的耗时只精确到 0.01 秒，不足以计算倍数，所以最后三行只标出哪一方更快。每一行中 rship 的峰值 RSS 都更低，rclone 的峰值是 rship 的 1.8 到 5.5 倍。
 
 <Callout type="warning" title="物理磁盘上的小文件">
 在默认的 `--fsync batch` 下，rship 会把复制到本地目标的每个文件记入日志，而日志提交是完全同步的（`PRAGMA synchronous = FULL`）。并发传输会共用日志提交。因此在物理磁盘上，小文件吞吐量取决于磁盘完成这些刷盘操作的速度，而不是带宽。
@@ -78,9 +63,10 @@ Google Drive 场景的对比已于 2026-12-10 用 **rship 0.1.2** 和 **`rclone 
 
 - 默认 `--transfers 4`：约 3.5 秒，约 5,100 次日志 fsync；
 - `--transfers 16`：约 1.1 秒，约 1,300 次日志 fsync；
+- `--transfers 32`：0.72 秒；
 - `--fsync never`（不把复制的文件刷入磁盘）：约 0.5–0.6 秒。
 
-rship 0.1.1 在同一轮测试中的结果相同。上表 5,000 × 2 KiB 的数据（Windows，NVMe）和 Google Drive 场景的数据（内存盘 `tmpfs`）都无法预测向较慢磁盘（如机械硬盘、SD 卡或网络存储）冷复制小文件的速度。
+Google Drive 场景的数据（本地文件在内存盘 `tmpfs` 上）和上面的本地数据（NVMe 固态硬盘）都无法预测向较慢磁盘（如机械硬盘、SD 卡或网络存储）冷复制小文件的速度。
 </Callout>
 
 <Callout type="info" title="rship 如何在使用 mimalloc 的同时压低峰值 RSS">
@@ -96,8 +82,8 @@ CI 中的测试会在单独的进程里运行以下场景，只要该进程的�
 - 以 8 路并发传输流式写入 1 GiB（16 个 64 MiB 文件）；
 - 16 路并发本地传输；
 - 10 万行同步差异比对；
-- 10 万个文件的本地二次 `sync`（没有需要传输的文件）；
-- 100 万行同步差异比对（仅在每夜 CI 中运行）。
+- 10 万个文件的本地二次 `sync`（没有需要传输的文件），仅限 Linux；
+- 100 万行同步差异比对（`acceptance_sqlite_sync_index_1m_rows_rss_under_64mib`，仅在每夜 CI 中运行）。
 
 针对模拟服务器的 Google Drive 增量追平测试（`acceptance_gdrive_sync_changes_mem_cap_rss_under_64mib`）需要手动运行，不在 CI 中，其结果取决于运行的机器（见下方已知例外）。
 
@@ -105,31 +91,34 @@ CI 中的测试会在单独的进程里运行以下场景，只要该进程的�
 
 已知例外：
 
-- 10 万个文件的一对目录首次执行 `bisync`，实测最高 66 MiB（见下表），没有测试对其设限。
+- 10 万个文件的本地二次 `sync` 在 macOS（Apple silicon，CI 环境）上实测 74–76 MiB。测试只在 Linux 上按 64 MiB 设限，其他系统的上限更宽。
+- 10 万个文件的一对目录首次执行 `bisync`，实测 63–64 MiB（见下表），已到上限，没有测试对其设限。
 - `rship purge` 会把整个列表保存在内存中，因此它的峰值随要删除的条目数增长。
-- Google Drive 增量追平测试最初在一台较小的机器上记录为 57.75 MiB。在 16 核机器上（Release 构建、`mimalloc`，各运行两次），v0.1.1 实测 67–68 MiB，0.1.2 实测 64–66 MiB，因此它并非在所有机器上都低于 64 MiB。
-- 打开口令加密库时，默认用 32 MiB 内存派生密钥（在 200 MB 加密库复制任务中实测峰值为 46 MiB）。用 `--kdf-memory 64M` 或更高参数创建的加密库，会让峰值超过 64 MiB。
+- Google Drive 增量追平测试在 16 核机器上（Release 构建、`mimalloc`）用 rship 0.1.2 实测 64–66 MiB，可能超过 64 MiB。
+- 打开口令加密库时，默认用 32 MiB 内存派生密钥，这部分内存叠加在传输本身之上。用 `--kdf-memory 64M` 或更高参数创建的加密库，会让峰值超过 64 MiB。
 
 <span id="100000-files-local-to-local" className="block scroll-mt-24" aria-hidden="true" />
 
 ### 10 万个文件，本地到本地
 
-在 16 核 Linux 机器上使用 Release 构建：200 个目录中共 100,000 个 1 字节文件，从一个本地目录复制到另一个本地目录，使用默认参数。文件位于 NVMe 固态硬盘上的 ext4 文件系统。表中数据为子进程的峰值 RSS；这些测试只衡量内存，不衡量速度。
+在 16 核 Linux 机器上使用 rship 0.1.2 的 Release 构建：200 个目录中共 100,000 个 1 字节文件，从一个本地目录复制到另一个本地目录，使用默认参数。文件位于 NVMe 固态硬盘上的 ext4 文件系统。表中数据为子进程的峰值 RSS；这些测试只衡量内存，不衡量速度。
 
-| 测试场景 | `rship 0.1.1` | `rship 0.1.2` |
-| :--- | :--- | :--- |
-| 二次 `sync` | 76–80 MiB | 48–54 MiB |
-| `check` | 50–58 MiB | ~54 MiB |
-| 二次 `bisync` | 47–54 MiB | 52–57 MiB |
-| 首次 `bisync` | 56–57 MiB | 60–66 MiB |
-| 删除全部 100,000 个文件的 `sync` | 未测量 | 42 MiB |
+| 测试场景 | 峰值 RSS |
+| :--- | :--- |
+| 冷复制（`copy`） | 41 MiB |
+| 二次 `sync` | 49–55 MiB |
+| `check` | 48 MiB |
+| 二次 `bisync` | 57 MiB |
+| 首次 `bisync` | 63–64 MiB |
 
-二次 `sync` 的下降来自对目标端快照设上限，并分批转存到磁盘。在这些修复之前的开发版构建上，删除全部文件的 `sync` 峰值为 73 MiB。
+二次 `sync` 在 Linux 上能保持在 64 MiB 以内，是因为目标端快照设有上限，超出后分批转存到磁盘。同样的二次 `sync` 在 macOS（Apple silicon，CI 环境）上实测 74–76 MiB。
 
 ## 在本地复现测试
 
+下面的命令运行的是上文所述的内存测试，不包括与 rclone 的对比。
+
 ```bash
-# 运行标准验收套件（每个 RSS 门槛都断言峰值不超过 64 MiB：16 路并发传输、1 GiB 流式传输、10 万行 SQLite 索引、10 万个文件的二次同步；另含 10 GiB GDrive 规划）
+# 运行标准验收套件（在 Linux 上，每个 RSS 门槛都断言峰值不超过 64 MiB：16 路并发传输、1 GiB 流式传输、10 万行 SQLite 索引、10 万个文件的二次同步；另含 10 GiB GDrive 规划）
 cargo test --release -p rship-cli --test acceptance_benchmarks -- --nocapture
 
 # 运行完整 1,000,000 行（50 万源端 + 50 万目标端）SQLite SyncIndex 内存验证（默认调优 mimalloc）

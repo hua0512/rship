@@ -43,7 +43,7 @@ export const zh: Dictionary = {
       {
         index: '01',
         title: '极致低内存',
-        desc: '1G 网络下并行上传 Google Drive 仅占 54.8 MiB，rclone v1.60.1（2022 年构建）为 374.5 MiB；数据来自 rship 0.1.0。这些与 rclone 对比的场景峰值 RSS 均低于 64 MiB。',
+        desc: '在 1 Gbps 网络下向 Google Drive 上传 4 × 64 MiB，rship 0.1.2 峰值内存 39 MiB，rclone v1.76.1（默认 8M 分片）为 172 MiB。在这些与 rclone 的对比中，rship 每个场景的峰值 RSS 都低于 64 MiB。',
         to: '/benchmarks/',
       },
       {
