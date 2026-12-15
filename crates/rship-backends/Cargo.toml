@@ -21,20 +21,26 @@ all = [
     "gcs",
     "azureblob",
 ]
+# MD5 and SHA-1 via AWS-LC's assembly instead of the pure-Rust `md-5` and `sha1` crates. MD5 is
+# about 1.4x faster on x86-64, but AWS-LC is C and needs a C compiler. The CLI turns this on.
+aws-lc = ["dep:aws-lc-sys"]
 local = [
     "dep:hex",
     "dep:libc",
     "dep:md-5",
+    "dep:sha1",
     "dep:sha2",
     "dep:windows-sys",
 ]
 gdrive = [
     "dep:base64",
     "dep:http",
+    "dep:md-5",
     "dep:reqwest",
     "dep:rsa",
     "dep:rship-transport",
     "dep:serde_json",
+    "dep:sha1",
     "dep:sha2",
     "dep:unicode-normalization",
     "dep:url",
@@ -48,6 +54,7 @@ s3 = [
     "dep:reqwest",
     "dep:rship-transport",
     "dep:serde_json",
+    "dep:sha1",
     "dep:sha2",
     "dep:tempfile",
     "dep:url",
@@ -55,10 +62,12 @@ s3 = [
 webdav = [
     "dep:base64",
     "dep:http",
+    "dep:md-5",
     "dep:quick-xml",
     "dep:reqwest",
     "dep:rship-transport",
     "dep:serde_json",
+    "dep:sha1",
     "dep:url",
 ]
 onedrive = [
@@ -86,10 +95,12 @@ gcs = [
     "dep:base64",
     "dep:hex",
     "dep:http",
+    "dep:md-5",
     "dep:reqwest",
     "dep:rsa",
     "dep:rship-transport",
     "dep:serde_json",
+    "dep:sha1",
     "dep:sha2",
     "dep:url",
 ]
@@ -97,10 +108,12 @@ azureblob = [
     "dep:base64",
     "dep:hex",
     "dep:http",
+    "dep:md-5",
     "dep:quick-xml",
     "dep:reqwest",
     "dep:rship-transport",
     "dep:serde_json",
+    "dep:sha1",
     "dep:sha2",
     "dep:url",
 ]
@@ -108,6 +121,7 @@ azureblob = [
 [dependencies]
 async-trait.workspace = true
 aws-lc-rs = { workspace = true, optional = true }
+aws-lc-sys = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 bytes.workspace = true
 futures.workspace = true
@@ -123,6 +137,7 @@ russh = { workspace = true, optional = true }
 russh-sftp = { workspace = true, optional = true }
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
+sha1 = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 tokio.workspace = true

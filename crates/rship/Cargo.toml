@@ -32,6 +32,8 @@ dropbox = ["rship-backends/dropbox", "http"]
 gcs = ["rship-backends/gcs", "http"]
 azureblob = ["rship-backends/azureblob", "http"]
 crypt = ["dep:rship-crypto", "dep:zeroize"]
+# Faster MD5 and SHA-1 through AWS-LC; needs a C compiler. Off by default so the local-only SDK is pure Rust.
+aws-lc = ["rship-backends/aws-lc"]
 http = ["dep:rship-transport"]
 sqlite = ["dep:rship-state"]
 keyring = ["dep:keyring"]

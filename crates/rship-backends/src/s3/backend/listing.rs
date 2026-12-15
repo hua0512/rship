@@ -4,17 +4,16 @@
 use base64::Engine as _;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
-use md5::Md5;
 use rship_core::backend::{BackendPath, EntryStream, OrderedListPage};
 use rship_core::path::RelPath;
 use rship_core::types::{Checksum, Entry, EntryKind, HashKind};
 use rship_core::{Error, ErrorKind, Result};
-use sha2::Digest;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+use crate::common::digest;
 use crate::common::http::{Idempotency, PolicyDecision, ReconcileAction};
 use crate::common::objstore::SkippedListingKeys;
 use crate::s3::error::{classify_s3_error, classify_s3_xml_error};
@@ -552,8 +551,8 @@ impl S3Backend {
             while !pending.is_empty() {
                 let key_refs: Vec<&str> = pending.iter().map(|(k, _)| k.as_str()).collect();
                 let xml = build_delete_objects_xml(&key_refs);
-                let md5_digest = Md5::digest(xml.as_bytes());
-                let content_md5 = base64::engine::general_purpose::STANDARD.encode(md5_digest);
+                let content_md5 =
+                    base64::engine::general_purpose::STANDARD.encode(digest::md5(xml.as_bytes()));
 
                 let mut headers = HeaderMap::new();
                 headers.insert(

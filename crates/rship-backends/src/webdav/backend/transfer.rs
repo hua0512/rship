@@ -36,13 +36,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 
+use crate::common::digest::StreamingSha1;
 use crate::common::http::{
     HttpResponse, PolicyDecision, ReconcileAction, percent_encode_segment,
     send_watched_sized_upload_with_capture,
 };
 use crate::common::reconcile::{PreOpState, judge_reconciled_object};
 use crate::common::{
-    StreamingDigest, StreamingHashStream, StreamingMd5, StrictBodyStream, VerifyingDownloadStream,
+    StreamingHashStream, StreamingMd5, StrictBodyStream, VerifyingDownloadStream,
     checksum_mismatch_error, lock_unpoisoned,
 };
 use crate::webdav::config::{MAX_NEXTCLOUD_PARTS, WebdavChunkNaming};
@@ -57,130 +58,6 @@ const X_HASH: &str = "x-hash";
 const X_HASH_MD5: &str = "x-hash-md5";
 const OC_CHECKSUM: &str = "oc-checksum";
 const X_OC_MTIME: &str = "x-oc-mtime";
-
-/// Pure-Rust RFC 3174 streaming SHA-1 hasher returning 40-char lowercase hex.
-#[derive(Clone)]
-struct StreamingSha1 {
-    state: [u32; 5],
-    buf: [u8; 64],
-    buf_len: usize,
-    total_bytes: u64,
-}
-
-impl StreamingSha1 {
-    fn new() -> Self {
-        Self {
-            state: [
-                0x6745_2301,
-                0xefcd_ab89,
-                0x98ba_dcfe,
-                0x1032_5476,
-                0xc3d2_e1f0,
-            ],
-            buf: [0u8; 64],
-            buf_len: 0,
-            total_bytes: 0,
-        }
-    }
-
-    fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
-        let mut w = [0u32; 80];
-        for (i, word) in w.iter_mut().take(16).enumerate() {
-            let o = i * 4;
-            *word = u32::from_be_bytes([block[o], block[o + 1], block[o + 2], block[o + 3]]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e] = *state;
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999u32),
-                20..=39 => (b ^ c ^ d, 0x6ed9_eba1u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdcu32),
-                _ => (b ^ c ^ d, 0xca62_c1d6u32),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-    }
-
-    fn update_bytes(&mut self, mut data: &[u8]) {
-        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
-        if self.buf_len > 0 {
-            let take = (64 - self.buf_len).min(data.len());
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-            self.buf_len += take;
-            data = &data[take..];
-            if self.buf_len == 64 {
-                Self::compress(&mut self.state, &self.buf);
-                self.buf_len = 0;
-            }
-        }
-        while data.len() >= 64 {
-            let (block, rest) = data.split_at(64);
-            let block: &[u8; 64] = block.try_into().expect("64-byte slice");
-            Self::compress(&mut self.state, block);
-            data = rest;
-        }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
-        }
-    }
-
-    fn finalize_hex(mut self) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let bit_len = self.total_bytes.wrapping_mul(8);
-        self.buf[self.buf_len] = 0x80;
-        self.buf_len += 1;
-        if self.buf_len > 56 {
-            self.buf[self.buf_len..64].fill(0);
-            Self::compress(&mut self.state, &self.buf);
-            self.buf_len = 0;
-        }
-        self.buf[self.buf_len..56].fill(0);
-        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        Self::compress(&mut self.state, &self.buf);
-
-        let mut out = String::with_capacity(40);
-        for word in self.state {
-            for b in word.to_be_bytes() {
-                out.push(HEX[(b >> 4) as usize] as char);
-                out.push(HEX[(b & 0x0f) as usize] as char);
-            }
-        }
-        out
-    }
-}
-
-impl StreamingDigest for StreamingSha1 {
-    type Output = String;
-
-    fn update(&mut self, chunk: &[u8]) {
-        self.update_bytes(chunk);
-    }
-
-    fn finalize(self) -> String {
-        self.finalize_hex()
-    }
-}
 
 fn known_source_hash(
     checksums: &[Checksum],
@@ -1143,6 +1020,7 @@ impl WebdavBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::StreamingDigest as _;
 
     #[test]
     fn streaming_sha1_matches_rfc3174_vectors() {
@@ -1196,7 +1074,7 @@ mod tests {
     }
 
     #[test]
-    fn streaming_sha1_nist_million_a_and_irregular_splits_and_512mib_bit_len() {
+    fn streaming_sha1_nist_million_a_and_irregular_splits() {
         // NIST / RFC 3174 1,000,000-byte `'a'` vector:
         const EXPECTED_MILLION_A: &str = "34aa973cd4c4daa4f61eeb2bdbad27316534016f";
         let million_a = vec![b'a'; 1_000_000];
@@ -1253,25 +1131,6 @@ mod tests {
             }
             assert_eq!(h2.finalize(), d1, "split mismatch at len={total}");
         }
-
-        // 512 MiB (2^32 bits) bit-length arithmetic: verify u64 bit_len encodes
-        // `0x0000_0001_0000_0000` without 32-bit truncation.
-        let mut h_512mib = StreamingSha1::new();
-        h_512mib.total_bytes = 512 * 1024 * 1024;
-        let digest_512mib = h_512mib.finalize();
-
-        let mut expected_state = StreamingSha1::new().state;
-        let mut block = [0u8; 64];
-        block[0] = 0x80;
-        block[56..64].copy_from_slice(&(512u64 * 1024 * 1024 * 8).to_be_bytes());
-        StreamingSha1::compress(&mut expected_state, &block);
-        let expected_hex: String = expected_state.iter().map(|w| format!("{w:08x}")).collect();
-        assert_eq!(digest_512mib, expected_hex);
-        assert_ne!(
-            digest_512mib,
-            StreamingSha1::new().finalize(),
-            "512 MiB bit-length must not wrap to 0"
-        );
     }
 
     #[tokio::test]

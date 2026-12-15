@@ -13,7 +13,7 @@ name = "rship"
 path = "src/main.rs"
 
 [features]
-default = ["all-backends", "mimalloc"]
+default = ["all-backends", "aws-lc", "mimalloc"]
 all-backends = [
     "backend-local",
     "backend-gdrive",
@@ -36,6 +36,7 @@ backend-dropbox = ["rship/dropbox", "rship-backends/dropbox"]
 backend-gcs = ["rship/gcs", "rship-backends/gcs"]
 backend-azureblob = ["rship/azureblob", "rship-backends/azureblob"]
 backend-crypt = ["rship/crypt", "dep:rship-crypto"]
+aws-lc = ["rship/aws-lc"]
 mimalloc = ["dep:mimalloc"]
 
 [dependencies]
