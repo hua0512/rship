@@ -88,6 +88,7 @@ pub(crate) struct MockChangeItem {
 
 #[derive(Debug, Default)]
 pub(crate) struct MockCounters {
+    pub(crate) export_calls: usize,
     pub(crate) generate_ids: usize,
     pub(crate) resumable_begin_post: usize,
     pub(crate) resumable_begin_patch: usize,
@@ -418,6 +419,7 @@ impl MockGdriveServer {
                     .patch(handle_patch_file)
                     .delete(handle_delete_file),
             )
+            .route("/drive/v3/files/{id}/export", get(handle_export))
             .route("/drive/v3/files/{id}/copy", post(handle_copy_file))
             .route("/drive/v3/about", get(handle_about))
             .route(
@@ -457,9 +459,12 @@ impl MockGdriveServer {
     }
 
     pub(crate) fn backend(&self, remote_name: &str) -> GdriveBackend {
+        self.configured(self.config(remote_name))
+    }
+    pub(crate) fn configured(&self, cfg: GdriveConfig) -> GdriveBackend {
         let transport = HttpTransport::new(TransportConfig::default()).unwrap();
         let auth = Arc::new(StaticBearerAuth::new("test-user", "test-token"));
-        GdriveBackend::new(self.config(remote_name), transport, auth, None, None, None)
+        GdriveBackend::new(cfg, transport, auth, None, None, None)
     }
 }
 
@@ -738,6 +743,7 @@ async fn handle_list_files(
                 // Like Drive, `name = '…'` matches case-insensitively.
                 if let Some(ref n) = name_filter
                     && f.name.to_lowercase() != n.to_lowercase()
+                    && parse_drive_q_clause(&q, "or name = ").as_ref() != Some(&f.name)
                 {
                     return false;
                 }
@@ -1824,4 +1830,33 @@ fn sha1_hex(data: &[u8]) -> String {
         "{:08x}{:08x}{:08x}{:08x}{:08x}",
         h[0], h[1], h[2], h[3], h[4]
     )
+}
+
+async fn handle_export(
+    State(st): State<Arc<Mutex<MockDriveState>>>,
+    Path(id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
+) -> &'static str {
+    st.lock().unwrap().counters.export_calls += 1;
+    let mime = &q["mimeType"];
+    match id.as_str() {
+        "empty-doc" => "",
+        "pdf-doc" => {
+            assert_eq!(mime, "application/pdf");
+            "pdf"
+        }
+        "sheet-native" => {
+            assert!(mime.ends_with("spreadsheetml.sheet"));
+            "sheet"
+        }
+        "slides-native" => {
+            assert!(mime.ends_with("presentationml.presentation"));
+            "slides"
+        }
+        "drawing-native" => {
+            assert_eq!(mime, "image/svg+xml");
+            "drawing"
+        }
+        _ => "exported",
+    }
 }

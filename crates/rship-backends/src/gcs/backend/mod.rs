@@ -373,6 +373,8 @@ impl GcsBackend {
     }
 
     fn object_to_entry_rel(&self, obj: &GcsObject, rel_raw: &str) -> Result<Option<Entry>> {
+        let decoded = crate::common::wire::Wire::Gcs.decode(rel_raw);
+        let rel_raw = decoded.as_str();
         if rel_raw.is_empty() {
             return Ok(None);
         }
@@ -891,6 +893,9 @@ impl StorageBackend for GcsBackend {
         self.list_stream_impl(prefix, recursive).await
     }
 
+    fn ordered_wire_path<'a>(&self, raw: &'a str) -> std::borrow::Cow<'a, str> {
+        crate::common::wire::Wire::Gcs.ordered_path(raw)
+    }
     async fn list_ordered_page(
         &self,
         prefix: &RelPath,
@@ -907,7 +912,14 @@ impl StorageBackend for GcsBackend {
     }
 
     async fn mkdir(&self, path: &RelPath) -> Result<()> {
-        self.mkdir_impl(path).await
+        if self.inner.cfg.directory_markers {
+            let mut current = Some(path.clone());
+            while let Some(dir) = current.filter(|p| !p.is_root()) {
+                self.mkdir_impl(&dir).await?;
+                current = dir.parent();
+            }
+        }
+        Ok(())
     }
 
     async fn delete(&self, path: &BackendPath) -> Result<()> {
@@ -932,10 +944,20 @@ impl StorageBackend for GcsBackend {
     }
 
     async fn put_single_shot(&self, init: &UploadInit, body: ByteStream) -> Result<Entry> {
+        if self.inner.cfg.directory_markers
+            && let Some(parent) = init.dst_path.parent()
+        {
+            self.mkdir(&parent).await?;
+        }
         self.put_single_shot_impl(init, body).await
     }
 
     async fn begin_upload(&self, init: &UploadInit) -> Result<UploadSessionInit> {
+        if self.inner.cfg.directory_markers
+            && let Some(parent) = init.dst_path.parent()
+        {
+            self.mkdir(&parent).await?;
+        }
         self.begin_upload_impl(init).await
     }
 
@@ -969,6 +991,11 @@ impl StorageBackend for GcsBackend {
         src_path: &BackendPath,
         init: &UploadInit,
     ) -> Result<Option<Entry>> {
+        if self.inner.cfg.directory_markers
+            && let Some(parent) = init.dst_path.parent()
+        {
+            self.mkdir(&parent).await?;
+        }
         self.server_side_copy_impl(src_endpoint, src_path, init)
             .await
     }

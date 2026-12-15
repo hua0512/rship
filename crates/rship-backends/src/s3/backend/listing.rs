@@ -48,10 +48,10 @@ impl S3Backend {
         };
 
         loop {
-            let mut query = vec![
-                ("uploads".to_string(), String::new()),
-                ("encoding-type".to_string(), "url".to_string()),
-            ];
+            let mut query = vec![("uploads".to_string(), String::new())];
+            if self.inner.cfg.list_url_encode {
+                query.push(("encoding-type".to_string(), "url".to_string()));
+            }
             if !prefix.is_empty() {
                 query.push(("prefix".to_string(), prefix.clone()));
             }
@@ -298,7 +298,7 @@ impl S3Backend {
                 ct,
                 v1_marker,
                 full_start_after.as_deref(),
-                Some(max_keys.clamp(1, 1000)),
+                Some(max_keys.clamp(1, self.inner.cfg.list_chunk.clamp(1, 1000))),
             )
             .await?;
 
@@ -354,7 +354,7 @@ impl S3Backend {
     }
 
     pub(super) async fn mkdir_impl(&self, path: &RelPath) -> Result<()> {
-        if path.is_root() {
+        if path.is_root() || !self.inner.cfg.directory_markers {
             return Ok(());
         }
         let dir_key = format!("{}/", self.full_key(path.as_str()));
@@ -463,6 +463,9 @@ impl S3Backend {
         let Some(marker) = page.objects.first() else {
             return Ok(());
         };
+        if !self.inner.cfg.directory_markers {
+            return Ok(());
+        }
         let etag = marker
             .etag
             .as_deref()
@@ -797,7 +800,8 @@ async fn list_single_prefix(
             let Some(rel) = backend.strip_bucket_prefix(&cp) else {
                 continue;
             };
-            let trimmed = rel.trim_end_matches('/');
+            let decoded = crate::common::wire::Wire::S3.decode(rel);
+            let trimmed = decoded.trim_end_matches('/');
             if trimmed.is_empty() || !shallow_emitted_dirs.insert(trimmed.to_string()) {
                 continue;
             }
@@ -919,6 +923,8 @@ fn listed_object_to_entry(
     skipped: &SkippedListingKeys,
     etag_is_md5: bool,
 ) -> Option<Entry> {
+    let decoded = crate::common::wire::Wire::S3.decode(rel_raw);
+    let rel_raw = decoded.as_str();
     // Only 0-byte objects ending with `/` are explicit S3 directory markers;
     // non-empty keys ending with `/` are genuine objects whose key ends in `/`.
     if rel_raw.ends_with('/') && obj.size == 0 {

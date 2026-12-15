@@ -126,7 +126,10 @@ pub(super) fn handle_auth(
     mut args: AzureblobAuthArgs,
     ctx: &mut AuthContext<'_>,
 ) -> Result<AuthOutcome> {
-    let any_config_flag = args.account.is_some()
+    let any_config_flag = args.copy_cutoff.is_some()
+        || args.chunk_size.is_some()
+        || args.copy_concurrency.is_some()
+        || args.account.is_some()
         || args.container.is_some()
         || args.prefix.is_some()
         || args.key.is_some()
@@ -217,6 +220,15 @@ pub(super) fn handle_auth(
 
     let mut acfg = AzureblobRemoteConfig::new();
     acfg.account = auth.account.clone();
+    acfg.chunk_size = args
+        .chunk_size
+        .or_else(|| existing.and_then(|s| s.chunk_size));
+    acfg.copy_cutoff = args
+        .copy_cutoff
+        .or_else(|| existing.and_then(|s| s.copy_cutoff));
+    acfg.copy_concurrency = args
+        .copy_concurrency
+        .or_else(|| existing.and_then(|s| s.copy_concurrency));
     acfg.container = auth.container;
     acfg.prefix = prefix;
     acfg.key = auth.key;
@@ -254,7 +266,10 @@ struct AzureAuthSettings {
 impl AzureAuthSettings {
     /// Flags over the existing config, then what `--anonymous`, `--use-emulator` and
     /// `--sas-url` imply for the other settings.
-    fn from_flags(args: &AzureblobAuthArgs, existing: Option<&AzureblobRemoteConfig>) -> Result<Self> {
+    fn from_flags(
+        args: &AzureblobAuthArgs,
+        existing: Option<&AzureblobRemoteConfig>,
+    ) -> Result<Self> {
         let account = merge_optional_flag(
             args.account.as_deref(),
             existing.and_then(|a| a.account.as_deref()),
@@ -391,7 +406,12 @@ impl AzureAuthSettings {
     fn prompt_shared_key(&mut self, wiz: &mut PromptWizard<'_, '_>) -> Result<()> {
         self.anonymous = None;
         self.sas_url = clear_secret_opt(self.sas_url.as_deref());
-        self.account = prompt::text("Azure Storage Account name", self.account.as_deref(), None, true)?;
+        self.account = prompt::text(
+            "Azure Storage Account name",
+            self.account.as_deref(),
+            None,
+            true,
+        )?;
         self.key = wiz.prompt_secret(
             "Storage Account Shared Key (Base64)",
             self.key.as_deref(),
@@ -437,7 +457,9 @@ impl AzureAuthSettings {
             self.account = prompt::text(
                 "Azure Storage Account name",
                 self.account.as_deref(),
-                Some("Required for bare `?sv=...` SAS tokens (leave empty only if using a custom endpoint)"),
+                Some(
+                    "Required for bare `?sv=...` SAS tokens (leave empty only if using a custom endpoint)",
+                ),
                 self.endpoint.is_none(),
             )?;
         }
@@ -459,7 +481,12 @@ impl AzureAuthSettings {
         self.anonymous = Some(true);
         self.key = clear_secret_opt(self.key.as_deref());
         self.sas_url = clear_secret_opt(self.sas_url.as_deref());
-        self.account = prompt::text("Azure Storage Account name", self.account.as_deref(), None, true)?;
+        self.account = prompt::text(
+            "Azure Storage Account name",
+            self.account.as_deref(),
+            None,
+            true,
+        )?;
         Ok(())
     }
 }
@@ -686,8 +713,7 @@ mod tests {
                 endpoint: Some("https://override.example".to_string()),
                 container: Some("override-cont".to_string()),
                 sas_url: Some(
-                    "https://acct4.blob.core.windows.net/cont4?sv=2023-01-01&sig=acct4"
-                        .to_string(),
+                    "https://acct4.blob.core.windows.net/cont4?sv=2023-01-01&sig=acct4".to_string(),
                 ),
                 ..Default::default()
             },
@@ -707,8 +733,7 @@ mod tests {
                 remote: Some("az-vh".to_string()),
                 container: Some("-".to_string()),
                 sas_url: Some(
-                    "https://acct5.blob.core.windows.net/cont5?sv=2023-01-01&sig=acct5"
-                        .to_string(),
+                    "https://acct5.blob.core.windows.net/cont5?sv=2023-01-01&sig=acct5".to_string(),
                 ),
                 ..Default::default()
             },
@@ -892,16 +917,14 @@ mod tests {
         china.account = Some("oldacct".to_string());
         china.sas_url = Some("keyring://rship/test_nonexistent_az_china_sas".to_string());
         china.endpoint = Some("https://oldacct.blob.core.chinacloudapi.cn".to_string());
-        cfg.remotes
-            .insert("az-kr-china".to_string(), china.into());
+        cfg.remotes.insert("az-kr-china".to_string(), china.into());
 
         // Keyring-backed SAS with default Azure endpoint, same account -> default endpoint cleared.
         let mut def_kr = AzureblobRemoteConfig::new();
         def_kr.account = Some("oldacct".to_string());
         def_kr.sas_url = Some("keyring://rship/test_nonexistent_az_def_sas".to_string());
         def_kr.endpoint = Some("https://oldacct.blob.core.windows.net".to_string());
-        cfg.remotes
-            .insert("az-kr-def".to_string(), def_kr.into());
+        cfg.remotes.insert("az-kr-def".to_string(), def_kr.into());
 
         // Non-SAS Azurite remote switching to prodacct -> AZURITE_ENDPOINT cleared.
         let mut az_prev = AzureblobRemoteConfig::new();
@@ -1069,7 +1092,8 @@ mod tests {
     }
 
     #[test]
-    fn handle_auth_same_account_sovereign_and_custom_sas_to_shared_key_or_anon_preserves_endpoint() {
+    fn handle_auth_same_account_sovereign_and_custom_sas_to_shared_key_or_anon_preserves_endpoint()
+    {
         let tmp = TempDir::new().unwrap();
         let paths = test_paths(tmp.path());
         let mut cfg = AppConfig::default();
@@ -1330,7 +1354,8 @@ mod tests {
     fn cleanup_stale_endpoint_preserves_interactive_azurite_and_sas_derived_endpoints() {
         let mut prev_sas = AzureblobRemoteConfig::new();
         prev_sas.account = Some("oldacct".to_string());
-        prev_sas.sas_url = Some("https://oldacct.blob.core.windows.net/c?sv=2023-01-01".to_string());
+        prev_sas.sas_url =
+            Some("https://oldacct.blob.core.windows.net/c?sv=2023-01-01".to_string());
         prev_sas.endpoint = Some("https://oldacct.blob.core.windows.net".to_string());
 
         // Interactive Azurite selection (`selected_emulator = true`, no `--endpoint` flag)
@@ -1356,10 +1381,7 @@ mod tests {
             true,
             false,
         );
-        assert_eq!(
-            ep.as_deref(),
-            Some("https://newacct.blob.core.windows.net")
-        );
+        assert_eq!(ep.as_deref(), Some("https://newacct.blob.core.windows.net"));
 
         // Interactive bare `?sv=...` SAS selection (`sas_derived_endpoint = false`) clears stale endpoint on account change.
         let mut ep = Some(AZURITE_ENDPOINT.to_string());
@@ -1454,7 +1476,7 @@ mod tests {
 
     #[test]
     fn handle_auth_non_sas_sovereign_endpoints_clear_on_account_change_and_preserve_on_same_account()
-    {
+     {
         let tmp = TempDir::new().unwrap();
         let paths = test_paths(tmp.path());
         let mut cfg = AppConfig::default();
@@ -1529,7 +1551,10 @@ mod tests {
                 panic!("expected Azureblob remote");
             };
             assert_eq!(diff_saved.account.as_deref(), Some("newacct"));
-            assert_eq!(diff_saved.endpoint, None, "stale sovereign endpoint for `{name}`");
+            assert_eq!(
+                diff_saved.endpoint, None,
+                "stale sovereign endpoint for `{name}`"
+            );
         }
 
         // Non-account-coupled custom proxy endpoint must still be preserved on account change.

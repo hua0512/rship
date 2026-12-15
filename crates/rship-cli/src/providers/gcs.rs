@@ -87,10 +87,14 @@ pub(super) async fn handle_auth(
         ctx,
     )?;
 
-    let existing = match wiz.ctx.app_cfg.remotes.get(&wiz.remote) {
+    let mut existing = match wiz.ctx.app_cfg.remotes.get(&wiz.remote) {
         Some(RemoteConfig::Gcs(g)) => (**g).clone(),
-        _ => GcsRemoteConfig::default(),
+        _ => GcsRemoteConfig::new(),
     };
+    if args.directory_markers.is_some() {
+        existing.directory_markers = args.directory_markers;
+    }
+
     let resolved_scope = args.scope.as_deref().map(resolve_gcs_scope);
 
     wiz.section(

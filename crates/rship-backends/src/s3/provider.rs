@@ -34,7 +34,53 @@ pub enum S3Provider {
     Generic,
 }
 
+/// Addressing and ListObjects defaults from rclone v1.76.1 provider YAML.
+/// Keep the original label until after resolving quirks, including generic providers.
+pub(crate) fn list_defaults(provider: &str) -> Option<(u8, bool)> {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "alibaba" | "aws" | "cellar" | "cubbit" | "digitalocean" | "dreamhost" | "gcs"
+        | "hetzner" | "impossiblecloud" | "intercolo" | "leviia" | "linode" | "lyvecloud"
+        | "ovhcloud" | "petabox" | "rabata" | "rackcorp" | "relaix" | "scaleway" | "selectel"
+        | "servercore" | "storj" | "synology" | "wasabi" | "zata" => Some((2, false)),
+        "arvancloud" | "ceph" | "chinamobile" | "ibmcos" | "magalu" | "other" | "seaweedfs" => {
+            Some((1, true))
+        }
+        "autonomys" | "bizflycloud" | "cloudflare" | "exaba" | "fastly" | "filelu"
+        | "flashblade" | "hcp" | "idrive" | "infomaniak" | "ionos" | "liara" | "mega" | "minio"
+        | "neon" | "outscale" | "qiniu" | "rclone" | "scality" | "spectralogic" | "zadara"
+        | "zeroservices" => Some((2, true)),
+        "huaweiobs" | "netease" | "tencentcos" | "us3" => Some((1, false)),
+        _ => None,
+    }
+}
 impl S3Provider {
+    /// rclone provider label defaults for list version, path style and URL-encoded listings.
+    pub fn listing_defaults(label: &str) -> Option<(u8, bool, bool)> {
+        let (version, path) = list_defaults(label)?;
+        let encode = !matches!(
+            label.trim().to_ascii_lowercase().as_str(),
+            "arvancloud"
+                | "bizflycloud"
+                | "ceph"
+                | "chinamobile"
+                | "digitalocean"
+                | "dreamhost"
+                | "filelu"
+                | "huaweiobs"
+                | "ibmcos"
+                | "ionos"
+                | "liara"
+                | "magalu"
+                | "netease"
+                | "other"
+                | "qiniu"
+                | "seaweedfs"
+                | "selectel"
+                | "servercore"
+                | "zeroservices"
+        );
+        Some((version, path, encode))
+    }
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Aws => "aws",
@@ -65,7 +111,8 @@ impl S3Provider {
             "tigris" => Some(Self::Tigris),
             "scaleway" | "scw" => Some(Self::Scaleway),
             "hetzner" => Some(Self::Hetzner),
-            "generic" | "other" | "ceph" | "seaweedfs" | "garage" => Some(Self::Generic),
+            "generic" | "garage" => Some(Self::Generic),
+            label if list_defaults(label).is_some() => Some(Self::Generic),
             _ => None,
         }
     }

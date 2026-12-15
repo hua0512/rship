@@ -728,7 +728,13 @@ impl CachedWalk {
                 return Ok(());
             }
         } else {
-            self.backend.record_regular_file(&child.file_id);
+            if child
+                .md5
+                .as_deref()
+                .is_none_or(|s| !s.starts_with("export:"))
+            {
+                self.backend.record_regular_file(&child.file_id);
+            }
         }
         let next_id = if is_dir && slot.can_descend && self.may_enter(dir.at, &child.file_id) {
             Some(child.file_id.clone())

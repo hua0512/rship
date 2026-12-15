@@ -1793,3 +1793,37 @@ async fn onedrive_copy_rechecks_the_destination_id_before_and_after_patching() {
         assert_eq!(g.items_by_path["dst.bin"].id, "unrelated");
     }
 }
+
+#[tokio::test]
+async fn legacy_quote_stat_resolves_the_listed_file() {
+    let (url, state) = start_mock_graph().await;
+    let backend = make_backend(&url, "review-od");
+    for path in ["a\u{201b}z", "a\u{201b}\u{201b}z"] {
+        state.lock().unwrap().items_by_path.insert(
+            path.into(),
+            MockItem {
+                id: format!("file{}", path.len()),
+                path: path.into(),
+                is_folder: false,
+                data: vec![0; path.len()],
+                last_modified: "2021-01-01T00:00:00Z".into(),
+            },
+        );
+    }
+    let mut list = backend.list_stream(&RelPath::root(), true).await.unwrap();
+    let mut paths = Vec::new();
+    while let Some(it) = list.next().await {
+        let entry = it.unwrap();
+        paths.push(entry.raw_path().to_owned());
+        let found = backend
+            .stat(&BackendPath::from_rel(entry.nfc_path.clone()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.size, entry.size);
+        assert_eq!(found.node_id, entry.node_id);
+    }
+    paths.sort();
+    paths.dedup();
+    assert_eq!(paths.len(), 2);
+}

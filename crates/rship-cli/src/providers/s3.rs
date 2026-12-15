@@ -105,7 +105,15 @@ fn provider_endpoint_hint(p: S3Provider, region: &str) -> String {
 }
 
 pub(super) fn handle_auth(mut args: S3AuthArgs, ctx: &mut AuthContext<'_>) -> Result<AuthOutcome> {
-    let any_config_flag = args.provider.is_some()
+    let any_config_flag = args.directory_markers.is_some()
+        || args.list_url_encode.is_some()
+        || args.requester_pays.is_some()
+        || args.list_version.is_some()
+        || args.list_chunk.is_some()
+        || args.chunk_size.is_some()
+        || args.copy_cutoff.is_some()
+        || args.upload_cutoff.is_some()
+        || args.provider.is_some()
         || args.bucket.is_some()
         || args.prefix.is_some()
         || args.region.is_some()
@@ -125,7 +133,8 @@ pub(super) fn handle_auth(mut args: S3AuthArgs, ctx: &mut AuthContext<'_>) -> Re
         || args.kms_key_id.is_some();
 
     let default_name = args.provider.as_deref().unwrap_or("s3");
-    let mut wiz = PromptWizard::begin(args.remote.take(), default_name, "s3", any_config_flag, ctx)?;
+    let mut wiz =
+        PromptWizard::begin(args.remote.take(), default_name, "s3", any_config_flag, ctx)?;
 
     let existing = match wiz.ctx.app_cfg.remotes.get(&wiz.remote) {
         Some(RemoteConfig::S3(s)) => Some((**s).clone()),
@@ -196,7 +205,38 @@ pub(super) fn handle_auth(mut args: S3AuthArgs, ctx: &mut AuthContext<'_>) -> Re
     scfg.session_token = creds.session_token;
     scfg.env_auth = creds.env_auth;
     scfg.profile = creds.profile;
-    scfg.force_path_style = advanced.force_path_style;
+    let defaults = args
+        .provider
+        .as_deref()
+        .and_then(S3Provider::listing_defaults);
+    scfg.force_path_style = advanced.force_path_style.or_else(|| defaults.map(|d| d.1));
+    scfg.list_url_encode = args
+        .list_url_encode
+        .or_else(|| existing.and_then(|s| s.list_url_encode))
+        .or_else(|| defaults.map(|d| d.2));
+    scfg.requester_pays = args
+        .requester_pays
+        .or_else(|| existing.and_then(|s| s.requester_pays));
+    scfg.copy_cutoff = args
+        .copy_cutoff
+        .or_else(|| existing.and_then(|s| s.copy_cutoff));
+    scfg.upload_cutoff = args
+        .upload_cutoff
+        .or_else(|| existing.and_then(|s| s.upload_cutoff));
+    scfg.chunk_size = args
+        .chunk_size
+        .or_else(|| existing.and_then(|s| s.chunk_size));
+    scfg.directory_markers = args
+        .directory_markers
+        .or_else(|| existing.map_or(Some(false), |s| s.directory_markers));
+    scfg.list_version = args
+        .list_version
+        .or_else(|| existing.as_ref().and_then(|s| s.list_version))
+        .or_else(|| defaults.map(|d| d.0));
+    scfg.list_chunk = args
+        .list_chunk
+        .or_else(|| existing.as_ref().and_then(|s| s.list_chunk));
+
     scfg.strict_sigv4 = advanced.strict_sigv4;
     scfg.payload_signing = advanced.payload_signing;
     scfg.pin_read_etag = advanced.pin_read_etag;
@@ -278,9 +318,18 @@ impl S3CredentialSettings {
         };
 
         let has_creds = creds.env_auth == Some(true)
-            || creds.profile.as_deref().is_some_and(|s| !s.trim().is_empty())
-            || (creds.access_key_id.as_deref().is_some_and(|s| !s.is_empty())
-                && creds.secret_access_key.as_deref().is_some_and(|s| !s.is_empty()));
+            || creds
+                .profile
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || (creds
+                .access_key_id
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+                && creds
+                    .secret_access_key
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty()));
 
         if wiz.full_wizard || (wiz.ctx.interactive && !has_creds) {
             creds.prompt(wiz, args)?;
@@ -322,8 +371,7 @@ impl S3CredentialSettings {
             self.access_key_id =
                 prompt::text("Access Key ID", self.access_key_id.as_deref(), None, true)?;
         }
-        if args.secret_access_key.is_none()
-            && (wiz.full_wizard || self.secret_access_key.is_none())
+        if args.secret_access_key.is_none() && (wiz.full_wizard || self.secret_access_key.is_none())
         {
             self.secret_access_key = wiz.prompt_secret(
                 "Secret Access Key",

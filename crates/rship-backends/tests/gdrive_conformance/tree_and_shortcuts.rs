@@ -170,7 +170,7 @@ async fn gdrive_shortcut_loop_and_workspace_docs_and_trashed_filtering() {
         );
     }
 
-    let backend = srv.backend("gd-loop");
+    let backend = srv.configured(srv.config("gd-loop").with_skip_gdocs(true));
     let mut stream = backend.list_stream(&RelPath::root(), true).await.unwrap();
     let mut paths = Vec::new();
     while let Some(item) = stream.next().await {
@@ -4668,7 +4668,7 @@ async fn phase1_transfer_engine_cancels_contended_locked_list_with_options_immed
     let actor = Arc::new(StateActor::open(tmp.path()).unwrap());
     let inv: Arc<dyn DeltaInventoryStore> = actor.clone();
     let locker: Arc<dyn ScopeLocker> = actor.clone();
-    let mut cfg = srv.config("gd-cancel");
+    let mut cfg = srv.config("gd-cancel").with_skip_gdocs(true);
     cfg.use_changes_feed = true;
     let transport = HttpTransport::new(TransportConfig::default()).unwrap();
     let auth = Arc::new(StaticBearerAuth::new("alice@example.com", "tok"));
@@ -7018,6 +7018,7 @@ async fn perf_gdrive_changes_dedup_workspace_skip_and_stale_token_ls_skip() {
     let inv: Arc<dyn DeltaInventoryStore> = actor.clone();
     let backend = GdriveBackend::new(
         srv.config("gd-dedup")
+            .with_skip_gdocs(true)
             .with_metadata_cache(MetadataCacheMode::Auto)
             .with_sync_changes_mem_cap(5),
         HttpTransport::new(TransportConfig::default()).unwrap(),

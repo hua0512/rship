@@ -10,6 +10,10 @@ use crate::gdrive::config::resolve_gdrive_scope;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ImportedRcloneGdrive {
+    pub skip_gdocs: Option<bool>,
+    pub export_formats: Option<String>,
+    pub chunk_size: Option<u64>,
+    pub upload_cutoff: Option<u64>,
     pub name: String,
     pub client_id: Option<String>,
     pub client_secret: Option<String>,
@@ -131,6 +135,12 @@ pub fn parse_rclone_conf(content: &str) -> Result<RcloneImportReport> {
         }
 
         report.gdrive_remotes.push(ImportedRcloneGdrive {
+            upload_cutoff: sec.get_size("upload_cutoff")?,
+            chunk_size: sec.get_size("chunk_size")?,
+            skip_gdocs: sec.get_bool("skip_gdocs"),
+            export_formats: sec
+                .get_non_empty("export_formats")
+                .or_else(|| sec.get_non_empty("formats")),
             name,
             client_id,
             client_secret,

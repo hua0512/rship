@@ -82,6 +82,19 @@ pub(crate) fn validate_quota_coordination(
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct GdriveRemoteConfig {
+    /// Upload cutoff in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_cutoff: Option<u64>,
+    /// Chunk size in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_size: Option<u64>,
+    /// Hide native Google Workspace files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_gdocs: Option<bool>,
+    /// Ordered comma-separated Drive export extensions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_formats: Option<String>,
+
     /// OAuth 2.0 Desktop client ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
@@ -172,6 +185,27 @@ pub struct GdriveRemoteConfig {
 }
 
 impl GdriveRemoteConfig {
+    /// Upload cutoff in bytes.
+    pub fn with_upload_cutoff(mut self, bytes: u64) -> Self {
+        self.upload_cutoff = Some(bytes);
+        self
+    }
+    /// Chunk size in bytes.
+    pub fn with_chunk_size(mut self, bytes: u64) -> Self {
+        self.chunk_size = Some(bytes);
+        self
+    }
+    /// Hide native Google Workspace files.
+    pub fn with_skip_gdocs(mut self, value: bool) -> Self {
+        self.skip_gdocs = Some(value);
+        self
+    }
+    /// Ordered comma-separated Drive export extensions.
+    pub fn with_export_formats(mut self, value: String) -> Self {
+        self.export_formats = Some(value);
+        self
+    }
+
     /// Create an empty Google Drive remote configuration ready for fluent customization.
     pub fn new() -> Self {
         Self::default()
@@ -442,6 +476,31 @@ impl std::fmt::Debug for GdriveRemoteConfig {
 #[derive(Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct S3RemoteConfig {
+    /// Copy cutoff in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_cutoff: Option<u64>,
+    /// Upload cutoff in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_cutoff: Option<u64>,
+    /// Chunk size in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_size: Option<u64>,
+    /// Manage zero-byte directory markers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_markers: Option<bool>,
+    /// Ask S3 for URL-encoded object keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_url_encode: Option<bool>,
+    /// Accept S3 requester charges for bucket requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester_pays: Option<bool>,
+    /// S3 list API generation (1 or 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_version: Option<u8>,
+    /// Maximum S3 keys per list page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_chunk: Option<u32>,
+
     /// S3 provider profile name (e.g. `"aws"`, `"r2"`, `"minio"`, `"oss"`, `"b2"`).
     #[serde(default = "default_s3_provider")]
     pub provider: String,
@@ -524,6 +583,14 @@ impl Default for S3RemoteConfig {
             env_auth: None,
             profile: None,
             force_path_style: None,
+            copy_cutoff: None,
+            upload_cutoff: None,
+            chunk_size: None,
+            directory_markers: Some(false),
+            list_url_encode: None,
+            requester_pays: None,
+            list_version: None,
+            list_chunk: None,
             strict_sigv4: None,
             payload_signing: None,
             pin_read_etag: None,
@@ -539,6 +606,49 @@ impl Default for S3RemoteConfig {
 }
 
 impl S3RemoteConfig {
+    /// Copy cutoff in bytes.
+    pub fn with_copy_cutoff(mut self, bytes: u64) -> Self {
+        self.copy_cutoff = Some(bytes);
+        self
+    }
+    /// Upload cutoff in bytes.
+    pub fn with_upload_cutoff(mut self, bytes: u64) -> Self {
+        self.upload_cutoff = Some(bytes);
+        self
+    }
+    /// Chunk size in bytes.
+    pub fn with_chunk_size(mut self, bytes: u64) -> Self {
+        self.chunk_size = Some(bytes);
+        self
+    }
+    /// Manage zero-byte directory markers.
+    pub fn with_directory_markers(mut self, value: bool) -> Self {
+        self.directory_markers = Some(value);
+        self
+    }
+    /// Ask S3 for URL-encoded object keys.
+    pub fn with_list_url_encode(mut self, value: bool) -> Self {
+        self.list_url_encode = Some(value);
+        self
+    }
+
+    /// Accept S3 requester charges for bucket requests.
+    pub fn with_requester_pays(mut self, value: bool) -> Self {
+        self.requester_pays = Some(value);
+        self
+    }
+
+    /// S3 list API generation (1 or 2).
+    pub fn with_list_version(mut self, value: u8) -> Self {
+        self.list_version = Some(value);
+        self
+    }
+    /// Maximum S3 keys per list page.
+    pub fn with_list_chunk(mut self, value: u32) -> Self {
+        self.list_chunk = Some(value);
+        self
+    }
+
     /// Create an S3-compatible remote configuration for `provider` (e.g. `"aws"`, `"r2"`, `"minio"`).
     pub fn new(provider: impl Into<String>) -> Self {
         Self {
@@ -911,6 +1021,9 @@ pub struct WebdavRemoteConfig {
     /// (values may use `keyring://rship/...` pointers and are redacted in `Debug`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub headers: Vec<(String, String)>,
+    /// Nextcloud chunk size in bytes. Zero disables chunking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nextcloud_chunk_size: Option<u64>,
     /// Custom Nextcloud/OwnCloud chunked upload staging URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunked_upload_root: Option<String>,
@@ -931,6 +1044,12 @@ impl WebdavRemoteConfig {
             url: url.into(),
             ..Self::default()
         }
+    }
+
+    /// Nextcloud chunk size in bytes. Zero disables chunking.
+    pub fn with_nextcloud_chunk_size(mut self, value: u64) -> Self {
+        self.nextcloud_chunk_size = Some(value);
+        self
     }
 
     /// Set the WebDAV server vendor profile (`nextcloud`, `owncloud`, `alist`, `synology`, `infinicloud`, `generic`).
@@ -1033,6 +1152,13 @@ impl std::fmt::Debug for WebdavRemoteConfig {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SftpRemoteConfig {
+    /// Allow shared-inode server copies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_is_hardlink: Option<bool>,
+    /// Disable SSH checksum commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_hashcheck: Option<bool>,
+
     /// SSH server hostname or IP address.
     pub host: String,
     /// SSH TCP port (default: 22).
@@ -1064,6 +1190,17 @@ pub struct SftpRemoteConfig {
 }
 
 impl SftpRemoteConfig {
+    /// Allow shared-inode server copies.
+    pub fn with_copy_is_hardlink(mut self, value: bool) -> Self {
+        self.copy_is_hardlink = Some(value);
+        self
+    }
+    /// Disable SSH checksum commands.
+    pub fn with_disable_hashcheck(mut self, value: bool) -> Self {
+        self.disable_hashcheck = Some(value);
+        self
+    }
+
     /// Create an SFTP remote configuration for `user@host`.
     pub fn new(host: impl Into<String>, user: impl Into<String>) -> Self {
         Self {
@@ -1144,6 +1281,19 @@ impl std::fmt::Debug for SftpRemoteConfig {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct DropboxRemoteConfig {
+    /// Chunk size in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_size: Option<u64>,
+    /// Dropbox session commit mode (off or sync).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_mode: Option<String>,
+    /// Maximum commits per Dropbox batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_size: Option<usize>,
+    /// Dropbox batch collection window in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_timeout_ms: Option<u64>,
+
     /// Dropbox App Key (`client_id`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
@@ -1188,6 +1338,27 @@ pub struct DropboxRemoteConfig {
 }
 
 impl DropboxRemoteConfig {
+    /// Chunk size in bytes.
+    pub fn with_chunk_size(mut self, bytes: u64) -> Self {
+        self.chunk_size = Some(bytes);
+        self
+    }
+    /// Dropbox session commit mode (off or sync).
+    pub fn with_batch_mode(mut self, value: String) -> Self {
+        self.batch_mode = Some(value);
+        self
+    }
+    /// Maximum commits per Dropbox batch.
+    pub fn with_batch_size(mut self, value: usize) -> Self {
+        self.batch_size = Some(value);
+        self
+    }
+    /// Dropbox batch collection window in milliseconds.
+    pub fn with_batch_timeout_ms(mut self, value: u64) -> Self {
+        self.batch_timeout_ms = Some(value);
+        self
+    }
+
     /// Create an empty Dropbox remote configuration ready for fluent customization.
     pub fn new() -> Self {
         Self::default()
@@ -1297,6 +1468,10 @@ impl std::fmt::Debug for DropboxRemoteConfig {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct GcsRemoteConfig {
+    /// Manage zero-byte directory markers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_markers: Option<bool>,
+
     /// Optional default GCS bucket name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bucket: Option<String>,
@@ -1362,9 +1537,18 @@ pub struct GcsRemoteConfig {
 }
 
 impl GcsRemoteConfig {
+    /// Manage zero-byte directory markers.
+    pub fn with_directory_markers(mut self, value: bool) -> Self {
+        self.directory_markers = Some(value);
+        self
+    }
+
     /// Create an empty Google Cloud Storage remote configuration ready for fluent customization.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            directory_markers: Some(false),
+            ..Self::default()
+        }
     }
 
     /// Set the default GCS bucket name.
@@ -1520,6 +1704,16 @@ impl std::fmt::Debug for GcsRemoteConfig {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct AzureblobRemoteConfig {
+    /// Chunk size in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_size: Option<u64>,
+    /// Threshold for block copies in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_cutoff: Option<u64>,
+    /// Concurrent Azure block copy requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_concurrency: Option<usize>,
+
     /// Azure storage account name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
@@ -1555,6 +1749,22 @@ pub struct AzureblobRemoteConfig {
 }
 
 impl AzureblobRemoteConfig {
+    /// Chunk size in bytes.
+    pub fn with_chunk_size(mut self, bytes: u64) -> Self {
+        self.chunk_size = Some(bytes);
+        self
+    }
+    /// Threshold for block copies in bytes.
+    pub fn with_copy_cutoff(mut self, value: u64) -> Self {
+        self.copy_cutoff = Some(value);
+        self
+    }
+    /// Concurrent Azure block copy requests.
+    pub fn with_copy_concurrency(mut self, value: usize) -> Self {
+        self.copy_concurrency = Some(value);
+        self
+    }
+
     /// Create an empty Azure Blob Storage remote configuration ready for fluent customization.
     pub fn new() -> Self {
         Self::default()

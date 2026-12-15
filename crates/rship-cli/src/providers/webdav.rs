@@ -49,6 +49,11 @@ const WEBDAV_VENDORS: &[(WebdavVendor, &str, &str)] = &[
         "InfiniCloud / TeraCLOUD (`https://<server>.teracloud.jp/dav/`)",
     ),
     (
+        WebdavVendor::SharepointNtlm,
+        "SharePoint naming",
+        "SharePoint filename encoding with configured HTTP credentials",
+    ),
+    (
         WebdavVendor::Generic,
         "Generic RFC 4918 WebDAV",
         "Any standard WebDAV server",
@@ -63,12 +68,15 @@ fn vendor_url_hint(vendor: WebdavVendor) -> &'static str {
         WebdavVendor::Alist => "Example: https://alist.example.com/dav",
         WebdavVendor::Synology => "Example: https://nas.example.com:5006",
         WebdavVendor::Infinicloud => "Example: https://<server>.teracloud.jp/dav/",
-        WebdavVendor::Generic => "Example: https://dav.example.com/files",
+        WebdavVendor::SharepointNtlm | WebdavVendor::Generic => {
+            "Example: https://dav.example.com/files"
+        }
     }
 }
 
 pub(super) fn handle_auth(args: WebdavAuthArgs, ctx: &mut AuthContext<'_>) -> Result<AuthOutcome> {
     let any_config_flag = args.url.is_some()
+        || args.nextcloud_chunk_size.is_some()
         || args.vendor.is_some()
         || args.username.is_some()
         || args.password.is_some()
@@ -252,6 +260,9 @@ pub(super) fn handle_auth(args: WebdavAuthArgs, ctx: &mut AuthContext<'_>) -> Re
         .as_ref()
         .map(|w| w.headers.clone())
         .unwrap_or_default();
+    wcfg.nextcloud_chunk_size = args
+        .nextcloud_chunk_size
+        .or_else(|| existing.as_ref().and_then(|w| w.nextcloud_chunk_size));
     wcfg.chunked_upload_root = chunked_upload_root;
     // Keep keys the wizard never prompts for (cross-process coordination settings).
     wcfg.quota_group = existing.as_ref().and_then(|w| w.quota_group.clone());
@@ -433,10 +444,7 @@ mod tests {
             panic!("expected Webdav");
         };
         assert_eq!(saved.url, "https://dav.example/new");
-        assert_eq!(
-            saved.bearer_token_command.as_deref(),
-            Some("pass show dav")
-        );
+        assert_eq!(saved.bearer_token_command.as_deref(), Some("pass show dav"));
         assert_eq!(
             saved.headers,
             vec![("X-Custom".to_string(), "secret-hdr".to_string())]
@@ -454,9 +462,7 @@ mod tests {
         ));
 
         let migrated = migrate_webdav_secrets_with("dav", &mut cfg, |slot, val| {
-            store
-                .borrow_mut()
-                .insert(slot.to_string(), val.to_string());
+            store.borrow_mut().insert(slot.to_string(), val.to_string());
             Ok(format!("{KEYRING_PREFIX}{slot}"))
         })
         .unwrap();
@@ -488,10 +494,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(resolved.password.as_deref(), Some("pw-1"));
-        assert_eq!(
-            resolved.bearer_token_command.as_deref(),
-            Some("cmd-secret")
-        );
+        assert_eq!(resolved.bearer_token_command.as_deref(), Some("cmd-secret"));
         assert_eq!(
             resolved.headers,
             vec![("Authorization-Extra".to_string(), "hdr-val".to_string())]

@@ -98,6 +98,7 @@ impl RemoteRangeReadable for S3RangeReader {
 
             let creds = self.backend.inner.creds.credentials().await?;
             let mut headers = base_headers.clone();
+            self.backend.apply_requester_pays(&mut headers);
             sign_v4_request(
                 &Method::GET,
                 &canonical_uri,

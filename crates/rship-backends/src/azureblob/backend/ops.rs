@@ -66,6 +66,8 @@ fn prefix_to_entry(rel_raw: &str, skipped: &SkippedListingKeys) -> Option<Entry>
     if trimmed.is_empty() {
         return None;
     }
+    let decoded = crate::common::wire::Wire::Azure.decode(trimmed);
+    let trimmed = decoded.as_str();
     let nfc_path = match RelPath::parse(trimmed) {
         Ok(p) => p,
         Err(e) => {
@@ -103,6 +105,8 @@ fn listed_blob_to_entry(
     if trimmed.is_empty() {
         return None;
     }
+    let decoded = crate::common::wire::Wire::Azure.decode(trimmed);
+    let trimmed = decoded.as_str();
     let nfc_path = match RelPath::parse(trimmed) {
         Ok(p) => p,
         Err(e) => {
@@ -553,7 +557,7 @@ impl AzureBlobBackend {
         {
             return Ok(None);
         }
-        let src_raw = src_path.raw_path();
+        let src_raw = crate::common::wire::Wire::Azure.encode(src_path.raw_path());
         let src_full_key = if src_pfx.is_empty() {
             src_raw.to_string()
         } else {
@@ -601,6 +605,12 @@ impl AzureBlobBackend {
             );
         }
 
+        if init.total_size > 0 && init.total_size >= self.inner.cfg.copy_cutoff {
+            if !headers.contains_key("x-ms-source-if-match") {
+                return Ok(None);
+            }
+            return self.copy_blocks(init, dst_raw_rel, headers).await.map(Some);
+        }
         let op_id = init.op_id.clone();
         let commit_res = self
             .long_control_commit(
@@ -691,16 +701,9 @@ impl AzureBlobBackend {
         if path.nfc_path.is_root() {
             return Err(Error::invalid_path("cannot rename root directory"));
         }
-        if new_name.is_empty()
-            || new_name == "."
-            || new_name == ".."
-            || new_name.contains('/')
-            || new_name.contains('\\')
-        {
-            return Err(Error::invalid_path(format!(
-                "invalid rename target `{new_name}` (must be a single filename within the same directory)"
-            )));
-        }
+        let src_raw_rel = path.raw_path();
+        let dst_raw_rel = crate::common::objstore::rename_target(src_raw_rel, new_name)?;
+        let new_rel = RelPath::parse(&dst_raw_rel)?;
         let Some(existing) = self.stat(path).await? else {
             return Err(Error::not_found(format!(
                 "Azure blob `{}` not found",
@@ -714,13 +717,7 @@ impl AzureBlobBackend {
             )));
         }
 
-        let src_raw = path.raw_path();
-        let dst_raw_rel = match src_raw.rsplit_once('/') {
-            Some((parent, _)) => format!("{parent}/{new_name}"),
-            _ => new_name.to_string(),
-        };
-        let new_rel = RelPath::parse(&dst_raw_rel)?;
-        let src_full_key = self.inner.cfg.full_key(src_raw);
+        let src_full_key = self.inner.cfg.full_key(src_raw_rel);
         let dst_full_key = self.inner.cfg.full_key(&dst_raw_rel);
         if dst_full_key == src_full_key {
             return Ok(existing);
@@ -756,6 +753,113 @@ impl AzureBlobBackend {
             .ok_or_else(|| Error::protocol("Azure rename server_side_copy failed"))?;
         self.delete_blob_key("Azure delete renamed source", &src_full_key, Some(etag))
             .await?;
+        Ok(entry)
+    }
+}
+
+impl AzureBlobBackend {
+    async fn copy_blocks(
+        &self,
+        init: &UploadInit,
+        raw: &str,
+        mut commit: HeaderMap,
+    ) -> Result<Entry> {
+        use crate::azureblob::config::{AZURE_MAX_BLOCK_BYTES, AZURE_MAX_BLOCKS};
+        use futures::{StreamExt, TryStreamExt};
+        let size = init.total_size;
+        let width = self
+            .inner
+            .cfg
+            .block_size
+            .max(size.div_ceil(u64::from(AZURE_MAX_BLOCKS)));
+        if width > AZURE_MAX_BLOCK_BYTES {
+            return Err(Error::protocol("Azure copy exceeds block limits"));
+        }
+        let count = size.div_ceil(width) as u32;
+        let key = self.inner.cfg.full_key(raw);
+        let url = self.inner.cfg.blob_url(&key);
+        let mut source = HeaderMap::new();
+        for name in ["x-ms-copy-source", "x-ms-source-if-match"] {
+            source.insert(
+                name,
+                commit
+                    .remove(name)
+                    .ok_or_else(|| Error::protocol("missing Azure copy identity"))?,
+            );
+        }
+        let tag = format!(
+            "copy:{}:{}:{width}",
+            init.op_id,
+            init.src_etag.as_deref().unwrap_or_default()
+        );
+        let ids: Vec<_> = (0..count)
+            .map(|i| super::transfer::make_block_id_b64(&tag, i))
+            .collect();
+        // Re-stage the same versioned block IDs on retry. Only a complete ordered
+        // list makes them visible. Never delete uncommitted blocks of another writer.
+        futures::stream::iter(0..count)
+            .map(|i| {
+                let start = u64::from(i) * width;
+                let end = (start + width).min(size) - 1;
+                let block_url =
+                    append_rfc3986_query(&url, &[("comp", "block"), ("blockid", &ids[i as usize])]);
+                let mut headers = source.clone();
+                async move {
+                    headers.insert(
+                        "x-ms-source-range",
+                        HeaderValue::from_str(&format!("bytes={start}-{end}"))
+                            .map_err(|_| Error::protocol("invalid Azure range"))?,
+                    );
+                    let (status, _, _) = self
+                        .control_request(
+                            "Azure Put Block From URL",
+                            Method::PUT,
+                            &block_url,
+                            headers,
+                            Some(Bytes::new()),
+                            false,
+                        )
+                        .await?;
+                    if status != StatusCode::CREATED {
+                        return Err(Error::protocol("Azure block copy did not return Created"));
+                    }
+                    Ok::<_, Error>(())
+                }
+            })
+            .buffer_unordered(self.inner.cfg.copy_concurrency.clamp(1, 32))
+            .try_collect::<Vec<_>>()
+            .await?;
+        let body = crate::azureblob::xml::build_block_list_xml(
+            &ids.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        commit.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/xml"),
+        );
+        let commit_url = append_rfc3986_query(&url, &[("comp", "blocklist")]);
+        let (_, ack, _) = self
+            .long_control_commit(
+                "Azure copy PutBlockList",
+                &commit_url,
+                commit,
+                Bytes::from(body),
+                false,
+                |e| self.reconcile_commit_by_op_id(&key, &init.op_id, Some(size), false, e),
+            )
+            .await?;
+        let head = self
+            .head_blob(&key)
+            .await?
+            .ok_or_else(|| Error::conflict("Azure block copy disappeared"))?;
+        if copy_header(&head, HDR_META_OP_ID)? != init.op_id
+            || copy_header(&head, "etag")? != copy_header(&ack, "etag")?
+        {
+            return Err(Error::conflict("Azure block copy was replaced"));
+        }
+        let entry = self.headers_to_entry(raw, &head)?;
+        if entry.kind != EntryKind::File || entry.size != size {
+            return Err(Error::integrity("Azure block copy size mismatch"));
+        }
         Ok(entry)
     }
 }

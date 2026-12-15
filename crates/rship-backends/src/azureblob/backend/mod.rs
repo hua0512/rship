@@ -844,6 +844,9 @@ impl StorageBackend for AzureBlobBackend {
         self.list_stream_impl(prefix, recursive).await
     }
 
+    fn ordered_wire_path<'a>(&self, raw: &'a str) -> std::borrow::Cow<'a, str> {
+        crate::common::wire::Wire::Azure.ordered_path(raw)
+    }
     async fn list_ordered_page(
         &self,
         prefix: &RelPath,

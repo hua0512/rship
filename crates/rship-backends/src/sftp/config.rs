@@ -72,6 +72,9 @@ impl std::fmt::Debug for SftpAuth {
 #[derive(Debug, Clone)]
 pub struct SftpConfig {
     pub remote_name: String,
+    pub copy_is_hardlink: bool,
+    pub disable_hashcheck: bool,
+
     pub host: String,
     pub port: u16,
     pub user: String,
@@ -87,6 +90,15 @@ pub struct SftpConfig {
 }
 
 impl SftpConfig {
+    pub fn with_copy_is_hardlink(mut self, value: bool) -> Self {
+        self.copy_is_hardlink = value;
+        self
+    }
+    pub fn with_disable_hashcheck(mut self, value: bool) -> Self {
+        self.disable_hashcheck = value;
+        self
+    }
+
     pub fn new(
         remote_name: impl Into<String>,
         host: impl Into<String>,
@@ -95,6 +107,9 @@ impl SftpConfig {
     ) -> Self {
         Self {
             remote_name: remote_name.into(),
+            copy_is_hardlink: false,
+            disable_hashcheck: true,
+
             host: host.into(),
             port: 22,
             user: user.into(),

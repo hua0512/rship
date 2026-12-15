@@ -214,7 +214,8 @@ impl GcsBackend {
                     let Some(rel_raw) = this.inner.cfg.strip_prefix(&pfx) else {
                         continue;
                     };
-                    let trimmed = rel_raw.trim_end_matches('/');
+                    let decoded = crate::common::wire::Wire::Gcs.decode(rel_raw);
+                    let trimmed = decoded.trim_end_matches('/');
                     if trimmed.is_empty() {
                         continue;
                     }
@@ -372,7 +373,7 @@ impl GcsBackend {
     }
 
     pub(super) async fn mkdir_impl(&self, path: &RelPath) -> Result<()> {
-        if path.is_root() {
+        if path.is_root() || !self.inner.cfg.directory_markers {
             return Ok(());
         }
         let marker_key = format!(
@@ -491,6 +492,9 @@ impl GcsBackend {
             return Err(Error::directory_not_empty(format!(
                 "GCS object {marker} contains data"
             )));
+        }
+        if !self.inner.cfg.directory_markers {
+            return Ok(());
         }
         let generation = obj
             .generation
@@ -716,7 +720,7 @@ impl GcsBackend {
         let Some((src_bucket, src_pfx)) = self.parse_src_bucket_and_prefix(src_endpoint) else {
             return Ok(None);
         };
-        let src_raw = src_path.raw_path();
+        let src_raw = crate::common::wire::Wire::Gcs.encode(src_path.raw_path());
         let src_full_key = if src_pfx.is_empty() {
             src_raw.to_string()
         } else {
@@ -738,31 +742,14 @@ impl GcsBackend {
         if path.nfc_path.is_root() {
             return Err(Error::invalid_path("cannot rename GCS root path"));
         }
-        if new_name.is_empty()
-            || new_name == "."
-            || new_name == ".."
-            || new_name.contains('/')
-            || new_name.contains('\\')
-        {
-            return Err(Error::invalid_path(format!(
-                "invalid rename target `{new_name}` (must be a single filename within the same directory)"
-            )));
-        }
+        let src_raw_rel = path.raw_path();
+        let dst_raw_rel = crate::common::objstore::rename_target(src_raw_rel, new_name)?;
+        let new_rel = RelPath::parse(&dst_raw_rel)?;
         if path.kind == Some(EntryKind::Directory) {
             return Err(Error::unsupported(
                 "GCS does not support renaming directories",
             ));
         }
-
-        let src_raw_rel = path.raw_path().trim_end_matches('/');
-        if src_raw_rel.is_empty() {
-            return Err(Error::invalid_path("cannot rename empty GCS path"));
-        }
-        let dst_raw_rel = match src_raw_rel.rsplit_once('/') {
-            Some((parent_raw, _)) => format!("{parent_raw}/{new_name}"),
-            _ => new_name.to_string(),
-        };
-        let new_rel = RelPath::parse(&dst_raw_rel)?;
 
         let Some(existing) = self.stat_impl(path).await? else {
             return Err(Error::not_found(format!(

@@ -236,6 +236,7 @@ fn classify_dropbox_op(path: &str) -> Option<&'static str> {
         "/2/files/download" => Some("download"),
         "/2/files/upload_session/start" => Some("upload_session_start"),
         "/2/files/upload_session/append_v2" => Some("upload_session_append_v2"),
+        "/2/files/upload_session/finish_batch_v2" => Some("finish_batch"),
         "/2/files/upload_session/finish" => Some("upload_session_finish"),
         _ => None,
     }
@@ -814,6 +815,9 @@ fn execute_dropbox_request(
             let sid = arg["cursor"]["session_id"].as_str().unwrap_or("");
             let offset = arg["cursor"]["offset"].as_u64().unwrap_or(0) as usize;
             let mut g = st.lock().unwrap();
+            if arg["close"] == true {
+                g.seen_upload_args.push(arg.clone());
+            }
             let Some(sess) = g.sessions.get_mut(sid) else {
                 return json_resp(
                     StatusCode::CONFLICT,
@@ -831,6 +835,43 @@ fn execute_dropbox_request(
             }
             sess.data.extend_from_slice(&body);
             (StatusCode::OK, b"null".to_vec()).into_response()
+        }
+        "/2/files/upload_session/finish_batch_v2" => {
+            let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let mut g = st.lock().unwrap();
+            g.seen_upload_args.push(req.clone());
+            let mut entries = vec![];
+            for arg in req["entries"].as_array().unwrap() {
+                let path = arg["commit"]["path"].as_str().unwrap();
+                let sid = arg["cursor"]["session_id"].as_str().unwrap();
+                let Some(session) = g.sessions.remove(sid) else {
+                    entries.push(
+                        serde_json::json!({".tag":"failure","failure":{".tag":"lookup_failed"}}),
+                    );
+                    continue;
+                };
+                let data = session.data;
+                assert_eq!(data.len() as u64, arg["cursor"]["offset"].as_u64().unwrap());
+                if path == "/bad" {
+                    entries.push(serde_json::json!({".tag":"failure","failure":{".tag":"path"}}));
+                    continue;
+                }
+                let e = MockEntry {
+                    id: g.alloc_id("id:file"),
+                    path: path.into(),
+                    is_folder: false,
+                    data,
+                    rev: g.alloc_id("rev"),
+                    client_modified: arg["commit"]["client_modified"].as_str().unwrap().into(),
+                };
+                let mut meta = MockDropboxState::file_metadata(&e);
+                if path == "/corrupt" {
+                    meta["content_hash"] = "0".repeat(64).into();
+                }
+                entries.push(serde_json::json!({".tag":"success","success":meta}));
+                g.entries.insert(MockDropboxState::key(path), e);
+            }
+            json_resp(StatusCode::OK, serde_json::json!({"entries":entries}))
         }
         "/2/files/upload_session/finish" => {
             let arg = match parse_api_arg(headers) {
@@ -911,6 +952,19 @@ pub(crate) async fn spawn_mock_dropbox() -> (String, Arc<Mutex<MockDropboxState>
 
 pub(crate) fn make_backend(base_url: &str) -> Arc<DropboxBackend> {
     let mut cfg = DropboxConfig::new("dropbox-test");
+    cfg.api_base_url = format!("{base_url}/2");
+    cfg.content_base_url = format!("{base_url}/2");
+    cfg.chunk_align_override = Some(64 * 1024);
+    cfg.default_chunk_size = 64 * 1024;
+    let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+    let auth = Arc::new(StaticBearerAuth::new("dropbox-test", "dbx-test-token"));
+    Arc::new(DropboxBackend::new(cfg, auth, transport).unwrap())
+}
+pub(crate) fn batch_backend(base_url: &str) -> Arc<DropboxBackend> {
+    let mut cfg = DropboxConfig::new("dropbox-test");
+    cfg.batch_mode = "sync".into();
+    cfg.batch_size = 2;
+    cfg.batch_timeout_ms = 150;
     cfg.api_base_url = format!("{base_url}/2");
     cfg.content_base_url = format!("{base_url}/2");
     cfg.chunk_align_override = Some(64 * 1024);

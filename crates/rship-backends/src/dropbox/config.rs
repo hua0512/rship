@@ -22,6 +22,10 @@ pub const DEFAULT_DROPBOX_CHUNK_SIZE: u64 = 12 * DROPBOX_CHUNK_ALIGN_BYTES;
 #[derive(Debug, Clone)]
 pub struct DropboxConfig {
     pub remote_name: String,
+    pub batch_mode: String,
+    pub batch_size: usize,
+    pub batch_timeout_ms: u64,
+
     pub api_base_url: String,
     pub content_base_url: String,
     pub auth_url: String,
@@ -46,9 +50,26 @@ pub struct DropboxConfig {
 }
 
 impl DropboxConfig {
+    pub fn with_batch_mode(mut self, value: String) -> Self {
+        self.batch_mode = value;
+        self
+    }
+    pub fn with_batch_size(mut self, value: usize) -> Self {
+        self.batch_size = value;
+        self
+    }
+    pub fn with_batch_timeout_ms(mut self, value: u64) -> Self {
+        self.batch_timeout_ms = value;
+        self
+    }
+
     pub fn new(remote_name: impl Into<String>) -> Self {
         Self {
             remote_name: remote_name.into(),
+            batch_mode: "off".into(),
+            batch_size: 0,
+            batch_timeout_ms: 0,
+
             api_base_url: DEFAULT_DROPBOX_API_URL.to_string(),
             content_base_url: DEFAULT_DROPBOX_CONTENT_URL.to_string(),
             auth_url: DEFAULT_DROPBOX_AUTH_URL.to_string(),
@@ -115,7 +136,7 @@ impl DropboxConfig {
     /// trailing spaces are preserved verbatim.
     pub fn api_path(&self, rel: &str) -> String {
         let base = self.root_path.trim_matches('/');
-        let sub = rel.trim_matches('/');
+        let sub = crate::common::wire::Wire::Dropbox.encode(rel.trim_matches('/'));
         match (base.is_empty(), sub.is_empty()) {
             (true, true) => String::new(),
             (true, false) => format!("/{sub}"),
@@ -135,11 +156,11 @@ mod tests {
         assert_eq!(cfg.api_path(""), "");
         assert_eq!(cfg.api_path("/"), "");
         assert_eq!(cfg.api_path(" leading.txt"), "/ leading.txt");
-        assert_eq!(cfg.api_path("trailing.txt "), "/trailing.txt ");
-        assert_eq!(cfg.api_path(" dir / file .txt "), "/ dir / file .txt ");
+        assert_eq!(cfg.api_path("trailing.txt "), "/trailing.txt␠");
+        assert_eq!(cfg.api_path(" dir / file .txt "), "/ dir␠/ file .txt␠");
 
         let rooted = cfg.with_root_path("/ backups /");
         assert_eq!(rooted.api_path(""), "/ backups ");
-        assert_eq!(rooted.api_path(" file.txt "), "/ backups / file.txt ");
+        assert_eq!(rooted.api_path(" file.txt "), "/ backups / file.txt␠");
     }
 }

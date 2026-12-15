@@ -28,11 +28,6 @@ pub mod google_sa;
     feature = "azureblob"
 ))]
 pub mod http;
-#[cfg(any(
-    feature = "gdrive",
-    feature = "sftp",
-    all(feature = "local", not(windows))
-))]
 pub(crate) mod names;
 #[cfg(any(
     feature = "s3",
@@ -52,6 +47,7 @@ pub mod objstore;
     feature = "sftp"
 ))]
 pub mod reconcile;
+pub(crate) mod wire;
 #[cfg(any(feature = "s3", feature = "webdav", feature = "azureblob"))]
 pub mod xml;
 

@@ -416,6 +416,17 @@ pub struct LocalAuthArgs {
 #[derive(Debug, Default, Args)]
 #[cfg_attr(not(feature = "backend-gdrive"), allow(dead_code))]
 pub struct GdriveAuthArgs {
+    /// Upload cutoff in bytes.
+    #[arg(long)]
+    pub upload_cutoff: Option<u64>,
+    /// Chunk size in bytes.
+    #[arg(long)]
+    pub chunk_size: Option<u64>,
+    #[arg(long)]
+    pub skip_gdocs: Option<bool>,
+    #[arg(long)]
+    pub export_formats: Option<String>,
+
     /// Logical remote name (e.g. `gdrive`, `work-drive`)
     pub remote: Option<String>,
     /// User-owned Google Cloud OAuth 2.0 Desktop client_id
@@ -562,6 +573,9 @@ pub struct WebdavAuthArgs {
         hide_short_help = true
     )]
     pub bearer_token_file: Option<PathBuf>,
+    /// Nextcloud chunk size in bytes. Zero disables chunking.
+    #[arg(long)]
+    pub nextcloud_chunk_size: Option<u64>,
     /// Optional explicit Nextcloud/OwnCloud chunked v2 upload root URL
     #[arg(long)]
     pub chunked_upload_root: Option<String>,
@@ -570,6 +584,11 @@ pub struct WebdavAuthArgs {
 #[derive(Debug, Default, Args)]
 #[cfg_attr(not(feature = "backend-sftp"), allow(dead_code))]
 pub struct SftpAuthArgs {
+    #[arg(long)]
+    pub copy_is_hardlink: Option<bool>,
+    #[arg(long)]
+    pub disable_hashcheck: Option<bool>,
+
     /// Logical remote name (e.g. `vps`, `nas-ssh`)
     pub remote: Option<String>,
     #[arg(long)]
@@ -621,6 +640,28 @@ pub struct SftpAuthArgs {
 #[derive(Debug, Default, Args)]
 #[cfg_attr(not(feature = "backend-s3"), allow(dead_code))]
 pub struct S3AuthArgs {
+    /// Copy cutoff in bytes.
+    #[arg(long)]
+    pub copy_cutoff: Option<u64>,
+    /// Upload cutoff in bytes.
+    #[arg(long)]
+    pub upload_cutoff: Option<u64>,
+    /// Chunk size in bytes.
+    #[arg(long)]
+    pub chunk_size: Option<u64>,
+    #[arg(long)]
+    pub directory_markers: Option<bool>,
+    /// Ask S3 for URL-encoded object keys.
+    #[arg(long)]
+    pub list_url_encode: Option<bool>,
+    /// Accept S3 requester charges for bucket requests.
+    #[arg(long)]
+    pub requester_pays: Option<bool>,
+    #[arg(long)]
+    pub list_version: Option<u8>,
+    #[arg(long)]
+    pub list_chunk: Option<u32>,
+
     /// Logical remote name (e.g. `r2`, `aws-backups`, `minio`)
     pub remote: Option<String>,
     /// Provider profile: aws, r2, minio, oss, b2, wasabi, digitalocean, cos, tigris, scaleway, hetzner, generic
@@ -702,6 +743,16 @@ pub struct S3AuthArgs {
 #[derive(Debug, Default, Args)]
 #[cfg_attr(not(feature = "backend-dropbox"), allow(dead_code))]
 pub struct DropboxAuthArgs {
+    /// Chunk size in bytes.
+    #[arg(long)]
+    pub chunk_size: Option<u64>,
+    #[arg(long)]
+    pub batch_mode: Option<String>,
+    #[arg(long)]
+    pub batch_size: Option<usize>,
+    #[arg(long)]
+    pub batch_timeout_ms: Option<u64>,
+
     /// Logical remote name (e.g. `dropbox`, `work-dbx`)
     pub remote: Option<String>,
     /// Dropbox App Key (`client_id`)
@@ -752,6 +803,9 @@ pub struct DropboxAuthArgs {
 #[derive(Debug, Default, Args)]
 #[cfg_attr(not(feature = "backend-gcs"), allow(dead_code))]
 pub struct GcsAuthArgs {
+    #[arg(long)]
+    pub directory_markers: Option<bool>,
+
     /// Logical remote name (e.g. `gcs`, `gcp-archive`)
     pub remote: Option<String>,
     /// Default GCS bucket name (optional; if omitted, pass `remote:bucket/path`)
@@ -826,6 +880,14 @@ pub struct GcsAuthArgs {
 #[derive(Debug, Default, Args)]
 #[cfg_attr(not(feature = "backend-azureblob"), allow(dead_code))]
 pub struct AzureblobAuthArgs {
+    /// Chunk size in bytes.
+    #[arg(long)]
+    pub chunk_size: Option<u64>,
+    #[arg(long)]
+    pub copy_cutoff: Option<u64>,
+    #[arg(long)]
+    pub copy_concurrency: Option<usize>,
+
     /// Logical remote name (e.g. `azure`, `az-backups`)
     pub remote: Option<String>,
     /// Azure Storage Account name (optional when `--sas-url` or `--use-emulator` is provided)

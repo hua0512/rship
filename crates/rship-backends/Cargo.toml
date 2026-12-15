@@ -29,6 +29,7 @@ local = [
     "dep:windows-sys",
 ]
 gdrive = [
+    "dep:hex",
     "dep:base64",
     "dep:http",
     "dep:reqwest",

@@ -161,10 +161,7 @@ async fn concurrent_large_encrypted_uploads_bound_pipeline_slots_and_release_cle
     let rep = engine.run(&cfg, idx).await.unwrap();
     assert!(rep.errors.is_empty(), "{:?}", rep.errors);
     assert_eq!(rep.files_transferred, 16);
-    assert_eq!(
-        encrypt_pipeline_slots().available_permits(),
-        MAX_GLOBAL_ENCRYPT_PIPELINES
-    );
+    super::assert_pipeline_slots_released().await;
 
     // Spot-check first and last files decrypt bit-exact.
     for idx in [0u8, 15u8] {

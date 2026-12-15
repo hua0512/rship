@@ -43,10 +43,22 @@ pub(super) async fn handle_auth(
         ctx,
     )?;
 
-    let existing = match wiz.ctx.app_cfg.remotes.get(&wiz.remote) {
+    let mut existing = match wiz.ctx.app_cfg.remotes.get(&wiz.remote) {
         Some(RemoteConfig::Dropbox(d)) => (**d).clone(),
         _ => DropboxRemoteConfig::default(),
     };
+    if args.chunk_size.is_some() {
+        existing.chunk_size = args.chunk_size;
+    }
+    if args.batch_mode.is_some() {
+        existing.batch_mode = args.batch_mode.clone();
+    }
+    if args.batch_size.is_some() {
+        existing.batch_size = args.batch_size;
+    }
+    if args.batch_timeout_ms.is_some() {
+        existing.batch_timeout_ms = args.batch_timeout_ms;
+    }
 
     wiz.section(
         &format!("Configure Dropbox remote `{}`", wiz.remote),

@@ -253,3 +253,58 @@ async fn in_order_block_upload_rejects_a_source_md5_mismatch_before_commit() {
             .contains_key("mismatch/blob.bin")
     );
 }
+
+#[tokio::test]
+async fn parity_azure_block_copy() {
+    let (url, key, state) = spawn_mock_azure().await;
+    let mut cfg =
+        AzureBlobConfig::new("blocks", TEST_ACCOUNT, "test-container").with_copy_cutoff(1);
+    cfg.endpoint = Some(url);
+    cfg.block_size = 4;
+    let b = AzureBlobBackend::new(
+        cfg,
+        AzureAuth::shared_key(TEST_ACCOUNT, &key).unwrap(),
+        HttpTransport::new(TransportConfig::default()).unwrap(),
+        None,
+    )
+    .unwrap();
+    let src = RelPath::parse("src").unwrap();
+    let e = b
+        .put_single_shot(
+            &init_for(&src, 11, "src-put", vec![]),
+            Box::pin(futures::stream::once(async {
+                Ok(Bytes::from_static(b"hello-copy!"))
+            })),
+        )
+        .await
+        .unwrap();
+    let mut init = init_for(&RelPath::parse("copy").unwrap(), 11, "blocks-copy", vec![]);
+    let path = BackendPath::from_rel(src);
+    init.src_etag = None;
+    assert!(
+        b.server_side_copy(&b.endpoint_identity(), &path, &init)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(state.lock().unwrap().put_block_list_calls, 0);
+    init.src_etag = e.etag;
+    let faults = state.lock().unwrap().fault_injector();
+    faults.push("PutBlockList", InjectedFault::commit_then_reset());
+    let copied = b
+        .server_side_copy(&b.endpoint_identity(), &path, &init)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(copied.size, 11);
+    assert_eq!(state.lock().unwrap().put_block_list_calls, 1);
+    assert_eq!(state.lock().unwrap().blobs["copy"].data, b"hello-copy!");
+    init.src_etag = Some("\"stale\"".into());
+    init.dst_path = RelPath::parse("stale").unwrap();
+    assert!(
+        b.server_side_copy(&b.endpoint_identity(), &path, &init)
+            .await
+            .is_err()
+    );
+    assert!(!state.lock().unwrap().blobs.contains_key("stale"));
+}

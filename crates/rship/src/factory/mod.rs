@@ -445,7 +445,19 @@ pub fn resolve_file_target_path(
             }
             let cfg = RemoteConfig::local(parent);
             let (backend, _) = build_remote_backend("local", &cfg, RelPath::root(), ctx)?;
-            Ok((backend, RelPath::parse(file_name)?))
+            // Direct Windows paths follow Win32 alias rules. Normalise before
+            // comparing identities, so moving "x" to "x." cannot delete x.
+            #[cfg(windows)]
+            let file_name = if path.as_os_str().to_string_lossy().starts_with(r"\\?\") {
+                file_name
+            } else {
+                file_name.trim_end_matches([' ', '.'])
+            };
+            #[cfg(windows)]
+            let leaf = rship_backends::local::windows_file_path(file_name)?;
+            #[cfg(not(windows))]
+            let leaf = RelPath::parse(file_name)?;
+            Ok((backend, leaf))
         }
         TargetPath::Remote { .. } => {
             let (backend, rel) = resolve_target_path(target, ctx)?;
@@ -848,6 +860,22 @@ fn build_gdrive(
     cfg.use_trash_on_delete = rcfg.use_trash.unwrap_or(true);
     cfg.shared_with_me = rcfg.shared_with_me.unwrap_or(false);
     cfg.trashed_only = rcfg.trashed_only.unwrap_or(false);
+    if let Some(value) = rcfg.upload_cutoff {
+        cfg.single_shot_max_bytes = value;
+    }
+    if rcfg.chunk_size == Some(0) {
+        return Err(Error::config("chunk_size must be positive"));
+    }
+    if let Some(value) = rcfg.chunk_size {
+        cfg.default_chunk_size = value;
+    }
+    if let Some(value) = &rcfg.skip_gdocs {
+        cfg.skip_gdocs = *value;
+    }
+    if let Some(value) = &rcfg.export_formats {
+        cfg.export_formats = value.clone();
+    }
+
     let resolved_cache = resolve_gdrive_metadata_cache(
         ctx.allow_changes_feed,
         ctx.runtime_options.metadata_cache,
@@ -1061,7 +1089,32 @@ fn build_s3_config(
         cfg.region = r.clone();
     }
     cfg.endpoint = rcfg.endpoint.clone();
-    cfg.force_path_style = rcfg.force_path_style;
+    let listing_defaults = S3Provider::listing_defaults(&rcfg.provider);
+    cfg.force_path_style = rcfg
+        .force_path_style
+        .or_else(|| listing_defaults.map(|d| d.1));
+    cfg.list_url_encode = rcfg
+        .list_url_encode
+        .or_else(|| listing_defaults.map(|d| d.2))
+        .unwrap_or(cfg.list_url_encode);
+    cfg.requester_pays = rcfg.requester_pays.unwrap_or(false);
+    if let Some((version, _, _)) = listing_defaults {
+        cfg.list_version = version;
+    }
+    cfg.max_single_copy_bytes = rcfg.copy_cutoff;
+    cfg.single_shot_max_bytes = rcfg.upload_cutoff;
+    if rcfg.chunk_size == Some(0) {
+        return Err(Error::config("chunk_size must be positive"));
+    }
+    cfg.default_chunk_size = rcfg.chunk_size;
+    cfg.directory_markers = rcfg.directory_markers.unwrap_or(true);
+    if let Some(value) = &rcfg.list_version {
+        cfg.list_version = *value;
+    }
+    if let Some(value) = &rcfg.list_chunk {
+        cfg.list_chunk = *value;
+    }
+
     if let Some(mode) = &rcfg.payload_signing {
         cfg.payload_signing = PayloadSigningMode::parse(mode).ok_or_else(|| {
             Error::config(format!(
@@ -1219,6 +1272,10 @@ fn build_webdav(
         })?;
     }
     cfg.chunked_upload_root = rcfg.chunked_upload_root.clone();
+    if let Some(size) = rcfg.nextcloud_chunk_size {
+        cfg.default_chunk_size = Some(size);
+        cfg.single_shot_max_bytes = Some(size);
+    }
     cfg.quota_group = rcfg
         .quota_group
         .as_deref()
@@ -1281,6 +1338,13 @@ fn build_sftp(
         )));
     };
     let mut cfg = SftpConfig::new(remote, &rcfg.host, &rcfg.user, auth);
+    if let Some(value) = &rcfg.copy_is_hardlink {
+        cfg.copy_is_hardlink = *value;
+    }
+    if let Some(value) = &rcfg.disable_hashcheck {
+        cfg.disable_hashcheck = *value;
+    }
+
     #[cfg(feature = "http")]
     if let Some(t) = ctx.transport {
         cfg.connect_timeout = t.config().connect_timeout;
@@ -1326,6 +1390,22 @@ fn build_dropbox(
         cfg.root_path = v.clone();
     }
     cfg.root_namespace = rcfg.root_namespace.clone();
+    if rcfg.chunk_size == Some(0) {
+        return Err(Error::config("chunk_size must be positive"));
+    }
+    if let Some(value) = rcfg.chunk_size {
+        cfg.default_chunk_size = value;
+    }
+    if let Some(value) = &rcfg.batch_mode {
+        cfg.batch_mode = value.clone();
+    }
+    if let Some(value) = &rcfg.batch_size {
+        cfg.batch_size = *value;
+    }
+    if let Some(value) = &rcfg.batch_timeout_ms {
+        cfg.batch_timeout_ms = *value;
+    }
+
     cfg.impersonate = rcfg.impersonate.clone();
     if let Some(sf) = rcfg.shared_folders {
         cfg.shared_folders = sf;
@@ -1421,6 +1501,8 @@ fn build_gcs(
         cfg.scope = rship_backends::gcs::resolve_gcs_scope(v);
     }
     cfg.anonymous = rcfg.anonymous.unwrap_or(false);
+    cfg.directory_markers = rcfg.directory_markers.unwrap_or(true);
+
     cfg.quota_group = rcfg
         .quota_group
         .as_deref()
@@ -1545,6 +1627,19 @@ fn build_azureblob(
         .or_else(|| sas_meta.and_then(|m| m.account.clone()))
         .unwrap_or_else(|| "azure".to_string());
     let mut cfg = AzureBlobConfig::new(remote, account.clone(), container);
+    if rcfg.chunk_size == Some(0) {
+        return Err(Error::config("chunk_size must be positive"));
+    }
+    if let Some(value) = rcfg.chunk_size {
+        cfg.block_size = value;
+    }
+    if let Some(value) = &rcfg.copy_cutoff {
+        cfg.copy_cutoff = *value;
+    }
+    if let Some(value) = &rcfg.copy_concurrency {
+        cfg.copy_concurrency = *value;
+    }
+
     if let Some(p) = &rcfg.prefix {
         cfg.prefix = p.clone();
     }

@@ -544,6 +544,31 @@ fn execute_azure_request(
                 g.seen_put_block_content_md5
                     .push(req_md5.trim().to_string());
             }
+            let copied = if let Some(source) = headers.get("x-ms-copy-source") {
+                let parsed = url::Url::parse(source.to_str().unwrap()).unwrap();
+                let src =
+                    &g.blobs[&pct_decode(parsed.path().strip_prefix("/test-container/").unwrap())];
+                if headers["x-ms-source-if-match"] != src.etag {
+                    return azure_err(
+                        StatusCode::PRECONDITION_FAILED,
+                        "SourceConditionNotMet",
+                        "source changed",
+                    );
+                }
+                let (start, end) = headers["x-ms-source-range"]
+                    .to_str()
+                    .unwrap()
+                    .strip_prefix("bytes=")
+                    .unwrap()
+                    .split_once('-')
+                    .unwrap();
+                let slice =
+                    &src.data[start.parse::<usize>().unwrap()..=end.parse::<usize>().unwrap()];
+                assert!(slice.len() <= 4);
+                slice.to_vec()
+            } else {
+                body.to_vec()
+            };
             let map = g.uncommitted.entry(blob_name).or_default();
             // Enforce Azure's equal block ID length constraint!
             if let Some(first_id) = map.keys().next() {
@@ -556,7 +581,7 @@ fn execute_azure_request(
                     );
                 }
             }
-            map.insert(block_id, body.to_vec());
+            map.insert(block_id, copied);
             let req_had_md5 = headers.contains_key("content-md5");
             let corrupt = if g.corrupt_put_block_md5_once {
                 g.corrupt_put_block_md5_once = false;

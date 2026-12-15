@@ -24,6 +24,9 @@ pub const GDRIVE_DEFAULT_L1_VALIDATION_TTL: Duration = Duration::from_secs(60);
 #[non_exhaustive]
 pub struct GdriveConfig {
     pub remote_name: String,
+    pub skip_gdocs: bool,
+    pub export_formats: String,
+
     pub api_base_url: String,
     pub upload_base_url: String,
     pub token_url: String,
@@ -85,9 +88,21 @@ pub struct GdriveConfig {
 }
 
 impl GdriveConfig {
+    pub fn with_skip_gdocs(mut self, value: bool) -> Self {
+        self.skip_gdocs = value;
+        self
+    }
+    pub fn with_export_formats(mut self, value: String) -> Self {
+        self.export_formats = value;
+        self
+    }
+
     pub fn new(remote_name: impl Into<String>) -> Self {
         Self {
             remote_name: remote_name.into(),
+            skip_gdocs: false,
+            export_formats: "docx,xlsx,pptx,svg".into(),
+
             api_base_url: DEFAULT_API_BASE_URL.to_string(),
             upload_base_url: DEFAULT_UPLOAD_BASE_URL.to_string(),
             token_url: DEFAULT_TOKEN_URL.to_string(),

@@ -85,7 +85,12 @@ pub fn cmp_merge_key(a_path: &str, a_is_dir: bool, b_path: &str, b_is_dir: bool)
 /// Wire key representation of an [`Entry`] (retaining trailing `'/'` on directory markers).
 #[inline]
 pub fn entry_wire_key(entry: &Entry) -> String {
-    let raw = entry.raw_path();
+    key_for_path(entry, entry.raw_path())
+}
+pub(super) fn provider_key(backend: &dyn StorageBackend, entry: &Entry) -> String {
+    key_for_path(entry, &backend.ordered_wire_path(entry.raw_path()))
+}
+fn key_for_path(entry: &Entry, raw: &str) -> String {
     if entry.kind == EntryKind::Directory {
         let mut s = String::with_capacity(raw.len() + 1);
         s.push_str(raw);
@@ -450,7 +455,7 @@ impl OrderedRangeStream {
         let mut last_pruned_jump: Option<String> = None;
 
         for e in page1.entries {
-            let wk = entry_wire_key(&e);
+            let wk = provider_key(backend.as_ref(), &e);
             if let Some(ref sa) = fallback_skip_lte
                 && wk.as_str() <= sa.as_str()
             {
@@ -461,6 +466,7 @@ impl OrderedRangeStream {
             }
             if let Some(ref p) = dir_pruner
                 && let Some(pruned_pfx) = find_pruned_dir_prefix(&e, p)
+                    .map(|path| backend.ordered_wire_path(&path).into_owned())
             {
                 let jump = format!("{pruned_pfx}{DIR_JUMP_SENTINEL}");
                 if wk < jump {
@@ -636,7 +642,7 @@ impl OrderedRangeStream {
         loop {
             if let Some(e) = self.current_page.pop_front() {
                 if let Some(ref sa) = self.skip_lte {
-                    if entry_wire_key(&e).as_str() <= sa.as_str() {
+                    if provider_key(self.backend.as_ref(), &e).as_str() <= sa.as_str() {
                         continue;
                     }
                     self.skip_lte = None;
@@ -747,7 +753,7 @@ fn spawn_shard_worker(
                 let mut b = bounds_task.lock().expect("ShardBounds mutex poisoned");
                 let cur_upper = b.upper_inclusive.clone();
                 for e in page.entries {
-                    let wk = entry_wire_key(&e);
+                    let wk = provider_key(backend.as_ref(), &e);
                     if let Some(ref u) = cur_upper
                         && wk.as_str() > u.as_str()
                     {
@@ -757,6 +763,7 @@ fn spawn_shard_worker(
                     last_kept_wire = wk;
                     if let Some(ref p) = dir_pruner
                         && let Some(pruned_pfx) = find_pruned_dir_prefix(&e, p)
+                            .map(|path| backend.ordered_wire_path(&path).into_owned())
                     {
                         let jump = format!("{pruned_pfx}{DIR_JUMP_SENTINEL}");
                         if last_kept_wire < jump {
@@ -899,7 +906,7 @@ impl CanonicalSideReader {
             .chain(self.raw_peek.iter())
             .chain(self.late_contractions.iter())
         {
-            let wk = entry_wire_key(e);
+            let wk = provider_key(self.stream.backend.as_ref(), e);
             if min_wk.as_deref().is_none_or(|cur| wk.as_str() < cur) {
                 min_wk = Some(wk);
             }
@@ -915,7 +922,7 @@ impl CanonicalSideReader {
             if let Some(front_key) = self.deferred.keys().next()
                 && let Some(ref peek) = self.raw_peek
                 && cmp_merge_key(
-                    peek.raw_path(),
+                    &self.stream.backend.ordered_wire_path(peek.raw_path()),
                     peek.kind == EntryKind::Directory,
                     &front_key.0,
                     true,
@@ -943,7 +950,7 @@ impl CanonicalSideReader {
                 if let Some(front_key) = self.deferred.keys().next()
                     && let Some(ref peek) = self.raw_peek
                     && cmp_merge_key(
-                        peek.raw_path(),
+                        &self.stream.backend.ordered_wire_path(peek.raw_path()),
                         peek.kind == EntryKind::Directory,
                         &front_key.0,
                         true,
@@ -955,7 +962,8 @@ impl CanonicalSideReader {
 
             let e = self.raw_peek.take().expect("raw_peek populated above");
 
-            let is_nfd = e.has_distinct_raw_path();
+            let physical = self.stream.backend.ordered_wire_path(e.raw_path());
+            let is_nfd = e.has_distinct_raw_path() || physical != e.raw_path();
             let cur_key = SlashMergeKey(e.nfc_path.as_str().to_string());
 
             // 1. Bounded NFD duplicate tracking (check `contains` before `insert`).
@@ -991,12 +999,8 @@ impl CanonicalSideReader {
             // 2. Rare Unicode singleton/compatibility contractions (`raw > nfc/`, e.g.
             //    Kelvin `U+212A` -> `'K'`, CJK compat ideographs): reconcile at EOF via
             //    targeted `stat` instead of falsely dropping as a collision.
-            let wire_vs_slash = cmp_merge_key(
-                e.raw_path(),
-                e.kind == EntryKind::Directory,
-                &cur_key.0,
-                true,
-            );
+            let wire_vs_slash =
+                cmp_merge_key(&physical, e.kind == EntryKind::Directory, &cur_key.0, true);
             if is_nfd
                 && wire_vs_slash == Ordering::Greater
                 && self

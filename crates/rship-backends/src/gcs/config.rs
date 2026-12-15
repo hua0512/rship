@@ -18,6 +18,8 @@ pub const DEFAULT_GCS_SINGLE_SHOT_MAX: u64 = 8 * 1024 * 1024;
 #[derive(Debug, Clone)]
 pub struct GcsConfig {
     pub remote_name: String,
+    pub directory_markers: bool,
+
     pub bucket: String,
     pub prefix: String,
     pub project_number: Option<String>,
@@ -39,9 +41,16 @@ pub struct GcsConfig {
 }
 
 impl GcsConfig {
+    pub fn with_directory_markers(mut self, value: bool) -> Self {
+        self.directory_markers = value;
+        self
+    }
+
     pub fn new(remote_name: impl Into<String>, bucket: impl Into<String>) -> Self {
         Self {
             remote_name: remote_name.into(),
+            directory_markers: false,
+
             bucket: bucket.into(),
             prefix: String::new(),
             project_number: None,
@@ -106,7 +115,7 @@ impl GcsConfig {
     /// Join `self.prefix` and a relative object key into the full bucket object name.
     pub fn full_key(&self, rel: &str) -> String {
         // A leading slash in a listed raw key is object data (e.g. "p//x" under "p/").
-        self.normalized_prefix() + rel
+        self.normalized_prefix() + &crate::common::wire::Wire::Gcs.encode(rel)
     }
 
     /// Strip `self.prefix` from a full bucket object name, returning `None` if outside prefix.

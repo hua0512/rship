@@ -42,7 +42,7 @@ pub use transfer::parse_expected_range_start;
 struct GraphItem {
     #[serde(default)]
     id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "decode_graph_name")]
     name: String,
     #[serde(default)]
     size: Option<u64>,
@@ -883,7 +883,7 @@ fn classify_graph_status(
 }
 
 fn encode_graph_path(path: &str) -> String {
-    crate::common::http::percent_encode_path(path)
+    crate::common::http::percent_encode_path(&crate::common::wire::Wire::OneDrive.encode(path))
 }
 
 #[async_trait]
@@ -1037,6 +1037,13 @@ impl StorageBackend for OnedriveBackend {
     async fn rename(&self, path: &BackendPath, new_name: &str) -> Result<Entry> {
         self.rename_impl(path, new_name).await
     }
+}
+
+fn decode_graph_name<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<String, D::Error> {
+    let s = String::deserialize(d)?;
+    Ok(crate::common::wire::Wire::OneDrive.decode(&s))
 }
 
 #[cfg(test)]

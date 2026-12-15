@@ -8,6 +8,14 @@ use crate::s3::provider::S3Provider;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ImportedRcloneS3 {
+    pub directory_markers: Option<bool>,
+    pub list_url_encode: Option<bool>,
+    pub requester_pays: Option<bool>,
+    pub list_version: Option<u8>,
+    pub list_chunk: Option<u32>,
+    pub chunk_size: Option<u64>,
+    pub upload_cutoff: Option<u64>,
+    pub copy_cutoff: Option<u64>,
     pub name: String,
     pub provider: S3Provider,
     pub access_key_id: Option<String>,
@@ -90,7 +98,41 @@ pub fn parse_rclone_s3_conf(content: &str) -> Result<RcloneS3ImportReport> {
         let env_auth = sec.get_bool("env_auth").unwrap_or(false);
         let region = sec.get_non_empty("region");
         let endpoint = sec.get_non_empty("endpoint").map(normalize_endpoint_scheme);
-        let force_path_style = sec.get_bool("force_path_style");
+        let defaults = sec
+            .get_non_empty("provider")
+            .as_deref()
+            .and_then(S3Provider::listing_defaults);
+        let force_path_style = sec
+            .get_bool("force_path_style")
+            .or_else(|| defaults.map(|(_, path, _)| path));
+        let list_version = match sec.get_non_empty("list_version").as_deref() {
+            Some("1") => Some(1),
+            Some("2") => Some(2),
+            None | Some("0") => defaults.map(|(v, _, _)| v),
+            _ => return Err(rship_core::Error::config("invalid S3 list_version")),
+        };
+        for option in [
+            "acl",
+            "bucket_acl",
+            "sse_customer_key",
+            "sse_customer_key_base64",
+            "versioning",
+            "versions",
+            "version_at",
+            "v2_auth",
+            "use_accelerate_endpoint",
+            "encoding",
+            "no_head",
+            "no_head_object",
+            "use_multipart_uploads",
+            "use_multipart_etag",
+        ] {
+            if sec.get_non_empty(option).is_some() {
+                report.warnings.push(format!(
+                    "S3 remote `{name}` specifies unsupported `{option}`"
+                ))
+            }
+        }
         let storage_class = sec.get_non_empty("storage_class");
         let profile = sec.get_non_empty("profile");
         let disable_checksum = sec.get_bool("disable_checksum");
@@ -137,6 +179,16 @@ pub fn parse_rclone_s3_conf(content: &str) -> Result<RcloneS3ImportReport> {
         }
 
         report.s3_remotes.push(ImportedRcloneS3 {
+            copy_cutoff: sec.get_size("copy_cutoff")?,
+            upload_cutoff: sec.get_size("upload_cutoff")?,
+            chunk_size: sec.get_size("chunk_size")?,
+            directory_markers: sec.get_bool("directory_markers").or(Some(false)),
+            list_url_encode: sec
+                .get_bool("list_url_encode")
+                .or_else(|| defaults.map(|(_, _, e)| e)),
+            requester_pays: sec.get_bool("requester_pays"),
+            list_version,
+            list_chunk: sec.get_non_empty("list_chunk").and_then(|v| v.parse().ok()),
             name,
             provider,
             access_key_id,
@@ -277,5 +329,62 @@ secret_access_key = sk
         let encrypted = "RCLONE_ENCRYPT_V0:\nYWJjZGVm\n";
         let err = parse_rclone_s3_conf(encrypted).unwrap_err();
         assert_eq!(err.kind, rship_core::ErrorKind::Config);
+    }
+
+    // Snapshot of backend/s3/provider/*.yaml from rclone v1.76.1, with
+    // setQuirks defaults applied. Exercise the importer before label folding.
+    #[test]
+    fn parity_s3_provider_listing_profiles() {
+        let mut count = 0;
+        for (providers, version, path, encode) in [
+            ("HuaweiOBS Netease", 1, false, false),
+            ("TencentCOS US3", 1, false, true),
+            (
+                "ArvanCloud Ceph ChinaMobile IBMCOS Magalu Other SeaweedFS",
+                1,
+                true,
+                false,
+            ),
+            (
+                "DigitalOcean Dreamhost Selectel Servercore",
+                2,
+                false,
+                false,
+            ),
+            (
+                "Alibaba AWS Cellar Cubbit GCS Hetzner ImpossibleCloud Intercolo Leviia Linode LyveCloud OVHcloud Petabox Rabata RackCorp RelAix Scaleway Storj Synology Wasabi Zata",
+                2,
+                false,
+                true,
+            ),
+            (
+                "BizflyCloud FileLu IONOS Liara Qiniu ZeroServices",
+                2,
+                true,
+                false,
+            ),
+            (
+                "Autonomys Cloudflare Exaba Fastly FlashBlade HCP IDrive Infomaniak Mega Minio Neon Outscale Rclone Scality SpectraLogic Zadara",
+                2,
+                true,
+                true,
+            ),
+        ] {
+            for label in providers.split_ascii_whitespace() {
+                let report = parse_rclone_s3_conf(&format!(
+                    "[test]\ntype=s3\nprovider={label}\nendpoint=localhost\nenv_auth=true\n"
+                ))
+                .unwrap();
+                let cfg = &report.s3_remotes[0];
+                assert_eq!(
+                    (cfg.list_version, cfg.force_path_style, cfg.list_url_encode),
+                    (Some(version), Some(path), Some(encode)),
+                    "{label}"
+                );
+                assert_eq!(cfg.endpoint.as_deref(), Some("https://localhost"));
+                count += 1;
+            }
+        }
+        assert_eq!(count, 58);
     }
 }

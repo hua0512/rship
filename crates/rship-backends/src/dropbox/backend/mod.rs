@@ -2,6 +2,7 @@
 //! `incorrect_offset` crash-resume recovery, `too_many_write_operations` 429 retry,
 //! server-side copy, batch delete, in-place rename, and storage quota.
 
+mod batch;
 mod ops;
 mod transfer;
 
@@ -98,6 +99,10 @@ pub fn build_download_headers(
 }
 
 struct DropboxInner {
+    batch: tokio::sync::OnceCell<tokio::sync::mpsc::Sender<batch::Pending>>,
+    digests: std::sync::Mutex<
+        std::collections::HashMap<String, (u64, crate::dropbox::hash::DropboxContentHasher)>,
+    >,
     cfg: DropboxConfig,
     auth: Arc<dyn DropboxAuthProvider>,
     transport: HttpTransport,
@@ -117,6 +122,9 @@ impl DropboxBackend {
         auth: Arc<dyn DropboxAuthProvider>,
         transport: HttpTransport,
     ) -> Result<Self> {
+        if !matches!(cfg.batch_mode.as_str(), "off" | "sync" | "async") || cfg.batch_size > 1000 {
+            return Err(Error::config("invalid Dropbox batch mode or size"));
+        }
         let scope = LimiterScope::new(&cfg.remote_name, auth.principal().to_string())
             .with_opt_quota_group(cfg.quota_group.clone());
         let rate_cfg = transport.config().default_rate_limit.clone();
@@ -125,6 +133,8 @@ impl DropboxBackend {
         let data_limiter = transport.data_limiter_for_with_config(scope, rate_cfg);
         Ok(Self {
             inner: Arc::new(DropboxInner {
+                batch: Default::default(),
+                digests: Default::default(),
                 cfg,
                 auth,
                 transport,
@@ -467,6 +477,7 @@ impl DropboxBackend {
         if stripped.is_empty() {
             return Ok(None);
         }
+        let stripped = crate::common::wire::Wire::Dropbox.decode(&stripped);
         let nfc_path = match RelPath::parse(&stripped) {
             Ok(p)
                 if p.segments().count()

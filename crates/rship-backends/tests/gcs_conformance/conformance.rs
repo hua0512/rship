@@ -23,7 +23,8 @@ use std::sync::Arc;
 #[tokio::test]
 async fn gcs_passes_full_backend_conformance_suite() {
     let (base_url, _) = spawn_mock_gcs().await;
-    let backend: Arc<dyn StorageBackend> = make_backend(&base_url);
+    let backend: Arc<dyn StorageBackend> =
+        crate::mock_server::make_backend_with_config(&base_url, |cfg| cfg.directory_markers = true);
     run_backend_conformance(backend, SystemClock::shared()).await;
 }
 

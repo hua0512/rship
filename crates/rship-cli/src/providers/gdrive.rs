@@ -68,10 +68,23 @@ pub(super) async fn handle_auth(
         ctx,
     )?;
 
-    let existing = match wiz.ctx.app_cfg.remotes.get(&wiz.remote) {
+    let mut existing = match wiz.ctx.app_cfg.remotes.get(&wiz.remote) {
         Some(RemoteConfig::Gdrive(g)) => (**g).clone(),
         _ => GdriveRemoteConfig::default(),
     };
+    if args.upload_cutoff.is_some() {
+        existing.upload_cutoff = args.upload_cutoff;
+    }
+    if args.chunk_size.is_some() {
+        existing.chunk_size = args.chunk_size;
+    }
+    if args.skip_gdocs.is_some() {
+        existing.skip_gdocs = args.skip_gdocs;
+    }
+    if args.export_formats.is_some() {
+        existing.export_formats = args.export_formats.clone();
+    }
+
     let resolved_scope = args.scope.as_deref().map(resolve_gdrive_scope);
 
     wiz.section(
@@ -121,7 +134,9 @@ pub(super) async fn handle_auth(
             &mut wiz,
             args.service_account_file,
             existing.service_account_file.as_ref(),
-            &format!("missing `--service-account-file <KEY.JSON>` for Google Drive remote `{remote}`"),
+            &format!(
+                "missing `--service-account-file <KEY.JSON>` for Google Drive remote `{remote}`"
+            ),
         )?;
 
         let eff_scope = if let Some(s) = resolved_scope {
@@ -518,9 +533,14 @@ l8vTzo35m1efRYleCkqZ2kuP\n\
         };
         assert_eq!(
             saved.scope.as_deref(),
-            Some("https://www.googleapis.com/auth/drive.appdata https://www.googleapis.com/auth/drive.readonly")
+            Some(
+                "https://www.googleapis.com/auth/drive.appdata https://www.googleapis.com/auth/drive.readonly"
+            )
         );
-        assert!(saved.use_trash.is_none(), "omitted use_trash stays None (defaults to true in factory)");
+        assert!(
+            saved.use_trash.is_none(),
+            "omitted use_trash stays None (defaults to true in factory)"
+        );
         assert_eq!(saved.shared_with_me, Some(true));
         assert_eq!(saved.trashed_only, Some(true));
         assert_eq!(saved.stop_on_upload_limit, Some(true));

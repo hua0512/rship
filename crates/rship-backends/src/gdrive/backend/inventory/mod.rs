@@ -235,7 +235,10 @@ impl GdriveBackend {
         {
             return;
         }
-        if f.mime_type != FOLDER_MIME && f.mime_type != SHORTCUT_MIME {
+        if f.mime_type != FOLDER_MIME
+            && f.mime_type != SHORTCUT_MIME
+            && f.mime_type != "rship/export"
+        {
             self.record_regular_file(&f.id);
         }
         if !self.inner.cfg.effective_use_changes_feed() {

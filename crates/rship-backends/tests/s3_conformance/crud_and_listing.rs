@@ -31,7 +31,9 @@ use crate::mock_server::{MockS3Object, MockS3Server, read_s3_all};
 #[tokio::test]
 async fn s3_passes_full_universal_conformance_suite() {
     let srv = MockS3Server::start("conf-bucket", "us-east-1").await;
-    let mut cfg = srv.config(S3Provider::Aws, "conf-bucket", "us-east-1");
+    let mut cfg = srv
+        .config(S3Provider::Aws, "conf-bucket", "us-east-1")
+        .with_directory_markers(true);
     cfg.min_part_bytes_override = Some(256 * 1024);
     let transport = HttpTransport::new(TransportConfig::default()).unwrap();
     let clock: Arc<dyn Clock> = Arc::new(VirtualClock::new(1_700_000_000));
@@ -1039,7 +1041,9 @@ async fn carbon_review_p0_3_p0_4_p1_4_type_flip_siblings_dir_delete_and_force_re
     let transport = HttpTransport::new(TransportConfig::default()).unwrap();
     let src_b: Arc<dyn StorageBackend> = Arc::new(
         S3Backend::new(
-            src_srv.config(S3Provider::Aws, "src-flip", "us-east-1"),
+            src_srv
+                .config(S3Provider::Aws, "src-flip", "us-east-1")
+                .with_directory_markers(true),
             transport.clone(),
             None,
         )
@@ -1047,7 +1051,9 @@ async fn carbon_review_p0_3_p0_4_p1_4_type_flip_siblings_dir_delete_and_force_re
     );
     let dst_b: Arc<dyn StorageBackend> = Arc::new(
         S3Backend::new(
-            dst_srv.config(S3Provider::Aws, "dst-flip", "us-east-1"),
+            dst_srv
+                .config(S3Provider::Aws, "dst-flip", "us-east-1")
+                .with_directory_markers(true),
             transport,
             None,
         )
@@ -1660,6 +1666,7 @@ async fn s3_dynamic_imdsv2_expired_token_retry_sse_kms_and_mime_content_type_fid
         "bkt",
         S3Credentials::new("STATIC_FALLBACK", "SECRET"),
     )
+    .with_directory_markers(true)
     .with_endpoint(format!("http://{s3_addr}"))
     .with_force_path_style(true)
     .with_payload_signing(PayloadSigningMode::Unsigned)

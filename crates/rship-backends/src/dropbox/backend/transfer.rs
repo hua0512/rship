@@ -32,7 +32,7 @@ use super::{
 };
 
 // Upload routes return concrete FileMetadata. Only polymorphic metadata requires .tag.
-fn uploaded_file_metadata(body: &[u8]) -> Result<DropboxMeta> {
+pub(super) fn uploaded_file_metadata(body: &[u8]) -> Result<DropboxMeta> {
     let parse_error = |e| Error::protocol(format!("parse Dropbox upload metadata: {e}"));
     let mut fields: serde_json::Map<String, serde_json::Value> =
         serde_json::from_slice(body).map_err(parse_error)?;
@@ -548,7 +548,19 @@ impl DropboxBackend {
             op.backend_meta.clone()
         };
 
-        if is_final {
+        // An interrupted process lacks the prefix hash. Resume it via the
+        // normal individual finish path without pretending to verify the whole file.
+        let digest = if self.inner.cfg.batch_mode == "off" {
+            None
+        } else if chunk.offset == 0 {
+            Some(DropboxContentHasher::new())
+        } else {
+            lock_unpoisoned(&self.inner.digests)
+                .remove(session_id)
+                .filter(|(offset, _)| *offset == chunk.offset)
+                .map(|(_, h)| h)
+        };
+        if is_final && digest.is_none() {
             let arg = serde_json::json!({
                 "cursor": { "session_id": session_id, "offset": chunk.offset },
                 "commit": build_commit_info(api_path, op.src_version.mtime_ns, None),
@@ -597,14 +609,25 @@ impl DropboxBackend {
 
         let arg = serde_json::json!({
             "cursor": { "session_id": session_id, "offset": chunk.offset },
-            "close": false,
+            "close": is_final,
         });
+        let tracker = digest.map(|d| Arc::new(std::sync::Mutex::new(Some(d))));
+        let body: ByteStream = match tracker.clone() {
+            Some(state) => Box::pin(chunk.body.inspect(move |chunk| {
+                if let Ok(bytes) = chunk
+                    && let Some(h) = lock_unpoisoned(&state).as_mut()
+                {
+                    h.update_bytes(bytes);
+                }
+            })),
+            None => chunk.body,
+        };
         let (status, headers, body, _) = self
             .content_upload(
                 "Dropbox upload_session/append_v2",
                 "files/upload_session/append_v2",
                 &arg,
-                chunk.body,
+                body,
                 chunk.len,
                 false,
             )
@@ -630,6 +653,58 @@ impl DropboxBackend {
             ));
         }
 
+        if let Some(state) = tracker {
+            let digest = lock_unpoisoned(&state)
+                .take()
+                .ok_or_else(|| Error::protocol("missing Dropbox hash state"))?;
+            if is_final {
+                let hash = digest.finalize_hex();
+                let arg = serde_json::json!({"cursor":{"session_id":session_id,"offset":chunk.total_size},"commit":build_commit_info(api_path.clone(),op.src_version.mtime_ns,None)});
+                let meta = match self.enqueue(arg).await {
+                    Ok(meta) => meta,
+                    Err(error) if error.is_session_expired() || error.is_retryable() => {
+                        // A response may be lost after the commit. Only adopt the exact bytes.
+                        match self.get_meta(&api_path).await? {
+                            Some(m)
+                                if m.content_hash.as_deref() == Some(&hash)
+                                    && m.size == Some(chunk.total_size)
+                                    && m.rev.is_some()
+                                    && format_dropbox_client_modified(op.src_version.mtime_ns)
+                                        .is_none_or(|v| m.client_modified.as_ref() == Some(&v)) =>
+                            {
+                                m
+                            }
+                            _ => return Err(error),
+                        }
+                    }
+                    Err(e) => return Err(e),
+                };
+                if meta.size != Some(chunk.total_size)
+                    || meta.content_hash.as_deref() != Some(&hash)
+                    || meta.rev.is_none()
+                {
+                    return Err(Error::integrity(
+                        "Dropbox batch size, revision or content hash mismatch",
+                    ));
+                }
+                let entry = self
+                    .entry_from_meta_checked(meta)?
+                    .ok_or_else(|| Error::protocol("Dropbox batch returned non-file"))?;
+                if entry.kind != EntryKind::File || entry.nfc_path != op.dst_nfc_path {
+                    return Err(Error::integrity("Dropbox batch destination mismatch"));
+                }
+                return Ok(ChunkAck {
+                    next_offset: Some(chunk.total_size),
+                    etag: entry.etag.clone(),
+                    completed: Some(entry),
+                    checksum: None,
+                });
+            }
+            let mut digests = lock_unpoisoned(&self.inner.digests);
+            if digests.len() < 1000 {
+                digests.insert(session_id.into(), (chunk.offset + chunk.len, digest));
+            }
+        }
         Ok(ChunkAck {
             next_offset: Some(chunk.offset + chunk.len),
             etag: None,
@@ -722,7 +797,10 @@ impl DropboxBackend {
             .ok_or_else(|| Error::protocol("Dropbox finish returned non-file metadata"))
     }
 
-    pub(super) async fn abort_upload_impl(&self, _op: &OperationRecord) -> Result<()> {
+    pub(super) async fn abort_upload_impl(&self, op: &OperationRecord) -> Result<()> {
+        if let Some(id) = &op.session_token {
+            lock_unpoisoned(&self.inner.digests).remove(id);
+        }
         // Dropbox upload sessions auto-expire cleanly after 7 days with zero storage charge.
         Ok(())
     }

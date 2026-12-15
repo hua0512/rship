@@ -7,6 +7,8 @@ use std::path::PathBuf;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ImportedSftpRemote {
+    pub copy_is_hardlink: Option<bool>,
+    pub disable_hashcheck: Option<bool>,
     pub name: String,
     pub host: String,
     pub port: u16,
@@ -131,6 +133,8 @@ pub fn try_parse_rclone_sftp_conf(raw: &str) -> Result<RcloneSftpImportReport> {
             .map(|raw| normalize_pem_escapes(&raw));
 
         report.remotes.push(ImportedSftpRemote {
+            copy_is_hardlink: sec.get_bool("copy_is_hardlink"),
+            disable_hashcheck: sec.get_bool("disable_hashcheck").or(Some(false)),
             name,
             host,
             port,

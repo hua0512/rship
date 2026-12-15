@@ -7,6 +7,10 @@ use crate::dropbox::auth::DropboxToken;
 
 #[derive(Clone)]
 pub struct ImportedRcloneDropbox {
+    pub batch_mode: Option<String>,
+    pub batch_size: Option<usize>,
+    pub batch_timeout_ms: Option<u64>,
+    pub chunk_size: Option<u64>,
     pub name: String,
     pub client_id: Option<String>,
     pub client_secret: Option<String>,
@@ -72,6 +76,13 @@ pub fn try_parse_rclone_dropbox_conf(raw: &str) -> rship_core::Result<RcloneDrop
             ));
         }
         out.remotes.push(ImportedRcloneDropbox {
+            chunk_size: sec.get_size("chunk_size")?,
+            batch_mode: Some(
+                sec.get_non_empty("batch_mode")
+                    .unwrap_or_else(|| "sync".into()),
+            ),
+            batch_size: sec.get_non_empty("batch_size").and_then(|v| v.parse().ok()),
+            batch_timeout_ms: sec.get_millis("batch_timeout")?,
             name: sec.name,
             client_id,
             client_secret,

@@ -67,6 +67,49 @@ impl std::fmt::Debug for RcloneSection {
 }
 
 impl RcloneSection {
+    pub fn get_size(&self, key: &str) -> Result<Option<u64>> {
+        let Some(v) = self.get_non_empty(key) else {
+            return Ok(None);
+        };
+        let lower = v.to_ascii_lowercase();
+        let lower = lower.trim_end_matches('b').trim_end_matches('i');
+        let split = lower
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(lower.len());
+        let (num, suffix) = lower.split_at(split);
+        let invalid = || Error::config(format!("invalid size for {key}"));
+        let power = match suffix {
+            "" => 0,
+            "k" => 1,
+            "m" => 2,
+            "g" => 3,
+            "t" => 4,
+            _ => return Err(invalid()),
+        };
+        num.parse::<u64>()
+            .ok()
+            .and_then(|n| n.checked_mul(1024u64.pow(power)))
+            .map(Some)
+            .ok_or_else(invalid)
+    }
+    pub fn get_millis(&self, key: &str) -> Result<Option<u64>> {
+        self.get_non_empty(key)
+            .map(|v| {
+                let (n, factor) = if let Some(ms) = v.strip_suffix("ms") {
+                    (ms, 1)
+                } else if let Some(min) = v.strip_suffix('m') {
+                    (min, 60000)
+                } else {
+                    (v.trim_end_matches('s'), 1000)
+                };
+                n.parse::<u64>()
+                    .ok()
+                    .and_then(|n| n.checked_mul(factor))
+                    .ok_or_else(|| Error::config(format!("invalid duration for {key}")))
+            })
+            .transpose()
+    }
+
     /// Returns the raw `type` field value (`drive`, `s3`, `onedrive`, `webdav`, `sftp`, ...).
     /// Callers comparing provider types should match ASCII case-insensitively.
     pub fn kind(&self) -> &str {

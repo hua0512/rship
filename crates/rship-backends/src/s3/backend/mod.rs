@@ -133,6 +133,11 @@ impl S3Backend {
         transport: HttpTransport,
         clock: Option<Arc<dyn Clock>>,
     ) -> Result<Self> {
+        if !matches!(cfg.list_version, 1 | 2) || !(1..=1000).contains(&cfg.list_chunk) {
+            return Err(Error::config(
+                "S3 list_version must be 1 or 2 and list_chunk must be 1..=1000",
+            ));
+        }
         if cfg.bucket.trim().is_empty() {
             return Err(Error::invalid_path("S3 bucket name cannot be empty"));
         }
@@ -321,6 +326,12 @@ impl S3Backend {
             return true;
         }
         false
+    }
+
+    fn apply_requester_pays(&self, headers: &mut HeaderMap) {
+        if self.inner.cfg.requester_pays {
+            headers.insert("x-amz-request-payer", HeaderValue::from_static("requester"));
+        }
     }
 
     fn sse_c_key_and_md5(&self) -> Result<Option<(&str, String)>> {
@@ -564,6 +575,7 @@ impl S3Backend {
     /// Map a relative key (either raw or NFC) into the full S3 object key inside `bucket`,
     /// preserving any literal leading `/` on `rel` (since `"/foo"` and `"foo"` are distinct S3 keys).
     fn full_key(&self, rel: &str) -> String {
+        let rel = crate::common::wire::Wire::S3.encode(rel);
         let base = self.inner.cfg.normalized_prefix();
         match (base.is_empty(), rel.is_empty()) {
             (true, true) => String::new(),
@@ -715,6 +727,7 @@ impl S3Backend {
                             .entry(http::header::CONTENT_LENGTH)
                             .or_insert_with(|| HeaderValue::from_static("0"));
                     }
+                    self.apply_requester_pays(&mut headers);
                     sign_v4_request(
                         &method,
                         &canonical_uri,
@@ -852,8 +865,11 @@ impl S3Backend {
         max_keys: Option<u32>,
     ) -> Result<crate::s3::xml::ListObjectsV2Page> {
         let mut query = Vec::with_capacity(7);
-        if let Some(m) = v1_marker {
-            query.push(("marker".to_string(), m.to_string()));
+        let v1 = self.inner.cfg.list_version == 1 || v1_marker.is_some();
+        if v1 {
+            if let Some(m) = v1_marker.or(start_after).or(continuation_token) {
+                query.push(("marker".to_string(), m.to_string()));
+            }
         } else {
             query.push(("list-type".to_string(), "2".to_string()));
             if let Some(ct) = continuation_token {
@@ -862,22 +878,22 @@ impl S3Backend {
                 query.push(("start-after".to_string(), sa.to_string()));
             }
         }
-        query.push(("encoding-type".to_string(), "url".to_string()));
+        if self.inner.cfg.list_url_encode {
+            query.push(("encoding-type".to_string(), "url".to_string()));
+        }
         if !full_prefix.is_empty() {
             query.push(("prefix".to_string(), full_prefix.to_string()));
         }
         if let Some(d) = delimiter {
             query.push(("delimiter".to_string(), d.to_string()));
         }
-        if let Some(mk) = max_keys {
+        let chunk = self.inner.cfg.list_chunk.clamp(1, 1000);
+        // Directory probes must be able to see both a marker and its first child.
+        if let Some(mk) = max_keys.or_else(|| (chunk < 1000).then_some(chunk)) {
             query.push(("max-keys".to_string(), mk.to_string()));
         }
 
-        let op_name = if v1_marker.is_some() {
-            "ListObjects"
-        } else {
-            "ListObjectsV2"
-        };
+        let op_name = if v1 { "ListObjects" } else { "ListObjectsV2" };
         // Parse inside the policy so a truncated or foreign `200` body is retried like any
         // other transient failure, and an `<Error>` document inside a `200` is classified
         // (a missing bucket is `NotFound`) instead of being read as an empty final page.
@@ -1244,6 +1260,7 @@ impl S3Backend {
         self.inner.data_limiter.acquire_send_permit().await;
 
         let creds = self.inner.creds.credentials().await?;
+        self.apply_requester_pays(&mut headers);
         sign_v4_request(
             &Method::PUT,
             &canonical_uri,
@@ -1413,6 +1430,9 @@ impl StorageBackend for S3Backend {
         self.list_stream_impl(prefix, recursive).await
     }
 
+    fn ordered_wire_path<'a>(&self, raw: &'a str) -> std::borrow::Cow<'a, str> {
+        crate::common::wire::Wire::S3.ordered_path(raw)
+    }
     async fn list_ordered_page(
         &self,
         prefix: &RelPath,
@@ -1436,7 +1456,14 @@ impl StorageBackend for S3Backend {
     }
 
     async fn mkdir(&self, path: &RelPath) -> Result<()> {
-        self.mkdir_impl(path).await
+        if self.inner.cfg.directory_markers {
+            let mut current = Some(path.clone());
+            while let Some(dir) = current.filter(|p| !p.is_root()) {
+                self.mkdir_impl(&dir).await?;
+                current = dir.parent();
+            }
+        }
+        Ok(())
     }
 
     async fn delete(&self, path: &BackendPath) -> Result<()> {
@@ -1465,10 +1492,20 @@ impl StorageBackend for S3Backend {
     }
 
     async fn put_single_shot(&self, init: &UploadInit, body: ByteStream) -> Result<Entry> {
+        if self.inner.cfg.directory_markers
+            && let Some(parent) = init.dst_path.parent()
+        {
+            self.mkdir(&parent).await?;
+        }
         self.put_single_shot_impl(init, body).await
     }
 
     async fn begin_upload(&self, init: &UploadInit) -> Result<UploadSessionInit> {
+        if self.inner.cfg.directory_markers
+            && let Some(parent) = init.dst_path.parent()
+        {
+            self.mkdir(&parent).await?;
+        }
         self.begin_upload_impl(init).await
     }
 
@@ -1502,6 +1539,11 @@ impl StorageBackend for S3Backend {
         src_path: &BackendPath,
         init: &UploadInit,
     ) -> Result<Option<Entry>> {
+        if self.inner.cfg.directory_markers
+            && let Some(parent) = init.dst_path.parent()
+        {
+            self.mkdir(&parent).await?;
+        }
         self.server_side_copy_impl(src_endpoint, src_path, init)
             .await
     }

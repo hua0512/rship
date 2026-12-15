@@ -182,6 +182,42 @@ fn moveto_case_alias_never_deletes_the_only_copy() {
 
 #[cfg(windows)]
 #[test]
+fn moveto_windows_uses_exact_physical_source_and_destination_names() {
+    for suffix in ["\u{ff1f}", "\u{ff0e}", "\u{2420}"] {
+        let env = Env::new();
+        let src = env.path(&format!("a{suffix}"));
+        let dst = env.path(&format!("b{suffix}"));
+        let other_src = env.path(&format!("a\u{201b}{suffix}"));
+        let other_dst = env.path(&format!("b\u{201b}{suffix}"));
+        std::fs::write(&src, "requested").unwrap();
+        std::fs::write(&other_src, "neighbor").unwrap();
+        std::fs::write(&other_dst, "keep").unwrap();
+        ok(&env.rship(&["moveto", s(&src), s(&dst), "--json"]));
+        assert!(!src.exists());
+        assert_eq!(std::fs::read(dst).unwrap(), b"requested");
+        assert_eq!(std::fs::read(other_src).unwrap(), b"neighbor");
+        assert_eq!(std::fs::read(other_dst).unwrap(), b"keep");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn moveto_windows_rejects_an_ambiguous_escape_before_writing() {
+    let env = Env::new();
+    let src = env.path("a\u{201b}\u{201b}z");
+    let neighbor = env.path("a\u{201b}z");
+    let dst = env.path("dst");
+    std::fs::write(&src, "requested").unwrap();
+    std::fs::write(&neighbor, "keep").unwrap();
+    let out = env.rship(&["moveto", s(&src), s(&dst), "--json"]);
+    assert!(!out.status.success());
+    assert_eq!(std::fs::read(src).unwrap(), b"requested");
+    assert_eq!(std::fs::read(neighbor).unwrap(), b"keep");
+    assert!(!dst.exists());
+}
+
+#[cfg(windows)]
+#[test]
 fn moveto_windows_aliases_never_delete_the_only_copy() {
     for (from, to) in [("alpha", "alpha."), ("alpha", "alpha "), ("AΣ", "aσ")] {
         check_moveto_alias(from, to);

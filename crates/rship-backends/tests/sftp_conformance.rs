@@ -85,6 +85,25 @@ impl russh::server::Handler for TestSshConn {
         Ok(())
     }
 
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let command = std::str::from_utf8(data).unwrap();
+        assert!(!command.contains("INJECT"));
+        session.channel_success(channel)?;
+        if command.contains("sha256sum") {
+            session.data(channel, format!("{}  -\n", "a".repeat(64)))?;
+            session.exit_status_request(channel, 0)?;
+        } else {
+            session.exit_status_request(channel, 127)?;
+        }
+        session.eof(channel)?;
+        session.close(channel)?;
+        Ok(())
+    }
     async fn subsystem_request(
         &mut self,
         channel_id: ChannelId,
@@ -192,9 +211,40 @@ impl russh_sftp::server::Handler for LocalBackedSftpServer {
         _version: u32,
         _extensions: HashMap<String, String>,
     ) -> Result<Version, Self::Error> {
-        Ok(Version::new())
+        let mut v = Version::new();
+        v.extensions
+            .insert("hardlink@openssh.com".into(), "1".into());
+        Ok(v)
     }
 
+    async fn extended(
+        &mut self,
+        id: u32,
+        request: String,
+        data: Vec<u8>,
+    ) -> Result<russh_sftp::protocol::Packet, Self::Error> {
+        if request != "hardlink@openssh.com" {
+            return Err(StatusCode::OpUnsupported);
+        }
+        let mut cur = data.as_slice();
+        fn read_str(buf: &mut &[u8]) -> Option<String> {
+            if buf.len() < 4 {
+                return None;
+            }
+            let len = u32::from_be_bytes(buf[..4].try_into().ok()?) as usize;
+            *buf = &buf[4..];
+            if buf.len() < len {
+                return None;
+            }
+            let s = String::from_utf8(buf[..len].to_vec()).ok()?;
+            *buf = &buf[len..];
+            Some(s)
+        }
+        let old_s = read_str(&mut cur).ok_or(StatusCode::BadMessage)?;
+        let new_s = read_str(&mut cur).ok_or(StatusCode::BadMessage)?;
+        fs::hard_link(self.resolve(&old_s), self.resolve(&new_s)).map_err(map_io)?;
+        Ok(russh_sftp::protocol::Packet::Status(ok_status(id)))
+    }
     async fn open(
         &mut self,
         id: u32,
@@ -3858,5 +3908,95 @@ async fn sftp_overwrite_fallback_interrupted_between_renames_is_recovered() {
             .nodes
             .keys()
             .any(|k| k.contains(".rship."))
+    );
+}
+
+#[tokio::test]
+async fn parity_sftp_remote_rename() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("old"), b"keep").unwrap();
+    let b = make_sftp_backend(start_test_sftp_server(tmp.path()).await);
+    let src = BackendPath::from_rel(RelPath::parse("old").unwrap());
+    let renamed = b.rename(&src, "new").await.unwrap();
+    assert_eq!(renamed.size, 4);
+    assert_eq!(std::fs::read(tmp.path().join("new")).unwrap(), b"keep");
+    assert!(
+        b.rename(&BackendPath::from_entry(&renamed), "../escape")
+            .await
+            .is_err()
+    );
+    let dst = BackendPath::from_rel(RelPath::parse("other/leaf").unwrap());
+    b.move_remote(&BackendPath::from_entry(&renamed), &dst)
+        .await
+        .unwrap();
+    assert!(!tmp.path().join("new").exists());
+    std::fs::write(tmp.path().join("old"), b"second").unwrap();
+    assert!(b.move_remote(&src, &dst).await.is_err());
+    assert_eq!(
+        std::fs::read(tmp.path().join("other/leaf")).unwrap(),
+        b"keep"
+    );
+    assert_eq!(std::fs::read(tmp.path().join("old")).unwrap(), b"second");
+}
+
+#[tokio::test]
+async fn parity_ssh_hash_and_hardlink_are_capability_gated() {
+    use rship_core::types::HashKind;
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("old"), b"keep").unwrap();
+    let port = start_test_sftp_server(tmp.path()).await;
+    let basic = make_sftp_backend(port);
+    assert!(!basic.can_server_side_copy_from(&basic.endpoint_identity()));
+    let mut cfg = SftpConfig::new(
+        "remote",
+        "127.0.0.1",
+        "tester",
+        SftpAuth::Password("sftp-pass".into()),
+    )
+    .with_copy_is_hardlink(true)
+    .with_disable_hashcheck(false);
+    cfg.port = port;
+    cfg.host_key_policy = HostKeyPolicy::Insecure;
+    let b = SftpBackend::new(cfg).unwrap();
+    let odd = BackendPath::from_rel(RelPath::parse("name' INJECT").unwrap());
+    assert_eq!(
+        b.compute_hash(&odd, HashKind::Sha256)
+            .await
+            .unwrap()
+            .unwrap()
+            .hex,
+        "a".repeat(64)
+    );
+    assert!(b.compute_hash(&odd, HashKind::Md5).await.unwrap().is_none());
+    let src = BackendPath::from_rel(RelPath::parse("old").unwrap());
+    let e = b.stat(&src).await.unwrap().unwrap();
+    let init = UploadInit {
+        op_id: "link".into(),
+        dst_path: RelPath::parse("linked").unwrap(),
+        existing_node_id: None,
+        pregenerated_id: None,
+        total_size: e.size,
+        src_mtime_ns: e.mtime_ns,
+        planned_chunk_size: 65536,
+        checksums: vec![],
+        precondition: rship_core::state::DstPrecondition::Absent,
+        src_etag: None,
+    };
+    assert!(
+        b.server_side_copy("sftp://other", &src, &init)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        b.server_side_copy(&b.endpoint_identity(), &src, &init)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    std::fs::write(tmp.path().join("old"), b"changed").unwrap();
+    assert_eq!(
+        std::fs::read(tmp.path().join("linked")).unwrap(),
+        b"changed"
     );
 }

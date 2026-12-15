@@ -40,7 +40,9 @@ const HOST_KEY_POLICIES: &[(HostKeyPolicy, &str, &str)] = &[
 ];
 
 pub(super) fn handle_auth(args: SftpAuthArgs, ctx: &mut AuthContext<'_>) -> Result<AuthOutcome> {
-    let any_config_flag = args.host.is_some()
+    let any_config_flag = args.disable_hashcheck.is_some()
+        || args.copy_is_hardlink.is_some()
+        || args.host.is_some()
         || args.port.is_some()
         || args.user.is_some()
         || args.root_path.is_some()
@@ -293,9 +295,7 @@ pub(super) fn handle_auth(args: SftpAuthArgs, ctx: &mut AuthContext<'_>) -> Resu
         "SSH host-key verification policy",
         args.host_key_policy.as_deref(),
         HostKeyPolicy::parse,
-        |raw| {
-            anyhow::anyhow!("invalid --host-key-policy `{raw}` (accept-new, strict, insecure)")
-        },
+        |raw| anyhow::anyhow!("invalid --host-key-policy `{raw}` (accept-new, strict, insecure)"),
         HOST_KEY_POLICIES,
         cur_pol,
         cur_pol,
@@ -304,12 +304,19 @@ pub(super) fn handle_auth(args: SftpAuthArgs, ctx: &mut AuthContext<'_>) -> Resu
     let known_hosts_path = args
         .known_hosts
         .map(prompt::expand_tilde_path)
-        .or_else(|| existing.and_then(|s| s.known_hosts_path));
+        .or_else(|| existing.as_ref().and_then(|s| s.known_hosts_path.clone()));
 
     let mut scfg = SftpRemoteConfig::new(host.clone(), user.clone())
         .with_port(port)
         .with_host_key_policy(pol.as_str());
     scfg.root_path = root_path;
+    scfg.copy_is_hardlink = args
+        .copy_is_hardlink
+        .or_else(|| existing.as_ref().and_then(|s| s.copy_is_hardlink));
+    scfg.disable_hashcheck = args
+        .disable_hashcheck
+        .or_else(|| existing.as_ref().and_then(|s| s.disable_hashcheck));
+
     scfg.password = password;
     scfg.key_file = key_file;
     scfg.key_pem = key_pem;

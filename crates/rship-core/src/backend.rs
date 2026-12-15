@@ -562,6 +562,12 @@ pub trait StorageBackend: Send + Sync {
         )))
     }
 
+    /// Reconstruct the exact object-store key for pagination, range splits and
+    /// checkpoints. A filename escape may change byte order even for NFC paths.
+    fn ordered_wire_path<'a>(&self, raw: &'a str) -> std::borrow::Cow<'a, str> {
+        std::borrow::Cow::Borrowed(raw)
+    }
+
     /// Preferred Gear-2 parallel key-range listing concurrency for this backend (default: `1`).
     fn ordered_list_concurrency(&self) -> usize {
         1

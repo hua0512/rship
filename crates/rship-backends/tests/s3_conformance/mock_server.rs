@@ -160,6 +160,8 @@ pub(crate) struct MockS3Counters {
     pub(crate) list_objects_calls: usize,
     pub(crate) get_bucket_encryption_calls: usize,
     pub(crate) seen_start_afters: Vec<String>,
+    pub(crate) unencoded_requester_lists: usize,
+    pub(crate) list_requests: Vec<(bool, usize)>,
     pub(crate) seen_payload_hashes: Vec<String>,
     pub(crate) seen_crc64nvme_headers: Vec<String>,
     pub(crate) seen_crc32c_headers: Vec<String>,
@@ -972,7 +974,18 @@ fn execute_s3_request(
             .get("max-keys")
             .and_then(|s| s.parse().ok())
             .unwrap_or(1000);
-        let cont = qmap.get("continuation-token").cloned();
+        let v1 = !qmap.contains_key("list-type");
+        if !qmap.contains_key("encoding-type")
+            && headers
+                .get("x-amz-request-payer")
+                .is_some_and(|h| h == "requester")
+        {
+            g.counters.unencoded_requester_lists += 1;
+        }
+        g.counters.list_requests.push((v1, max_keys));
+        let cont = qmap
+            .get(if v1 { "marker" } else { "continuation-token" })
+            .cloned();
         let start_after = qmap.get("start-after").cloned();
         if let Some(ref sa) = start_after {
             g.counters.seen_start_afters.push(sa.clone());
@@ -1031,9 +1044,13 @@ fn execute_s3_request(
             if truncated { "true" } else { "false" }
         ));
         if truncated && let Some(lk) = last_key {
-            xml.push_str(&format!(
-                "<NextContinuationToken>{lk}</NextContinuationToken>"
-            ));
+            if v1 {
+                xml.push_str(&format!("<NextMarker>{lk}</NextMarker>"))
+            } else {
+                xml.push_str(&format!(
+                    "<NextContinuationToken>{lk}</NextContinuationToken>"
+                ))
+            }
         }
         xml.push_str(&contents_xml);
         for cp in common_prefixes {
