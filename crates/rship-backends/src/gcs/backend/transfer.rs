@@ -659,7 +659,7 @@ impl GcsBackend {
                 obj.generation.as_deref().unwrap_or("<none>")
             )));
         }
-        let total_len = obj.parsed_size();
+        let total_len = obj.parsed_size()?;
         self.finish_open_read(full_key, obj.generation, total_len, range)
             .await
     }
@@ -1476,7 +1476,9 @@ fn object_is_commit_of(obj: &GcsObject, op: &OperationRecord) -> bool {
         .as_ref()
         .and_then(|m| m.get(META_OP_ID))
         .is_some_and(|id| id == &op.op_id)
-        && obj.parsed_size() == op.src_version.size
+        && obj
+            .parsed_size()
+            .is_ok_and(|size| size == op.src_version.size)
 }
 
 /// Raw destination path of `op` (its NFC path when no raw form was recorded).

@@ -167,7 +167,11 @@ impl GdriveBackend {
         } else if f.mime_type == FOLDER_MIME {
             (EntryKind::Directory, 0, f.md5_checksum.clone())
         } else {
-            (EntryKind::File, f.size, f.md5_checksum.clone())
+            (
+                EntryKind::File,
+                f.size.unwrap_or_default(),
+                f.md5_checksum.clone(),
+            )
         };
         DeltaNodeRecord {
             file_id: f.id.clone(),
@@ -212,7 +216,11 @@ impl GdriveBackend {
             raw_path: rship_core::types::raw_path_override(&nfc_path, raw_path.as_ref()),
             nfc_path,
             kind,
-            size: if is_dir { 0 } else { f.size },
+            size: if is_dir {
+                0
+            } else {
+                f.size.unwrap_or_default()
+            },
             mtime_ns,
             ctime_ns: None,
             etag: if is_dir { None } else { f.md5_checksum.clone() },

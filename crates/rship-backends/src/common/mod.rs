@@ -34,7 +34,15 @@ pub mod http;
     all(feature = "local", not(windows))
 ))]
 pub(crate) mod names;
-#[cfg(any(feature = "s3", feature = "gcs", feature = "azureblob"))]
+#[cfg(any(
+    feature = "s3",
+    feature = "gcs",
+    feature = "azureblob",
+    feature = "webdav",
+    feature = "gdrive",
+    feature = "onedrive",
+    feature = "dropbox"
+))]
 pub mod objstore;
 #[cfg(any(
     feature = "local",

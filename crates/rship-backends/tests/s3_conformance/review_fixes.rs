@@ -575,3 +575,116 @@ async fn s3_unrepresentable_keys_are_skipped_without_ending_the_listing() {
         .unwrap_err();
     assert_eq!(err.kind, ErrorKind::DirectoryNotEmpty);
 }
+
+#[tokio::test]
+async fn s3_batch_delete_distinguishes_cr_crlf_and_lf() {
+    let srv = MockS3Server::start("cr-bucket", "us-east-1").await;
+    let b = backend(srv.config(S3Provider::Aws, "cr-bucket", "us-east-1"));
+    for key in ["a\rb", "a\r\nb", "a\nb"] {
+        seed(&srv, key, b"value");
+    }
+    let to_delete = ["a\rb", "a\r\nb"].map(|key| {
+        BackendPath::from_rel(RelPath::parse(key).unwrap()).with_kind(Some(EntryKind::File))
+    });
+    assert!(b.delete_batch(&to_delete).await.unwrap().is_empty());
+    let g = srv.state.lock().unwrap();
+    assert_eq!(g.objects.len(), 1);
+    assert_eq!(g.objects["a\nb"].data, b"value");
+}
+
+#[tokio::test]
+async fn s3_split_listing_stops_dispatching_after_failed_first_wave() {
+    let srv = MockS3Server::start("bounded", "us-east-1").await;
+    for i in 0..64 {
+        seed(&srv, &format!("d{i}/f"), b"x");
+    }
+    let mut cfg = srv.config(S3Provider::Aws, "bounded", "us-east-1");
+    cfg.list_prefix_concurrency = 2;
+    cfg.max_retries = 0;
+    let b = backend(cfg);
+    let faults = srv.fault_injector();
+    faults.push(
+        "ListObjectsV2",
+        InjectedFault::slow_finalize(Duration::ZERO),
+    );
+    faults.push_many(
+        "ListObjectsV2",
+        std::iter::repeat_n(
+            InjectedFault::xml_error(StatusCode::FORBIDDEN, "AccessDenied", "denied"),
+            64,
+        ),
+    );
+    assert!(collect(&b, "").await.is_err());
+    assert!(srv.state.lock().unwrap().counters.list_objects_calls <= 3);
+}
+
+#[tokio::test]
+async fn s3_mkdir_preserves_nonempty_trailing_slash_keys() {
+    let srv = MockS3Server::start("dirs", "us-east-1").await;
+    let b = backend(srv.config(S3Provider::Aws, "dirs", "us-east-1"));
+    seed(&srv, "file/", b"keep");
+    assert!(b.mkdir(&RelPath::parse("file").unwrap()).await.is_err());
+    assert_eq!(srv.state.lock().unwrap().objects["file/"].data, b"keep");
+    let dir = RelPath::parse("dir").unwrap();
+    b.mkdir(&dir).await.unwrap();
+    b.mkdir(&dir).await.unwrap();
+}
+
+#[tokio::test]
+async fn s3_dir_cleanup_only_deletes_a_verified_marker() {
+    let srv = MockS3Server::start("dirs", "us-east-1").await;
+    let b = backend(srv.config(S3Provider::Aws, "dirs", "us-east-1"));
+    seed(&srv, "file/", b"keep");
+    let path = BackendPath::from_rel(RelPath::parse("file").unwrap());
+    for candidate in [
+        path.clone(),
+        path.clone().with_kind(Some(EntryKind::Directory)),
+    ] {
+        assert_eq!(
+            b.delete(&candidate).await.unwrap_err().kind,
+            ErrorKind::DirectoryNotEmpty
+        );
+        assert_eq!(srv.state.lock().unwrap().objects["file/"].data, b"keep");
+    }
+    assert!(b.stat(&path).await.unwrap().is_none());
+    let page = b
+        .list_ordered_page(&RelPath::root(), None, None, 10)
+        .await
+        .unwrap();
+    let listed = &page.entries[0];
+    assert_eq!(
+        (listed.kind, listed.raw_path(), listed.size),
+        (EntryKind::File, "file/", 4)
+    );
+    let raw = BackendPath::from_entry(listed);
+    let entry = b.stat(&raw).await.unwrap().unwrap();
+    assert_eq!(
+        (entry.kind, entry.raw_path(), entry.size),
+        (EntryKind::File, "file/", 4)
+    );
+    b.delete(&raw).await.unwrap();
+    assert!(!srv.state.lock().unwrap().objects.contains_key("file/"));
+}
+
+#[tokio::test]
+async fn s3_dir_cleanup_preserves_a_replaced_marker() {
+    let srv = MockS3Server::start("dirs", "us-east-1").await;
+    let b = backend(srv.config(S3Provider::Aws, "dirs", "us-east-1"));
+    let dir =
+        BackendPath::from_rel(RelPath::parse("dir").unwrap()).with_kind(Some(EntryKind::Directory));
+    b.mkdir(&dir.nfc_path).await.unwrap();
+    b.delete(&dir).await.unwrap();
+    assert!(!srv.state.lock().unwrap().objects.contains_key("dir/"));
+    srv.state.lock().unwrap().faults.replace_before_delete = true;
+    b.delete(&dir).await.unwrap();
+    assert!(
+        srv.state.lock().unwrap().faults.replace_before_delete,
+        "absent marker must not trigger DELETE"
+    );
+    b.mkdir(&dir.nfc_path).await.unwrap();
+    assert_eq!(
+        b.delete(&dir).await.unwrap_err().kind,
+        ErrorKind::PreconditionFailed
+    );
+    assert_eq!(srv.state.lock().unwrap().objects["dir/"].data, b"new");
+}

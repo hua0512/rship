@@ -39,6 +39,12 @@ pub(super) enum ChildFilter {
     DirOrFolderShortcut,
 }
 
+pub(super) enum UploadDestination {
+    Create,
+    Update(String),
+    ReplaceShortcut(String),
+}
+
 pub(super) enum ChangesPageOutcome {
     Page(ChangeListResponse),
     TokenExpired,
@@ -115,7 +121,11 @@ impl ResolvedDriveNode {
             raw_path: rship_core::types::raw_path_override(&nfc_path, raw_path.as_ref()),
             nfc_path,
             kind,
-            size: if is_dir { 0 } else { target.size },
+            size: if is_dir {
+                0
+            } else {
+                target.size.unwrap_or_default()
+            },
             mtime_ns,
             ctime_ns: None,
             etag: if is_dir {
@@ -364,6 +374,31 @@ impl GdriveBackend {
         })
     }
 
+    async fn lookup_page(
+        &self,
+        context: &str,
+        query: &str,
+        page_token: Option<&str>,
+    ) -> Result<FileListResponse> {
+        let url = self.build_files_list_url(query, page_token)?;
+        let (_, _, body) = self
+            .control_request(context, Method::GET, url, None, false, false)
+            .await?;
+        let page: FileListResponse = serde_json::from_slice(&body)
+            .map_err(|e| Error::protocol(format!("decode {context} JSON: {e}")))?;
+        if page.incomplete_search {
+            return Err(Error::protocol(format!(
+                "{context}: incompleteSearch while resolving a Drive item"
+            )));
+        }
+        if page_token.is_some() && page.next_page_token.as_deref() == page_token {
+            return Err(Error::protocol(format!(
+                "{context}: repeated Drive page token"
+            )));
+        }
+        Ok(page)
+    }
+
     pub(super) async fn find_child_in_parent(
         &self,
         parent_id: &str,
@@ -398,13 +433,9 @@ impl GdriveBackend {
         let mut fallback_shortcut: Option<DriveFile> = None;
 
         loop {
-            let url = self.build_files_list_url(&q, page_token.as_deref())?;
-            let (_, _, body) = self
-                .control_request("files.list(find)", Method::GET, url, None, false, false)
+            let page = self
+                .lookup_page("files.list(find)", &q, page_token.as_deref())
                 .await?;
-            let page: FileListResponse = serde_json::from_slice(&body)
-                .map_err(|e| Error::protocol(format!("decode files.list(find) JSON: {e}")))?;
-
             for f in page.files {
                 // Drive's `name = '…'` is case-insensitive; only an exact name is this path.
                 if !drive_name_matches(&f.name, name)
@@ -471,21 +502,9 @@ impl GdriveBackend {
         let mut page_token: Option<String> = None;
 
         loop {
-            let url = self.build_files_list_url(&q, page_token.as_deref())?;
-            let (_, _, body) = self
-                .control_request(
-                    "files.list(find_non_dir)",
-                    Method::GET,
-                    url,
-                    None,
-                    false,
-                    false,
-                )
+            let page = self
+                .lookup_page("files.list(find_non_dir)", &q, page_token.as_deref())
                 .await?;
-            let page: FileListResponse = serde_json::from_slice(&body).map_err(|e| {
-                Error::protocol(format!("decode files.list(find_non_dir) JSON: {e}"))
-            })?;
-
             for f in page.files {
                 if !drive_name_matches(&f.name, name)
                     || (!self.inner.cfg.trashed_only && f.trashed)
@@ -522,36 +541,28 @@ impl GdriveBackend {
             escape_query_literal(parent_id),
             escape_query_literal(op_id)
         );
-        let url = self.build_files_list_url(&q, None)?;
-        let (_, _, body) = self
-            .control_request(
-                "files.list(reconcile)",
-                Method::GET,
-                url,
-                None,
-                false,
-                false,
-            )
-            .await?;
-        let page: FileListResponse = serde_json::from_slice(&body)
-            .map_err(|e| Error::protocol(format!("decode files.list(reconcile) JSON: {e}")))?;
-
-        for f in page.files {
-            if f.trashed
-                || f.mime_type == FOLDER_MIME
-                || f.mime_type == SHORTCUT_MIME
-                || is_exportable_workspace_doc(&f.mime_type)
-            {
-                continue;
+        let mut token = None;
+        loop {
+            let page = self
+                .lookup_page("files.list(reconcile)", &q, token.as_deref())
+                .await?;
+            for f in page.files {
+                if !f.trashed
+                    && f.mime_type != FOLDER_MIME
+                    && f.mime_type != SHORTCUT_MIME
+                    && !is_exportable_workspace_doc(&f.mime_type)
+                    && f.app_properties
+                        .get("rship_op_id")
+                        .is_some_and(|v| v == op_id)
+                {
+                    return Ok(Some(f));
+                }
             }
-            if f.app_properties
-                .get("rship_op_id")
-                .is_some_and(|v| v == op_id)
-            {
-                return Ok(Some(f));
+            token = page.next_page_token.filter(|t| !t.is_empty());
+            if token.is_none() {
+                return Ok(None);
             }
         }
-        Ok(None)
     }
 
     /// Pre-generate a globally unique Google Drive `fileId` via pooled `files.generateIds`
@@ -998,7 +1009,7 @@ impl GdriveBackend {
                     id: root_id,
                     name: String::new(),
                     mime_type: FOLDER_MIME.to_string(),
-                    size: 0,
+                    size: None,
                     modified_time: None,
                     md5_checksum: None,
                     sha1_checksum: None,
@@ -1242,12 +1253,12 @@ impl GdriveBackend {
         Ok(None)
     }
 
-    pub(super) async fn resolve_existing_file_id_for_upload(
+    pub(super) async fn upload_destination(
         &self,
         init: &UploadInit,
         parent_id: &str,
         file_name: &str,
-    ) -> Result<Option<String>> {
+    ) -> Result<UploadDestination> {
         if let Some(existing) = &init.existing_node_id {
             if matches!(init.precondition, DstPrecondition::Absent)
                 && init.pregenerated_id.as_ref() != init.existing_node_id.as_ref()
@@ -1275,7 +1286,7 @@ impl GdriveBackend {
                     if !is_shortcut && rec.kind == EntryKind::File {
                         self.record_regular_file(&existing.0);
                     }
-                } else if let Ok(Some(f)) = self.get_file_by_id(&existing.0).await {
+                } else if let Some(f) = self.get_file_by_id(&existing.0).await? {
                     is_shortcut = f.mime_type == SHORTCUT_MIME;
                     if !is_shortcut
                         && f.mime_type != FOLDER_MIME
@@ -1285,32 +1296,11 @@ impl GdriveBackend {
                     }
                 }
             }
-            if !is_shortcut {
-                return Ok(Some(existing.0.clone()));
-            }
-            // Overwriting a shortcut replaces ONLY the shortcut itself with a new regular
-            // file — never `PATCH /upload/.../{shortcut_id}` and never overwrite the target!
-            self.delete_node_by_id(&existing.0, false).await?;
-            let (regular_files, shortcuts) = self
-                .find_non_folder_children_in_parent(parent_id, file_name)
-                .await?;
-            if matches!(init.precondition, DstPrecondition::Absent) {
-                let has_conflict = !shortcuts.is_empty()
-                    || regular_files
-                        .iter()
-                        .any(|f| init.pregenerated_id.as_ref().is_none_or(|p| p.0 != f.id));
-                if has_conflict {
-                    return Err(Error::already_exists(format!(
-                        "gdrive destination `{}` already exists",
-                        init.dst_path
-                    )));
-                }
-                return Ok(None);
-            }
-            for sc in shortcuts {
-                self.delete_node_by_id(&sc.id, false).await?;
-            }
-            return Ok(regular_files.into_iter().next().map(|f| f.id));
+            return Ok(if is_shortcut {
+                UploadDestination::ReplaceShortcut(existing.0.clone())
+            } else {
+                UploadDestination::Update(existing.0.clone())
+            });
         }
 
         let (regular_files, shortcuts) = self
@@ -1327,15 +1317,20 @@ impl GdriveBackend {
                     init.dst_path
                 )));
             }
-            return Ok(None);
+            return Ok(UploadDestination::Create);
         }
-        // When overwriting without `existing_node_id`, delete/trash any matching
-        // shortcut(s) at `(parent_id, file_name)` (leaving targets untouched!) so no
-        // duplicate shortcut remains to poison subsequent `stat`/`open_read`.
-        for sc in shortcuts {
-            self.delete_node_by_id(&sc.id, false).await?;
+        if regular_files.len() + shortcuts.len() > 1 {
+            return Err(Error::conflict(format!(
+                "multiple Google Drive items named `{file_name}` match the upload destination"
+            )));
         }
-        Ok(regular_files.into_iter().next().map(|f| f.id))
+        Ok(if let Some(sc) = shortcuts.into_iter().next() {
+            UploadDestination::ReplaceShortcut(sc.id)
+        } else if let Some(file) = regular_files.into_iter().next() {
+            UploadDestination::Update(file.id)
+        } else {
+            UploadDestination::Create
+        })
     }
 
     pub(super) async fn stat_impl(&self, path: &BackendPath) -> Result<Option<Entry>> {

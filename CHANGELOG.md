@@ -4,6 +4,17 @@ All notable changes to `rship` are documented in this file.
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- Google Drive inventory caches upgrade to schema v4 on first use. Older versions cannot open upgraded shards. If the current snapshot lists any zero-byte regular file, rship rebuilds the snapshot once because older versions also recorded unknown sizes as zero. The upgrade leaves remote files, the journal and sync baselines untouched.
+
+### Fixed
+
+- `move` and `moveto` check for local file aliases, including Windows paths with trailing dots or spaces, and check the source version again after the destination and journal are durable.
+- Google Drive, OneDrive and Dropbox reject missing or malformed sizes for downloadable files. OneDrive also verifies that a server-side copy still occupies the requested path before and after setting its modification time.
+- S3, Google Cloud Storage and Azure Blob preserve nonempty objects with trailing slashes during directory cleanup. Deleting a verified empty marker requires its ETag or generation.
+- WebDAV rejects incomplete resource types in multi-status responses. Explicit `mkdir` calls recheck cached directories and recreate missing ancestors.
+
 ## [0.1.2] - 2026-12-10
 
 This release fixes the findings of the December 2026 code review. Most changes make `sync`, `bisync` and the backends refuse to act on information they do not have. Read **Upgrade notes** first if you use encrypted vaults, `bisync`, Google Drive, or `rship gc`.

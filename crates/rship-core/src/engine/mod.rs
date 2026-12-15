@@ -382,15 +382,17 @@ impl TransferEngine {
     /// `run_single_file`, and `run_file_list`, keeping `files_skipped`, `sources_deleted`,
     /// `errors`, `error_details`, `file_results`, `TransferProgress`, and `EventSink`
     /// consistent with worker-level skips.
-    pub(super) async fn handle_planned_file_skip(
+    async fn handle_planned_file_skip(
         &self,
-        cfg: &EngineConfig,
+        plan: &run::PlanCtx<'_>,
         src_entry: &Entry,
         src_bp: &BackendPath,
         result_path: &str,
-        emitter: &JobEventEmitter,
+        dst_entry: Option<&Entry>,
         report: &mut RunReport,
     ) {
+        let cfg = plan.cfg;
+        let emitter = plan.emitter;
         if src_entry.kind == EntryKind::Symlink {
             // Not followed and never transferred, so a `move` must not delete it either.
             self.record_symlink_skip(report);
@@ -419,7 +421,7 @@ impl TransferEngine {
                 &self.dst,
                 &cfg.dst_prefix,
                 src_bp,
-                result_path,
+                dst_entry,
                 &expected_ver,
             )
             .await;
@@ -1047,7 +1049,8 @@ async fn backoff_sleep(
 
 pub(super) struct PlannedMoveSkip {
     pub(super) src_bp: BackendPath,
-    pub(super) result_path: String,
+    pub(super) dst_entry: Box<Entry>,
+    pub(super) result_path: Box<str>,
     pub(super) expected_ver: SourceVersion,
     pub(super) wire_key: Option<String>,
 }
@@ -1105,12 +1108,32 @@ async fn verify_and_delete_skipped_move_source(
     dst: &Arc<dyn StorageBackend>,
     dst_prefix: &RelPath,
     src_bp: &BackendPath,
-    result_path: &str,
+    dst_entry: Option<&Entry>,
     expected_ver: &SourceVersion,
 ) -> Result<()> {
-    let dst_full = RelPath::parse(result_path).and_then(|rel| join_prefix(dst_prefix, &rel))?;
-    let dst_sync_bp = BackendPath::from_rel(dst_full);
+    let expected = dst_entry.ok_or_else(|| Error::conflict("move skip has no destination"))?;
+    let dst_sync_bp = task::dst_entry_path(dst_prefix, expected)?;
     dst.sync_durable_file(&dst_sync_bp).await?;
+    // The destination may have vanished or been replaced since listing or hashing.
+    let current = dst.stat(&dst_sync_bp).await?.ok_or_else(|| {
+        Error::conflict(format!(
+            "move destination `{}` disappeared",
+            dst_sync_bp.raw_path()
+        ))
+    })?;
+    if current.kind != EntryKind::File
+        || current.size != expected.size
+        || current.mtime_ns != expected.mtime_ns
+        || (expected.node_id.is_some() && expected.node_id != current.node_id)
+        || (expected.etag.is_some() && expected.etag != current.etag)
+        || (expected.ctime_ns.is_some() && expected.ctime_ns != current.ctime_ns)
+    {
+        return Err(Error::conflict(format!(
+            "move destination `{}` changed",
+            dst_sync_bp.raw_path()
+        )));
+    }
+    verify_committed_checksum(expected, &current)?;
     verify_source_unchanged(src, src_bp, expected_ver).await?;
     src.delete(src_bp).await
 }
@@ -1192,7 +1215,7 @@ pub(super) fn needs_baseline_lookup(
     mtime_tolerance_ns: i64,
     scan_started_ns: i64,
 ) -> bool {
-    if cfg.checksum || cfg.baseline_mode == BaselineMode::None {
+    if cfg.require_content_match() || cfg.baseline_mode == BaselineMode::None {
         return false;
     }
     if src.kind != EntryKind::File || dst.kind != EntryKind::File || src.size != dst.size {
@@ -1309,6 +1332,33 @@ pub(crate) fn make_prefixed_pair_key(
         &format_ep(src_endpoint, src_prefix),
         &format_ep(dst_endpoint, dst_prefix),
     )
+}
+
+pub(crate) fn check_backend_roots(
+    src: &dyn StorageBackend,
+    src_prefix: &RelPath,
+    dst: &dyn StorageBackend,
+    dst_prefix: &RelPath,
+    filter: &FilterSet,
+) -> Result<()> {
+    let src_endpoint = src.endpoint_identity();
+    let dst_endpoint = dst.endpoint_identity();
+    if src_endpoint == dst_endpoint
+        && (!src.capabilities().case_sensitive || !dst.capabilities().case_sensitive)
+    {
+        let a = src_prefix.fold_key_cow();
+        let b = dst_prefix.fold_key_cow();
+        if a == b
+            || nested_subpath(&b, &a).is_some()
+            || (nested_subpath(&a, &b).is_some()
+                && nested_subpath(src_prefix.as_str(), dst_prefix.as_str()).is_none())
+        {
+            return Err(Error::conflict(format!(
+                "overlapping roots on a case-insensitive backend: `{src_prefix}` and `{dst_prefix}`"
+            )));
+        }
+    }
+    check_overlapping_roots(&src_endpoint, src_prefix, &dst_endpoint, dst_prefix, filter)
 }
 
 /// Prevent catastrophic self-overwrites, infinite recursion (`sync /a /a/b`),

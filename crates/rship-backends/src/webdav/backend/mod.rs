@@ -15,7 +15,7 @@ use rship_core::backend::{
 use rship_core::notice::Notice;
 use rship_core::path::RelPath;
 use rship_core::source::{ByteStream, DataSource};
-use rship_core::state::OperationRecord;
+use rship_core::state::{InProcessScopeLocker, OperationRecord};
 use rship_core::types::{
     ByteRange, Capabilities, Checksum, ChunkAlignment, Entry, HashKind, StorageQuota,
     UploadTopology,
@@ -26,7 +26,6 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::Duration;
-use tokio::sync::Mutex;
 use url::Url;
 
 use crate::common::http::{
@@ -67,7 +66,7 @@ struct WebdavInner {
     data_limiter: Arc<ScopedLimiter>,
     auth_header: Option<HeaderValue>,
     custom_headers: Vec<(HeaderName, HeaderValue)>,
-    mkdir_lock: Mutex<()>,
+    mkdir_lock: InProcessScopeLocker,
     known_dirs: StdMutex<HashSet<String>>,
 }
 
@@ -177,7 +176,7 @@ impl WebdavBackend {
                 data_limiter,
                 auth_header,
                 custom_headers,
-                mkdir_lock: Mutex::new(()),
+                mkdir_lock: InProcessScopeLocker::default(),
                 known_dirs: StdMutex::new(HashSet::new()),
             }),
         })
@@ -495,7 +494,8 @@ impl WebdavBackend {
     }
 
     async fn delete_reconciled(&self, context: &str, url: &str) -> Result<()> {
-        self.delete_reconciled_if_match(context, url, None).await
+        self.delete_reconciled_if_match(context, url, None, None)
+            .await
     }
 
     /// `DELETE url`, conditional on `If-Match: <if_match>` when given (a `412` then
@@ -505,6 +505,7 @@ impl WebdavBackend {
         context: &str,
         url: &str,
         if_match: Option<&str>,
+        checked_path: Option<&BackendPath>,
     ) -> Result<()> {
         let policy_cfg = self.control_retry_config(false);
         let mut headers = HeaderMap::new();
@@ -530,6 +531,9 @@ impl WebdavBackend {
                 dav_mutation_policy_decision(context, resp, false, |_| ())
             },
             |err, active_url| async move {
+                if let Some(path) = checked_path {
+                    return self.reconcile_delete(&active_url, path, err).await;
+                }
                 let items = self
                     .propfind(&active_url, "0", PROPFIND_ALL_BODY, true)
                     .await?;
@@ -550,7 +554,7 @@ impl WebdavBackend {
         if parent.is_root() {
             return Ok(());
         }
-        self.mkdir(&parent).await
+        self.mkdir_impl(&parent, false).await
     }
 
     async fn propfind(
@@ -1033,7 +1037,7 @@ impl StorageBackend for WebdavBackend {
     }
 
     async fn mkdir(&self, path: &RelPath) -> Result<()> {
-        self.mkdir_impl(path).await
+        self.mkdir_impl(path, true).await
     }
 
     async fn delete(&self, path: &BackendPath) -> Result<()> {

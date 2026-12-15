@@ -56,6 +56,249 @@ fn seed(st: &Arc<Mutex<MockDavState>>, dirs: &[&str], files: &[&str]) {
 }
 
 #[tokio::test]
+async fn webdav_refused_self_blocks_listing_and_delete() {
+    let (addr, st) = start_mock_dav().await;
+    seed(&st, &["denied"], &["denied/keep"]);
+    let backend = nc_backend(&addr);
+    let dir = BackendPath::from_rel(RelPath::parse("denied").unwrap())
+        .with_kind(Some(EntryKind::Directory));
+    for status in [
+        "<d:status>HTTP/1.1 403 Forbidden</d:status>",
+        "<d:propstat><d:prop/><d:status>HTTP/1.1 423 Locked</d:status></d:propstat>",
+        concat!(
+            "<d:propstat><d:prop><d:getcontentlength>0</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>",
+            "<d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat>"
+        ),
+        "<d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat>",
+        "",
+    ] {
+        let reply = |properties: &str| {
+            (
+                "PROPFIND".into(),
+                axum::http::StatusCode::MULTI_STATUS,
+                vec![],
+                format!(
+                    r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>{ROOT}/denied/</d:href>{properties}</d:response></d:multistatus>"#
+                ),
+            )
+        };
+        st.lock().unwrap().scripted_responses.extend([
+            reply("<d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"),
+            reply(status), reply(status),
+        ]);
+        let (_, errors) = collect(&backend, "denied").await;
+        let result = backend.delete(&dir).await;
+        let g = st.lock().unwrap();
+        assert!(!errors.is_empty(), "false empty listing for {status}");
+        assert!(result.is_err());
+        assert!(g.files.contains_key(&format!("{ROOT}/denied/keep")));
+        assert!(!g.requests_seen.iter().any(|(m, _, _)| m == "DELETE"));
+    }
+}
+
+#[tokio::test]
+async fn webdav_file_length_must_be_known_even_for_empty_files() {
+    let (addr, st) = start_mock_dav().await;
+    let backend = nc_backend(&addr);
+    let path = BackendPath::from_rel(RelPath::parse("f").unwrap());
+    for len in ["", "invalid", "0"] {
+        let xml = format!(
+            r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>{ROOT}/f</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>{len}</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+        );
+        st.lock().unwrap().scripted_responses.push_back((
+            "PROPFIND".into(),
+            axum::http::StatusCode::MULTI_STATUS,
+            vec![],
+            xml,
+        ));
+        let result = backend.stat(&path).await;
+        if len == "0" {
+            assert_eq!(result.unwrap().unwrap().size, 0);
+        } else {
+            assert_eq!(result.unwrap_err().kind, ErrorKind::Protocol);
+        }
+    }
+    let root = format!(
+        r#"<d:response><d:href>{ROOT}/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#
+    );
+    let child = format!(
+        r#"<d:response><d:href>{ROOT}/f</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#
+    );
+    for extra in ["", child.as_str()] {
+        st.lock().unwrap().scripted_responses.push_back((
+            "PROPFIND".into(),
+            axum::http::StatusCode::MULTI_STATUS,
+            vec![],
+            format!(r#"<d:multistatus xmlns:d="DAV:">{root}{extra}</d:multistatus>"#),
+        ));
+    }
+    let (paths, errors) = collect(&backend, "").await;
+    assert!(paths.is_empty());
+    assert_eq!(errors[0].kind, ErrorKind::Protocol);
+}
+
+#[tokio::test]
+async fn webdav_unknown_resource_type_blocks_listing_and_stat() {
+    let (addr, st) = start_mock_dav().await;
+    seed(&st, &["denied"], &["denied/keep"]);
+    let backend = nc_backend(&addr);
+    let dir = RelPath::parse("denied").unwrap();
+    let root = format!(
+        r#"<d:response><d:href>{ROOT}/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#
+    );
+    let reply = |responses: &str| {
+        (
+            "PROPFIND".into(),
+            axum::http::StatusCode::MULTI_STATUS,
+            vec![],
+            format!(r#"<d:multistatus xmlns:d="DAV:">{responses}</d:multistatus>"#),
+        )
+    };
+    for type_status in [
+        "",
+        "<d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat>",
+        "<d:propstat><d:prop><d:link><d:resourcetype/></d:link></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>",
+    ] {
+        let child = format!(
+            r#"<d:response><d:href>{ROOT}/denied/</d:href><d:propstat><d:prop><d:getcontentlength>0</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>{type_status}</d:response>"#
+        );
+        st.lock().unwrap().scripted_responses.extend([
+            reply(&root),
+            reply(&format!("{root}{child}")),
+            reply(&child),
+            reply(&child),
+        ]);
+        let (paths, errors) = collect(&backend, "").await;
+        assert!(paths.is_empty(), "unknown type emitted as {paths:?}");
+        assert_eq!(errors[0].kind, ErrorKind::Protocol);
+        assert_eq!(
+            backend
+                .stat(&BackendPath::from_rel(dir.clone()))
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::Protocol
+        );
+        assert!(
+            backend.list_stream(&dir, true).await.is_err(),
+            "unknown root type yielded a complete empty listing"
+        );
+    }
+    let refused = format!(
+        r#"<d:response><d:href>{ROOT}/denied/</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat></d:response>"#
+    );
+    st.lock()
+        .unwrap()
+        .scripted_responses
+        .push_back(reply(&refused));
+    assert_eq!(
+        backend
+            .stat(&BackendPath::from_rel(dir))
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::PermissionDenied
+    );
+}
+
+#[tokio::test]
+async fn webdav_explicit_mkdir_recreates_removed_ancestors() {
+    let (addr, st) = start_mock_dav().await;
+    let backend = nc_backend(&addr);
+    let a = RelPath::parse("parent/a").unwrap();
+    let b = RelPath::parse("parent/b").unwrap();
+    backend.mkdir(&a).await.unwrap();
+    backend.mkdir(&b).await.unwrap();
+    {
+        let mut g = st.lock().unwrap();
+        for dir in ["parent/a", "parent/b", "parent"] {
+            assert!(g.dirs.remove(&format!("{ROOT}/{dir}")));
+        }
+        g.requests_seen.clear();
+    }
+    tokio::try_join!(backend.mkdir(&a), backend.mkdir(&b)).unwrap();
+    {
+        let g = st.lock().unwrap();
+        for dir in ["parent", "parent/a", "parent/b"] {
+            let target = format!("{ROOT}/{dir}");
+            assert!(g.dirs.contains(&target), "mkdir did not restore {target}");
+            assert_eq!(
+                g.requests_seen
+                    .iter()
+                    .filter(|(method, path, _)| method == "MKCOL"
+                        && path.trim_end_matches('/') == target)
+                    .count(),
+                1
+            );
+        }
+    }
+    assert!(st.lock().unwrap().dirs.remove(&format!("{ROOT}/parent/a")));
+    backend.mkdir(&a).await.unwrap();
+    assert!(
+        st.lock()
+            .unwrap()
+            .dirs
+            .contains(&format!("{ROOT}/parent/a"))
+    );
+    {
+        let mut g = st.lock().unwrap();
+        let target = format!("{ROOT}/parent/a");
+        assert!(g.dirs.remove(&target));
+        g.files.insert(target, b"keep".to_vec());
+    }
+    assert!(backend.mkdir(&a).await.is_err());
+    assert_eq!(
+        st.lock().unwrap().files[&format!("{ROOT}/parent/a")],
+        b"keep"
+    );
+}
+
+#[tokio::test]
+async fn webdav_independent_mkdir_requests_overlap() {
+    let (addr, st) = start_mock_dav().await;
+    st.lock().unwrap().mkdir_barrier = Some(Arc::new(tokio::sync::Barrier::new(2)));
+    let backend = nc_backend(&addr);
+    let a = RelPath::parse("a").unwrap();
+    let b = RelPath::parse("b").unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::try_join!(backend.mkdir(&a), backend.mkdir(&b))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+}
+
+#[tokio::test]
+async fn webdav_retry_delete_rechecks_children_without_etag() {
+    let (addr, st) = start_mock_dav().await;
+    seed(&st, &["race"], &[]);
+    {
+        let mut g = st.lock().unwrap();
+        g.before_next_delete_create = Some(format!("{ROOT}/race/keep"));
+        g.fail_after_concurrent_create = true;
+        g.omit_etag = true;
+    }
+    let backend = nc_backend(&addr);
+    let err = backend
+        .delete(
+            &BackendPath::from_rel(RelPath::parse("race").unwrap())
+                .with_kind(Some(EntryKind::Directory)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::DirectoryNotEmpty);
+    let g = st.lock().unwrap();
+    assert!(g.files.contains_key(&format!("{ROOT}/race/keep")));
+    assert_eq!(
+        g.requests_seen
+            .iter()
+            .filter(|(m, _, _)| m == "DELETE")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn webdav_meets_missing_root_and_non_recursive_delete_contracts() {
     let (addr, st) = start_mock_dav().await;
     let backend: Arc<dyn StorageBackend> = Arc::new(nc_backend(&addr));

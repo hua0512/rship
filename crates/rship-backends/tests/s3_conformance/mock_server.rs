@@ -211,6 +211,7 @@ pub(crate) struct MockS3Faults {
     /// Answer the next ranged `GetObject` with the bytes one offset later (and a matching
     /// `Content-Range`), like a misbehaving cache or gateway.
     pub(crate) shift_next_range_reply: bool,
+    pub(crate) replace_before_delete: bool,
 }
 
 pub(crate) struct MockS3State {
@@ -858,8 +859,12 @@ fn execute_s3_request(
             );
         }
 
-        // Parse `<Key>...</Key>` items from `<Delete>` XML.
-        let mut reader = quick_xml::Reader::from_reader(body.as_ref());
+        // XML 1.0 normalizes raw CR and CRLF before decoding character references.
+        let xml = std::str::from_utf8(&body)
+            .unwrap()
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
+        let mut reader = quick_xml::Reader::from_str(&xml);
         reader.config_mut().trim_text(false);
         let mut in_key = false;
         let mut cur = String::new();
@@ -1944,6 +1949,23 @@ fn execute_s3_request(
             resp.body(Body::empty()).unwrap()
         }
         Method::DELETE => {
+            if std::mem::take(&mut g.faults.replace_before_delete) {
+                let obj = g.objects.get_mut(&key).unwrap();
+                obj.etag = "\"replacement\"".to_string();
+                obj.data = b"new".to_vec();
+            }
+            if let Some(expected) = headers.get(http::header::IF_MATCH)
+                && !g
+                    .objects
+                    .get(&key)
+                    .is_some_and(|obj| expected == obj.etag.as_str())
+            {
+                return xml_error(
+                    StatusCode::PRECONDITION_FAILED,
+                    "PreconditionFailed",
+                    "If-Match failed",
+                );
+            }
             g.objects.remove(&key);
             if let Some(resp) = post_commit_fault.and_then(InjectedFault::into_post_commit_response)
             {

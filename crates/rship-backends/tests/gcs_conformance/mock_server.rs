@@ -61,6 +61,7 @@ pub(crate) struct MockGcsState {
     pub(crate) rewrite_force_duplicate_token: bool,
     pub(crate) rewrite_calls: usize,
     pub(crate) delete_calls: usize,
+    pub(crate) replace_before_delete: bool,
     pub(crate) abort_499_calls: usize,
     pub(crate) seen_upload_metadata: Vec<serde_json::Value>,
     pub(crate) seen_multipart_boundaries: Vec<String>,
@@ -102,6 +103,7 @@ impl MockGcsState {
             rewrite_force_duplicate_token: false,
             rewrite_calls: 0,
             delete_calls: 0,
+            replace_before_delete: false,
             abort_499_calls: 0,
             seen_upload_metadata: Vec::new(),
             seen_multipart_boundaries: Vec::new(),
@@ -933,6 +935,15 @@ fn execute_gcs_request(
 
         if method == Method::DELETE {
             g.delete_calls += 1;
+            if std::mem::take(&mut g.replace_before_delete) {
+                g.seed_object(&name, b"new".to_vec());
+            }
+            if !check_generation_match(
+                parse_if_gen_match(query, "ifGenerationMatch"),
+                g.objects.get(&name).map(|obj| obj.generation),
+            ) {
+                return precondition_failed_resp();
+            }
             return if g.objects.remove(&name).is_some() {
                 StatusCode::NO_CONTENT.into_response()
             } else {

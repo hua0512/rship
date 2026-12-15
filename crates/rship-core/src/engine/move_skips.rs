@@ -66,7 +66,7 @@ impl MoveSkipRunner {
                             &dst,
                             &dst_prefix,
                             &item.src_bp,
-                            &item.result_path,
+                            Some(&item.dst_entry),
                             &item.expected_ver,
                         )
                         .await;

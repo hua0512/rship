@@ -58,6 +58,12 @@ pub(crate) struct MockDropboxState {
 }
 
 impl MockDropboxState {
+    fn file_metadata(entry: &MockEntry) -> serde_json::Value {
+        let mut metadata = Self::entry_json(entry);
+        metadata.as_object_mut().unwrap().remove(".tag");
+        metadata
+    }
+
     fn new() -> Self {
         Self {
             next_id: 1,
@@ -266,12 +272,9 @@ fn preflight_dropbox_request(
             InjectedFault::SlowFinalize { delay } => slow_delay = Some(delay),
             InjectedFault::MidBodyReset { prefix } => {
                 if op == "download" && headers.contains_key("range") {
-                    return DropboxPreFlight::Immediate(
-                        common::build_mid_body_reset_response_with_status(
-                            StatusCode::PARTIAL_CONTENT,
-                            prefix,
-                        ),
-                    );
+                    return DropboxPreFlight::Immediate(common::reset_range_response(
+                        headers, prefix,
+                    ));
                 }
                 return DropboxPreFlight::Immediate(common::build_mid_body_reset_response(prefix));
             }
@@ -726,7 +729,7 @@ fn execute_dropbox_request(
                 client_modified,
             };
             g.entries.insert(MockDropboxState::key(path), entry.clone());
-            let mut resp_json = MockDropboxState::entry_json(&entry);
+            let mut resp_json = MockDropboxState::file_metadata(&entry);
             if g.corrupt_upload_content_hash_once {
                 g.corrupt_upload_content_hash_once = false;
                 resp_json["content_hash"] = serde_json::Value::String("0".repeat(64));
@@ -767,7 +770,17 @@ fn execute_dropbox_request(
                 }
                 return (
                     StatusCode::PARTIAL_CONTENT,
-                    [("dropbox-api-result", api_result)],
+                    [
+                        ("dropbox-api-result", api_result),
+                        (
+                            "content-range",
+                            format!(
+                                "bytes {start}-{}/{}",
+                                start + slice.len() - 1,
+                                entry.data.len()
+                            ),
+                        ),
+                    ],
                     slice,
                 )
                     .into_response();
@@ -874,7 +887,7 @@ fn execute_dropbox_request(
             };
             g.entries
                 .insert(MockDropboxState::key(dst_path), entry.clone());
-            json_resp(StatusCode::OK, MockDropboxState::entry_json(&entry))
+            json_resp(StatusCode::OK, MockDropboxState::file_metadata(&entry))
         }
         other => json_resp(
             StatusCode::NOT_FOUND,

@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::backend::BackendPath;
 use crate::bandwidth::BandwidthLimiter;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::path::RelPath;
 use crate::planner::{PlanOptions, PlannedAction, PlannedTransfer, plan_source_item};
 use crate::progress::{JobEventEmitter, TransferPhase};
@@ -316,13 +316,7 @@ impl<'a> SourcePass<'a> {
         match action {
             PlannedAction::Skip => {
                 match engine
-                    .handle_source_skip(
-                        &self.plan,
-                        &mut self.active_ops,
-                        &src,
-                        dst.as_ref(),
-                        report,
-                    )
+                    .handle_source_skip(&self.plan, &mut self.active_ops, &src, dst, report)
                     .await?
                 {
                     SourceSkip::MoveSource(mut skip) => {
@@ -528,6 +522,16 @@ impl TransferEngine {
         dst: Option<&Entry>,
         baseline: Option<&BaselineRecord>,
     ) -> Result<PlannedAction> {
+        if plan.cfg.delete_source_after_transfer
+            && src.kind == EntryKind::File
+            && let Some(dst) = dst
+            && dst.kind == EntryKind::File
+            && self.same_move_file(plan, src, dst).await?
+        {
+            return Err(Error::conflict(format!(
+                "move source and destination `{dst_rel}` refer to the same object"
+            )));
+        }
         let action = plan_source_item(src, dst, baseline, plan.src_caps, plan.dst_caps, &plan.opts);
         let action = self
             .force_transfer_if_integrity_marked(plan.cfg, active_ops, src, dst, dst_rel, action)?;
@@ -542,6 +546,32 @@ impl TransferEngine {
             action,
         )
         .await
+    }
+
+    async fn same_move_file(&self, plan: &PlanCtx<'_>, src: &Entry, dst: &Entry) -> Result<bool> {
+        let local =
+            plan.src_caps.io_profile.local_filesystem && plan.dst_caps.io_profile.local_filesystem;
+        if let (Some(a), Some(b)) = (&src.node_id, &dst.node_id) {
+            return Ok(
+                a == b && (local || self.src.endpoint_identity() == self.dst.endpoint_identity())
+            );
+        }
+        if !local {
+            return Ok(false);
+        }
+        let src_path = BackendPath::join_prefixed(
+            &plan.cfg.src_prefix,
+            src.raw_path(),
+            &src.nfc_path,
+            src.node_id.clone(),
+            Some(src.kind),
+        )?;
+        let dst_path = super::super::task::dst_entry_path(&plan.cfg.dst_prefix, dst)?;
+        let (a, b) = tokio::try_join!(
+            self.src.local_file_identity(&src_path),
+            self.dst.local_file_identity(&dst_path),
+        )?;
+        Ok(a.is_some() && a == b)
     }
 
     /// The `sync_baseline` rows of the `(source, destination)` pairs whose decision needs
@@ -582,7 +612,7 @@ impl TransferEngine {
         plan: &PlanCtx<'_>,
         active_ops: &mut ActiveOps,
         src: &Entry,
-        dst: Option<&Entry>,
+        dst: Option<Entry>,
         report: &mut RunReport,
     ) -> Result<SourceSkip> {
         let cfg = plan.cfg;
@@ -610,24 +640,27 @@ impl TransferEngine {
             src_bp.raw_path(),
             &src.nfc_path,
             &dst_full_rel,
-            dst,
+            dst.as_ref(),
         )
         .await?;
         if cfg.delete_source_after_transfer && !cfg.dry_run {
             return Ok(SourceSkip::MoveSource(PlannedMoveSkip {
                 src_bp,
-                result_path: src.nfc_path.as_str().to_string(),
+                dst_entry: Box::new(
+                    dst.ok_or_else(|| Error::conflict("move skip has no destination"))?,
+                ),
+                result_path: src.nfc_path.as_str().into(),
                 expected_ver: SourceVersion::from_entry(src),
                 wire_key: None,
             }));
         }
         let errors_before = report.errors.len();
         self.handle_planned_file_skip(
-            cfg,
+            plan,
             src,
             &src_bp,
             src.nfc_path.as_str(),
-            plan.emitter,
+            dst.as_ref(),
             report,
         )
         .await;

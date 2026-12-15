@@ -304,6 +304,34 @@ impl MockHttpServer {
         self.enqueue(MockAction::Respond(resp));
     }
 
+    pub async fn assert_rejects_bad_ranges(&self, src: rship::core::source::DataSource) {
+        use rship::core::{ErrorKind, source::DataSource, types::ByteRange};
+        let DataSource::RemoteRangeReadable(reader) = src else {
+            panic!("expected a remote range reader");
+        };
+        let total = reader.total_len();
+        assert!(total >= 10);
+        let requested = ByteRange { offset: 1, len: 4 };
+        for (header, expected) in [
+            (None, ErrorKind::Protocol),
+            (Some(format!("bytes 5-8/{total}")), ErrorKind::Protocol),
+            (
+                Some(format!("bytes 1-4/{}", total + 1)),
+                ErrorKind::SourceMutated,
+            ),
+        ] {
+            let mut reply = MockResponse::new(206, b"abcd");
+            if let Some(value) = header {
+                reply = reply.with_header("Content-Range", value);
+            }
+            self.enqueue_response(reply);
+            match reader.open_range(requested).await {
+                Err(err) => assert_eq!(err.kind, expected),
+                Ok(_) => panic!("invalid range exposed a byte stream"),
+            }
+        }
+    }
+
     pub fn set_fallback<F>(&self, handler: F)
     where
         F: Fn(&CapturedRequest) -> MockAction + Send + Sync + 'static,

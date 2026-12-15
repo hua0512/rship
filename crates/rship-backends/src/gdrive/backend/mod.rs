@@ -52,15 +52,15 @@ const MAX_SHORTCUT_CACHE_ENTRIES: usize = 65_536;
 const MAX_KNOWN_REGULAR_FILES: usize = 65_536;
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(remote = "Self", rename_all = "camelCase")]
 pub(crate) struct DriveFile {
     pub id: String,
     #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub mime_type: String,
-    #[serde(default, deserialize_with = "de_u64_lenient")]
-    pub size: u64,
+    #[serde(default, deserialize_with = "deserialize_file_size")]
+    pub size: Option<u64>,
     #[serde(default)]
     pub modified_time: Option<String>,
     #[serde(default)]
@@ -79,6 +79,22 @@ pub(crate) struct DriveFile {
     pub shortcut_details: Option<ShortcutDetails>,
     #[serde(default)]
     pub app_properties: HashMap<String, String>,
+}
+
+// Enforce the size invariant on every response, including changes and inventory
+// pages. Native Workspace objects (folders, shortcuts and docs) need no blob size.
+impl<'de> Deserialize<'de> for DriveFile {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let file = Self::deserialize(deserializer)?;
+        if file.size.is_none()
+            && !file
+                .mime_type
+                .starts_with(crate::gdrive::query::WORKSPACE_MIME_PREFIX)
+        {
+            return Err(serde::de::Error::custom("Google Drive file has no size"));
+        }
+        Ok(file)
+    }
 }
 
 impl DriveFile {
@@ -187,13 +203,17 @@ struct DriveChange {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct GdriveSessionMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replaced_shortcut: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_md5: Option<String>,
     file_id: String,
     parent_id: String,
     is_update: bool,
     total_size: u64,
 }
 
-fn de_u64_lenient<'de, D>(deserializer: D) -> std::result::Result<u64, D::Error>
+fn deserialize_file_size<'de, D>(deserializer: D) -> std::result::Result<Option<u64>, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -202,12 +222,16 @@ where
     enum StringOrNum {
         Str(String),
         Num(u64),
-        Null,
     }
     match Option::<StringOrNum>::deserialize(deserializer)? {
-        Some(StringOrNum::Str(s)) => Ok(s.parse::<u64>().unwrap_or(0)),
-        Some(StringOrNum::Num(n)) => Ok(n),
-        Some(StringOrNum::Null) | None => Ok(0),
+        Some(StringOrNum::Str(s)) if s.bytes().all(|b| b.is_ascii_digit()) => {
+            s.parse::<u64>().map(Some).map_err(serde::de::Error::custom)
+        }
+        Some(StringOrNum::Str(_)) => {
+            Err(serde::de::Error::custom("invalid Google Drive file size"))
+        }
+        Some(StringOrNum::Num(n)) => Ok(Some(n)),
+        None => Ok(None),
     }
 }
 

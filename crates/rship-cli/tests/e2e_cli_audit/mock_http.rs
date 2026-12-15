@@ -1815,6 +1815,7 @@ fn handle_azure(st: &Arc<Mutex<MockAzureState>>, req: &RecordedRequest) -> MockR
                 );
                 return MockResponse::empty(202)
                     .with_header("etag", etag)
+                    .with_header("x-ms-copy-id", "cp-1")
                     .with_header("x-ms-copy-status", copy_status);
             }
             let mut meta = BTreeMap::new();
@@ -1862,7 +1863,9 @@ fn handle_azure(st: &Arc<Mutex<MockAzureState>>, req: &RecordedRequest) -> MockR
                 .with_header("last-modified", "Wed, 25 Nov 2026 02:00:00 GMT")
                 .with_header("content-md5", md5_b64(&blob.data));
             if let Some(cs) = &blob.copy_status {
-                resp = resp.with_header("x-ms-copy-status", cs);
+                resp = resp
+                    .with_header("x-ms-copy-id", "cp-1")
+                    .with_header("x-ms-copy-status", cs);
             }
             for (mk, mv) in &blob.metadata {
                 resp = resp.with_header(format!("x-ms-meta-{mk}"), mv);

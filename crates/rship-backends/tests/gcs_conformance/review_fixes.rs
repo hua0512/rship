@@ -297,3 +297,190 @@ async fn gcs_unrepresentable_names_are_skipped_without_ending_the_listing() {
     paths.sort();
     assert_eq!(paths, vec!["a/ok.txt", "b.txt"]);
 }
+
+#[tokio::test]
+async fn gcs_rename_preserves_a_replaced_source_generation() {
+    let (url, state) = spawn_mock_gcs().await;
+    let backend = make_backend(&url);
+    {
+        let mut g = state.lock().unwrap();
+        g.seed_object("src", b"old".to_vec());
+        g.replace_before_delete = true;
+    }
+    let src = BackendPath::from_rel(RelPath::parse("src").unwrap());
+    assert_eq!(
+        backend.rename(&src, "dst").await.unwrap_err().kind,
+        ErrorKind::PreconditionFailed
+    );
+    let g = state.lock().unwrap();
+    assert_eq!(g.objects["src"].data, b"new");
+    assert_eq!(g.objects["dst"].data, b"old");
+}
+
+#[tokio::test]
+async fn gcs_nonempty_ordered_page_rejects_repeated_cursor() {
+    let (url, state) = spawn_mock_gcs().await;
+    let backend = make_backend(&url);
+    let body = r#"{
+        "kind":"storage#objects",
+        "items":[{"name":"x","size":"1"}],
+        "nextPageToken":"same"
+    }"#;
+    state.lock().unwrap().faults.push(
+        "ListObjects",
+        InjectedFault::json_error(StatusCode::OK, body),
+    );
+    let err = backend
+        .list_ordered_page(&RelPath::root(), None, Some("same"), 100)
+        .await
+        .expect_err("duplicate continuation token on a nonempty page");
+    assert_eq!(err.kind, ErrorKind::Protocol);
+}
+
+#[tokio::test]
+async fn gcs_raw_keys_roundtrip_across_stat_rename_delete() {
+    let (url, state) = spawn_mock_gcs().await;
+    let backend = make_backend_with_config(&url, |c| c.prefix = "p".into());
+    {
+        let mut g = state.lock().unwrap();
+        g.seed_object("p//x", b"old".to_vec());
+        g.seed_object("p/x", b"neighbor".to_vec());
+    }
+    let entries = collect(&backend, "").await.unwrap();
+    let src = BackendPath::from_entry(entries.iter().find(|e| e.raw_path() == "/x").unwrap());
+    assert_eq!(backend.stat(&src).await.unwrap().unwrap().size, 3);
+    let dst = backend.rename(&src, "y").await.unwrap();
+    assert_eq!(dst.raw_path(), "/y");
+    backend
+        .delete(&BackendPath::from_entry(&dst))
+        .await
+        .unwrap();
+    let g = state.lock().unwrap();
+    assert_eq!(g.objects.len(), 1);
+    assert_eq!(g.objects["p/x"].data, b"neighbor");
+}
+
+#[tokio::test]
+async fn gcs_mkdir_preserves_nonempty_trailing_slash_keys() {
+    let (url, state) = spawn_mock_gcs().await;
+    let b = make_backend(&url);
+    state.lock().unwrap().seed_object("file/", b"keep".to_vec());
+    assert!(b.mkdir(&RelPath::parse("file").unwrap()).await.is_err());
+    assert_eq!(state.lock().unwrap().objects["file/"].data, b"keep");
+    let dir = RelPath::parse("dir").unwrap();
+    b.mkdir(&dir).await.unwrap();
+    b.mkdir(&dir).await.unwrap();
+}
+
+#[tokio::test]
+async fn gcs_dir_cleanup_only_deletes_a_verified_marker() {
+    let (url, state) = spawn_mock_gcs().await;
+    let b = make_backend(&url);
+    state.lock().unwrap().seed_object("file/", b"keep".to_vec());
+    let path = BackendPath::from_rel(RelPath::parse("file").unwrap());
+    for candidate in [
+        path.clone(),
+        path.clone().with_kind(Some(EntryKind::Directory)),
+    ] {
+        assert_eq!(
+            b.delete(&candidate).await.unwrap_err().kind,
+            ErrorKind::DirectoryNotEmpty
+        );
+        assert_eq!(state.lock().unwrap().objects["file/"].data, b"keep");
+    }
+    assert!(b.stat(&path).await.unwrap().is_none());
+    let page = b
+        .list_ordered_page(&RelPath::root(), None, None, 10)
+        .await
+        .unwrap();
+    let listed = &page.entries[0];
+    assert_eq!(
+        (listed.kind, listed.raw_path(), listed.size),
+        (EntryKind::File, "file/", 4)
+    );
+    let raw = BackendPath::from_entry(listed);
+    let entry = b.stat(&raw).await.unwrap().unwrap();
+    assert_eq!(
+        (entry.kind, entry.raw_path(), entry.size),
+        (EntryKind::File, "file/", 4)
+    );
+    b.delete(&raw).await.unwrap();
+    assert!(!state.lock().unwrap().objects.contains_key("file/"));
+}
+
+#[tokio::test]
+async fn gcs_dir_cleanup_preserves_a_replaced_marker() {
+    let (url, state) = spawn_mock_gcs().await;
+    let b = make_backend(&url);
+    let dir =
+        BackendPath::from_rel(RelPath::parse("dir").unwrap()).with_kind(Some(EntryKind::Directory));
+    b.mkdir(&dir.nfc_path).await.unwrap();
+    b.delete(&dir).await.unwrap();
+    assert!(!state.lock().unwrap().objects.contains_key("dir/"));
+    state.lock().unwrap().replace_before_delete = true;
+    b.delete(&dir).await.unwrap();
+    assert!(
+        state.lock().unwrap().replace_before_delete,
+        "absent marker must not trigger DELETE"
+    );
+    b.mkdir(&dir.nfc_path).await.unwrap();
+    assert_eq!(
+        b.delete(&dir).await.unwrap_err().kind,
+        ErrorKind::PreconditionFailed
+    );
+    assert_eq!(state.lock().unwrap().objects["dir/"].data, b"new");
+}
+
+#[cfg(feature = "local")]
+#[tokio::test]
+async fn gcs_move_with_dir_cleanup_transfers_slash_file_bytes() {
+    use rship_backends::local::LocalBackend;
+    use rship_core::buffer::BufferPool;
+    use rship_core::engine::{CancelFlag, EngineConfig, TransferEngine};
+    use rship_core::state::{JobMode, MemoryJournalStore, MemorySyncIndex};
+    let (url, state) = spawn_mock_gcs().await;
+    let b = make_backend(&url);
+    state.lock().unwrap().seed_object("file/", b"keep".to_vec());
+    let temp = tempfile::TempDir::new().unwrap();
+    let local = Arc::new(LocalBackend::new("local", temp.path()).unwrap());
+    let engine = TransferEngine::new(
+        b,
+        local,
+        Arc::new(MemoryJournalStore::new()),
+        BufferPool::new(1024 * 1024, 256 * 1024).unwrap(),
+        SystemClock::shared(),
+        CancelFlag::new(),
+    );
+    let cfg = EngineConfig::new("move-slash", JobMode::Move, "remote", "local")
+        .with_delete_empty_src_dirs(true);
+    engine
+        .run(&cfg, Arc::new(MemorySyncIndex::new()))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(temp.path().join("file")).unwrap(), b"keep");
+    assert!(!state.lock().unwrap().objects.contains_key("file/"));
+}
+
+#[tokio::test]
+async fn gcs_missing_size_never_implies_an_empty_object() {
+    let (url, state) = spawn_mock_gcs().await;
+    let b = make_backend(&url);
+    let path = BackendPath::from_rel(RelPath::parse("file").unwrap());
+    let invalid = InjectedFault::json_error(StatusCode::OK, r#"{"name":"file","generation":"1"}"#);
+    state
+        .lock()
+        .unwrap()
+        .faults
+        .push("GetObjectMeta", invalid.clone());
+    assert!(b.stat(&path).await.is_err());
+    state.lock().unwrap().faults.push("GetObjectMeta", invalid);
+    assert!(b.open_read(&path, None).await.is_err());
+    state.lock().unwrap().faults.push(
+        "ListObjects",
+        InjectedFault::json_error(
+            StatusCode::OK,
+            r#"{"kind":"storage#objects","items":[{"name":"file/"}]}"#,
+        ),
+    );
+    assert!(collect(&b, "").await.is_err());
+}

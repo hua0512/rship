@@ -360,9 +360,7 @@ impl RemoteRangeReadable for WebdavRangeReader {
         }
         let resp = resp_opt.expect("redirect loop returns or breaks with response");
         let status = resp.status();
-        if status != StatusCode::PARTIAL_CONTENT
-            && !(status == StatusCode::OK && range.offset == 0 && range.len == self.total_len)
-        {
+        if status != StatusCode::PARTIAL_CONTENT && status != StatusCode::OK {
             let rh = resp.headers().clone();
             let rb = self.backend.inner.transport.read_data_body(resp).await?;
             let err = classify_dav_status("GET(Range)", status, &rh, &rb, false);
@@ -377,6 +375,14 @@ impl RemoteRangeReadable for WebdavRangeReader {
             }
             return Err(err);
         }
+        crate::common::objstore::check_range_reply(
+            "WebDAV",
+            status,
+            resp.headers(),
+            range.offset,
+            range.len,
+            self.total_len,
+        )?;
         self.backend.inner.data_limiter.record_success(false, false);
 
         let is_full_object = range.offset == 0 && range.len == self.total_len;
@@ -755,7 +761,7 @@ impl WebdavBackend {
         // files (`content_length == 0`) are always rejected.
         let mut ranges: HashMap<u64, u64> = HashMap::new();
         for item in items {
-            if item.is_collection || item.content_length == 0 {
+            if !item.has_resource_type || item.is_collection || item.content_length == 0 {
                 continue;
             }
             let name = item

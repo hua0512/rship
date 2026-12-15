@@ -483,11 +483,15 @@ impl AzureBlobBackend {
                 ("restype", "container"),
                 ("comp", "list"),
                 ("prefix", dir_prefix),
-                ("maxresults", "1"),
+                ("maxresults", "2"),
             ],
         );
         match self.list_blobs_page(&url).await {
-            Ok(page) => Ok(!page.blobs.is_empty() || !page.prefixes.is_empty()),
+            Ok(page) => Ok(page
+                .blobs
+                .iter()
+                .any(|blob| blob.name != dir_prefix || blob.is_directory())
+                || !page.prefixes.is_empty()),
             // A missing container holds no directory.
             Err(e) if e.kind == ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
@@ -508,30 +512,28 @@ impl AzureBlobBackend {
     }
 
     fn headers_to_entry(&self, raw_rel: &str, headers: &HeaderMap) -> Result<Entry> {
-        let is_dir = raw_rel.ends_with('/')
-            || headers
-                .get("x-ms-resource-type")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.trim().eq_ignore_ascii_case("directory"))
+        let hns_dir = headers
+            .get("x-ms-resource-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("directory"))
             || headers
                 .get("x-ms-meta-hdi_isfolder")
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+        let size = match headers.get(http::header::CONTENT_LENGTH) {
+            None if hns_dir => 0,
+            value => value
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .ok_or_else(|| Error::protocol("Azure blob lacks a valid content length"))?,
+        };
+        let is_dir = size == 0 && (raw_rel.ends_with('/') || hns_dir);
         let normalized_raw = if is_dir {
             raw_rel.trim_end_matches('/')
         } else {
             raw_rel
         };
         let nfc_path = RelPath::parse(normalized_raw)?;
-        let size = if is_dir {
-            0
-        } else {
-            headers
-                .get(http::header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(0)
-        };
         let mtime_ns = parse_azure_mtime_ns(
             headers.get(HDR_META_MTIME).and_then(|v| v.to_str().ok()),
             headers

@@ -597,6 +597,24 @@ impl StorageBackend for LocalBackend {
         .map_err(|e| Error::protocol(format!("stat task join: {e}")))?
     }
 
+    #[cfg(windows)]
+    async fn local_file_identity(
+        &self,
+        path: &BackendPath,
+    ) -> Result<Option<rship_core::types::NodeId>> {
+        let os_path = self.resolve_existing(path)?;
+        let root = self.root.clone();
+        let follow = self.follow_symlinks;
+        tokio::task::spawn_blocking(move || {
+            if !follow {
+                ensure_no_symlink_escape(&root, &os_path)?;
+            }
+            fs_util::local_file_identity(&os_path, follow).map(Some)
+        })
+        .await
+        .map_err(|e| Error::protocol(format!("file identity task join: {e}")))?
+    }
+
     async fn list_stream(&self, prefix: &RelPath, recursive: bool) -> Result<EntryStream> {
         self.list_with_options(prefix, &ListOptions::new().with_recursive(recursive))
             .await
@@ -921,6 +939,8 @@ impl StorageBackend for LocalBackend {
         tokio::task::spawn_blocking(move || {
             ensure_no_symlink_escape(&root, &src_abs)?;
             ensure_no_symlink_escape(&root, &dst_abs)?;
+            // Pending writes use their original paths, including descendants of a renamed directory.
+            durability.flush()?;
             match std::fs::rename(&src_abs, &dst_abs) {
                 Ok(()) => {}
                 #[cfg(windows)]

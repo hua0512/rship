@@ -94,6 +94,8 @@ pub struct ChaosBackend {
     crc32c_checksums: bool,
     delete_gate: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
     put_gate: Arc<Mutex<Option<PutGate>>>,
+    #[cfg(test)]
+    pub(crate) finish_barrier: Option<Arc<tokio::sync::Barrier>>,
     retry_quota: Arc<Mutex<Option<Arc<dyn crate::engine::RetryQuota>>>>,
 }
 
@@ -123,6 +125,8 @@ impl ChaosBackend {
             crc32c_checksums: false,
             delete_gate: Arc::new(Mutex::new(None)),
             put_gate: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            finish_barrier: None,
             retry_quota: Arc::new(Mutex::new(None)),
         }
     }
@@ -1105,6 +1109,11 @@ impl StorageBackend for ChaosBackend {
     }
 
     async fn finish_upload(&self, op: &OperationRecord, parts: &[CompletedPart]) -> Result<Entry> {
+        #[cfg(test)]
+        if let Some(barrier) = &self.finish_barrier {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
         let mut g = self.inner.lock().unwrap();
         let fp = g.failpoints.clone();
         if let Some(ref c) = fp {

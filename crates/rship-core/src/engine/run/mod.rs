@@ -39,9 +39,8 @@ use super::diff::SafeWatermarkTracker;
 use super::pool::TransferWorkerPool;
 use super::task::archive_dst_file_to_backup;
 use super::{
-    DeleteMode, EngineConfig, RunReport, TransferEngine, TransferErrorInfo,
-    check_overlapping_roots, make_prefixed_pair_key, validate_backup_dir_overlap,
-    validate_max_delete_percent,
+    DeleteMode, EngineConfig, RunReport, TransferEngine, TransferErrorInfo, check_backend_roots,
+    make_prefixed_pair_key, validate_backup_dir_overlap, validate_max_delete_percent,
 };
 pub(in crate::engine) use consumer::{ActiveOps, PlanCtx, SourceSkip};
 use consumer::{ObservedSrcDirs, mkdir_concurrency};
@@ -191,18 +190,18 @@ impl TransferEngine {
     /// either, before scanning or mutating anything (rclone `TestSyncOverlap`,
     /// `TestSyncOverlapWithFilter`, `TestSyncBackupDir`).
     pub(super) fn validate_roots(&self, cfg: &EngineConfig) -> Result<()> {
-        check_overlapping_roots(
-            &self.src.endpoint_identity(),
+        check_backend_roots(
+            self.src.as_ref(),
             &cfg.src_prefix,
-            &self.dst.endpoint_identity(),
+            self.dst.as_ref(),
             &cfg.dst_prefix,
             &cfg.filter,
         )?;
         if let Some(ref bk) = cfg.backup_dir {
             validate_backup_dir_overlap(
-                &self.src.endpoint_identity(),
+                self.src.as_ref(),
                 &cfg.src_prefix,
-                &self.dst.endpoint_identity(),
+                self.dst.as_ref(),
                 &cfg.dst_prefix,
                 bk,
             )?;

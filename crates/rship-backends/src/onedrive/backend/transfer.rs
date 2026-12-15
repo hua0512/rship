@@ -225,7 +225,7 @@ impl OnedriveBackend {
         tracing::warn!(
             remote = %remote,
             path = %path,
-            stored_size = item.effective().size,
+            stored_size = item.effective().size.unwrap_or_default(),
             "OneDrive stored a different version of this Office file than was uploaded (SharePoint library metadata); accepted unverified because `accept_rewritten_office_uploads` is set"
         );
         Ok(false)
@@ -441,9 +441,15 @@ impl RemoteRangeReadable for OnedriveRangeReader {
                 }
                 _ => {}
             }
-            if status == StatusCode::PARTIAL_CONTENT
-                || (status == StatusCode::OK && range.offset == 0 && range.len == self.total_len)
-            {
+            if status == StatusCode::PARTIAL_CONTENT || status == StatusCode::OK {
+                crate::common::objstore::check_range_reply(
+                    "OneDrive",
+                    status,
+                    resp.headers(),
+                    range.offset,
+                    range.len,
+                    self.total_len,
+                )?;
                 self.backend.inner.data_limiter.record_success(false, false);
                 break resp;
             }
@@ -620,7 +626,9 @@ impl OnedriveBackend {
                 remote_target,
                 content_url,
                 download_target: tokio::sync::Mutex::new(download_target),
-                total_len: eff.size,
+                total_len: eff
+                    .size
+                    .ok_or_else(|| Error::protocol("OneDrive download has no size"))?,
                 expected,
             },
         )))

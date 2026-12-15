@@ -731,6 +731,18 @@ pub fn build_mid_body_reset_response(prefix: Bytes) -> Response {
     build_mid_body_reset_response_with_status(StatusCode::OK, prefix)
 }
 
+pub fn reset_range_response(headers: &axum::http::HeaderMap, prefix: Bytes) -> Response {
+    let range = headers["range"]
+        .to_str()
+        .unwrap()
+        .strip_prefix("bytes=")
+        .unwrap();
+    let mut resp = build_mid_body_reset_response_with_status(StatusCode::PARTIAL_CONTENT, prefix);
+    resp.headers_mut()
+        .insert("content-range", format!("bytes {range}/*").parse().unwrap());
+    resp
+}
+
 /// Build an Axum streaming response with `status` (e.g. `200 OK` or `206 Partial Content`)
 /// that writes `prefix` bytes and then aborts mid-body with `std::io::ErrorKind::ConnectionReset`.
 pub fn build_mid_body_reset_response_with_status(status: StatusCode, prefix: Bytes) -> Response {

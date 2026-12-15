@@ -1469,7 +1469,7 @@ async fn phase1_validated_at_updated_by_commit_and_batch_not_by_cas_miss() {
 }
 
 #[tokio::test]
-async fn phase1_v2_inventory_shard_migrates_to_v3_preserving_rows_and_token() {
+async fn phase1_v2_inventory_shard_migrates_preserving_rows_and_token() {
     let dir = TempDir::new().unwrap();
     let scope = DeltaScope::new("gd-v2-mig", "alice@example.com", "root", "root");
     let shard_key = delta::inventory_shard_key(&scope);
@@ -1525,7 +1525,7 @@ async fn phase1_v2_inventory_shard_migrates_to_v3_preserving_rows_and_token() {
         .unwrap();
     }
 
-    // Open through StateActor -> must migrate v2 -> v3 seamlessly, keeping rows and token!
+    // Opening the old shard must preserve these unambiguous rows and their token.
     let actor = StateActor::open(dir.path()).unwrap();
     assert_eq!(
         actor.get_change_token(&scope).await.unwrap().as_deref(),
@@ -1563,7 +1563,7 @@ async fn phase1_v2_inventory_shard_migrates_to_v3_preserving_rows_and_token() {
         .unwrap();
     actor.shutdown().await.unwrap();
 
-    // Confirm user_version was stamped to v3 on disk.
+    // Confirm user_version was updated on disk.
     let conn = Connection::open(&shard_path).unwrap();
     let ver: u32 = conn
         .query_row("PRAGMA user_version;", [], |r| r.get(0))

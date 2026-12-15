@@ -31,6 +31,21 @@ use super::{
     build_content_upload_headers, build_download_headers, classify_dropbox_error,
 };
 
+// Upload routes return concrete FileMetadata. Only polymorphic metadata requires .tag.
+fn uploaded_file_metadata(body: &[u8]) -> Result<DropboxMeta> {
+    let parse_error = |e| Error::protocol(format!("parse Dropbox upload metadata: {e}"));
+    let mut fields: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(body).map_err(parse_error)?;
+    fields.entry(".tag").or_insert_with(|| "file".into());
+    let meta: DropboxMeta = serde_json::from_value(fields.into()).map_err(parse_error)?;
+    if meta.tag != "file" || meta.size.is_none() {
+        return Err(Error::protocol(
+            "Dropbox upload returned invalid file metadata",
+        ));
+    }
+    Ok(meta)
+}
+
 enum MaybeHashedStream<S> {
     Plain(S),
     Hashed(Box<StreamingHashStream<S, DropboxContentHasher>>),
@@ -115,9 +130,7 @@ impl RemoteRangeReadable for DropboxRangeReader {
                 let _ = self.backend.inner.auth.force_refresh(&token).await?;
                 continue;
             }
-            if status != StatusCode::PARTIAL_CONTENT
-                && !(status == StatusCode::OK && range.offset == 0 && range.len == self.total_len)
-            {
+            if status != StatusCode::PARTIAL_CONTENT && status != StatusCode::OK {
                 let resp_headers = resp.headers().clone();
                 let body = self.backend.inner.transport.read_data_body(resp).await?;
                 let err =
@@ -134,6 +147,14 @@ impl RemoteRangeReadable for DropboxRangeReader {
                 return Err(err);
             }
 
+            crate::common::objstore::check_range_reply(
+                "Dropbox",
+                status,
+                resp.headers(),
+                range.offset,
+                range.len,
+                self.total_len,
+            )?;
             self.backend.inner.data_limiter.record_success(false, false);
             let is_full_object = range.offset == 0 && range.len == self.total_len;
             let expected_content_hash = if is_full_object {
@@ -404,8 +425,7 @@ impl DropboxBackend {
                 &resp_body,
             ));
         }
-        let meta: DropboxMeta = serde_json::from_slice(&resp_body)
-            .map_err(|e| Error::protocol(format!("parse Dropbox upload metadata: {e}")))?;
+        let meta = uploaded_file_metadata(&resp_body)?;
         if let Some(server_hash) = meta
             .content_hash
             .as_deref()
@@ -563,8 +583,7 @@ impl DropboxBackend {
                     &body,
                 ));
             }
-            let meta: DropboxMeta = serde_json::from_slice(&body)
-                .map_err(|e| Error::protocol(format!("parse upload_session/finish: {e}")))?;
+            let meta = uploaded_file_metadata(&body)?;
             let entry = self
                 .entry_from_meta(meta)
                 .ok_or_else(|| Error::protocol("Dropbox finish returned non-file metadata"))?;
@@ -698,8 +717,7 @@ impl DropboxBackend {
                 &body,
             ));
         }
-        let meta: DropboxMeta = serde_json::from_slice(&body)
-            .map_err(|e| Error::protocol(format!("parse upload_session/finish: {e}")))?;
+        let meta = uploaded_file_metadata(&body)?;
         self.entry_from_meta(meta)
             .ok_or_else(|| Error::protocol("Dropbox finish returned non-file metadata"))
     }

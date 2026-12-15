@@ -26,7 +26,7 @@ pub const JOURNAL_SCHEMA_VERSION: u32 = 2;
 /// Current `PRAGMA user_version` for persistent `baselines/<pair>.db` shards.
 pub const BASELINE_SCHEMA_VERSION: u32 = 1;
 /// Current `PRAGMA user_version` for persistent `inventory/<scope>.db` shards.
-pub const INVENTORY_SCHEMA_VERSION: u32 = 3;
+pub const INVENTORY_SCHEMA_VERSION: u32 = 4;
 
 const FLAG_HASH_RAW_BYTES: i64 = 1 << 5;
 const FLAG_ETAG_QUOTED_HASH: i64 = 1 << 6;
@@ -718,6 +718,20 @@ fn migrate_inventory_v2_to_v3(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+fn migrate_inventory_v3_to_v4(conn: &Connection) -> rusqlite::Result<()> {
+    // Older Drive listings stored missing and malformed file sizes as zero. Invalidate
+    // only affected snapshots, leaving their rows for normal generation pruning.
+    conn.execute_batch(
+        "UPDATE scope_meta
+         SET active_generation = 0, token = NULL, validated_at = NULL
+         WHERE active_generation > 0 AND EXISTS (
+             SELECT 1 FROM delta_nodes
+             WHERE generation = scope_meta.active_generation
+               AND size = 0 AND (flags & 3) = 0
+         )",
+    )
+}
+
 const INVENTORY_SPEC: SchemaSpec<'static> = SchemaSpec {
     label: "inventory.db",
     current_version: INVENTORY_SCHEMA_VERSION,
@@ -736,6 +750,11 @@ const INVENTORY_SPEC: SchemaSpec<'static> = SchemaSpec {
             from_version: 2,
             to_version: 3,
             apply: migrate_inventory_v2_to_v3,
+        },
+        SchemaMigration {
+            from_version: 3,
+            to_version: 4,
+            apply: migrate_inventory_v3_to_v4,
         },
     ],
 };
@@ -802,6 +821,54 @@ mod tests {
     fn get_user_version(conn: &Connection) -> u32 {
         conn.query_row("PRAGMA user_version;", [], |r| r.get::<_, u32>(0))
             .unwrap()
+    }
+
+    #[test]
+    fn legacy_inventory_rebuilds_only_for_ambiguous_file_sizes() {
+        let dir = TempDir::new().unwrap();
+        for (case, generation, kind, size, rebuild) in [
+            ("unknown", 2, EntryKind::File, 0, true),
+            ("old", 1, EntryKind::File, 0, false),
+            ("regular", 2, EntryKind::File, 123, false),
+            ("folder", 2, EntryKind::Directory, 0, false),
+            ("shortcut", 2, EntryKind::Symlink, 0, false),
+        ] {
+            let conn = Connection::open(dir.path().join(case)).unwrap();
+            conn.execute_batch(INVENTORY_SCHEMA).unwrap();
+            set_user_version(&conn, 3).unwrap();
+            conn.execute_batch(
+                "INSERT INTO scope_meta (id,remote_name,scope_fingerprint,token,active_generation,
+                     last_allocated_gen,validated_at,updated_at)
+                 VALUES (1,'drive','scope','token',2,3,111,111)",
+            )
+            .unwrap();
+            let (flags, _, _) = encode_entry_meta(kind, None, Some(HashKind::Md5), None);
+            conn.execute(
+                "INSERT INTO delta_nodes (generation,file_id,nfc_name,flags,size,updated_at)
+                 VALUES (?1,'id','name',?2,?3,111)",
+                rusqlite::params![generation, flags, size],
+            )
+            .unwrap();
+            configure_inventory_db(&conn).unwrap();
+            let snapshot = || -> (i64, Option<String>, Option<i64>, i64) {
+                conn.query_row(
+                    "SELECT active_generation,token,validated_at,last_allocated_gen FROM scope_meta",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap()
+            };
+            let active = (2, Some("token".to_string()), Some(111), 3);
+            if rebuild {
+                assert_eq!(snapshot(), (0, None, None, 3), "{case}");
+                conn.execute_batch(
+                    "UPDATE scope_meta SET active_generation=2, token='token', validated_at=111",
+                )
+                .unwrap();
+                configure_inventory_db(&conn).unwrap();
+            }
+            assert_eq!(snapshot(), active, "{case}");
+        }
     }
 
     #[test]

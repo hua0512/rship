@@ -24,6 +24,32 @@ use super::{
     decode_md5_b64, format_azure_mtime, insert_write_precondition_header, parse_azure_mtime_ns,
 };
 
+fn copy_header<'a>(headers: &'a HeaderMap, name: &'static str) -> Result<&'a str> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Error::protocol(format!("Azure CopyBlob missing {name}")))
+}
+
+fn copy_pending(headers: &HeaderMap) -> Result<bool> {
+    let status = copy_header(headers, "x-ms-copy-status")?;
+    if status.eq_ignore_ascii_case("pending") {
+        return Ok(true);
+    }
+    if status.eq_ignore_ascii_case("success") {
+        return Ok(false);
+    }
+    let detail = headers
+        .get("x-ms-copy-status-description")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    Err(Error::protocol(format!(
+        "Azure CopyBlob ended in status {status}: {detail}"
+    )))
+}
+
 fn delete_blob_headers() -> HeaderMap {
     let mut h = HeaderMap::new();
     h.insert(
@@ -371,30 +397,46 @@ impl AzureBlobBackend {
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/x-directory"),
         );
-        self.control_request(
-            "Azure mkdir marker",
-            Method::PUT,
-            &url,
-            headers,
-            Some(Bytes::new()),
-            false,
-        )
-        .await?;
-        Ok(())
+        headers.insert(http::header::IF_NONE_MATCH, HeaderValue::from_static("*"));
+        let result = self
+            .control_request(
+                "Azure mkdir marker",
+                Method::PUT,
+                &url,
+                headers,
+                Some(Bytes::new()),
+                false,
+            )
+            .await;
+        match result {
+            Err(e) if matches!(e.kind, ErrorKind::Conflict | ErrorKind::PreconditionFailed) => {
+                if self.head_blob(&marker_key).await?.is_some_and(|headers| {
+                    headers
+                        .get(http::header::CONTENT_LENGTH)
+                        .is_some_and(|value| value == "0")
+                }) {
+                    Ok(())
+                } else {
+                    Err(e)
+                }
+            }
+            other => other.map(|_| ()),
+        }
     }
 
     /// Delete one blob; `Ok(false)` when it did not exist.
-    async fn delete_blob_key(&self, context: &str, key: &str) -> Result<bool> {
+    async fn delete_blob_key(&self, context: &str, key: &str, etag: Option<&str>) -> Result<bool> {
         let url = self.inner.cfg.blob_url(key);
+        let mut headers = delete_blob_headers();
+        if let Some(etag) = etag {
+            headers.insert(
+                http::header::IF_MATCH,
+                HeaderValue::from_str(etag)
+                    .map_err(|e| Error::protocol(format!("Azure If-Match header: {e}")))?,
+            );
+        }
         let (status, _, _) = self
-            .control_request(
-                context,
-                Method::DELETE,
-                &url,
-                delete_blob_headers(),
-                None,
-                true,
-            )
+            .control_request(context, Method::DELETE, &url, headers, None, true)
             .await?;
         Ok(status != StatusCode::NOT_FOUND)
     }
@@ -411,18 +453,25 @@ impl AzureBlobBackend {
             Err(e) if e.kind == ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
-        if let Some(child) = page
-            .blobs
-            .iter()
-            .map(|b| b.name.as_str())
-            .chain(page.prefixes.iter().map(String::as_str))
-            .find(|name| *name != marker)
+        if !page.prefixes.is_empty()
+            || page.next_marker.is_some_and(|m| !m.is_empty())
+            || page
+                .blobs
+                .iter()
+                .any(|blob| blob.name != marker || blob.size != 0)
         {
             return Err(Error::directory_not_empty(format!(
-                "Azure directory `{raw_rel}` is not empty (contains `{child}`)"
+                "Azure directory {raw_rel} is not empty"
             )));
         }
-        self.delete_blob_key("Azure delete dir marker", &marker)
+        let Some(blob) = page.blobs.first() else {
+            return Ok(());
+        };
+        let etag = blob
+            .etag
+            .as_deref()
+            .ok_or_else(|| Error::protocol("Azure directory marker lacks an ETag"))?;
+        self.delete_blob_key("Azure delete dir marker", &marker, Some(etag))
             .await?;
         Ok(())
     }
@@ -436,11 +485,15 @@ impl AzureBlobBackend {
         match path.kind {
             Some(EntryKind::Directory) => self.delete_empty_dir(raw_rel).await,
             Some(EntryKind::File) => {
-                self.delete_blob_key("Azure delete blob", &full_key).await?;
+                self.delete_blob_key("Azure delete blob", &full_key, None)
+                    .await?;
                 Ok(())
             }
             _ => {
-                if self.delete_blob_key("Azure delete blob", &full_key).await? {
+                if self
+                    .delete_blob_key("Azure delete blob", &full_key, None)
+                    .await?
+                {
                     return Ok(());
                 }
                 self.delete_empty_dir(raw_rel).await
@@ -502,13 +555,9 @@ impl AzureBlobBackend {
         }
         let src_raw = src_path.raw_path();
         let src_full_key = if src_pfx.is_empty() {
-            src_raw.trim_start_matches('/').to_string()
+            src_raw.to_string()
         } else {
-            format!(
-                "{}/{}",
-                src_pfx.trim_matches('/'),
-                src_raw.trim_start_matches('/')
-            )
+            format!("{src_pfx}/{src_raw}")
         };
         let raw_src_url = format!(
             "{}/{}/{}",
@@ -591,92 +640,51 @@ impl AzureBlobBackend {
             return Ok(None);
         }
 
-        let mut copy_id = resp_headers
-            .get("x-ms-copy-id")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let mut copy_status = resp_headers
-            .get("x-ms-copy-status")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("success")
-            .trim()
-            .to_ascii_lowercase();
-        let mut copy_desc = resp_headers
-            .get("x-ms-copy-status-description")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-        for poll in 0..=120u32 {
-            match copy_status.as_str() {
-                "success" => break,
-                "pending" if poll < 120 => {
-                    let wait = Duration::from_millis((50 * u64::from(poll + 1)).min(2_000));
-                    self.inner.control_limiter.sleep(wait).await;
-                    let Some(h) = self.head_blob(&dst_full_key).await? else {
-                        return Err(Error::protocol(
-                            "Azure CopyBlob destination disappeared while polling",
-                        ));
-                    };
-                    if copy_id.is_none() {
-                        copy_id = h
-                            .get("x-ms-copy-id")
-                            .and_then(|v| v.to_str().ok())
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty());
-                    }
-                    copy_status = h
-                        .get("x-ms-copy-status")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("success")
-                        .trim()
-                        .to_ascii_lowercase();
-                    copy_desc = h
-                        .get("x-ms-copy-status-description")
-                        .and_then(|v| v.to_str().ok())
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                }
-                "pending" => {
-                    if let Some(ref cid) = copy_id {
-                        let abort_url =
-                            append_rfc3986_query(&dst_url, &[("comp", "copy"), ("copyid", cid)]);
-                        let mut abort_headers = HeaderMap::new();
-                        abort_headers.insert(
-                            HeaderName::from_static("x-ms-copy-action"),
-                            HeaderValue::from_static("abort"),
-                        );
-                        let _ = self
-                            .control_request(
-                                "Azure AbortCopyBlob",
-                                Method::PUT,
-                                &abort_url,
-                                abort_headers,
-                                Some(Bytes::new()),
-                                true,
-                            )
-                            .await;
-                    }
-                    return Err(Error::network(
-                        "Azure CopyBlob timed out waiting for server-side copy completion",
+        let copy_id = copy_header(&resp_headers, "x-ms-copy-id")?;
+        let mut pending = copy_pending(&resp_headers)?;
+        for poll in 1..=120u64 {
+            if pending {
+                self.inner
+                    .control_limiter
+                    .sleep(Duration::from_millis((50 * poll).min(2_000)))
+                    .await;
+            }
+            let headers = self.head_blob(&dst_full_key).await?.ok_or_else(|| {
+                Error::protocol("Azure CopyBlob destination disappeared while polling")
+            })?;
+            if copy_header(&headers, "x-ms-copy-id")? != copy_id {
+                return Err(Error::conflict("Azure CopyBlob destination was replaced"));
+            }
+            pending = copy_pending(&headers)?;
+            if !pending {
+                let entry = self.headers_to_entry(dst_raw_rel, &headers)?;
+                if entry.kind != EntryKind::File || entry.size != init.total_size {
+                    return Err(Error::integrity(
+                        "Azure CopyBlob result does not match the source",
                     ));
                 }
-                other => {
-                    let detail = copy_desc
-                        .as_deref()
-                        .map(|d| format!(" ({d})"))
-                        .unwrap_or_default();
-                    return Err(Error::protocol(format!(
-                        "Azure CopyBlob ended in status `{other}`{detail}"
-                    )));
-                }
+                return Ok(Some(entry));
             }
         }
-
-        let stat_path = BackendPath::new(dst_raw_rel, init.dst_path.clone(), None)
-            .with_kind(Some(EntryKind::File));
-        self.stat(&stat_path).await
+        let abort_url = append_rfc3986_query(&dst_url, &[("comp", "copy"), ("copyid", copy_id)]);
+        let mut abort_headers = HeaderMap::new();
+        abort_headers.insert(
+            HeaderName::from_static("x-ms-copy-action"),
+            HeaderValue::from_static("abort"),
+        );
+        let _ = self
+            .control_request(
+                "Azure AbortCopyBlob",
+                Method::PUT,
+                &abort_url,
+                abort_headers,
+                Some(Bytes::new()),
+                true,
+            )
+            .await;
+        Err(Error::network(
+            "Azure CopyBlob timed out waiting for server-side copy completion",
+        ))
     }
 
     pub(super) async fn rename_impl(&self, path: &BackendPath, new_name: &str) -> Result<Entry> {
@@ -708,7 +716,7 @@ impl AzureBlobBackend {
 
         let src_raw = path.raw_path();
         let dst_raw_rel = match src_raw.rsplit_once('/') {
-            Some((parent, _)) if !parent.is_empty() => format!("{parent}/{new_name}"),
+            Some((parent, _)) => format!("{parent}/{new_name}"),
             _ => new_name.to_string(),
         };
         let new_rel = RelPath::parse(&dst_raw_rel)?;
@@ -718,6 +726,12 @@ impl AzureBlobBackend {
             return Ok(existing);
         }
 
+        let etag = existing
+            .etag
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .ok_or_else(|| Error::protocol("Azure rename source lacks an ETag"))?;
         let init = UploadInit {
             // Unique per rename so a reconcile can tell this copy from an earlier one.
             op_id: format!(
@@ -740,7 +754,8 @@ impl AzureBlobBackend {
             .server_side_copy_to_raw(&ep, path, &init, Some(&dst_raw_rel))
             .await?
             .ok_or_else(|| Error::protocol("Azure rename server_side_copy failed"))?;
-        self.delete(path).await?;
+        self.delete_blob_key("Azure delete renamed source", &src_full_key, Some(etag))
+            .await?;
         Ok(entry)
     }
 }

@@ -893,6 +893,7 @@ fn format_path_root_header(raw: &str) -> Option<String> {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(remote = "Self")]
 struct DropboxMeta {
     #[serde(rename = ".tag")]
     tag: String,
@@ -916,6 +917,18 @@ struct DropboxMeta {
     content_hash: Option<String>,
     #[serde(default)]
     is_downloadable: Option<bool>,
+}
+
+impl<'de> Deserialize<'de> for DropboxMeta {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let meta = Self::deserialize(deserializer)?;
+        if meta.tag == "file" && meta.is_downloadable != Some(false) && meta.size.is_none() {
+            return Err(serde::de::Error::custom("Dropbox file has no size"));
+        }
+        Ok(meta)
+    }
 }
 
 fn parse_meta_mtime_ns(meta: &DropboxMeta) -> i64 {

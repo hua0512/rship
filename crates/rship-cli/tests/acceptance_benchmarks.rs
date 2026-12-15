@@ -1286,7 +1286,7 @@ const GDRIVE_RSS_STATE_DIR_ENV: &str = "RSHIP_GDRIVE_RSS_STATE_DIR";
 
 /// Phase 5 (5.5 / R15): Measure isolated-subprocess Peak RSS of `GdriveBackend::sync_changes`
 /// processing `GDRIVE_DEFAULT_SYNC_CHANGES_MEM_CAP` incremental changes (worst-case update of
-/// pre-existing nodes so both `existing_nodes` and `upserts` are populated) against a
+/// pre-existing nodes so the planner must load old records and stage every upsert) against a
 /// parent-process mock HTTP/1.1 Drive v3 server.
 ///
 /// Run explicitly in release mode with:

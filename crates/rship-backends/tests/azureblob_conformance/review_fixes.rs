@@ -261,3 +261,158 @@ async fn azureblob_unrepresentable_names_are_skipped_without_ending_the_listing(
     paths.sort();
     assert_eq!(paths, vec!["a/ok.txt", "b.txt"]);
 }
+
+#[tokio::test]
+async fn azureblob_rename_requires_copy_proof_and_unchanged_source() {
+    for (case, expected) in [
+        ("replaced-source", ErrorKind::PreconditionFailed),
+        ("other-copy", ErrorKind::Conflict),
+        ("missing-status", ErrorKind::Protocol),
+        ("missing-id", ErrorKind::Protocol),
+    ] {
+        let (url, key, state) = spawn_mock_azure().await;
+        let backend = backend_for(&url, &key, "test-container", 0);
+        seed(&state, "src", b"old");
+        {
+            let mut g = state.lock().unwrap();
+            g.replace_before_delete = case == "replaced-source";
+            g.swap_copy_id = case == "other-copy";
+            g.omit_copy_status = case == "missing-status";
+            g.omit_copy_id = case == "missing-id";
+        }
+        let src = BackendPath::from_rel(RelPath::parse("src").unwrap());
+        let err = backend.rename(&src, "dst").await.expect_err(case);
+        assert_eq!(err.kind, expected, "{case}: {err}");
+        let g = state.lock().unwrap();
+        assert_eq!(
+            g.blobs["src"].data,
+            if case == "replaced-source" {
+                b"new"
+            } else {
+                b"old"
+            }
+        );
+        assert_eq!(g.blobs["dst"].data, b"old");
+    }
+}
+
+#[tokio::test]
+async fn azureblob_raw_keys_roundtrip_across_stat_rename_delete() {
+    let (url, key, state) = spawn_mock_azure().await;
+    let backend = backend_for(&url, &key, "test-container", 0);
+    seed(&state, "/x", b"old");
+    seed(&state, "x", b"neighbor");
+    let entries = collect(&backend, "").await.unwrap();
+    let src = BackendPath::from_entry(entries.iter().find(|e| e.raw_path() == "/x").unwrap());
+    assert_eq!(backend.stat(&src).await.unwrap().unwrap().size, 3);
+    let dst = backend.rename(&src, "y").await.unwrap();
+    assert_eq!(dst.raw_path(), "/y");
+    backend
+        .delete(&BackendPath::from_entry(&dst))
+        .await
+        .unwrap();
+    let g = state.lock().unwrap();
+    assert_eq!(g.blobs.len(), 1);
+    assert_eq!(g.blobs["x"].data, b"neighbor");
+}
+
+#[tokio::test]
+async fn azureblob_mkdir_preserves_nonempty_trailing_slash_keys() {
+    let (url, key, state) = spawn_mock_azure().await;
+    let b = backend_for(&url, &key, "test-container", 0);
+    seed(&state, "file/", b"keep");
+    assert!(b.mkdir(&RelPath::parse("file").unwrap()).await.is_err());
+    assert_eq!(state.lock().unwrap().blobs["file/"].data, b"keep");
+    let dir = RelPath::parse("dir").unwrap();
+    b.mkdir(&dir).await.unwrap();
+    b.mkdir(&dir).await.unwrap();
+}
+
+#[tokio::test]
+async fn azureblob_dir_cleanup_only_deletes_a_verified_marker() {
+    let (url, key, state) = spawn_mock_azure().await;
+    let b = backend_for(&url, &key, "test-container", 0);
+    seed(&state, "file/", b"keep");
+    let path = BackendPath::from_rel(RelPath::parse("file").unwrap());
+    for candidate in [
+        path.clone(),
+        path.clone().with_kind(Some(EntryKind::Directory)),
+    ] {
+        assert_eq!(
+            b.delete(&candidate).await.unwrap_err().kind,
+            ErrorKind::DirectoryNotEmpty
+        );
+        assert_eq!(state.lock().unwrap().blobs["file/"].data, b"keep");
+    }
+    assert!(b.stat(&path).await.unwrap().is_none());
+    let page = b
+        .list_ordered_page(&RelPath::root(), None, None, 10)
+        .await
+        .unwrap();
+    let listed = &page.entries[0];
+    assert_eq!(
+        (listed.kind, listed.raw_path(), listed.size),
+        (EntryKind::File, "file/", 4)
+    );
+    let raw = BackendPath::from_entry(listed);
+    let entry = b.stat(&raw).await.unwrap().unwrap();
+    assert_eq!(
+        (entry.kind, entry.raw_path(), entry.size),
+        (EntryKind::File, "file/", 4)
+    );
+    b.delete(&raw).await.unwrap();
+    assert!(!state.lock().unwrap().blobs.contains_key("file/"));
+}
+
+#[tokio::test]
+async fn azureblob_dir_cleanup_preserves_a_replaced_marker() {
+    let (url, key, state) = spawn_mock_azure().await;
+    let b = backend_for(&url, &key, "test-container", 0);
+    let dir =
+        BackendPath::from_rel(RelPath::parse("dir").unwrap()).with_kind(Some(EntryKind::Directory));
+    b.mkdir(&dir.nfc_path).await.unwrap();
+    b.delete(&dir).await.unwrap();
+    assert!(!state.lock().unwrap().blobs.contains_key("dir/"));
+    state.lock().unwrap().replace_before_delete = true;
+    b.delete(&dir).await.unwrap();
+    assert!(
+        state.lock().unwrap().replace_before_delete,
+        "absent marker must not trigger DELETE"
+    );
+    b.mkdir(&dir.nfc_path).await.unwrap();
+    assert_eq!(
+        b.delete(&dir).await.unwrap_err().kind,
+        ErrorKind::PreconditionFailed
+    );
+    assert_eq!(state.lock().unwrap().blobs["dir/"].data, b"new");
+}
+
+#[cfg(feature = "local")]
+#[tokio::test]
+async fn azureblob_move_with_dir_cleanup_transfers_slash_file_bytes() {
+    use rship_backends::local::LocalBackend;
+    use rship_core::buffer::BufferPool;
+    use rship_core::engine::{CancelFlag, EngineConfig, TransferEngine};
+    use rship_core::state::{JobMode, MemoryJournalStore, MemorySyncIndex};
+    let (url, key, state) = spawn_mock_azure().await;
+    let b = backend_for(&url, &key, "test-container", 0);
+    seed(&state, "file/", b"keep");
+    let temp = tempfile::TempDir::new().unwrap();
+    let local = Arc::new(LocalBackend::new("local", temp.path()).unwrap());
+    let engine = TransferEngine::new(
+        b,
+        local,
+        Arc::new(MemoryJournalStore::new()),
+        BufferPool::new(1024 * 1024, 256 * 1024).unwrap(),
+        SystemClock::shared(),
+        CancelFlag::new(),
+    );
+    let cfg = EngineConfig::new("move-slash", JobMode::Move, "remote", "local")
+        .with_delete_empty_src_dirs(true);
+    engine
+        .run(&cfg, Arc::new(MemorySyncIndex::new()))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(temp.path().join("file")).unwrap(), b"keep");
+    assert!(!state.lock().unwrap().blobs.contains_key("file/"));
+}

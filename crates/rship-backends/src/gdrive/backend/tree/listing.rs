@@ -954,7 +954,11 @@ pub(in crate::gdrive::backend) async fn resolve_and_emit_file_shortcuts(
                             } else {
                                 EntryKind::File
                             },
-                            size: if target_is_dir { 0 } else { target.size },
+                            size: if target_is_dir {
+                                0
+                            } else {
+                                target.size.unwrap_or_default()
+                            },
                             mtime_ns: if target_mtime != 0 {
                                 target_mtime
                             } else {

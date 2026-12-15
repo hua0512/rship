@@ -8,7 +8,7 @@ use rship_core::backend::{
     BackendPath, DirPruner, EntryStream, ListOptions, StorageBackend, UploadInit,
 };
 use rship_core::path::RelPath;
-use rship_core::state::DstPrecondition;
+use rship_core::state::{DstPrecondition, ScopeLocker};
 use rship_core::types::{Entry, EntryKind, StorageQuota};
 use rship_core::{Error, ErrorKind, Result};
 use std::collections::{HashSet, VecDeque};
@@ -17,9 +17,7 @@ use tokio::sync::mpsc;
 
 use crate::common::http::{HttpResponse, ReconcileAction, StreamedResponse};
 use crate::common::lock_unpoisoned;
-use crate::webdav::xml::{
-    DavPropItem, DavResponse, MultistatusParser, PROPFIND_ALL_BODY, PROPFIND_QUOTA_BODY,
-};
+use crate::webdav::xml::{DavPropItem, DavResponse, MultistatusParser, PROPFIND_QUOTA_BODY};
 
 use super::{METHOD_COPY, METHOD_MOVE, WebdavBackend, dav_mutation_policy_decision};
 
@@ -124,11 +122,15 @@ struct SinkState {
     subdirs: Vec<BfsDir>,
 }
 
-fn chain_digest(prev: u64, href: &str) -> u64 {
+fn chain_digest(prev: u64, response: &DavResponse) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     prev.hash(&mut h);
-    href.hash(&mut h);
+    response.item.href.hash(&mut h);
+    response.is_ok().hash(&mut h);
+    response.item.has_resource_type.hash(&mut h);
+    response.item.is_collection.hash(&mut h);
+    response.item.has_content_length.hash(&mut h);
     h.finish()
 }
 
@@ -137,7 +139,7 @@ fn chain_digest(prev: u64, href: &str) -> u64 {
 /// [`WebdavBackend::propfind_streaming`] re-runs [`Self::consume`] from the start of a
 /// fresh response when the body fails in a retryable way. Responses an earlier attempt
 /// already emitted are skipped by position, after checking that the new response repeats
-/// them (same hrefs in the same order, compared by a running digest, so memory stays
+/// them (same hrefs, type and property availability, compared by a running digest so memory stays
 /// constant). If it does not, the listing of this collection fails instead of emitting
 /// duplicates or gaps.
 struct DirSink<'a> {
@@ -180,7 +182,7 @@ impl DirSink<'_> {
     async fn accept(&self, index: u64, resp: DavResponse) -> Result<()> {
         {
             let mut st = lock_unpoisoned(&self.state);
-            st.attempt_digest = chain_digest(st.attempt_digest, &resp.item.href);
+            st.attempt_digest = chain_digest(st.attempt_digest, &resp);
             if index < st.emitted {
                 if index + 1 == st.emitted && st.attempt_digest != st.emitted_digest {
                     return Err(self.changed_on_retry());
@@ -212,6 +214,12 @@ impl DirSink<'_> {
         let mapped = self.ctx.backend.href_to_rel(href);
         let (raw_rel, nfc_rel) = match mapped {
             Some((_, ref rel)) if *rel == dir.nfc_rel => {
+                if !resp.is_ok() || !resp.item.has_resource_type || !resp.item.is_collection {
+                    return Err(Error::protocol(format!(
+                        "WebDAV did not confirm collection `{href}` (status {:?}); the listing is incomplete",
+                        resp.failed_status
+                    )));
+                }
                 lock_unpoisoned(&self.state).self_seen = true;
                 return Ok(());
             }
@@ -271,7 +279,7 @@ impl DirSink<'_> {
             return Ok(());
         }
         let bp = BackendPath::new(&raw_rel, nfc_rel.clone(), None);
-        self.send(Ok(dav_item_entry(&bp, resp.item))).await?;
+        self.send(dav_item_entry(&bp, resp.item)).await?;
         if is_dir && self.ctx.max_depth.is_none_or(|limit| rel_depth < limit) {
             lock_unpoisoned(&self.state)
                 .subdirs
@@ -329,13 +337,10 @@ impl WebdavBackend {
         } else {
             self.url_for_rel(raw_rel)
         };
-        let Some(items) = self.propfind(&url, "0", PROPFIND_ALL_BODY, true).await? else {
-            return Ok(None);
-        };
-        let Some(first) = items.into_iter().next() else {
-            return Ok(None);
-        };
-        Ok(Some(dav_item_entry(path, first)))
+        self.propfind_one(&url)
+            .await?
+            .map(|item| dav_item_entry(path, item))
+            .transpose()
     }
 
     /// List `prefix` breadth-first, up to 8 collections at a time.
@@ -452,6 +457,7 @@ impl WebdavBackend {
             match self.href_to_rel(&resp.item.href) {
                 Some((_, rel)) if rel == *prefix => {
                     if resp.is_ok() {
+                        require_resource_type(&resp.item)?;
                         return Ok(resp.item.is_collection);
                     }
                     return Err(match resp.failed_status {
@@ -481,26 +487,42 @@ impl WebdavBackend {
         }))
     }
 
-    pub(super) async fn mkdir_impl(&self, path: &RelPath) -> Result<()> {
-        if path.is_root() {
+    /// Uploads can reuse cached parents. An explicit mkdir must also restore directories
+    /// removed outside this backend, including ancestors of the requested path.
+    pub(super) async fn mkdir_impl(&self, path: &RelPath, verify_cached: bool) -> Result<()> {
+        if path.is_root()
+            || (!verify_cached && lock_unpoisoned(&self.inner.known_dirs).contains(path.as_str()))
+        {
             return Ok(());
         }
-        if lock_unpoisoned(&self.inner.known_dirs).contains(path.as_str()) {
-            return Ok(());
-        }
-        let _guard = self.inner.mkdir_lock.lock().await;
-        if lock_unpoisoned(&self.inner.known_dirs).contains(path.as_str()) {
-            return Ok(());
-        }
-
         let mut acc = String::new();
         for seg in path.segments() {
             if !acc.is_empty() {
                 acc.push('/');
             }
             acc.push_str(seg);
-            if lock_unpoisoned(&self.inner.known_dirs).contains(&acc) {
+            let cached = lock_unpoisoned(&self.inner.known_dirs).contains(&acc);
+            if cached && !verify_cached {
                 continue;
+            }
+            let _guard = self.inner.mkdir_lock.acquire(&acc).await?;
+            if lock_unpoisoned(&self.inner.known_dirs).contains(&acc) {
+                if !cached {
+                    // Another creator just confirmed this segment while we waited.
+                    continue;
+                }
+                let rel = RelPath::parse(&acc)?;
+                match self.probe_listing_root(&rel).await {
+                    Ok(true) => continue,
+                    Ok(false) => {
+                        self.forget_known_dirs(&rel);
+                        return Err(Error::conflict(format!(
+                            "WebDAV mkdir blocked by file `{acc}`"
+                        )));
+                    }
+                    Err(err) if err.kind == ErrorKind::NotFound => self.forget_known_dirs(&rel),
+                    Err(err) => return Err(err),
+                }
             }
             let url = self.dir_url_for_rel(&acc);
             self.mkcol_reconciled("MKCOL", &url).await?;
@@ -552,7 +574,7 @@ impl WebdavBackend {
             }
             let if_match = probe.etag.clone().filter(|_| conditional);
             match self
-                .delete_reconciled_if_match("DELETE", &url, if_match.as_deref())
+                .delete_reconciled_if_match("DELETE", &url, if_match.as_deref(), Some(path))
                 .await
             {
                 Ok(()) => {
@@ -666,19 +688,44 @@ impl WebdavBackend {
                 self.decoded_base_path()
             )));
         }
-        let ok = only.is_ok();
+        if !only.is_ok() || !only.item.has_resource_type {
+            return Err(Error::protocol(format!(
+                "WebDAV PROPFIND of `{url}` did not confirm the resource type (status {:?}), refusing to delete",
+                only.failed_status
+            )));
+        }
+        if let Some(kind) = path.kind
+            && (kind == EntryKind::Directory) != only.item.is_collection
+        {
+            return Err(Error::conflict(format!(
+                "WebDAV resource type changed at `{url}`"
+            )));
+        }
         Ok(Some(DeleteProbe {
             has_children: false,
-            is_collection: if ok {
-                only.item.is_collection
-            } else {
-                url.ends_with('/')
-            },
+            is_collection: only.item.is_collection,
             etag: only
                 .item
                 .etag
-                .filter(|e| ok && !e.starts_with("W/") && !e.is_empty()),
+                .filter(|e| !e.starts_with("W/") && !e.is_empty()),
         }))
+    }
+
+    pub(super) async fn reconcile_delete(
+        &self,
+        url: &str,
+        path: &BackendPath,
+        err: Error,
+    ) -> Result<ReconcileAction<()>> {
+        let Some(probe) = self.delete_probe_at(url, path).await? else {
+            return Ok(ReconcileAction::Resolved(()));
+        };
+        if probe.has_children {
+            return Ok(ReconcileAction::Fail(Error::directory_not_empty(format!(
+                "WebDAV collection `{url}` is not empty"
+            ))));
+        }
+        Ok(ReconcileAction::Retry(err))
     }
 
     pub(super) fn can_server_side_copy_from_impl(&self, src_endpoint: &str) -> bool {
@@ -766,7 +813,7 @@ impl WebdavBackend {
                         {
                             return Ok(ReconcileAction::Resolved(Some(dav_item_entry(
                                 &dst_bp, dst_now,
-                            ))));
+                            )?)));
                         }
                         // Another writer replaced the destination concurrently.
                         match precondition {
@@ -814,10 +861,26 @@ impl WebdavBackend {
 
     /// Depth-0 `PROPFIND` of `url`, or `None` when it does not exist.
     async fn propfind_one(&self, url: &str) -> Result<Option<DavPropItem>> {
-        Ok(self
-            .propfind(url, "0", PROPFIND_ALL_BODY, true)
-            .await?
-            .and_then(|items| items.into_iter().next()))
+        let Some(mut responses) = self.propfind_responses(url, "0").await? else {
+            return Ok(None);
+        };
+        let Some(response) = responses.pop().filter(|_| responses.is_empty()) else {
+            return Err(Error::protocol(format!(
+                "WebDAV depth-0 PROPFIND of `{url}` did not describe exactly one resource"
+            )));
+        };
+        if !response.is_ok() {
+            return match response.failed_status {
+                Some(404 | 410) if response.response_status_ok == Some(false) => Ok(None),
+                Some(401 | 403) => Err(Error::permission_denied(format!(
+                    "WebDAV refused properties of `{url}`"
+                ))),
+                status => Err(Error::protocol(format!(
+                    "WebDAV returned no usable properties for `{url}` (status {status:?})"
+                ))),
+            };
+        }
+        require_entry_properties(response.item).map(Some)
     }
 
     pub(super) async fn rename_impl(&self, path: &BackendPath, new_name: &str) -> Result<Entry> {
@@ -975,8 +1038,30 @@ impl DavFingerprint {
     }
 }
 
-fn dav_item_entry(path: &BackendPath, item: DavPropItem) -> Entry {
-    Entry {
+fn require_resource_type(item: &DavPropItem) -> Result<()> {
+    if !item.has_resource_type {
+        return Err(Error::protocol(format!(
+            "WebDAV resource `{}` has no successful resourcetype property",
+            item.href
+        )));
+    }
+    Ok(())
+}
+
+fn require_entry_properties(item: DavPropItem) -> Result<DavPropItem> {
+    require_resource_type(&item)?;
+    if !item.is_collection && !item.has_content_length {
+        return Err(Error::protocol(format!(
+            "WebDAV file `{}` has no valid getcontentlength",
+            item.href
+        )));
+    }
+    Ok(item)
+}
+
+fn dav_item_entry(path: &BackendPath, item: DavPropItem) -> Result<Entry> {
+    let item = require_entry_properties(item)?;
+    Ok(Entry {
         node_id: None,
         parent_id: None,
         raw_path: path.raw_path.clone(),
@@ -995,5 +1080,5 @@ fn dav_item_entry(path: &BackendPath, item: DavPropItem) -> Entry {
         ctime_ns: None,
         etag: item.etag,
         checksum: None,
-    }
+    })
 }

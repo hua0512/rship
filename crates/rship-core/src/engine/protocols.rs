@@ -244,33 +244,31 @@ async fn abandon_session(ctx: &TransferCtx<'_>, op: &OperationRecord) -> Result<
 }
 
 /// Pre-commit source freshness re-check for a session whose bytes are all uploaded.
-/// Returns whether the source was verified (`false` when the check is skipped); a changed
-/// source abandons the session.
+/// A changed source abandons the session.
 async fn verify_fresh_before_finish(
     ctx: &TransferCtx<'_>,
     source: &UploadSource<'_>,
     op: &OperationRecord,
     skip_freshness: bool,
-) -> Result<bool> {
+) -> Result<()> {
     if skip_freshness {
-        return Ok(false);
+        return Ok(());
     }
     if let Err(e) = source.verify_unchanged(ctx).await {
         abandon_session(ctx, op).await?;
         return Err(e);
     }
-    Ok(true)
+    Ok(())
 }
 
-/// Upload the whole file in one request. Returns the committed entry and whether the source
-/// was verified unchanged after it was read.
+/// Upload the whole file in one request.
 pub(super) async fn run_single_shot(
     ctx: &TransferCtx<'_>,
     source: UploadSource<'_>,
     op: &mut OperationRecord,
     init: &UploadInit,
     persist_op: bool,
-) -> Result<(Entry, bool)> {
+) -> Result<Entry> {
     let atomic_single = ctx.src_caps.supports_atomic_single_read;
     let version_pinned = ctx.src_caps.supports_version_pinned_read && source.entry.etag.is_some();
     let skip_pre_read_first =
@@ -305,19 +303,10 @@ pub(super) async fn run_single_shot(
         match put_res {
             Ok(entry) => {
                 retries.record_success();
-                // Post-read freshness verification: skip when reading a frozen `--strict-source`
-                // snapshot OR when the single-GET source read is an atomic snapshot (or ETag-
-                // pinned). For `move` (`delete_source_after_transfer`), returning
-                // `verified_fresh = false` ensures `finish_committed_transfer` still runs
-                // `verify_source_unchanged` right before `src.delete()`.
-                let verified_fresh =
-                    if source.snapshot.is_none() && !(atomic_single || version_pinned) {
-                        source.verify_unchanged(ctx).await?;
-                        true
-                    } else {
-                        false
-                    };
-                return Ok((entry, verified_fresh));
+                if source.snapshot.is_none() && !(atomic_single || version_pinned) {
+                    source.verify_unchanged(ctx).await?;
+                }
+                return Ok(entry);
             }
             // `RetryClass::Integrity` (checksum mismatch) is deliberately NOT retryable here:
             // the object may be committed with wrong bytes, and reconcile only matches op id
@@ -329,7 +318,7 @@ pub(super) async fn run_single_shot(
                     ctx.dst.reconcile_operation(op).await
                 {
                     retries.record_success();
-                    return Ok((entry, false));
+                    return Ok(entry);
                 }
                 retries.back_off(e, ctx.clock, ctx.cancel).await?;
             }
@@ -345,7 +334,7 @@ pub(super) async fn run_sequential_resumable(
     source: UploadSource<'_>,
     op: &mut OperationRecord,
     init: &UploadInit,
-) -> Result<(Entry, bool)> {
+) -> Result<Entry> {
     let mut upload = SequentialUpload {
         ctx,
         skip_freshness: source.skips_freshness_checks(ctx),
@@ -360,12 +349,12 @@ pub(super) async fn run_sequential_resumable(
         }
         let offset = match upload.open_or_resume().await? {
             SessionStart::At(offset) => offset,
-            SessionStart::Committed(entry) => return Ok((entry, false)),
+            SessionStart::Committed(entry) => return Ok(entry),
             SessionStart::Restart => continue,
         };
         match upload.send_chunks(offset).await? {
             ChunkRun::AllSent => return upload.finish().await,
-            ChunkRun::Committed(entry, verified_fresh) => return Ok((entry, verified_fresh)),
+            ChunkRun::Committed(entry) => return Ok(entry),
             ChunkRun::Restart => continue,
         }
     }
@@ -385,8 +374,7 @@ enum SessionStart {
 enum ChunkRun {
     /// Every byte was sent; the session still needs `finish_upload`.
     AllSent,
-    /// The upload committed (with whether the source was verified fresh afterwards).
-    Committed(Entry, bool),
+    Committed(Entry),
     /// The session was lost and journaled for reopening.
     Restart,
 }
@@ -542,13 +530,10 @@ impl SequentialUpload<'_, '_> {
                     retries.reset();
                     if let Some(entry) = ack.completed {
                         // Final check that source didn't mutate during the final chunk read!
-                        let verified_fresh = if !self.skip_freshness {
+                        if !self.skip_freshness {
                             self.source.verify_unchanged(ctx).await?;
-                            true
-                        } else {
-                            false
-                        };
-                        return Ok(ChunkRun::Committed(entry, verified_fresh));
+                        }
+                        return Ok(ChunkRun::Committed(entry));
                     }
                     let next = ack.next_offset.unwrap_or(offset + len);
                     if next <= offset {
@@ -572,7 +557,7 @@ impl SequentialUpload<'_, '_> {
                 }
                 Err(e) if e.retry == RetryClass::SessionExpired => {
                     return Ok(match self.reconcile_or_restart(|| e).await? {
-                        Some(entry) => ChunkRun::Committed(entry, false),
+                        Some(entry) => ChunkRun::Committed(entry),
                         None => ChunkRun::Restart,
                     });
                 }
@@ -582,7 +567,7 @@ impl SequentialUpload<'_, '_> {
                     match self.query_offset_after_retry(&retries).await? {
                         Recovery::Offset(server_off) => offset = server_off,
                         Recovery::KeepOffset => {}
-                        Recovery::Committed(entry) => return Ok(ChunkRun::Committed(entry, false)),
+                        Recovery::Committed(entry) => return Ok(ChunkRun::Committed(entry)),
                         Recovery::Restart => return Ok(ChunkRun::Restart),
                     }
                 }
@@ -675,14 +660,12 @@ impl SequentialUpload<'_, '_> {
     }
 
     /// All bytes uploaded; verify source unchanged before calling `finish_upload`.
-    async fn finish(&mut self) -> Result<(Entry, bool)> {
+    async fn finish(&mut self) -> Result<Entry> {
         let ctx = self.ctx;
-        let verified_fresh =
-            verify_fresh_before_finish(ctx, &self.source, self.op, self.skip_freshness).await?;
+        verify_fresh_before_finish(ctx, &self.source, self.op, self.skip_freshness).await?;
         ctx.journal_state(self.op, OperationState::Completing)
             .await?;
-        let entry = unless_cancelled(ctx.cancel, ctx.dst.finish_upload(self.op, &[])).await??;
-        Ok((entry, verified_fresh))
+        unless_cancelled(ctx.cancel, ctx.dst.finish_upload(self.op, &[])).await?
     }
 }
 
@@ -693,7 +676,7 @@ pub(super) async fn run_parallel_multipart(
     source: UploadSource<'_>,
     op: &mut OperationRecord,
     init: &UploadInit,
-) -> Result<(Entry, bool)> {
+) -> Result<Entry> {
     let skip_freshness = source.skips_freshness_checks(ctx);
     let chunk_size = op.planned_chunk_size;
     let total_parts = init.total_size.div_ceil(chunk_size) as u32;
@@ -707,7 +690,7 @@ pub(super) async fn run_parallel_multipart(
         let verified_parts =
             match open_or_resume_multipart(ctx, op, init, &mut session_restarts).await? {
                 MultipartStart::Parts(parts) => parts,
-                MultipartStart::Committed(entry) => return Ok((entry, false)),
+                MultipartStart::Committed(entry) => return Ok(entry),
                 MultipartStart::Restart => continue,
             };
 
@@ -766,7 +749,7 @@ pub(super) async fn run_parallel_multipart(
         }
 
         // Pre-commit source freshness re-check!
-        let verified_fresh = verify_fresh_before_finish(ctx, &source, op, skip_freshness).await?;
+        verify_fresh_before_finish(ctx, &source, op, skip_freshness).await?;
 
         let mut parts: Vec<CompletedPart> =
             uploader.completed.lock().await.values().cloned().collect();
@@ -776,10 +759,10 @@ pub(super) async fn run_parallel_multipart(
 
         let finish_res = unless_cancelled(ctx.cancel, ctx.dst.finish_upload(op, &parts)).await?;
         return match finish_res {
-            Ok(entry) => Ok((entry, verified_fresh)),
+            Ok(entry) => Ok(entry),
             Err(e) if e.retry == RetryClass::SessionExpired => {
                 if let ReconcileOutcome::Committed(entry) = ctx.dst.reconcile_operation(op).await? {
-                    return Ok((entry, false));
+                    return Ok(entry);
                 }
                 Err(e)
             }

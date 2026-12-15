@@ -49,6 +49,10 @@ pub(crate) struct MockAzureState {
     pub(crate) account_key: Vec<u8>,
     pub(crate) next_etag: u64,
     pub(crate) next_copy_id: u64,
+    pub(crate) replace_before_delete: bool,
+    pub(crate) swap_copy_id: bool,
+    pub(crate) omit_copy_id: bool,
+    pub(crate) omit_copy_status: bool,
     pub(crate) blobs: BTreeMap<String, MockBlob>,
     pub(crate) uncommitted: HashMap<String, HashMap<String, Vec<u8>>>, // blob_name -> (block_id_b64 -> bytes)
     /// Committed block list of each block blob (`<Latest>` resolves uncommitted, then these).
@@ -81,6 +85,10 @@ impl MockAzureState {
             account_key,
             next_etag: 1,
             next_copy_id: 1,
+            replace_before_delete: false,
+            swap_copy_id: false,
+            omit_copy_id: false,
+            omit_copy_status: false,
             blobs: BTreeMap::new(),
             uncommitted: HashMap::new(),
             committed: HashMap::new(),
@@ -855,10 +863,17 @@ fn execute_azure_request(
                 .status(StatusCode::OK)
                 .header("content-length", blob.data.len().to_string())
                 .header("etag", &blob.etag)
-                .header("last-modified", "Wed, 25 Nov 2026 02:00:00 GMT")
-                .header("x-ms-copy-status", copy_status);
-            if let Some(cid) = &blob.copy_id {
-                resp = resp.header("x-ms-copy-id", cid);
+                .header("last-modified", "Wed, 25 Nov 2026 02:00:00 GMT");
+            if !g.omit_copy_status {
+                resp = resp.header("x-ms-copy-status", copy_status);
+            }
+            if !g.omit_copy_id
+                && let Some(cid) = &blob.copy_id
+            {
+                resp = resp.header(
+                    "x-ms-copy-id",
+                    if g.swap_copy_id { "other-copy" } else { cid },
+                );
             }
             if let Some(desc) = &blob.copy_status_description {
                 resp = resp.header("x-ms-copy-status-description", desc);
@@ -959,6 +974,15 @@ fn execute_azure_request(
             resp.body(axum::body::Body::from(full)).unwrap()
         }
         (Method::DELETE, None) => {
+            if std::mem::take(&mut g.replace_before_delete) {
+                let etag = g.alloc_etag();
+                let blob = g.blobs.get_mut(&blob_name).unwrap();
+                blob.etag = etag;
+                blob.data = b"new".to_vec();
+            }
+            if let Some(resp) = check_write_preconditions(&headers, g.blobs.get(&blob_name)) {
+                return resp;
+            }
             let del_snap = headers
                 .get("x-ms-delete-snapshots")
                 .and_then(|v| v.to_str().ok())

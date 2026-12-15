@@ -12,7 +12,7 @@ use rship_core::backend::{
 };
 use rship_core::path::RelPath;
 use rship_core::source::{ByteStream, DataSource};
-use rship_core::state::OperationRecord;
+use rship_core::state::{InProcessScopeLocker, OperationRecord};
 use rship_core::types::{
     ByteRange, Capabilities, Checksum, ChunkAlignment, Entry, HashKind, StorageQuota,
     UploadTopology,
@@ -21,7 +21,6 @@ use rship_core::{Error, Result};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tokio::sync::Mutex;
 
 use crate::common::names::NameCodec;
 use crate::sftp::config::SftpConfig;
@@ -36,7 +35,7 @@ struct SftpInner {
     root_norm: String,
     pool: Arc<SftpPool>,
     known_dirs: StdMutex<HashSet<String>>,
-    mkdir_lock: Mutex<()>,
+    mkdir_lock: InProcessScopeLocker,
 }
 
 #[derive(Clone)]
@@ -70,7 +69,7 @@ impl SftpBackend {
                 root_norm,
                 pool: SftpPool::new(),
                 known_dirs: StdMutex::new(HashSet::new()),
-                mkdir_lock: Mutex::new(()),
+                mkdir_lock: InProcessScopeLocker::default(),
             }),
         })
     }
@@ -140,7 +139,7 @@ impl SftpBackend {
         if parent.is_root() {
             return Ok(());
         }
-        self.mkdir(&parent).await
+        self.mkdir_impl(&parent).await
     }
 }
 
@@ -212,7 +211,15 @@ impl StorageBackend for SftpBackend {
     }
 
     async fn mkdir(&self, path: &RelPath) -> Result<()> {
-        self.mkdir_impl(path).await
+        // Explicit mkdir must verify its target, even when a previous upload cached it.
+        crate::common::lock_unpoisoned(&self.inner.known_dirs).remove(path.as_str());
+        match self.mkdir_impl(path).await {
+            Err(err) if err.kind == rship_core::ErrorKind::NotFound => {
+                self.forget_dir_chain(path);
+                self.mkdir_impl(path).await
+            }
+            other => other,
+        }
     }
 
     async fn delete(&self, path: &BackendPath) -> Result<()> {

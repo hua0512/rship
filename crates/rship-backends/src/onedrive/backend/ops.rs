@@ -5,6 +5,7 @@
 use http::{Method, StatusCode};
 use rship_core::backend::{BackendPath, EntryStream, ListOptions, StorageBackend, UploadInit};
 use rship_core::path::RelPath;
+use rship_core::state::ScopeLocker;
 use rship_core::types::{Checksum, Entry, HashKind, StorageQuota};
 use rship_core::{Error, ErrorKind, Result};
 use rship_transport::parse_retry_after;
@@ -29,7 +30,6 @@ pub(super) struct GraphChildrenPage {
 
 impl OnedriveBackend {
     pub(super) async fn ensure_dir_chain(&self, rel: &RelPath) -> Result<(String, Option<String>)> {
-        let _guard = self.inner.mkdir_lock.lock().await;
         if rel.is_root() {
             let root_url = format!("{}/root", self.inner.drive_base);
             let (_, _, body) = self
@@ -38,6 +38,17 @@ impl OnedriveBackend {
             let item: GraphItem = serde_json::from_slice(&body)
                 .map_err(|e| Error::protocol(format!("decode root GraphItem: {e}")))?;
             return Ok((item.id, None));
+        }
+
+        // An existing nested folder normally needs one path lookup, regardless of depth.
+        if rel.as_str().contains('/')
+            && let Some((folder, did)) = self
+                .stat_graph_item_with_drive(&BackendPath::from_rel(rel.clone()))
+                .await?
+            && folder.is_folder()
+            && folder.remote_item.is_none()
+        {
+            return Ok((folder.id, did));
         }
 
         let mut cur_rel = RelPath::root();
@@ -50,6 +61,7 @@ impl OnedriveBackend {
                 format!("{}/{}", cur_rel.as_str(), seg)
             };
             let next_rel = RelPath::parse(&next_str)?;
+            let _guard = self.inner.mkdir_lock.acquire(&next_rel.fold_key()).await?;
             let existing_opt = if let Some(ref did) = cur_drive_id {
                 self.find_child_in_drive_folder(Some(did.as_str()), &last_id, seg)
                     .await?
@@ -731,8 +743,7 @@ impl OnedriveBackend {
 
         // `items.copy` is not idempotent: a replay after a lost 202 gets 409
         // nameAlreadyExists. Reconcile requires a destination item that did not exist before
-        // the copy (snapshot) with the source's size, and equal content hashes when both
-        // sides report one.
+        // the copy (snapshot) with the source's size and a matching content hash.
         let dst_bp = BackendPath::from_rel(init.dst_path.clone());
         let dst_before = self.stat_graph_item(&dst_bp).await?.map(|it| it.id);
         let src_bp = BackendPath::new(
@@ -778,54 +789,91 @@ impl OnedriveBackend {
             Err(e) => return Err(e),
         };
 
-        let (status, headers) = match outcome {
-            GraphOutcome::Item(item) => {
-                return self
-                    .finish_server_side_copy(init, *item, None, parent_drive_id)
-                    .await;
+        let expected_id = match outcome {
+            GraphOutcome::Item(item) => Some(item.id),
+            GraphOutcome::Response(status, headers, _) => {
+                if status == StatusCode::ACCEPTED
+                    && let Some(monitor_url) = headers
+                        .get(http::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                {
+                    match self.monitor_copy(monitor_url).await? {
+                        CopyMonitorEnd::Failed => return Ok(None),
+                        CopyMonitorEnd::Unresolved => {
+                            return Err(Error::timeout(
+                                "OneDrive server-side copy monitor timed out",
+                            ));
+                        }
+                        CopyMonitorEnd::Completed(id) => id,
+                    }
+                } else {
+                    None
+                }
             }
-            GraphOutcome::Response(status, headers, _) => (status, headers),
         };
 
-        if status == StatusCode::ACCEPTED
-            && let Some(monitor_url) = headers
-                .get(http::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-        {
-            match self
-                .monitor_copy(
-                    monitor_url,
-                    &init.dst_path,
-                    parent_drive_id.as_deref(),
-                    &dst_bp,
-                    dst_before.as_deref(),
-                )
-                .await?
-            {
-                CopyMonitorEnd::Copied(item, item_did) => {
-                    return self
-                        .finish_server_side_copy(init, *item, item_did, parent_drive_id)
-                        .await;
-                }
-                CopyMonitorEnd::Failed => return Ok(None),
-                CopyMonitorEnd::Unresolved => {}
-            }
-            if let Some((item, item_did)) = self.stat_graph_item_with_drive(&dst_bp).await? {
-                return self
-                    .finish_server_side_copy(init, item, item_did, parent_drive_id)
-                    .await;
-            }
-            return Err(Error::timeout(
-                "OneDrive server-side copy monitor timed out",
+        // A monitor's ID follows a renamed file. Check the requested path before
+        // modifying the copy, and again before the caller can delete the source.
+        let source = if expected_id.is_none() {
+            self.stat_graph_item(&src_bp).await?
+        } else {
+            None
+        };
+        let (item, item_drive) = self
+            .copy_destination(&dst_bp, parent_drive_id.as_deref())
+            .await?;
+        let matches_copy = match expected_id {
+            Some(id) => item.id == id,
+            None => source.is_some_and(|src| graph_items_match(&src, &item)),
+        };
+        if !matches_copy || dst_before.as_deref() == Some(item.id.as_str()) {
+            return Err(Error::conflict(
+                "OneDrive copy result could not be verified",
             ));
         }
-
-        if let Some((item, item_did)) = self.stat_graph_item_with_drive(&dst_bp).await? {
-            return self
-                .finish_server_side_copy(init, item, item_did, parent_drive_id)
-                .await;
+        let copied_id = item.id.clone();
+        self.patch_item_mtime(
+            item,
+            init.src_mtime_ns,
+            "server_side_copy",
+            item_drive.as_deref(),
+        )
+        .await?;
+        let (confirmed, drive_id) = self
+            .copy_destination(&dst_bp, parent_drive_id.as_deref())
+            .await?;
+        if confirmed.id != copied_id || drive_id != item_drive {
+            return Err(Error::conflict("OneDrive copy destination was replaced"));
         }
-        Ok(None)
+        Ok(Some(self.item_to_entry(
+            &confirmed,
+            init.dst_path.as_str(),
+            init.dst_path.clone(),
+            drive_id.as_deref(),
+        )))
+    }
+
+    async fn copy_destination(
+        &self,
+        path: &BackendPath,
+        parent_drive: Option<&str>,
+    ) -> Result<(GraphItem, Option<String>)> {
+        let Some((item, drive_id)) = self.stat_graph_item_with_drive(path).await? else {
+            return Err(Error::conflict(
+                "OneDrive copy is absent at the destination path",
+            ));
+        };
+        if item.id.is_empty()
+            || item.is_folder()
+            || item.is_package()
+            || item.remote_item.is_some()
+            || drive_id
+                .as_deref()
+                .is_some_and(|id| Some(id) != parent_drive)
+        {
+            return Err(Error::conflict("OneDrive copy destination changed"));
+        }
+        Ok((item, drive_id.or_else(|| parent_drive.map(str::to_owned))))
     }
 
     /// Drive id and item id of a server-side copy's source: from its node id, or by
@@ -856,17 +904,8 @@ impl OnedriveBackend {
     }
 
     /// Poll the pre-authenticated monitor URL of an accepted `items.copy` until the copy
-    /// completes, fails, or the long control timeout passes, and locate the copied item
-    /// at `dst_path` (a destination item that was there before the copy, `dst_before`,
-    /// does not count when the monitor's answer is ambiguous).
-    async fn monitor_copy(
-        &self,
-        monitor_url: &str,
-        dst_path: &RelPath,
-        parent_drive_id: Option<&str>,
-        dst_bp: &BackendPath,
-        dst_before: Option<&str>,
-    ) -> Result<CopyMonitorEnd> {
+    /// completes, fails, or the long control timeout passes.
+    async fn monitor_copy(&self, monitor_url: &str) -> Result<CopyMonitorEnd> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct MonitorResp {
@@ -882,7 +921,7 @@ impl OnedriveBackend {
             TerminalFail,
             InProgress(Option<Duration>),
             Redirect,
-            CheckDestination(Error),
+            CheckDestination,
         }
 
         let policy_cfg = self.retry_policy_config(None);
@@ -932,14 +971,7 @@ impl OnedriveBackend {
                     if resp.status == StatusCode::UNAUTHORIZED {
                         // If reqwest auto-followed a 303 redirect to an auth-protected Graph
                         // item URL, check whether the destination item is already present.
-                        let err = super::classify_graph_status(
-                            "GET(copy monitor)",
-                            resp.status,
-                            &resp.headers,
-                            &resp.body,
-                            false,
-                        );
-                        return PolicyDecision::Ok(MonitorStep::CheckDestination(err));
+                        return PolicyDecision::Ok(MonitorStep::CheckDestination);
                     }
                     graph_error_decision(
                         "GET(copy monitor)",
@@ -953,35 +985,11 @@ impl OnedriveBackend {
             .await?;
 
             match step {
-                MonitorStep::Completed(resource_id) => {
-                    let bp = BackendPath::new(
-                        dst_path.as_str(),
-                        dst_path.clone(),
-                        resource_id
-                            .as_deref()
-                            .and_then(|rid| encode_node_id(parent_drive_id, rid)),
-                    );
-                    if let Some((item, item_did)) = self.stat_graph_item_with_drive(&bp).await? {
-                        return Ok(CopyMonitorEnd::Copied(Box::new(item), item_did));
-                    }
-                    if let Some((item, item_did)) = self.stat_graph_item_with_drive(dst_bp).await? {
-                        return Ok(CopyMonitorEnd::Copied(Box::new(item), item_did));
-                    }
-                    return Ok(CopyMonitorEnd::Unresolved);
+                MonitorStep::Completed(id) => {
+                    return Ok(CopyMonitorEnd::Completed(id.filter(|id| !id.is_empty())));
                 }
-                MonitorStep::Redirect => {
-                    if let Some((item, item_did)) = self.stat_graph_item_with_drive(dst_bp).await? {
-                        return Ok(CopyMonitorEnd::Copied(Box::new(item), item_did));
-                    }
-                    return Ok(CopyMonitorEnd::Unresolved);
-                }
-                MonitorStep::CheckDestination(err) => {
-                    if let Some((item, item_did)) = self.stat_graph_item_with_drive(dst_bp).await?
-                        && dst_before != Some(item.id.as_str())
-                    {
-                        return Ok(CopyMonitorEnd::Copied(Box::new(item), item_did));
-                    }
-                    return Err(err);
+                MonitorStep::Redirect | MonitorStep::CheckDestination => {
+                    return Ok(CopyMonitorEnd::Completed(None));
                 }
                 MonitorStep::TerminalFail => return Ok(CopyMonitorEnd::Failed),
                 MonitorStep::InProgress(retry_after) => {
@@ -1001,34 +1009,6 @@ impl OnedriveBackend {
                 }
             }
         }
-    }
-
-    /// Give the copied `item` the source's mtime and return its entry. `item_drive_id`
-    /// falls back to the destination parent's drive.
-    async fn finish_server_side_copy(
-        &self,
-        init: &UploadInit,
-        item: GraphItem,
-        item_drive_id: Option<String>,
-        parent_drive_id: Option<String>,
-    ) -> Result<Option<Entry>> {
-        let effective_did = item_drive_id.or(parent_drive_id);
-        let item = self
-            .patch_item_mtime(
-                item,
-                init.src_mtime_ns,
-                "server_side_copy",
-                effective_did.as_deref(),
-            )
-            .await?;
-        let dst_path = init.dst_path.clone();
-        let dst_raw = dst_path.as_str().to_string();
-        Ok(Some(self.item_to_entry(
-            &item,
-            dst_raw,
-            dst_path,
-            effective_did.as_deref(),
-        )))
     }
 
     pub(super) async fn about_impl(&self) -> Result<Option<StorageQuota>> {
@@ -1111,8 +1091,8 @@ fn missing_prefix_error(prefix: &RelPath) -> Error {
     }
 }
 
-/// `dst` is a plain file with `src`'s size, and their content hashes agree whenever both
-/// report the same kind (SHA-256, SHA-1, or QuickXorHash).
+/// `dst` is a plain file with `src`'s size, and at least one comparable hash matches
+/// without any contradictory hash.
 fn graph_items_match(src: &GraphItem, dst: &GraphItem) -> bool {
     if src.is_folder() || dst.is_folder() || src.is_package() || dst.is_package() {
         return false;
@@ -1124,24 +1104,32 @@ fn graph_items_match(src: &GraphItem, dst: &GraphItem) -> bool {
     }
     let sh_opt = se.file.as_ref().and_then(|f| f.hashes.as_ref());
     let dh_opt = de.file.as_ref().and_then(|f| f.hashes.as_ref());
-    match (sh_opt, dh_opt) {
-        (Some(sh), Some(dh)) => {
-            let differ = |a: Option<String>, b: Option<String>| matches!((a, b), (Some(a), Some(b)) if a != b);
-            !differ(sh.sha256_hex(), dh.sha256_hex())
-                && !differ(sh.sha1_hex(), dh.sha1_hex())
-                && !differ(sh.quickxor_hex(), dh.quickxor_hex())
+    let (Some(sh), Some(dh)) = (sh_opt, dh_opt) else {
+        return false;
+    };
+    let mut matched = false;
+    for (a, b) in [
+        (sh.sha256_hex(), dh.sha256_hex()),
+        (sh.sha1_hex(), dh.sha1_hex()),
+        (sh.quickxor_hex(), dh.quickxor_hex()),
+    ] {
+        if let (Some(a), Some(b)) = (a, b) {
+            if a != b {
+                return false;
+            }
+            matched = true;
         }
-        _ => true,
     }
+    matched
 }
 
 /// How monitoring an accepted OneDrive `items.copy` ended.
 enum CopyMonitorEnd {
-    /// The copy completed and the copied item (with its drive id) was found.
-    Copied(Box<GraphItem>, Option<String>),
+    /// Resource ID from Graph, when available.
+    Completed(Option<String>),
     /// Graph reported that the copy failed or was cancelled.
     Failed,
-    /// The monitor ended, or the deadline passed, without locating the item.
+    /// No terminal monitor response before the deadline.
     Unresolved,
 }
 
@@ -1159,7 +1147,7 @@ mod tests {
         GraphItem {
             id: "id-1".into(),
             name: "f.bin".into(),
-            size,
+            size: Some(size),
             e_tag: None,
             last_modified_date_time: None,
             file_system_info: None,
@@ -1187,6 +1175,10 @@ mod tests {
         let dst_diff = make_file_item(10, None, None, Some(q2));
         let dst_diff_size = make_file_item(11, None, None, Some(q1));
         assert!(graph_items_match(&src, &dst_same));
+        assert!(!graph_items_match(
+            &src,
+            &make_file_item(10, None, None, None)
+        ));
         assert!(!graph_items_match(&src, &dst_diff));
         assert!(!graph_items_match(&src, &dst_diff_size));
 

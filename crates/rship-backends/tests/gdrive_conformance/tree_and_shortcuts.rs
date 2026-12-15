@@ -1854,7 +1854,19 @@ async fn gdrive_overwrite_shortcut_with_existing_node_id_none() {
         precondition: DstPrecondition::Any,
         src_etag: None,
     };
+    let short = backend
+        .put_single_shot(
+            &res_init,
+            Box::pin(futures::stream::once(async {
+                Ok(Bytes::from_static(b"x"))
+            })),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(short.kind, rship_core::ErrorKind::SourceMutated);
+    assert!(!srv.state.lock().unwrap().files["sc_res"].trashed);
     let opened = backend.begin_upload(&res_init).await.unwrap();
+    assert!(!srv.state.lock().unwrap().files["sc_res"].trashed);
     let op = OperationRecord {
         op_id: res_init.op_id.clone(),
         session_key: "sk-res-sc".into(),
@@ -1902,6 +1914,26 @@ async fn gdrive_overwrite_shortcut_with_existing_node_id_none() {
     assert_ne!(res_fin.node_id.as_ref().map(|n| n.as_str()), Some("sc_res"));
     assert_eq!(read_gdrive_bytes(&backend, &res_rel).await, res_new);
     assert!(srv.state.lock().unwrap().files["sc_res"].trashed);
+
+    let mut lookup = op.clone();
+    lookup.remote_op_id = None;
+    lookup.backend_meta.clear();
+    srv.state.lock().unwrap().faults.empty_first_reconcile_page = true;
+    assert!(matches!(
+        backend.reconcile_operation(&lookup).await.unwrap(),
+        rship_core::backend::ReconcileOutcome::Committed(_)
+    ));
+    srv.state
+        .lock()
+        .unwrap()
+        .faults
+        .incomplete_search_for_parent = Some("root".into());
+    assert!(backend.reconcile_operation(&lookup).await.is_err());
+    srv.state
+        .lock()
+        .unwrap()
+        .faults
+        .incomplete_search_for_parent = None;
 
     // 4. `server_side_copy` overwrite with `existing_node_id = None` and `DstPrecondition::Any`.
     let cpy_rel = RelPath::parse("link_cpy.txt").unwrap();

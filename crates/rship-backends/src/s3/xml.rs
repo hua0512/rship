@@ -1223,7 +1223,13 @@ pub fn build_delete_objects_xml(keys: &[&str]) -> String {
     );
     for key in keys {
         xml.push_str("<Object><Key>");
-        xml.push_str(&escape_xml_text(key));
+        let escaped = escape_xml_text(key);
+        for (i, segment) in escaped.split('\r').enumerate() {
+            if i != 0 {
+                xml.push_str("&#13;");
+            }
+            xml.push_str(segment);
+        }
         xml.push_str("</Key></Object>");
     }
     xml.push_str("</Delete>");

@@ -8,6 +8,139 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 #[tokio::test]
+async fn move_preserves_source_replaced_while_upload_is_finishing() {
+    use crate::chaos::ChaosBackend;
+    use crate::state::{MemoryJournalStore, MemorySyncIndex};
+
+    let mtime = 1_700_000_000_000_000_000;
+    let src = Arc::new(ChaosBackend::parallel_s3_like("src", 64 * 1024));
+    let mut dst = ChaosBackend::parallel_s3_like("dst", 64 * 1024);
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    dst.finish_barrier = Some(barrier.clone());
+    let dst = Arc::new(dst);
+    let original = vec![21; 200_000];
+    let replacement = vec![42; original.len()];
+    src.insert_file("file", original.clone(), mtime);
+    let engine = TransferEngine::new(
+        src.clone(),
+        dst.clone(),
+        Arc::new(MemoryJournalStore::new()),
+        BufferPool::new(512 * 1024, 64 * 1024).unwrap(),
+        Arc::new(VirtualClock::new(1_700_000_500)),
+        CancelFlag::new(),
+    );
+    let cfg = EngineConfig::new("changed", JobMode::Move, "src", "dst")
+        .with_allow_server_side_copy(false);
+    let report = tokio::time::timeout(Duration::from_secs(10), async {
+        let run = engine.run(&cfg, Arc::new(MemorySyncIndex::new()));
+        let replace = async {
+            barrier.wait().await;
+            src.delete(&BackendPath::from_rel(RelPath::parse("file").unwrap()))
+                .await
+                .unwrap();
+            src.insert_file("file", replacement.clone(), mtime + 5_000_000_000);
+            barrier.wait().await;
+        };
+        tokio::join!(run, replace).0.unwrap()
+    })
+    .await
+    .expect("move must reach and complete multipart finalization");
+
+    assert_eq!(dst.finish_upload_calls(), 1);
+    assert_eq!(report.sources_deleted, 0);
+    assert!(!report.is_success());
+    assert!(src.get_file_bytes("file") == Some(replacement));
+    assert!(dst.get_file_bytes("file") == Some(original));
+}
+
+#[tokio::test]
+async fn move_to_the_same_node_via_a_stale_name_preserves_it() {
+    use crate::chaos::ChaosBackend;
+    use crate::state::MemoryJournalStore;
+    let remote = Arc::new(ChaosBackend::sequential_gdrive_like("remote", 64 * 1024));
+    remote.insert_file("renamed", b"only copy".to_vec(), 1_700_000_000_000_000_000);
+    let dst = RelPath::parse("renamed").unwrap();
+    let item = remote
+        .stat(&BackendPath::from_rel(dst.clone()))
+        .await
+        .unwrap()
+        .unwrap();
+    let alias = BackendPath::new("old", RelPath::parse("old").unwrap(), item.node_id);
+    let engine = TransferEngine::new(
+        remote.clone(),
+        remote.clone(),
+        Arc::new(MemoryJournalStore::new()),
+        BufferPool::new(512 * 1024, 64 * 1024).unwrap(),
+        Arc::new(VirtualClock::new(1_700_000_500)),
+        CancelFlag::new(),
+    );
+    let cfg = EngineConfig::new("alias", JobMode::Move, "remote", "remote");
+    let err = engine
+        .run_single_file(&cfg, &alias, &dst)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, crate::ErrorKind::Conflict);
+    assert_eq!(remote.get_file_bytes("renamed").unwrap(), b"only copy");
+}
+
+#[tokio::test]
+async fn move_keeps_source_if_matching_destination_vanishes_after_listing() {
+    use crate::chaos::ChaosBackend;
+    use crate::state::{MemoryJournalStore, MemorySyncIndex};
+
+    for ordered in [false, true] {
+        let backend = |name| {
+            Arc::new(
+                ChaosBackend::parallel_s3_like(name, 64 * 1024)
+                    .with_caps(|c| c.supports_ordered_utf8_list = ordered),
+            )
+        };
+        let src = backend("from");
+        let dst = backend("to");
+        for side in [&src, &dst] {
+            side.insert_file("only", b"save me".to_vec(), 1_700_000_000_000_000_000);
+        }
+        dst.remove_after_next_listing("only");
+        let engine = TransferEngine::new(
+            src.clone(),
+            dst.clone(),
+            Arc::new(MemoryJournalStore::new()),
+            BufferPool::new(512 * 1024, 64 * 1024).unwrap(),
+            Arc::new(VirtualClock::new(1_700_000_500)),
+            CancelFlag::new(),
+        );
+        let cfg = EngineConfig::new("vanished", JobMode::Move, "from", "to");
+        let report = engine
+            .run(&cfg, Arc::new(MemorySyncIndex::new()))
+            .await
+            .unwrap();
+        assert!(dst.get_file_bytes("only").is_none());
+        assert_eq!(src.get_file_bytes("only").unwrap(), b"save me");
+        assert_eq!(report.sources_deleted, 0);
+        assert_eq!(report.errors.len(), 1);
+    }
+}
+
+#[test]
+fn move_rejects_case_aliases_and_nested_roots_only_on_insensitive_remotes() {
+    use crate::chaos::ChaosBackend;
+    for sensitive in [false, true] {
+        let backend = ChaosBackend::parallel_s3_like("remote", 64 * 1024)
+            .with_caps(|c| c.case_sensitive = sensitive);
+        for (src, dst) in [("Docs", "docs"), ("Docs", "docs/new"), ("docs/new", "Docs")] {
+            let result = check_backend_roots(
+                &backend,
+                &RelPath::parse(src).unwrap(),
+                &backend,
+                &RelPath::parse(dst).unwrap(),
+                &FilterSet::default(),
+            );
+            assert_eq!(result.is_ok(), sensitive, "{src} -> {dst}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn p4_falcon_saturated_large_lane_does_not_starve_idle_small_lane() {
     use crate::adaptive::FalconConfig;
     use crate::backend::{

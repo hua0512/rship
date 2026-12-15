@@ -63,7 +63,7 @@ fn no_delete_plan_options(cfg: &EngineConfig, scan_started_ns: i64) -> PlanOptio
     PlanOptions {
         delete: false,
         max_delete: None,
-        checksum_mode: cfg.checksum,
+        checksum_mode: cfg.require_content_match(),
         force_type_replace: cfg.force_type_replace,
         scan_started_unix_ns: scan_started_ns,
         src_observation_complete: true,
@@ -308,7 +308,7 @@ impl FileListPass<'_> {
                             &self.plan,
                             &mut self.active_ops,
                             &src,
-                            listed.dst.as_ref(),
+                            listed.dst,
                             report,
                         )
                         .await?
@@ -453,16 +453,27 @@ impl TransferEngine {
         }
         let src_endpoint = self.src.endpoint_identity();
         let dst_endpoint = self.dst.endpoint_identity();
-        if src_endpoint == dst_endpoint && src_path.nfc_path == *dst_rel {
+        let same_file = if src_endpoint == dst_endpoint {
+            src_path.nfc_path == *dst_rel
+                || ((!self.src.capabilities().case_sensitive
+                    || !self.dst.capabilities().case_sensitive)
+                    && src_path.nfc_path.fold_key_cow() == dst_rel.fold_key_cow())
+        } else {
+            // Two configured roots can name the same object via different prefixes.
+            super::normalize_endpoint_path(&src_endpoint, &src_path.nfc_path).is_some_and(|src| {
+                Some(src) == super::normalize_endpoint_path(&dst_endpoint, dst_rel)
+            })
+        };
+        if same_file {
             return Err(Error::invalid_path(format!(
                 "source and destination refer to the same file `{dst_rel}`"
             )));
         }
         if let Some(ref bk) = cfg.backup_dir {
             super::validate_backup_dir_overlap(
-                &src_endpoint,
+                self.src.as_ref(),
                 &src_path.nfc_path,
-                &dst_endpoint,
+                self.dst.as_ref(),
                 dst_rel,
                 bk,
             )?;
@@ -589,11 +600,11 @@ impl TransferEngine {
                 )
                 .await?;
                 self.handle_planned_file_skip(
-                    cfg,
+                    &plan,
                     &src_entry,
                     src_path,
                     dst_rel.as_str(),
-                    emitter,
+                    dst_existing.as_ref(),
                     &mut report,
                 )
                 .await;

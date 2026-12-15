@@ -12,6 +12,8 @@ pub(crate) type ScriptedResponse = (String, StatusCode, Vec<(String, String)>, S
 
 #[derive(Default)]
 pub(crate) struct MockDavState {
+    pub(crate) mkdir_barrier: Option<Arc<tokio::sync::Barrier>>,
+    pub(crate) fail_after_concurrent_create: bool,
     pub(crate) files: BTreeMap<String, Vec<u8>>,
     pub(crate) mtimes: BTreeMap<String, i64>,
     pub(crate) dirs: BTreeSet<String>,
@@ -285,6 +287,12 @@ pub(crate) async fn handle_dav(
     let has_trailing_slash = raw_uri_path.ends_with('/');
     let path = decode_path(&raw_uri_path).trim_end_matches('/').to_string();
     let op_name = classify_dav_op(&method, &path);
+    if op_name == "MKCOL" {
+        let barrier = st.lock().unwrap().mkdir_barrier.clone();
+        if let Some(barrier) = barrier {
+            barrier.wait().await;
+        }
+    }
     let faults = {
         let mut g = st.lock().unwrap();
         g.requests_seen
@@ -318,10 +326,7 @@ pub(crate) async fn handle_dav(
             InjectedFault::MidBodyReset { prefix }
                 if op_name == "GET" && headers.contains_key(axum::http::header::RANGE) =>
             {
-                return build_mid_body_reset_response_with_status(
-                    StatusCode::PARTIAL_CONTENT,
-                    prefix,
-                );
+                return crate::common::reset_range_response(&headers, prefix);
             }
             other => match other.into_pre_commit_response() {
                 Ok(resp) => return resp,
@@ -565,6 +570,7 @@ pub(crate) async fn handle_dav(
                 let corrupt = std::mem::take(&mut g.corrupt_download_body_once);
                 let oc_checksum = g.checksums.get(&path).cloned();
                 if let Some(data) = g.files.get(&path) {
+                    let mut content_range = None;
                     let (status, mut out) = if let Some(rng) = headers
                         .get(axum::http::header::RANGE)
                         .and_then(|v| v.to_str().ok())
@@ -574,6 +580,11 @@ pub(crate) async fn handle_dav(
                         let start: usize = a.parse().unwrap_or(0);
                         let end: usize = b.parse().unwrap_or(data.len().saturating_sub(1));
                         let slice = data[start..=end.min(data.len().saturating_sub(1))].to_vec();
+                        content_range = Some(format!(
+                            "bytes {start}-{}/{}",
+                            start + slice.len() - 1,
+                            data.len()
+                        ));
                         (StatusCode::PARTIAL_CONTENT, slice)
                     } else {
                         (StatusCode::OK, data.clone())
@@ -599,6 +610,10 @@ pub(crate) async fn handle_dav(
                     } else {
                         (status, out).into_response()
                     };
+                    if let Some(range) = content_range {
+                        resp.headers_mut()
+                            .insert("content-range", range.parse().unwrap());
+                    }
                     // Nextcloud/ownCloud report the stored checksum on every GET.
                     if let Some(ck) = oc_checksum {
                         resp.headers_mut()
@@ -616,6 +631,9 @@ pub(crate) async fn handle_dav(
                 if let Some(racer) = g.before_next_delete_create.take() {
                     g.files.insert(racer.clone(), b"concurrent".to_vec());
                     g.bump_etag(&racer);
+                    if g.fail_after_concurrent_create {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
                 }
                 // RFC 7232 `If-Match` on DELETE: compare with the target's current ETag.
                 if let Some(want) = header_str(&headers, "if-match") {

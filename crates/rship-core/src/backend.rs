@@ -467,6 +467,12 @@ pub trait StorageBackend: Send + Sync {
 
     async fn stat(&self, path: &BackendPath) -> Result<Option<Entry>>;
 
+    /// Volume-scoped identity for comparing two existing local files across backend roots.
+    /// Filesystems without a node ID in their listings can open a metadata handle on demand.
+    async fn local_file_identity(&self, path: &BackendPath) -> Result<Option<NodeId>> {
+        Ok(path.node_id.clone())
+    }
+
     /// Stream entries under `prefix`. Implementations must respect `filter`
     /// directory pruning where applicable and never collect full trees in RAM.
     ///

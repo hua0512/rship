@@ -265,7 +265,7 @@ impl GdriveBackend {
         // snapshots, so the last entry for a `file_id` is authoritative) and skip
         // export-only Workspace docs (which are never stored in `delta_nodes`) BEFORE
         // counting against `sync_changes_mem_cap`.
-        let mut latest_changes: HashMap<String, DriveChange> = HashMap::new();
+        let mut latest_changes = HashMap::new();
         let mem_cap = self.inner.cfg.sync_changes_mem_cap;
         loop {
             let page = match self.fetch_changes_page(&page_token).await? {
@@ -278,7 +278,7 @@ impl GdriveBackend {
             let mut needs_resync = false;
             for raw in page.changes {
                 let ch = match self.classify_change(raw) {
-                    ChangeKind::File(ch) => *ch,
+                    ChangeKind::File(ch) => ch,
                     ChangeKind::Ignore => continue,
                     ChangeKind::Resync(reason) => {
                         warn!(
@@ -384,10 +384,9 @@ impl GdriveBackend {
     async fn plan_change_batch(
         &self,
         scope: &DeltaScope,
-        latest_changes: HashMap<String, DriveChange>,
+        latest_changes: HashMap<String, Box<DriveChange>>,
         report: &mut ChangesSyncReport,
     ) -> Result<Option<ChangePlan>> {
-        let existing_nodes = self.load_changed_nodes(scope, &latest_changes).await?;
         let (shared_top_files, shared_top_ids, shared_top_incomplete) =
             if self.inner.cfg.shared_with_me {
                 self.shared_top_level_changes(scope).await?
@@ -402,14 +401,22 @@ impl GdriveBackend {
         let mut planner = ChangePlanner {
             backend: self,
             scope,
-            existing_nodes,
             shared_top_ids,
             batch_parents,
             ancestry_cache: HashMap::new(),
             plan: ChangePlan::default(),
         };
-        for (_, ch) in latest_changes {
-            planner.plan_change(ch).await?;
+        // Ancestry spans the feed, but each old record is needed only for its own change.
+        // Keep the plan private until the single token CAS, even if a later read fails.
+        let mut changes = latest_changes.into_iter();
+        while changes.len() != 0 {
+            let (ids, batch): (Vec<_>, Vec<_>) =
+                changes.by_ref().take(INVENTORY_FLUSH_BATCH).unzip();
+            let existing = self.inner.inventory.get_nodes_batch(scope, &ids).await?;
+            for ch in batch {
+                let previous = existing.get(&ch.file_id);
+                planner.plan_change(*ch, previous).await?;
+            }
         }
         if self.inner.cfg.shared_with_me && !shared_top_files.is_empty() {
             planner.plan_shared_top_level(shared_top_files).await?;
@@ -449,30 +456,12 @@ impl GdriveBackend {
         Ok(Some(plan))
     }
 
-    /// Stored records of the changed items, queried for ONLY the unique changed
-    /// `file_id`s (O(delta) instead of loading the entire million-node Drive graph into
-    /// RAM).
-    async fn load_changed_nodes(
-        &self,
-        scope: &DeltaScope,
-        latest_changes: &HashMap<String, DriveChange>,
-    ) -> Result<HashMap<String, DeltaNodeRecord>> {
-        let unique_changed_ids: Vec<String> = latest_changes.keys().cloned().collect();
-        let mut existing_nodes: HashMap<String, DeltaNodeRecord> =
-            HashMap::with_capacity(unique_changed_ids.len());
-        for chunk in unique_changed_ids.chunks(INVENTORY_FLUSH_BATCH) {
-            let part = self.inner.inventory.get_nodes_batch(scope, chunk).await?;
-            existing_nodes.extend(part);
-        }
-        Ok(existing_nodes)
-    }
-
     /// Updated parent pointers from all changes (`None` for removed or trashed items), so
     /// a child appearing before its newly-moved parent in the same batch resolves cleanly.
     fn batch_parents(
         &self,
         scope: &DeltaScope,
-        latest_changes: &HashMap<String, DriveChange>,
+        latest_changes: &HashMap<String, Box<DriveChange>>,
         shared_top_ids: &HashSet<String>,
     ) -> HashMap<String, Option<String>> {
         let mut batch_parents: HashMap<String, Option<String>> =
@@ -636,7 +625,7 @@ fn same_node_state(a: &DeltaNodeRecord, b: &DeltaNodeRecord) -> bool {
 enum FeedRead {
     /// The whole feed was read: the latest change per item, and the token to resume from.
     Complete {
-        changes: HashMap<String, DriveChange>,
+        changes: HashMap<String, Box<DriveChange>>,
         new_start_page_token: Option<String>,
     },
     /// The feed cannot bring the snapshot up to date (see the reason).
@@ -701,8 +690,6 @@ impl ChangePlan {
 struct ChangePlanner<'a> {
     backend: &'a GdriveBackend,
     scope: &'a DeltaScope,
-    /// Stored records of the changed items.
-    existing_nodes: HashMap<String, DeltaNodeRecord>,
     /// Ids of the eligible top-level items of the shared-with-me root.
     shared_top_ids: HashSet<String>,
     /// See [`GdriveBackend::batch_parents`].
@@ -718,9 +705,12 @@ impl ChangePlanner<'_> {
         self.plan
     }
 
-    async fn plan_change(&mut self, ch: DriveChange) -> Result<()> {
+    async fn plan_change(
+        &mut self,
+        ch: DriveChange,
+        was_known: Option<&DeltaNodeRecord>,
+    ) -> Result<()> {
         let backend = self.backend;
-        let was_known = self.existing_nodes.get(&ch.file_id);
 
         // Case 1: `removed: true` (often accompanied by `file: null`!)
         if ch.removed || ch.file.is_none() {
@@ -761,15 +751,18 @@ impl ChangePlanner<'_> {
         }
 
         // Case 4: Live file/folder/shortcut.
-        self.plan_live_item(&ch.file_id, file).await
+        self.plan_live_item(file, was_known).await
     }
 
-    /// Place the live file, folder or shortcut of the change `change_id` by whether its
+    /// Place the live file, folder or shortcut by whether its
     /// current ancestry leads to `scope.root_id`.
-    async fn plan_live_item(&mut self, change_id: &str, file: DriveFile) -> Result<()> {
+    async fn plan_live_item(
+        &mut self,
+        file: DriveFile,
+        was_known: Option<&DeltaNodeRecord>,
+    ) -> Result<()> {
         let backend = self.backend;
         let scope = self.scope;
-        let was_known = self.existing_nodes.get(change_id);
         let mut in_scope = backend
             .is_under_root(
                 scope,
@@ -846,7 +839,6 @@ impl ChangePlanner<'_> {
                 && (trashed_only || !f.trashed)
                 && !self.plan.suppressed_ids.contains(&f.id)
                 && !self.plan.upserts.contains_key(&f.id)
-                && !self.existing_nodes.contains_key(&f.id)
             {
                 dir_ids_to_check.push(f.id.clone());
             }
@@ -869,8 +861,7 @@ impl ChangePlanner<'_> {
             }
             let rec = backend.drive_file_to_node(&f, Some(self.scope.root_id.as_str()));
             let is_dir = rec.kind == EntryKind::Directory;
-            let dir_was_known =
-                self.existing_nodes.contains_key(&f.id) || known_shared_dirs.contains_key(&f.id);
+            let dir_was_known = known_shared_dirs.contains_key(&f.id);
             self.plan.upsert(rec);
             if is_dir && !dir_was_known {
                 self.plan.moved_in_dirs.push(f.id);

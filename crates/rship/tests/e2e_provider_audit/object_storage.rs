@@ -993,7 +993,7 @@ async fn tier1_s3_delete_batch_and_mkdir() {
                 // Directory delete is non-recursive: the marker goes only once nothing else
                 // is listed under it.
                 ("GET", "/del-bkt", Some(q)) if q.contains("prefix=sub%2Fdir%2F") => {
-                    let xml = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>sub/dir/</Key><Size>0</Size></Contents></ListBucketResult>";
+                    let xml = r#"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>sub/dir/</Key><Size>0</Size><ETag>"marker-tag"</ETag></Contents></ListBucketResult>"#;
                     MockAction::Respond(MockResponse::ok(xml.as_bytes().to_vec()))
                 }
                 ("DELETE", "/del-bkt/sub/dir/", _) => MockAction::Respond(MockResponse::empty(204)),
@@ -1025,9 +1025,9 @@ async fn tier1_s3_delete_batch_and_mkdir() {
         .expect("delete_batch");
     assert!(failures.is_empty(), "{failures:?}");
     assert!(
-        srv.requests()
-            .iter()
-            .any(|r| r.method == "DELETE" && r.path == "/del-bkt/sub/dir/"),
+        srv.requests().iter().any(|r| r.method == "DELETE"
+            && r.path == "/del-bkt/sub/dir/"
+            && r.header("if-match") == Some("\"marker-tag\"")),
         "the empty directory's marker must be deleted"
     );
 }
@@ -1895,7 +1895,7 @@ async fn tier1_gcs_list_and_stat() {
                 let delim = req.query_get("delimiter");
                 let tok = req.query_get("pageToken");
                 if pfx.as_deref() == Some("vdir/")
-                    && req.query_get("maxResults").as_deref() == Some("1")
+                    && req.query_get("maxResults").as_deref() == Some("2")
                 {
                     return MockAction::Respond(MockResponse::json(
                         200,
@@ -2258,6 +2258,12 @@ async fn tier1_gcs_mkdir_and_delete() {
             ("DELETE", "/storage/v1/b/gcs-bkt/o/dir%2Fsub") => {
                 MockAction::Respond(MockResponse::empty(404))
             }
+            ("GET", "/storage/v1/b/gcs-bkt/o") if req.query_get("prefix").as_deref() == Some("dir/sub/") => {
+                MockAction::Respond(MockResponse::json(
+                    200,
+                    &serde_json::json!({"kind": "storage#objects", "items": [{"name": "dir/sub/", "size": "0", "generation": "23"}]}),
+                ))
+            }
             ("DELETE", "/storage/v1/b/gcs-bkt/o/dir%2Fsub%2F") => {
                 MockAction::Respond(MockResponse::empty(204))
             }
@@ -2279,6 +2285,9 @@ async fn tier1_gcs_mkdir_and_delete() {
     client.mkdir("gcs:dir/sub").await.expect("mkdir");
     client.delete("gcs:file.txt").await.expect("delete file");
     client.delete("gcs:dir/sub").await.expect("delete dir");
+    assert!(srv.requests().iter().any(|r| r.method == "DELETE"
+        && r.path == "/storage/v1/b/gcs-bkt/o/dir%2Fsub%2F"
+        && r.query_get("ifGenerationMatch").as_deref() == Some("23")));
 }
 
 #[cfg(feature = "gcs")]
@@ -3317,7 +3326,7 @@ async fn tier1_azureblob_list_and_stat() {
                     let pfx = req.query_get("prefix");
                     let delim = req.query_get("delimiter");
                     let marker = req.query_get("marker");
-                    if pfx.as_deref() == Some("vdir/") && req.query_get("maxresults").as_deref() == Some("1") {
+                    if pfx.as_deref() == Some("vdir/") && req.query_get("maxresults").as_deref() == Some("2") {
                         let xml = "<EnumerationResults><Blobs><Blob><Name>vdir/in.txt</Name><Properties><Content-Length>2</Content-Length></Properties></Blob></Blobs></EnumerationResults>";
                         return MockAction::Respond(MockResponse::ok(xml.as_bytes().to_vec()));
                     }
@@ -3639,6 +3648,10 @@ async fn tier1_azureblob_mkdir_and_delete() {
             }
             ("DELETE", "/mycont/file.txt") => MockAction::Respond(MockResponse::empty(202)),
             ("DELETE", "/mycont/dir/sub") => MockAction::Respond(MockResponse::empty(404)),
+            ("GET", "/mycont") if req.query_get("prefix").as_deref() == Some("dir/sub/") => {
+                let xml = r#"<EnumerationResults><Blobs><Blob><Name>dir/sub/</Name><Properties><Content-Length>0</Content-Length><Etag>"marker-tag"</Etag></Properties></Blob></Blobs></EnumerationResults>"#;
+                MockAction::Respond(MockResponse::ok(xml.as_bytes().to_vec()))
+            }
             ("DELETE", "/mycont/dir/sub/") => MockAction::Respond(MockResponse::empty(202)),
             _ => MockAction::Respond(MockResponse::empty(404)),
         })
@@ -3658,6 +3671,9 @@ async fn tier1_azureblob_mkdir_and_delete() {
     client.mkdir("az:dir/sub").await.expect("mkdir");
     client.delete("az:file.txt").await.expect("delete file");
     client.delete("az:dir/sub").await.expect("delete dir");
+    assert!(srv.requests().iter().any(|r| r.method == "DELETE"
+        && r.path == "/mycont/dir/sub/"
+        && r.header("if-match") == Some("\"marker-tag\"")));
 }
 
 #[cfg(feature = "azureblob")]
@@ -3686,6 +3702,7 @@ async fn tier1_azureblob_server_side_copy_async_poll_and_shared_key_signing() {
                     MockResponse::empty(200)
                         .with_header("Content-Length", "12")
                         .with_header("ETag", "\"0x8DC-CP\"")
+                        .with_header("x-ms-copy-id", "cp-1")
                         .with_header("x-ms-copy-status", status),
                 )
             }
@@ -4285,10 +4302,14 @@ async fn tier2_azureblob_r2_mtime_write_and_dual_read() {
                         .with_header("Last-Modified", "Wed, 25 Nov 2026 12:00:00 GMT"),
                 ),
                 ("PUT", "/mycont/cp.bin") => MockAction::Respond(
-                    MockResponse::empty(202).with_header("x-ms-copy-status", "success"),
+                    MockResponse::empty(202)
+                        .with_header("x-ms-copy-id", "cp-1")
+                        .with_header("x-ms-copy-status", "success"),
                 ),
                 ("HEAD", "/mycont/cp.bin") => MockAction::Respond(
                     MockResponse::empty(200)
+                        .with_header("x-ms-copy-id", "cp-1")
+                        .with_header("x-ms-copy-status", "success")
                         .with_header("Content-Length", "4")
                         .with_header("ETag", "\"0x8DC-CP\"")
                         .with_header("x-ms-meta-mtime", "2023-11-14T22:13:20.123456789Z"),

@@ -2538,6 +2538,16 @@ async fn tier4_scenario_encrypted_nfd_sync_check_overwrite_and_delete() {
     .unwrap();
     std::fs::write(src.join("docs").join("readme.md"), &readme_v1).unwrap();
     std::fs::write(src.join("big.bin"), &big_v1).unwrap();
+    // Keep unchanged files outside the filesystem's timestamp uncertainty window.
+    let mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    for path in ["cafe\u{0301}/sub/note.txt", "docs/readme.md", "big.bin"] {
+        std::fs::File::options()
+            .write(true)
+            .open(src.join(path))
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+    }
 
     let client = RshipClient::builder()
         .ephemeral()
@@ -3337,9 +3347,13 @@ async fn tier4_scenario_rclone_import_object_storage_mtime_and_safe_rename_parit
                         let Some((data, meta)) = st.az_blobs.get(&src_name).cloned() else {
                             return MockAction::Respond(MockResponse::empty(404));
                         };
+                        let mut meta = meta;
+                        meta.insert("x-ms-copy-id".into(), "cp-1".into());
+                        meta.insert("x-ms-copy-status".into(), "success".into());
                         st.az_blobs.insert(name, (data, meta));
                         return MockAction::Respond(
                             MockResponse::empty(202)
+                                .with_header("x-ms-copy-id", "cp-1")
                                 .with_header("x-ms-copy-status", "success")
                                 .with_header("ETag", "\"0x22\""),
                         );

@@ -579,7 +579,6 @@ async fn d2_fsync_modes_always_batch_never_and_move_durability() {
     assert!(side_b.fsync_count() >= 1);
 }
 
-#[cfg(unix)]
 fn small_init(op_id: &str, rel: &str, len: u64) -> UploadInit {
     UploadInit {
         op_id: op_id.into(),
@@ -595,7 +594,6 @@ fn small_init(op_id: &str, rel: &str, len: u64) -> UploadInit {
     }
 }
 
-#[cfg(unix)]
 async fn put_small(dst: &LocalBackend, op_id: &str, rel: &str, payload: &'static [u8]) {
     dst.put_single_shot(
         &small_init(op_id, rel, payload.len() as u64),
@@ -605,6 +603,26 @@ async fn put_small(dst: &LocalBackend, op_id: &str, rel: &str, payload: &'static
     )
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn batch_rename_keeps_pending_file_and_subtree_durable() {
+    for (old, new) in [("d/file", "d/renamed"), ("d", "renamed/file")] {
+        let tmp = TempDir::new().unwrap();
+        let dst = LocalBackend::new("dst", tmp.path())
+            .unwrap()
+            .with_batch_flush_options(per_path_flush());
+        put_small(&dst, "op-rename", "d/file", b"before").await;
+        dst.rename(
+            &BackendPath::from_rel(RelPath::parse(old).unwrap()),
+            "renamed",
+        )
+        .await
+        .unwrap();
+        dst.flush_durable_writes().await.unwrap();
+        assert_eq!(std::fs::read(tmp.path().join(new)).unwrap(), b"before");
+        assert_eq!(dst.fsync_count(), 1, "unsynced file after renaming {old}");
+    }
 }
 
 /// Per-path batch fallback (the macOS / BSD path) as a Linux test can force it.

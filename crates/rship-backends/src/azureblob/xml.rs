@@ -24,11 +24,13 @@ pub struct ListedBlob {
 impl ListedBlob {
     /// Whether this listed blob represents a directory marker or ADLS Gen2 / HNS directory.
     pub fn is_directory(&self) -> bool {
-        self.name.ends_with('/')
-            || self
-                .resource_type
-                .as_deref()
-                .is_some_and(|r| r.eq_ignore_ascii_case("directory"))
+        self.size == 0 && (self.name.ends_with('/') || self.is_hns_directory())
+    }
+
+    fn is_hns_directory(&self) -> bool {
+        self.resource_type
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case("directory"))
             || self
                 .metadata
                 .get("hdi_isfolder")
@@ -319,7 +321,7 @@ pub fn parse_list_blobs(body: &[u8]) -> Result<ListBlobsPage> {
                                     blob.name
                                 ))
                             })?;
-                        } else if !blob.is_directory() {
+                        } else if !blob.is_hns_directory() {
                             return Err(malformed_listing(format!(
                                 "<Blob> `{}` without a <Content-Length>",
                                 blob.name
@@ -604,6 +606,7 @@ mod tests {
             b"<html><body>proxy login</body></html>",
             br#"<?xml version="1.0"?><Error><Code>InternalError</Code><Message>x</Message></Error>"#,
             b"<EnumerationResults/>",
+            b"<EnumerationResults><Blobs><Blob><Name>d/</Name><Properties/></Blob></Blobs></EnumerationResults>",
             b"<EnumerationResults><Blobs><Blob><Name>a.txt</Name>",
             b"<EnumerationResults><Blobs></EnumerationResults>",
             b"<EnumerationResults></EnumerationResults><EnumerationResults></EnumerationResults>",
@@ -618,8 +621,8 @@ mod tests {
             assert_eq!(err.kind, rship_core::ErrorKind::Network, "{err}");
         }
 
-        // Directories (markers, HNS) may omit the length.
-        let dirs = br#"<EnumerationResults><Blobs><Blob><Name>d/</Name><Properties/></Blob><Blob><Name>h</Name><Properties><ResourceType>directory</ResourceType></Properties></Blob></Blobs></EnumerationResults>"#;
+        // HNS directories declare their type. A slash alone cannot prove the blob is empty.
+        let dirs = br#"<EnumerationResults><Blobs><Blob><Name>d/</Name><Properties><Content-Length>0</Content-Length></Properties></Blob><Blob><Name>h</Name><Properties><ResourceType>directory</ResourceType></Properties></Blob></Blobs></EnumerationResults>"#;
         assert_eq!(parse_list_blobs(dirs).unwrap().blobs.len(), 2);
     }
 

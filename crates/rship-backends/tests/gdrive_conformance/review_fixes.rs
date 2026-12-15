@@ -69,6 +69,67 @@ fn paths(listing: &[(String, EntryKind)]) -> Vec<&str> {
 
 const BIN: &str = "application/octet-stream";
 
+#[tokio::test]
+async fn catch_up_resolves_parents_across_inventory_batches_and_commits_one_token() {
+    let srv = MockGdriveServer::start().await;
+    let mut parent = mock_file("parent", "before", FOLDER_MIME, "root");
+    insert_files(&srv, [parent.clone()]);
+    srv.state.lock().unwrap().start_page_token = "before".into();
+    let backend = GdriveBackend::new(
+        srv.config("batched-changes")
+            .with_metadata_cache(MetadataCacheMode::Full),
+        HttpTransport::new(TransportConfig::default()).unwrap(),
+        Arc::new(StaticBearerAuth::new("alice", "tok")),
+        None,
+        None,
+        None,
+    );
+    assert!(backend.bootstrap_inventory().await.unwrap().bootstrapped);
+    let mut items = Vec::new();
+    for i in 0..2_001 {
+        let id = format!("file-{i}");
+        items.push(MockChangeItem {
+            file: Some(mock_file(&id, &id, BIN, "parent")),
+            file_id: id,
+            removed: false,
+        });
+    }
+    parent.name = "after".into();
+    items.push(MockChangeItem {
+        file_id: parent.id.clone(),
+        file: Some(parent),
+        removed: false,
+    });
+    let mut token = "before".to_string();
+    for (i, page) in items.chunks(1_000).enumerate() {
+        let last = (i + 1) * 1_000 >= items.len();
+        let next = format!("page-{}", i + 2);
+        srv.state.lock().unwrap().changes_by_token.insert(
+            token,
+            MockChangePage {
+                items: page.to_vec(),
+                next_page_token: (!last).then(|| next.clone()),
+                new_start_page_token: last.then(|| "after".into()),
+            },
+        );
+        token = next;
+    }
+    let report = backend.sync_changes().await.unwrap();
+    assert_eq!(report.new_start_page_token.as_deref(), Some("after"));
+    assert_eq!(report.upserted_nodes, 2_002);
+    let entries = backend
+        .project_cached_entries(&RelPath::root(), true)
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 2_002);
+    assert!(
+        entries
+            .iter()
+            .all(|e| e.nfc_path.as_str() == "after"
+                || e.nfc_path.as_str().starts_with("after/file-"))
+    );
+}
+
 // =========================================================================
 // Finding 2: a folder moved out of a directory trashed in the same catch-up batch
 // keeps its unchanged descendants, in both inventory stores.
@@ -319,6 +380,75 @@ fn body(data: &'static [u8]) -> rship_core::source::ByteStream {
     Box::pin(futures::stream::once(async move {
         Ok(bytes::Bytes::from_static(data))
     }))
+}
+
+#[tokio::test]
+async fn replacing_a_shortcut_preserves_same_name_siblings_and_survives_copy_failure() {
+    use rship_core::types::NodeId;
+
+    let srv = MockGdriveServer::start().await;
+    insert_files(
+        &srv,
+        [
+            mock_file("source", "source", BIN, "root"),
+            mock_file("other", "name", BIN, "root"),
+            shortcut("selected", "name", "root", "source", BIN),
+            shortcut("sibling", "name", "root", "source", BIN),
+        ],
+    );
+    let backend = srv.backend("gd-duplicate");
+    let mut init = single_shot("name", b"data-source", DstPrecondition::Any);
+    let err = backend
+        .put_single_shot(&init, body(b"data-source"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Conflict);
+
+    init.existing_node_id = Some(NodeId("selected".into()));
+    srv.fault_injector().push(
+        "files.copy",
+        crate::common::InjectedFault::json_error(
+            axum::http::StatusCode::FORBIDDEN,
+            r#"{"error":{"code":403,"message":"Denied"}}"#.to_string(),
+        ),
+    );
+    let source = BackendPath::new(
+        "source",
+        RelPath::parse("source").unwrap(),
+        Some(NodeId("source".into())),
+    );
+    assert!(
+        backend
+            .server_side_copy(&backend.endpoint_identity(), &source, &init)
+            .await
+            .is_err()
+    );
+    assert!(is_live(&srv, "selected"));
+    assert_eq!(srv.fault_injector().op_requests("files.copy"), 1);
+
+    // Drive stored the file, but the reply failed integrity verification. The
+    // old shortcut must remain until a replay verifies this exact file ID.
+    init.pregenerated_id = Some(NodeId("replacement".into()));
+    srv.state.lock().unwrap().faults.corrupt_upload_md5_once = true;
+    let err = backend
+        .put_single_shot(&init, body(b"data-source"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Integrity);
+    assert!(is_live(&srv, "selected"));
+    assert!(is_live(&srv, "replacement"));
+
+    backend
+        .put_single_shot(&init, body(b"data-source"))
+        .await
+        .unwrap();
+    assert!(!is_live(&srv, "selected"));
+    assert!(is_live(&srv, "sibling"));
+    assert_eq!(srv.state.lock().unwrap().files["other"].data, b"data-other");
+    assert_eq!(
+        srv.state.lock().unwrap().files["source"].data,
+        b"data-source"
+    );
 }
 
 #[tokio::test]
@@ -1119,4 +1249,60 @@ async fn gdrive_shared_with_me_catch_up_rewrites_only_changed_top_level_items() 
         paths(&listed),
         vec!["renamed.txt", "s1.txt", "sh_dir", "sh_dir/inside.txt"]
     );
+}
+
+#[tokio::test]
+async fn gdrive_requires_a_valid_file_size_in_stat_read_and_listing() {
+    use futures::TryStreamExt;
+    use serde_json::json;
+    let srv = MockGdriveServer::start().await;
+    let backend = srv.backend("gd-size");
+    let faults = srv.fault_injector();
+    let path = BackendPath::new(
+        "unknown",
+        RelPath::parse("unknown").unwrap(),
+        Some(rship_core::types::NodeId("f".into())),
+    );
+    let reply = |body: serde_json::Value| {
+        crate::common::InjectedFault::json_error(axum::http::StatusCode::OK, body.to_string())
+    };
+    let mut file = json!({"id":"f","name":"unknown","mimeType":BIN,"parents":["root"]});
+    for size in [
+        None,
+        Some(json!(null)),
+        Some(json!("invalid")),
+        Some(json!(-1)),
+    ] {
+        if let Some(size) = size {
+            file["size"] = size;
+        }
+        faults.push("files.get", reply(file.clone()));
+        assert_eq!(
+            backend.stat(&path).await.unwrap_err().kind,
+            ErrorKind::Protocol
+        );
+        faults.push("files.get", reply(file.clone()));
+        assert!(
+            matches!(backend.open_read(&path, None).await, Err(e) if e.kind == ErrorKind::Protocol)
+        );
+        faults.push("files.list", reply(json!({"files":[file]})));
+        let listing = async {
+            backend
+                .list_stream(&RelPath::root(), true)
+                .await?
+                .try_collect::<Vec<_>>()
+                .await
+        }
+        .await;
+        assert_eq!(listing.unwrap_err().kind, ErrorKind::Protocol);
+    }
+    file["size"] = json!("0");
+    faults.push("files.get", reply(file.clone()));
+    assert_eq!(backend.stat(&path).await.unwrap().unwrap().size, 0);
+    faults.push("files.get", reply(file));
+    backend.open_read(&path, None).await.unwrap();
+
+    let doc = json!({"id":"f","name":"unknown","mimeType":"application/vnd.google-apps.document"});
+    faults.push("files.get", reply(doc));
+    assert!(backend.stat(&path).await.unwrap().is_none());
 }

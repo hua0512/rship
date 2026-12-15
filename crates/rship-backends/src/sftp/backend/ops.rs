@@ -3,6 +3,7 @@
 
 use rship_core::backend::{BackendPath, DirPruner, EntryStream, ListOptions};
 use rship_core::path::RelPath;
+use rship_core::state::ScopeLocker;
 use rship_core::types::{Entry, EntryKind, StorageQuota};
 use rship_core::{Error, ErrorKind, Result};
 use russh_sftp::client::error::Error as SftpClientError;
@@ -29,13 +30,18 @@ pub(super) fn is_regular_file_attrs(meta: &FileAttributes) -> bool {
     meta.is_regular() || (meta.permissions.unwrap_or(0) & 0xF000) == 0
 }
 
+pub(super) fn file_size(meta: &FileAttributes, path: &str) -> Result<u64> {
+    meta.size
+        .ok_or_else(|| Error::protocol(format!("SFTP file `{path}` has no size")))
+}
+
 pub(super) fn attrs_to_entry(
     meta: &FileAttributes,
     raw_path: impl AsRef<str>,
     nfc_path: RelPath,
-) -> Option<Entry> {
+) -> Result<Option<Entry>> {
     if is_special_node(meta) {
-        return None;
+        return Ok(None);
     }
     let kind = if meta.is_dir() {
         EntryKind::Directory
@@ -45,7 +51,7 @@ pub(super) fn attrs_to_entry(
         EntryKind::File
     };
     let size = if kind == EntryKind::File {
-        meta.size.unwrap_or(0)
+        file_size(meta, raw_path.as_ref())?
     } else {
         0
     };
@@ -53,7 +59,7 @@ pub(super) fn attrs_to_entry(
         .mtime
         .map(|s| i64::from(s) * 1_000_000_000)
         .unwrap_or(0);
-    Some(Entry {
+    Ok(Some(Entry {
         node_id: None,
         parent_id: None,
         raw_path: rship_core::types::raw_path_override(&nfc_path, raw_path.as_ref()),
@@ -64,7 +70,7 @@ pub(super) fn attrs_to_entry(
         ctime_ns: None,
         etag: None,
         checksum: None,
-    })
+    }))
 }
 
 /// One directory queued for listing: its raw remote spelling and its canonical path.
@@ -309,8 +315,10 @@ impl ListCtx {
             return true;
         }
         // FIFOs, sockets and devices are skipped, as on the local backend.
-        let Some(entry) = attrs_to_entry(&attrs, &raw_rel, nfc_rel.clone()) else {
-            return true;
+        let entry = match attrs_to_entry(&attrs, &raw_rel, nfc_rel.clone()) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return true,
+            Err(err) => return self.emit(Err(err), emitted).await,
         };
         if !self.emit(Ok(entry), emitted).await {
             return false;
@@ -338,7 +346,8 @@ impl SftpBackend {
             let rpath = rpath.clone();
             async move {
                 match sftp.symlink_metadata(&rpath).await {
-                    Ok(meta) => Ok(attrs_to_entry(&meta, raw_rel, path.nfc_path.clone())),
+                    Ok(meta) => attrs_to_entry(&meta, raw_rel, path.nfc_path.clone())
+                        .map_err(SftpOpError::Core),
                     Err(e) if is_sftp_not_found(&e) => Ok(None),
                     Err(e) => Err(SftpOpError::Sftp(e)),
                 }
@@ -451,55 +460,60 @@ impl SftpBackend {
         Ok(crate::common::rx_to_entry_stream(rx))
     }
 
-    pub(super) async fn mkdir_impl(&self, path: &RelPath) -> Result<()> {
-        if path.is_root() {
-            return Ok(());
+    pub(super) fn forget_dir_chain(&self, path: &RelPath) {
+        let mut dirs = lock_unpoisoned(&self.inner.known_dirs);
+        let mut current = path.as_str();
+        loop {
+            dirs.remove(current);
+            let Some((parent, _)) = current.rsplit_once('/') else {
+                break;
+            };
+            current = parent;
         }
-        if lock_unpoisoned(&self.inner.known_dirs).contains(path.as_str()) {
-            return Ok(());
-        }
-        let _guard = self.inner.mkdir_lock.lock().await;
-        if lock_unpoisoned(&self.inner.known_dirs).contains(path.as_str()) {
-            return Ok(());
-        }
+    }
 
-        self.with_sftp_retry("mkdir", |sftp| async move {
-            let mut acc = String::new();
-            for seg in path.segments() {
-                if !acc.is_empty() {
-                    acc.push('/');
-                }
-                acc.push_str(seg);
-                if lock_unpoisoned(&self.inner.known_dirs).contains(&acc) {
-                    continue;
-                }
-                let rpath = self.remote_path(&acc).map_err(SftpOpError::Core)?;
-                match sftp.symlink_metadata(&rpath).await {
-                    Ok(m) if m.is_dir() => {
-                        lock_unpoisoned(&self.inner.known_dirs).insert(acc.clone());
-                    }
+    pub(super) async fn mkdir_impl(&self, path: &RelPath) -> Result<()> {
+        if path.is_root() || lock_unpoisoned(&self.inner.known_dirs).contains(path.as_str()) {
+            return Ok(());
+        }
+        let mut acc = String::new();
+        for seg in path.segments() {
+            if !acc.is_empty() {
+                acc.push('/');
+            }
+            acc.push_str(seg);
+            if lock_unpoisoned(&self.inner.known_dirs).contains(&acc) {
+                continue;
+            }
+            let _guard = self.inner.mkdir_lock.acquire(&acc).await?;
+            if lock_unpoisoned(&self.inner.known_dirs).contains(&acc) {
+                continue;
+            }
+            let rpath = self.remote_path(&acc)?;
+            let rpath = rpath.as_str();
+            self.with_sftp_retry("mkdir", |sftp| async move {
+                match sftp.symlink_metadata(rpath).await {
+                    Ok(m) if m.is_dir() => {}
                     Ok(_) => {
                         return Err(SftpOpError::Core(Error::conflict(format!(
-                            "SFTP mkdir `{acc}` blocked by existing file"
+                            "SFTP mkdir `{rpath}` blocked by existing file"
                         ))));
                     }
                     Err(e) if is_sftp_not_found(&e) => {
-                        if let Err(ce) = sftp.create_dir(&rpath).await
-                            && !sftp
-                                .symlink_metadata(&rpath)
-                                .await
-                                .is_ok_and(|m| m.is_dir())
+                        if let Err(ce) = sftp.create_dir(rpath).await
+                            && !sftp.symlink_metadata(rpath).await.is_ok_and(|m| m.is_dir())
                         {
                             return Err(SftpOpError::Sftp(ce));
                         }
-                        lock_unpoisoned(&self.inner.known_dirs).insert(acc.clone());
                     }
                     Err(e) => return Err(SftpOpError::Sftp(e)),
                 }
-            }
-            Ok(())
-        })
-        .await
+                Ok(())
+            })
+            .await?;
+            lock_unpoisoned(&self.inner.known_dirs).insert(acc.clone());
+        }
+        Ok(())
     }
 
     pub(super) async fn delete_impl(&self, path: &BackendPath) -> Result<()> {
@@ -526,13 +540,7 @@ impl SftpBackend {
                         sftp.remove_file(&rpath).await
                     };
                     match res {
-                        Ok(()) => {
-                            let mut dirs = lock_unpoisoned(&self.inner.known_dirs);
-                            let target = path.nfc_path.as_str();
-                            let prefix = format!("{target}/");
-                            dirs.retain(|d| d != target && !d.starts_with(&prefix));
-                            Ok(None)
-                        }
+                        Ok(()) => Ok(None),
                         Err(e) if is_sftp_not_found(&e) => Ok(None),
                         Err(e) if is_dir && !is_sftp_connection_error(&e) => Ok(Some(e)),
                         Err(e) => Err(SftpOpError::Sftp(e)),
@@ -541,6 +549,7 @@ impl SftpBackend {
             })
             .await?;
         let Some(rmdir_err) = rmdir_failure else {
+            lock_unpoisoned(&self.inner.known_dirs).remove(path.nfc_path.as_str());
             return Ok(());
         };
         // SFTP v3 reports a non-empty directory as a generic `SSH_FX_FAILURE`: look inside
@@ -659,11 +668,15 @@ mod tests {
         let nfc = RelPath::parse("item").unwrap();
         for special_mode in [0o010644, 0o020644, 0o050644, 0o060644, 0o140755] {
             assert!(
-                attrs_to_entry(&attrs_with_mode(special_mode, 0), "item", nfc.clone()).is_none(),
+                attrs_to_entry(&attrs_with_mode(special_mode, 0), "item", nfc.clone())
+                    .unwrap()
+                    .is_none(),
                 "mode {special_mode:#o} must be skipped"
             );
         }
-        let reg = attrs_to_entry(&attrs_with_mode(0o100644, 123), "item", nfc.clone()).unwrap();
+        let reg = attrs_to_entry(&attrs_with_mode(0o100644, 123), "item", nfc.clone())
+            .unwrap()
+            .unwrap();
         assert_eq!(reg.kind, EntryKind::File);
         assert_eq!(reg.size, 123);
 
@@ -673,7 +686,7 @@ mod tests {
             mtime: Some(1_700_000_000),
             ..Default::default()
         };
-        let untyped_entry = attrs_to_entry(&untyped, "item", nfc).unwrap();
+        let untyped_entry = attrs_to_entry(&untyped, "item", nfc).unwrap().unwrap();
         assert_eq!(untyped_entry.kind, EntryKind::File);
         assert_eq!(untyped_entry.size, 99);
     }

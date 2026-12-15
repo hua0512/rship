@@ -38,6 +38,8 @@ pub(super) struct DurabilityTracker {
     flush_opts: BatchFlushOptions,
     /// Written files and modified directories awaiting [`Self::flush`] in `Batch` mode.
     pending: StdMutex<PendingSync>,
+    /// A rename must also wait for a batch already drained by another flusher.
+    flush_gate: StdMutex<()>,
     /// Directories this backend created whose entries are not yet known to be durable.
     created_dirs: StdMutex<CreatedDirs>,
     fsync_count: AtomicU64,
@@ -52,6 +54,7 @@ impl DurabilityTracker {
             mode,
             flush_opts,
             pending: StdMutex::new(PendingSync::default()),
+            flush_gate: StdMutex::new(()),
             created_dirs: StdMutex::new(CreatedDirs::default()),
             fsync_count: AtomicU64::new(0),
             dir_fsync_count: AtomicU64::new(0),
@@ -114,12 +117,12 @@ impl DurabilityTracker {
                     }
                     p.dirs.extend(entry_parents(&created));
                     p.created_to_forget.extend(created);
-                    (p.len() >= PENDING_SYNC_CAP).then(|| std::mem::take(&mut *p))
+                    p.len() >= PENDING_SYNC_CAP
                 };
-                match overflow {
-                    Some(batch) => self.flush_batch(batch),
-                    None => Ok(()),
+                if overflow {
+                    self.flush()?;
                 }
+                Ok(())
             }
             _ => Ok(()),
         }
@@ -143,12 +146,12 @@ impl DurabilityTracker {
                 let overflow = {
                     let mut p = crate::common::lock_unpoisoned(&self.pending);
                     p.dirs.insert(dir.to_path_buf());
-                    (p.len() >= PENDING_SYNC_CAP).then(|| std::mem::take(&mut *p))
+                    p.len() >= PENDING_SYNC_CAP
                 };
-                match overflow {
-                    Some(batch) => self.flush_batch(batch),
-                    None => Ok(()),
+                if overflow {
+                    self.flush()?;
                 }
+                Ok(())
             }
             _ => Ok(()),
         }
@@ -159,6 +162,7 @@ impl DurabilityTracker {
         if self.mode != FsyncMode::Batch {
             return Ok(());
         }
+        let _guard = crate::common::lock_unpoisoned(&self.flush_gate);
         let batch = std::mem::take(&mut *crate::common::lock_unpoisoned(&self.pending));
         if batch.len() == 0 {
             return Ok(());

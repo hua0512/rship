@@ -10,7 +10,10 @@ use crate::common::xml::{event_text, local_name};
 pub struct DavPropItem {
     pub href: String,
     pub is_collection: bool,
+    pub has_resource_type: bool,
     pub content_length: u64,
+    /// False when no successful propstat supplied a valid length, including for collections.
+    pub has_content_length: bool,
     pub last_modified_ns: i64,
     pub etag: Option<String>,
     pub quota_available_bytes: Option<u64>,
@@ -40,6 +43,7 @@ enum DavTag {
     Response,
     Href,
     Propstat,
+    Prop,
     Status,
     Resourcetype,
     Collection,
@@ -60,6 +64,8 @@ impl DavTag {
             Self::Href
         } else if name.eq_ignore_ascii_case("propstat") {
             Self::Propstat
+        } else if name.eq_ignore_ascii_case("prop") {
+            Self::Prop
         } else if name.eq_ignore_ascii_case("status") {
             Self::Status
         } else if name.eq_ignore_ascii_case("resourcetype") {
@@ -92,6 +98,7 @@ fn parse_http_status_code(raw: &str) -> Option<u16> {
 struct PropStatBuilder {
     status: String,
     is_collection: bool,
+    has_resource_type: bool,
     len: String,
     lm: String,
     etag: String,
@@ -103,6 +110,7 @@ impl PropStatBuilder {
     fn reset(&mut self) {
         self.status.clear();
         self.is_collection = false;
+        self.has_resource_type = false;
         self.len.clear();
         self.lm.clear();
         self.etag.clear();
@@ -122,19 +130,21 @@ impl PropStatBuilder {
         }
     }
 
-    /// Apply properties to `cur` when `<status>` is absent or has a 2xx HTTP status code.
+    /// Apply only properties with a successful HTTP status.
     fn apply_if_ok(&self, cur: &mut DavPropItem) -> bool {
         let trimmed = self.status.trim();
-        let status_ok = trimmed.is_empty()
-            || parse_http_status_code(trimmed).is_some_and(|code| (200..300).contains(&code));
+        let status_ok =
+            parse_http_status_code(trimmed).is_some_and(|code| (200..300).contains(&code));
         if !status_ok {
             return false;
         }
+        cur.has_resource_type |= self.has_resource_type;
         if self.is_collection {
             cur.is_collection = true;
         }
         if let Ok(len) = self.len.trim().parse::<u64>() {
             cur.content_length = len;
+            cur.has_content_length = true;
         }
         if !self.lm.trim().is_empty()
             && let Some(ns) = parse_dav_timestamp_ns(self.lm.trim())
@@ -323,7 +333,7 @@ pub fn parse_multistatus_responses(body: &[u8]) -> Result<Vec<DavResponse>> {
 pub struct DavResponse {
     /// Properties from the `2xx` `<propstat>` blocks; `item.href` is the trimmed `<href>`.
     pub item: DavPropItem,
-    /// Whether at least one `<propstat>` had a `2xx` (or no) status.
+    /// Whether at least one `<propstat>` had a `2xx` status.
     pub has_ok_propstat: bool,
     /// `Some(is_2xx)` when the response carried a response-level `<status>`.
     pub response_status_ok: Option<bool>,
@@ -442,6 +452,29 @@ impl MultistatusParser {
         Ok(())
     }
 
+    // Both empty and paired elements must describe the resource itself, not a value
+    // embedded in another property (for example a nested lock or link target).
+    fn record_resource_type(&mut self, tag: DavTag) {
+        if !self.in_propstat {
+            return;
+        }
+        match tag {
+            DavTag::Resourcetype if self.stack.ends_with(&[DavTag::Propstat, DavTag::Prop]) => {
+                self.ps.has_resource_type = true;
+            }
+            DavTag::Collection
+                if self.stack.ends_with(&[
+                    DavTag::Propstat,
+                    DavTag::Prop,
+                    DavTag::Resourcetype,
+                ]) =>
+            {
+                self.ps.is_collection = true;
+            }
+            _ => {}
+        }
+    }
+
     fn handle(&mut self, ev: Event<'_>) -> Result<()> {
         match ev {
             Event::Start(e) => {
@@ -461,13 +494,7 @@ impl MultistatusParser {
                         self.in_propstat = true;
                         self.ps.reset();
                     }
-                    DavTag::Collection
-                        if self.in_propstat
-                            && self.stack.last().copied() == Some(DavTag::Resourcetype) =>
-                    {
-                        self.ps.is_collection = true;
-                    }
-                    _ => {}
+                    _ => self.record_resource_type(tag),
                 }
                 self.stack.push(tag);
             }
@@ -475,11 +502,8 @@ impl MultistatusParser {
                 let lname = local_name(e.name());
                 if lname.eq_ignore_ascii_case("multistatus") {
                     self.saw_multistatus = true;
-                } else if self.in_propstat
-                    && self.stack.last().copied() == Some(DavTag::Resourcetype)
-                    && DavTag::from_name(lname) == DavTag::Collection
-                {
-                    self.ps.is_collection = true;
+                } else {
+                    self.record_resource_type(DavTag::from_name(lname));
                 }
             }
             ev @ (Event::Text(_) | Event::CData(_) | Event::GeneralRef(_)) if self.in_response => {

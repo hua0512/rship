@@ -290,6 +290,43 @@ fn file_id_info(file: &File) -> Option<(u64, [u8; 16])> {
     Some((info.VolumeSerialNumber, info.FileId.Identifier))
 }
 
+pub(in crate::local) fn local_file_identity(path: &Path, follow: bool) -> Result<NodeId> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let handle = open_reparse_safe_with(
+        path,
+        follow,
+        |open_reparse| {
+            let mut opts = OpenOptions::new();
+            opts.access_mode(0)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+            if open_reparse {
+                opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            }
+            opts
+        },
+        "open for file identity",
+    )?;
+    let (volume, index) = if let Some((volume, id)) = file_id_info(&handle) {
+        (volume, u128::from_le_bytes(id))
+    } else {
+        let id = win_file_identity(&handle).ok_or_else(|| {
+            Error::io(
+                format!("identify `{}`", path.display()),
+                std::io::Error::last_os_error(),
+            )
+        })?;
+        (
+            u64::from(id.vol_serial),
+            (u128::from(id.index_high) << 32) | u128::from(id.index_low),
+        )
+    };
+    Ok(NodeId(format!("{volume}:{index}")))
+}
+
 fn open_reparse_safe_with(
     path: &Path,
     follow_symlinks: bool,

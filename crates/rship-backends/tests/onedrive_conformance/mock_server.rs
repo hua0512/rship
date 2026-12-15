@@ -1,4 +1,4 @@
-use crate::common::{FaultInjector, InjectedFault, build_mid_body_reset_response_with_status};
+use crate::common::{FaultInjector, InjectedFault, reset_range_response};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{OriginalUri, State};
@@ -20,6 +20,9 @@ pub(crate) enum MockMonitorMode {
     InProgressThenSeeOther { remaining_in_progress: usize },
     DeleteFailed,
     AlwaysInProgress,
+    ConcurrentWriter,
+    MovedBeforeCompletion,
+    MovedDuringPatch,
 }
 
 #[derive(Clone)]
@@ -57,6 +60,7 @@ pub(crate) struct MockGraphState {
     pub(crate) token_refreshes: usize,
     pub(crate) corrupt_upload_sha256_once: bool,
     pub(crate) corrupt_download_body_once: bool,
+    pub(crate) wrong_range_once: bool,
     /// Report only `quickXorHash` (no `sha256Hash`/`sha1Hash`), like OneDrive for Business,
     /// SharePoint and current OneDrive Personal accounts.
     pub(crate) business_hashes_only: bool,
@@ -79,6 +83,7 @@ pub(crate) struct MockGraphState {
     pub(crate) download_url_calls: usize,
     pub(crate) require_sec_precision_z: bool,
     pub(crate) captured_copy_drive_ids: Vec<Option<String>>,
+    pub(crate) mkdir_gate: Option<Arc<tokio::sync::Barrier>>,
     pub(crate) next_monitor_mode: Option<MockMonitorMode>,
     pub(crate) monitor_modes: HashMap<String, MockMonitorMode>,
     pub(crate) force_empty_next_expected_ranges_on_status: bool,
@@ -115,6 +120,7 @@ impl MockGraphState {
             token_refreshes: 0,
             corrupt_upload_sha256_once: false,
             corrupt_download_body_once: false,
+            wrong_range_once: false,
             business_hashes_only: false,
             corrupt_upload_quickxor_once: false,
             corrupt_next_session_fragment: false,
@@ -130,6 +136,7 @@ impl MockGraphState {
             require_sec_precision_z: false,
             captured_copy_drive_ids: Vec::new(),
             next_monitor_mode: None,
+            mkdir_gate: None,
             monitor_modes: HashMap::new(),
             force_empty_next_expected_ranges_on_status: false,
             fragment_overlap_once: None,
@@ -190,6 +197,20 @@ impl MockGraphState {
             data.extend_from_slice(b"<sp:library-metadata/>");
         }
         data
+    }
+
+    fn move_copy_and_replace(&mut self, id: &str) {
+        let path = self
+            .items_by_path
+            .values()
+            .find(|it| it.id == id)
+            .unwrap()
+            .path
+            .clone();
+        let mut moved = self.items_by_path[&path].clone();
+        moved.path = "renamed.bin".into();
+        self.items_by_path.insert(moved.path.clone(), moved);
+        self.items_by_path.get_mut(&path).unwrap().id = "unrelated".into();
     }
 
     fn item_json_in_drive(&self, drive_id: Option<&str>, item: &MockItem) -> serde_json::Value {
@@ -513,6 +534,12 @@ async fn handle_graph(
     }
 
     let (op, requires_auth) = classify_graph_op(&method, raw_path, &headers);
+    if op == "items.mkdir" {
+        let gate = st.lock().unwrap().mkdir_gate.clone();
+        if let Some(gate) = gate {
+            gate.wait().await;
+        }
+    }
     let fault = {
         let g = st.lock().unwrap();
         if requires_auth && !g.check_auth(&headers) {
@@ -539,7 +566,7 @@ async fn handle_graph(
         Some(InjectedFault::MidBodyReset { prefix })
             if op == "items.content" && headers.contains_key(axum::http::header::RANGE) =>
         {
-            return build_mid_body_reset_response_with_status(StatusCode::PARTIAL_CONTENT, prefix);
+            return reset_range_response(&headers, prefix);
         }
         Some(f) => match f.into_pre_commit_response() {
             Ok(resp) => return resp,
@@ -578,7 +605,21 @@ fn serve_item_content(g: &mut MockGraphState, it: &MockItem, headers: &HeaderMap
         if corrupt && !slice.is_empty() {
             slice[0] ^= 0xFF;
         }
-        return (StatusCode::PARTIAL_CONTENT, slice).into_response();
+        let start = if std::mem::take(&mut g.wrong_range_once) {
+            let shifted = start + slice.len();
+            slice = it.data[shifted..shifted + slice.len()].to_vec();
+            shifted
+        } else {
+            start
+        };
+        let end = (start + slice.len()).saturating_sub(1);
+        let range = format!("bytes {start}-{end}/{}", it.data.len());
+        return (
+            StatusCode::PARTIAL_CONTENT,
+            [("content-range", range)],
+            slice,
+        )
+            .into_response();
     }
     let mut data = it.data.clone();
     if corrupt && !data.is_empty() {
@@ -829,7 +870,12 @@ fn handle_graph_inner(
             .cloned()
             .unwrap_or(MockMonitorMode::Completed);
         match mode {
-            MockMonitorMode::Completed => {
+            MockMonitorMode::Completed
+            | MockMonitorMode::MovedBeforeCompletion
+            | MockMonitorMode::MovedDuringPatch => {
+                if matches!(mode, MockMonitorMode::MovedBeforeCompletion) {
+                    g.move_copy_and_replace(&res_id);
+                }
                 return (
                     StatusCode::OK,
                     axum::Json(serde_json::json!({
@@ -897,7 +943,7 @@ fn handle_graph_inner(
                 )
                     .into_response();
             }
-            MockMonitorMode::AlwaysInProgress => {
+            MockMonitorMode::AlwaysInProgress | MockMonitorMode::ConcurrentWriter => {
                 return (
                     StatusCode::OK,
                     axum::Json(serde_json::json!({ "status": "inProgress" })),
@@ -986,7 +1032,18 @@ fn handle_graph_inner(
                     .next_monitor_mode
                     .take()
                     .unwrap_or(MockMonitorMode::Completed);
-                if !matches!(
+                if matches!(mode, MockMonitorMode::ConcurrentWriter) {
+                    g.items_by_path.insert(
+                        dst_path.clone(),
+                        MockItem {
+                            id: "another-writer".into(),
+                            path: dst_path,
+                            is_folder: false,
+                            data: vec![88; src.data.len()],
+                            last_modified: "2021-01-01T00:00:00Z".into(),
+                        },
+                    );
+                } else if !matches!(
                     mode,
                     MockMonitorMode::DeleteFailed | MockMonitorMode::AlwaysInProgress
                 ) {
@@ -1091,6 +1148,12 @@ fn handle_graph_inner(
                             .unwrap()
                             .clone();
                         g.bump_etag(&it.id);
+                        if matches!(
+                            g.monitor_modes.get(&format!("mon-{}", it.id)),
+                            Some(MockMonitorMode::MovedDuringPatch)
+                        ) {
+                            g.move_copy_and_replace(&it.id);
+                        }
                         if std::mem::take(&mut g.malformed_patch_once) {
                             return (StatusCode::OK, "{not-valid-graph-item-json").into_response();
                         }

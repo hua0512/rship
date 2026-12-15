@@ -138,3 +138,60 @@ mod with_local {
         assert!(exists(&st, "/Projects/Docs/Plan.paper"), "Paper doc kept");
     }
 }
+
+#[tokio::test]
+async fn dropbox_requires_a_valid_file_size_in_stat_read_and_listing() {
+    use futures::TryStreamExt;
+    use serde_json::json;
+    let (base_url, state) = spawn_mock_dropbox().await;
+    let backend = make_backend(&base_url);
+    let faults = state.lock().unwrap().fault_injector();
+    let path = BackendPath::new(
+        "unknown",
+        RelPath::parse("unknown").unwrap(),
+        Some(rship_core::types::NodeId("f".into())),
+    );
+    let reply = |body: serde_json::Value| {
+        crate::common::InjectedFault::json_error(axum::http::StatusCode::OK, body.to_string())
+    };
+    let mut file = json!({".tag":"file","id":"f","name":"unknown","path_lower":"/unknown"});
+    for size in [
+        None,
+        Some(json!(null)),
+        Some(json!("invalid")),
+        Some(json!(-1)),
+    ] {
+        if let Some(size) = size {
+            file["size"] = size;
+        }
+        faults.push("get_metadata", reply(file.clone()));
+        assert_eq!(
+            backend.stat(&path).await.unwrap_err().kind,
+            ErrorKind::Protocol
+        );
+        faults.push("get_metadata", reply(file.clone()));
+        assert!(
+            matches!(backend.open_read(&path, None).await, Err(e) if e.kind == ErrorKind::Protocol)
+        );
+        faults.push("list_folder", reply(json!({"entries":[file]})));
+        let listing = async {
+            backend
+                .list_stream(&RelPath::root(), true)
+                .await?
+                .try_collect::<Vec<_>>()
+                .await
+        }
+        .await;
+        assert_eq!(listing.unwrap_err().kind, ErrorKind::Protocol);
+    }
+    file["size"] = json!(0);
+    faults.push("get_metadata", reply(file.clone()));
+    assert_eq!(backend.stat(&path).await.unwrap().unwrap().size, 0);
+    faults.push("get_metadata", reply(file));
+    backend.open_read(&path, None).await.unwrap();
+
+    let paper =
+        json!({".tag":"file","name":"unknown","path_lower":"/unknown","is_downloadable":false});
+    faults.push("get_metadata", reply(paper));
+    assert!(backend.stat(&path).await.unwrap().is_none());
+}

@@ -138,11 +138,15 @@ impl RemoteRangeReadable for GdriveRangeReader {
                 continue;
             }
             let cur_total_len = self.total_len.load(Ordering::Acquire);
-            if resp.status() == StatusCode::PARTIAL_CONTENT
-                || (resp.status() == StatusCode::OK
-                    && range.offset == 0
-                    && range.len == cur_total_len)
-            {
+            if resp.status() == StatusCode::PARTIAL_CONTENT || resp.status() == StatusCode::OK {
+                crate::common::objstore::check_range_reply(
+                    "Google Drive",
+                    resp.status(),
+                    resp.headers(),
+                    range.offset,
+                    range.len,
+                    cur_total_len,
+                )?;
                 self.backend.inner.data_limiter.record_success(false, false);
                 break resp;
             }
@@ -171,8 +175,10 @@ impl RemoteRangeReadable for GdriveRangeReader {
                                 ));
                             };
                             *self.file_id.write().await = target.id.clone();
-                            if self.total_len.load(Ordering::Acquire) == 0 && target.size > 0 {
-                                self.total_len.store(target.size, Ordering::Release);
+                            if self.total_len.load(Ordering::Acquire) == 0
+                                && let Some(size) = target.size
+                            {
+                                self.total_len.store(size, Ordering::Release);
                             }
                             if let Some(md5) = target
                                 .md5_checksum

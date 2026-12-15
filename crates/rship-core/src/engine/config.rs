@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
-use super::check_overlapping_roots;
+use super::check_backend_roots;
 use crate::adaptive::FalconConfig;
 use crate::backend::StorageBackend;
 use crate::bandwidth::BandwidthSchedule;
@@ -104,25 +104,25 @@ impl BackupTarget {
 }
 
 pub(crate) fn validate_backup_dir_overlap(
-    src_endpoint: &str,
+    src: &dyn StorageBackend,
     src_prefix: &RelPath,
-    dst_endpoint: &str,
+    dst: &dyn StorageBackend,
     dst_prefix: &RelPath,
     backup: &BackupTarget,
 ) -> Result<()> {
     let empty_filter = FilterSet::default();
-    check_overlapping_roots(
-        src_endpoint,
+    check_backend_roots(
+        src,
         src_prefix,
-        &backup.backend.endpoint_identity(),
+        backup.backend.as_ref(),
         &backup.prefix,
         &empty_filter,
     )
     .map_err(|e| Error::invalid_path(format!("--backup-dir overlaps source: {e}")))?;
-    check_overlapping_roots(
-        dst_endpoint,
+    check_backend_roots(
+        dst,
         dst_prefix,
-        &backup.backend.endpoint_identity(),
+        backup.backend.as_ref(),
         &backup.prefix,
         &empty_filter,
     )
@@ -469,6 +469,11 @@ impl EngineConfig {
     pub fn with_checksum(mut self, checksum: bool) -> Self {
         self.checksum = checksum;
         self
+    }
+
+    /// A metadata-only skip cannot authorize deletion of the source.
+    pub(super) fn require_content_match(&self) -> bool {
+        self.checksum || self.delete_source_after_transfer
     }
 
     pub fn with_dry_run(mut self, dry_run: bool) -> Self {

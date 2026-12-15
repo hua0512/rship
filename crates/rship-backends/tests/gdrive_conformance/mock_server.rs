@@ -215,6 +215,7 @@ pub(crate) struct MockFaults {
     pub(crate) queued_control_errors: VecDeque<(StatusCode, String)>,
     /// Return `incompleteSearch: true` when listing this specific parent ID.
     pub(crate) incomplete_search_for_parent: Option<String>,
+    pub(crate) empty_first_reconcile_page: bool,
     /// Return HTTP `500 Internal Server Error` when listing this specific parent ID.
     pub(crate) fail_500_for_parent: Option<String>,
     /// Corrupt the returned `md5Checksum` on the next single-shot multipart upload response.
@@ -696,6 +697,12 @@ async fn handle_list_files(
         let name_filter = parse_drive_q_clause(&q, "name = ");
         let (allowed_mimes, excluded_mimes) = parse_all_mime_filters(&q);
         let app_prop_filter = parse_app_property_in_q(&q);
+        if app_prop_filter.is_some()
+            && g.faults.empty_first_reconcile_page
+            && !params.contains_key("pageToken")
+        {
+            return Json(json!({"files": [], "nextPageToken": "more"})).into_response();
+        }
         let trashed_filter = if q.contains("trashed = true") {
             Some(true)
         } else if q.contains("trashed = false") {

@@ -197,7 +197,7 @@ pub(crate) async fn execute_transfer_task(
         && dst_e.kind == crate::types::EntryKind::File
         && !cfg.dry_run
     {
-        let dst_full_bp = dst_entry_path(cfg, dst_e)?;
+        let dst_full_bp = dst_entry_path(&cfg.dst_prefix, dst_e)?;
         archive_dst_file_to_backup(
             dst,
             &cfg.dst_prefix,
@@ -247,9 +247,9 @@ pub(crate) async fn execute_transfer_task(
 }
 
 /// Full backend path of an existing destination entry.
-fn dst_entry_path(cfg: &EngineConfig, dst_e: &Entry) -> Result<BackendPath> {
+pub(super) fn dst_entry_path(prefix: &RelPath, dst_e: &Entry) -> Result<BackendPath> {
     BackendPath::join_prefixed(
-        &cfg.dst_prefix,
+        prefix,
         dst_e.raw_path(),
         &dst_e.nfc_path,
         dst_e.node_id.clone(),
@@ -323,7 +323,7 @@ async fn skip_if_content_matches(
             .map(|c| c.hex)
     };
     let compute_dst = || async {
-        let dst_bp = dst_entry_path(ctx.cfg, dst_e)?;
+        let dst_bp = dst_entry_path(&ctx.cfg.dst_prefix, dst_e)?;
         Ok::<_, Error>(
             ctx.dst
                 .compute_hash(&dst_bp, hash_kind)
@@ -364,11 +364,15 @@ async fn skip_if_content_matches(
         return Ok(None);
     }
     let source_deleted = if ctx.cfg.delete_source_after_transfer && !ctx.cfg.dry_run {
-        let dst_sync_bp = dst_entry_path(ctx.cfg, dst_e)?;
-        ctx.dst.sync_durable_file(&dst_sync_bp).await?;
-        let ver = SourceVersion::from_entry(src_entry);
-        verify_source_unchanged(ctx.src, src_full_path, &ver).await?;
-        ctx.src.delete(src_full_path).await?;
+        super::verify_and_delete_skipped_move_source(
+            ctx.src,
+            ctx.dst,
+            &ctx.cfg.dst_prefix,
+            src_full_path,
+            Some(dst_e),
+            &SourceVersion::from_entry(src_entry),
+        )
+        .await?;
         true
     } else {
         false
@@ -730,7 +734,6 @@ async fn accept_or_retire_prior_commit(
             task,
             &committed_entry,
             Some(existing.op_id.as_str()),
-            false,
         )
         .await?;
         return Ok(ControlFlow::Break(TransferOutcome::Transferred {
@@ -938,7 +941,7 @@ async fn try_server_side_copy(
         p.add_bytes_done(task.src.size);
     }
     let (op_id_to_retire, source_deleted) =
-        finish_committed_transfer(ctx, file, task, &entry, op.journaled_id(), false).await?;
+        finish_committed_transfer(ctx, file, task, &entry, op.journaled_id()).await?;
     let bytes = task.src.size;
     Ok(Some(if ctx.dst_caps.io_profile.local_filesystem {
         TransferOutcome::Transferred {
@@ -1038,34 +1041,32 @@ async fn upload_and_commit(
         snapshot: strict_snapshot,
     };
     // Single-shot fast path (unless resuming an already-opened resumable session).
-    let (entry, verified_fresh) =
-        if matches!(plan, UploadPlan::SingleShot { .. }) && op.rec.session_token.is_none() {
-            run_single_shot(ctx, source, &mut op.rec, init, op.persisted).await?
-        } else {
-            // Ensure resumable / multipart sessions are always write-ahead journaled before beginning.
-            if !op.persisted {
-                op.journal_as(ctx, OperationState::Intent).await?;
-            }
-            // Resumable chunked / multipart path!
-            let topology = match plan {
-                UploadPlan::Resumable { topology, .. } => topology,
-                UploadPlan::SingleShot { .. } => ctx.dst_caps.upload_topology,
-            };
-            match topology {
-                UploadTopology::Sequential => {
-                    run_sequential_resumable(ctx, source, &mut op.rec, init).await?
-                }
-                UploadTopology::ParallelParts => {
-                    run_parallel_multipart(ctx, source, &mut op.rec, init).await?
-                }
-            }
+    let entry = if matches!(plan, UploadPlan::SingleShot { .. }) && op.rec.session_token.is_none() {
+        run_single_shot(ctx, source, &mut op.rec, init, op.persisted).await?
+    } else {
+        // Ensure resumable / multipart sessions are always write-ahead journaled before beginning.
+        if !op.persisted {
+            op.journal_as(ctx, OperationState::Intent).await?;
+        }
+        // Resumable chunked / multipart path!
+        let topology = match plan {
+            UploadPlan::Resumable { topology, .. } => topology,
+            UploadPlan::SingleShot { .. } => ctx.dst_caps.upload_topology,
         };
+        match topology {
+            UploadTopology::Sequential => {
+                run_sequential_resumable(ctx, source, &mut op.rec, init).await?
+            }
+            UploadTopology::ParallelParts => {
+                run_parallel_multipart(ctx, source, &mut op.rec, init).await?
+            }
+        }
+    };
 
     verify_committed_checksum(&task.src, &entry)?;
 
     let (op_id_to_retire, source_deleted) =
-        finish_committed_transfer(ctx, file, task, &entry, op.journaled_id(), verified_fresh)
-            .await?;
+        finish_committed_transfer(ctx, file, task, &entry, op.journaled_id()).await?;
     Ok(TransferOutcome::Transferred {
         bytes: task.src.size,
         source_deleted,
@@ -1183,16 +1184,12 @@ async fn discard_corrupt_commit(
 ///   and the record are durable before the only other copy goes away.
 /// - otherwise the record goes through [`JournalStore::commit_verified_transfer`], which the
 ///   engine's durability fence holds back until the destination's next batch flush.
-///
-/// `already_verified_fresh` says the protocol re-checked the source after reading it, so a
-/// `move` does not stat it again before deleting it.
 async fn finish_committed_transfer(
     ctx: &TransferCtx<'_>,
     file: &AttemptFile<'_>,
     task: &TransferTask,
     committed: &Entry,
     op_id: Option<&str>,
-    already_verified_fresh: bool,
 ) -> Result<(Option<String>, bool)> {
     let cfg = ctx.cfg;
     let baseline = (!task.defer_op_commit
@@ -1222,9 +1219,8 @@ async fn finish_committed_transfer(
     if !moving {
         return Ok((op_id_to_retire, false));
     }
-    if !already_verified_fresh {
-        verify_source_unchanged(ctx.src, file.src_path, &file.src_ver).await?;
-    }
+    // The source can change during remote finalization or either durability flush.
+    verify_source_unchanged(ctx.src, file.src_path, &file.src_ver).await?;
     ctx.src.delete(file.src_path).await?;
     Ok((op_id_to_retire, true))
 }

@@ -105,15 +105,8 @@ impl GcsConfig {
 
     /// Join `self.prefix` and a relative object key into the full bucket object name.
     pub fn full_key(&self, rel: &str) -> String {
-        let p = self.normalized_prefix();
-        let r = rel.trim_start_matches('/');
-        if p.is_empty() {
-            r.to_string()
-        } else if r.is_empty() {
-            p
-        } else {
-            format!("{p}{r}")
-        }
+        // A leading slash in a listed raw key is object data (e.g. "p//x" under "p/").
+        self.normalized_prefix() + rel
     }
 
     /// Strip `self.prefix` from a full bucket object name, returning `None` if outside prefix.

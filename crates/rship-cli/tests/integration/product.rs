@@ -123,6 +123,100 @@ fn s(p: &Path) -> &str {
     p.to_str().unwrap()
 }
 
+#[test]
+fn move_preserves_source_bytes_when_size_and_time_match() {
+    for mode in ["moveto", "move", "files-from"] {
+        let env = Env::new();
+        let src = env.path("src");
+        let dst = env.path("dst");
+        let a = src.join("file");
+        let b = dst.join("file");
+        write(&src, "file", "AAAA");
+        write(&dst, "file", "BBBB");
+        let mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for path in [&a, &b] {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+        }
+        let manifest = env.path("manifest");
+        let args = match mode {
+            "moveto" => vec!["moveto", s(&a), s(&b), "--json"],
+            "move" => vec!["move", s(&src), s(&dst), "--json"],
+            _ => {
+                std::fs::write(&manifest, "file\n").unwrap();
+                vec![
+                    "move",
+                    s(&src),
+                    s(&dst),
+                    "--files-from",
+                    s(&manifest),
+                    "--json",
+                ]
+            }
+        };
+        let out = env.rship(&args);
+        ok(&out);
+        assert_eq!(std::fs::read(&b).unwrap(), b"AAAA", "{mode}");
+        assert!(!a.exists());
+
+        write(&src, "file", "AAAA");
+        let same = env.rship(&args);
+        ok(&same);
+        let report = json(&same);
+        assert_eq!(report["files_skipped"], 1, "{mode}");
+        assert_eq!(report["files_transferred"], 0, "{mode}");
+        assert_eq!(report["sources_deleted"], 1, "{mode}");
+        assert_eq!(std::fs::read(&b).unwrap(), b"AAAA");
+        assert!(!a.exists());
+    }
+}
+
+#[test]
+fn moveto_case_alias_never_deletes_the_only_copy() {
+    check_moveto_alias("alpha", "ALPHA");
+}
+
+#[cfg(windows)]
+#[test]
+fn moveto_windows_aliases_never_delete_the_only_copy() {
+    for (from, to) in [("alpha", "alpha."), ("alpha", "alpha "), ("AΣ", "aσ")] {
+        check_moveto_alias(from, to);
+    }
+}
+
+fn check_moveto_alias(from: &str, to: &str) {
+    for checksum in [false, true] {
+        let env = Env::new();
+        let src = env.path(from);
+        let dst = env.path(to);
+        std::fs::write(&src, "only copy").unwrap();
+        let aliases = dst.exists();
+        let mut args = vec!["moveto", s(&src), s(&dst), "--json"];
+        if checksum {
+            args.push("--checksum");
+        }
+        let out = env.rship(&args);
+        if aliases {
+            assert!(!out.status.success());
+            assert!(
+                json(&out)["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("refer to the same")
+            );
+            assert_eq!(std::fs::read(&src).unwrap(), b"only copy");
+        } else {
+            ok(&out);
+            assert!(!src.exists());
+            assert_eq!(std::fs::read(&dst).unwrap(), b"only copy");
+        }
+    }
+}
+
 /// A destination that holds `same.txt` (unchanged), `stale.txt`, and 55 files under `old/`,
 /// and a source that holds `same.txt` and a new `new.txt`.
 fn stale_tree(env: &Env) -> (std::path::PathBuf, std::path::PathBuf) {
@@ -206,12 +300,8 @@ fn r12_sync_dry_run_lists_planned_transfers_and_deletions_and_changes_nothing() 
 fn r12_real_sync_names_deletions_in_json_and_warns_before_deleting() {
     let env = Env::new();
     let (src, dst) = stale_tree(&env);
-    let dst2 = env.path("dst2");
-    let mirror = std::process::Command::new("cp")
-        .args(["-a", s(&dst), s(&dst2)])
-        .status()
-        .unwrap();
-    assert!(mirror.success());
+    let second = Env::new();
+    let (src2, dst2) = stale_tree(&second);
 
     let out = env.rship(&["sync", s(&src), s(&dst), "--json-progress"]);
     ok(&out);
@@ -256,7 +346,7 @@ fn r12_real_sync_names_deletions_in_json_and_warns_before_deleting() {
     );
     assert!(!dst.join("old").exists());
 
-    let out = env.rship(&["sync", s(&src), s(&dst2), "--json"]);
+    let out = second.rship(&["sync", s(&src2), s(&dst2), "--json"]);
     ok(&out);
     let v = json(&out);
     assert_eq!(v["dry_run"], false);

@@ -1,5 +1,4 @@
-//! Helpers shared by the object-store backends (S3, GCS, Azure Blob): ranged-read reply
-//! validation and reporting of listed keys that cannot be represented as paths.
+//! Ranged-read validation for HTTP backends and reporting of unrepresentable object keys.
 
 use http::{HeaderMap, StatusCode};
 use rship_core::{Error, Result};
@@ -72,7 +71,10 @@ pub fn check_range_reply(
 
 /// Parse `bytes <start>-<end>/<total|*>` (RFC 9110 §14.4) into `(start, end, total)`.
 fn parse_content_range(raw: &str) -> Option<(u64, u64, Option<u64>)> {
-    let rest = raw.strip_prefix("bytes")?.trim_start();
+    let (unit, rest) = raw.split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
     let (range, total) = rest.split_once('/')?;
     let (start, end) = range.trim().split_once('-')?;
     let start: u64 = start.trim().parse().ok()?;
@@ -180,6 +182,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(e.kind, rship_core::ErrorKind::Protocol);
         for bad in [
+            "bytes10-19/100",
             "bytes 19-10/100",
             "items 10-19/100",
             "bytes 10-19",
@@ -200,6 +203,18 @@ mod tests {
         }
 
         check_range_reply("t", StatusCode::OK, &HeaderMap::new(), 0, 100, 100).unwrap();
+        check_range_reply(
+            "t",
+            StatusCode::PARTIAL_CONTENT,
+            &with_range("Bytes 99-99/100"),
+            99,
+            1,
+            100,
+        )
+        .unwrap();
+        assert!(
+            check_range_reply("t", StatusCode::PARTIAL_CONTENT, &ok, u64::MAX, 2, 100).is_err()
+        );
         assert!(check_range_reply("t", StatusCode::OK, &HeaderMap::new(), 10, 10, 100).is_err());
     }
 

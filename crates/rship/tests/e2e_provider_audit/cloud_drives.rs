@@ -1343,6 +1343,8 @@ async fn tier1_gdrive_resumable_308_upload_over_5mib_and_range_get() {
     .await
     .unwrap();
     assert_eq!(partial, payload[2_000_000..2_004_096]);
+    srv.assert_rejects_bad_ranges(client.open_read("gd:big.bin", None).await.unwrap())
+        .await;
 }
 
 #[cfg(feature = "gdrive")]
@@ -3391,7 +3393,7 @@ async fn tier2_onedrive_server_side_copy_drive_id_polls_past_3s_303_delete_faile
             }
             "redirect_303" => MockAction::Respond(
                 MockResponse::empty(303)
-                    .with_header("Location", format!("{api_base}/me/drive/items/dst-id-2")),
+                    .with_header("Location", format!("{api_base}/me/drive/items/dst-id-1")),
             ),
             _ => MockAction::Respond(MockResponse::json(
                 200,
@@ -3412,7 +3414,12 @@ async fn tier2_onedrive_server_side_copy_drive_id_polls_past_3s_303_delete_faile
                 &serde_json::json!({ "id": "drv-me-9" }),
             ));
         }
-        if req.method == "GET" && req.path == "/me/drive/root:/src.bin:" {
+        if req.method == "GET"
+            && matches!(
+                req.path.as_str(),
+                "/me/drive/root:/src.bin:" | "/me/drive/items/src-id-1"
+            )
+        {
             return MockAction::Respond(MockResponse::json(
                 200,
                 &make_graph_file(
@@ -3442,6 +3449,9 @@ async fn tier2_onedrive_server_side_copy_drive_id_polls_past_3s_303_delete_faile
             return MockAction::Respond(MockResponse::empty(404));
         }
         if req.method == "GET" && req.path == "/me/drive/items/dst-id-1" {
+            if req.header("authorization") != Some("Bearer od-tok") {
+                return MockAction::Respond(MockResponse::empty(401));
+            }
             return MockAction::Respond(MockResponse::json(
                 200,
                 &make_graph_file(
@@ -3450,22 +3460,6 @@ async fn tier2_onedrive_server_side_copy_drive_id_polls_past_3s_303_delete_faile
                     &src_data_c,
                     "\"de1\"",
                     "2026-01-01T00:00:05Z",
-                    None,
-                ),
-            ));
-        }
-        if req.method == "GET" && req.path == "/me/drive/items/dst-id-2" {
-            if req.header("authorization") != Some("Bearer od-tok") {
-                return MockAction::Respond(MockResponse::empty(401));
-            }
-            return MockAction::Respond(MockResponse::json(
-                200,
-                &make_graph_file(
-                    "dst-id-2",
-                    "dst2.bin",
-                    &src_data_c,
-                    "\"de2\"",
-                    "2026-01-01T00:00:00Z",
                     None,
                 ),
             ));
@@ -4693,6 +4687,8 @@ async fn tier1_dropbox_open_read_full_and_range() {
     .await
     .unwrap();
     assert_eq!(partial, payload[50..150]);
+    srv.assert_rejects_bad_ranges(client.open_read("dbx:file.bin", None).await.unwrap())
+        .await;
 }
 
 #[cfg(feature = "dropbox")]

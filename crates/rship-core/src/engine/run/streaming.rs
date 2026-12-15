@@ -88,7 +88,7 @@ impl TransferEngine {
         let plan_opts = PlanOptions {
             delete: ctx.will_delete,
             max_delete: cfg.max_delete,
-            checksum_mode: cfg.checksum,
+            checksum_mode: cfg.require_content_match(),
             force_type_replace: cfg.force_type_replace,
             scan_started_unix_ns: ctx.scan_started_ns,
             // Completeness is checked strictly before executing Phase 3 deletes below.

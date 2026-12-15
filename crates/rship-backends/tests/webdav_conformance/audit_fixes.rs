@@ -846,7 +846,7 @@ async fn webdav_p0_and_p1_list_max_depth_cycle_guard_and_phantom_filter() {
   <d:response>
     <d:href>/remote.php/dav/files/alice/real.txt</d:href>
     <d:propstat>
-      <d:prop><d:getcontentlength>9</d:getcontentlength></d:prop>
+      <d:prop><d:resourcetype/><d:getcontentlength>9</d:getcontentlength></d:prop>
       <d:status>HTTP/1.1 200 OK</d:status>
     </d:propstat>
   </d:response>
@@ -1228,7 +1228,7 @@ async fn webdav_r2_truncated_207_and_propfind_xml_fail_with_protocol_error() {
 <d:multistatus xmlns:d="DAV:">
   <d:response>
     <d:href>/remote.php/dav/files/alice/real.txt</d:href>
-    <d:propstat><d:prop><d:getcontentlength>5</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+    <d:propstat><d:prop><d:resourcetype/><d:getcontentlength>5</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
   </d:response>
   <d:response>
     <d:href>/remote.php/dav/files/alice/cut.txt</d:href>"#;

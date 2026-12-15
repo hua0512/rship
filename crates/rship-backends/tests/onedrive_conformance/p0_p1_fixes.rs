@@ -235,35 +235,44 @@ async fn onedrive_server_side_copy_survives_slow_monitor_and_handles_delete_fail
     assert!(res.is_none(), "deleteFailed must stop polling immediately");
 
     // Always-inProgress monitor exceeding `long_control_timeout` must return Timeout (not Ok(None)).
-    state.lock().unwrap().next_monitor_mode = Some(MockMonitorMode::AlwaysInProgress);
-    let short_timeout_backend = make_backend_with_cfg(
-        &base_url,
-        OnedriveConfig::new("od-copy-timeout"),
-        // `long_control_timeout` is never below `control_timeout`, so lower both.
-        TransportConfig::default()
-            .with_control_timeout(Duration::from_millis(150))
-            .with_long_control_timeout(Duration::from_millis(150)),
-    );
-    let err = short_timeout_backend
-        .server_side_copy(
-            &short_timeout_backend.endpoint_identity(),
-            &src_bp,
-            &UploadInit {
-                op_id: "op-copy-to".into(),
-                dst_path: RelPath::parse("dst-timeout.bin").unwrap(),
-                existing_node_id: None,
-                pregenerated_id: None,
-                total_size: 17,
-                src_mtime_ns: 1_700_000_000_000_000_000,
-                planned_chunk_size: ONEDRIVE_CHUNK_ALIGN_BYTES,
-                checksums: vec![],
-                precondition: DstPrecondition::Absent,
-                src_etag: None,
-            },
-        )
-        .await
-        .expect_err("timed-out copy monitor must return Timeout");
-    assert_eq!(err.kind, ErrorKind::Timeout);
+    for mode in [
+        MockMonitorMode::AlwaysInProgress,
+        MockMonitorMode::ConcurrentWriter,
+    ] {
+        state.lock().unwrap().next_monitor_mode = Some(mode);
+        let short_timeout_backend = make_backend_with_cfg(
+            &base_url,
+            OnedriveConfig::new("od-copy-timeout"),
+            // `long_control_timeout` is never below `control_timeout`, so lower both.
+            TransportConfig::default()
+                .with_control_timeout(Duration::from_millis(150))
+                .with_long_control_timeout(Duration::from_millis(150)),
+        );
+        let err = short_timeout_backend
+            .server_side_copy(
+                &short_timeout_backend.endpoint_identity(),
+                &src_bp,
+                &UploadInit {
+                    op_id: "op-copy-to".into(),
+                    dst_path: RelPath::parse("dst-timeout.bin").unwrap(),
+                    existing_node_id: None,
+                    pregenerated_id: None,
+                    total_size: 17,
+                    src_mtime_ns: 1_700_000_000_000_000_000,
+                    planned_chunk_size: ONEDRIVE_CHUNK_ALIGN_BYTES,
+                    checksums: vec![],
+                    precondition: DstPrecondition::Absent,
+                    src_etag: None,
+                },
+            )
+            .await
+            .expect_err("timed-out copy monitor must return Timeout");
+        assert_eq!(err.kind, ErrorKind::Timeout);
+    }
+    let g = state.lock().unwrap();
+    let other = &g.items_by_path["dst-timeout.bin"];
+    assert_eq!(other.last_modified, "2021-01-01T00:00:00Z");
+    assert_eq!(other.data, vec![88; 17]);
 }
 
 #[tokio::test]
@@ -334,6 +343,14 @@ async fn onedrive_range_reader_uses_download_url_without_auth_and_refreshes_on_e
     )
     .await;
     assert_eq!(got_fallback, payload);
+
+    state.lock().unwrap().wrong_range_once = true;
+    let err = rr
+        .open_range(ByteRange { offset: 0, len: 10 })
+        .await
+        .err()
+        .expect("a 206 for bytes 10-19 cannot satisfy bytes 0-9");
+    assert_eq!(err.kind, ErrorKind::Protocol);
 }
 
 #[tokio::test]
@@ -625,6 +642,28 @@ async fn onedrive_query_upload_empty_ranges_requires_pre_op_proof() {
         backend.query_upload(&op).await.unwrap(),
         UploadProgress::AlreadyCompleted(_)
     ));
+}
+
+#[tokio::test]
+async fn independent_directories_create_concurrently_and_existing_parents_use_one_lookup() {
+    let (base_url, state) = start_mock_graph().await;
+    let backend = make_backend(&base_url, "od-mkdir");
+    state.lock().unwrap().mkdir_gate = Some(Arc::new(tokio::sync::Barrier::new(2)));
+    let a = RelPath::parse("a").unwrap();
+    let b = RelPath::parse("b").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(backend.mkdir(&a), backend.mkdir(&b))
+    })
+    .await
+    .expect("unrelated creates must make progress concurrently")
+    .unwrap();
+    state.lock().unwrap().mkdir_gate = None;
+    let nested = RelPath::parse("a/child/deep").unwrap();
+    backend.mkdir(&nested).await.unwrap();
+    let faults = state.lock().unwrap().fault_injector();
+    let before = faults.op_requests("items.get");
+    backend.mkdir(&nested).await.unwrap();
+    assert_eq!(faults.op_requests("items.get") - before, 1);
 }
 
 #[tokio::test]
@@ -1641,4 +1680,116 @@ async fn onedrive_remote_item_descendants_preserve_drive_id_across_all_ops() {
     let del_path_bp = BackendPath::from_rel(RelPath::parse("shared/path_deletable.txt").unwrap());
     backend.delete(&del_path_bp).await.unwrap();
     assert!(backend.stat(&del_path_bp).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn onedrive_requires_a_valid_file_size_in_stat_read_and_listing() {
+    use futures::TryStreamExt;
+    use serde_json::json;
+    let (base_url, state) = start_mock_graph().await;
+    let backend = make_backend(&base_url, "od-size");
+    let faults = state.lock().unwrap().fault_injector();
+    let path = BackendPath::new(
+        "unknown",
+        RelPath::parse("unknown").unwrap(),
+        Some(rship_core::types::NodeId("f".into())),
+    );
+    let reply = |body: serde_json::Value| {
+        crate::common::InjectedFault::json_error(axum::http::StatusCode::OK, body.to_string())
+    };
+    let mut file = json!({"id":"f","name":"unknown","file":{}});
+    for size in [
+        None,
+        Some(json!(null)),
+        Some(json!("invalid")),
+        Some(json!(-1)),
+    ] {
+        if let Some(size) = size {
+            file["size"] = size;
+        }
+        faults.push("items.get", reply(file.clone()));
+        assert_eq!(
+            backend.stat(&path).await.unwrap_err().kind,
+            ErrorKind::Protocol
+        );
+        faults.push("items.get", reply(file.clone()));
+        assert!(
+            matches!(backend.open_read(&path, None).await, Err(e) if e.kind == ErrorKind::Protocol)
+        );
+        faults.push("items.list", reply(json!({"value":[file]})));
+        let listing = async {
+            backend
+                .list_stream(&RelPath::root(), true)
+                .await?
+                .try_collect::<Vec<_>>()
+                .await
+        }
+        .await;
+        assert_eq!(listing.unwrap_err().kind, ErrorKind::Protocol);
+    }
+    file["size"] = json!(0);
+    faults.push("items.get", reply(file.clone()));
+    assert_eq!(backend.stat(&path).await.unwrap().unwrap().size, 0);
+    faults.push("items.get", reply(file));
+    backend.open_read(&path, None).await.unwrap();
+
+    let folder = json!({"id":"f","name":"unknown","folder":{}});
+    faults.push("items.get", reply(folder));
+    assert_eq!(
+        backend.stat(&path).await.unwrap().unwrap().kind,
+        EntryKind::Directory
+    );
+    let broken_mount =
+        json!({"id":"f","name":"unknown","size":0,"remoteItem":{"id":"other","file":{}}});
+    faults.push("items.get", reply(broken_mount));
+    assert_eq!(
+        backend.stat(&path).await.unwrap_err().kind,
+        ErrorKind::Protocol
+    );
+}
+
+#[tokio::test]
+async fn onedrive_copy_rechecks_the_destination_id_before_and_after_patching() {
+    for (mode, patches) in [
+        (MockMonitorMode::MovedBeforeCompletion, 0),
+        (MockMonitorMode::MovedDuringPatch, 1),
+    ] {
+        let (url, state) = start_mock_graph().await;
+        {
+            let mut g = state.lock().unwrap();
+            g.next_monitor_mode = Some(mode);
+            g.items_by_path.insert(
+                "src.bin".into(),
+                MockItem {
+                    id: "src".into(),
+                    path: "src.bin".into(),
+                    is_folder: false,
+                    data: b"keep".to_vec(),
+                    last_modified: "2020-01-01T00:00:00Z".into(),
+                },
+            );
+        }
+        let backend = make_backend(&url, "copy-move");
+        let init = UploadInit {
+            op_id: "race".into(),
+            dst_path: RelPath::parse("dst.bin").unwrap(),
+            existing_node_id: None,
+            pregenerated_id: None,
+            total_size: 4,
+            src_mtime_ns: 1_700_000_000_000_000_000,
+            planned_chunk_size: ONEDRIVE_CHUNK_ALIGN_BYTES,
+            checksums: vec![],
+            precondition: DstPrecondition::Absent,
+            src_etag: None,
+        };
+        let src = BackendPath::from_rel(RelPath::parse("src.bin").unwrap());
+        let err = backend
+            .server_side_copy(&backend.endpoint_identity(), &src, &init)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Conflict);
+        let g = state.lock().unwrap();
+        assert_eq!(g.faults.op_requests("items.patch"), patches);
+        assert_eq!(g.items_by_path["dst.bin"].id, "unrelated");
+    }
 }

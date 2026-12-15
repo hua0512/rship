@@ -27,7 +27,9 @@ pub(super) use unix::group_by_device;
 #[cfg(all(unix, test))]
 pub(super) use unix::is_fullfsync_unsupported;
 #[cfg(windows)]
-pub(super) use windows::{copy_file_ex_to_staging, try_rename_open_handle_windows};
+pub(super) use windows::{
+    copy_file_ex_to_staging, local_file_identity, try_rename_open_handle_windows,
+};
 #[cfg(all(windows, test))]
 pub(super) use windows::{format_disk_free_space_path, is_reparse_tag_name_surrogate};
 

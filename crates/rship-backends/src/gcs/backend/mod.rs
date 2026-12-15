@@ -360,10 +360,12 @@ impl GcsBackend {
 
     async fn has_prefix(&self, dir_prefix: &str) -> Result<bool> {
         match self
-            .list_objects_page(dir_prefix, None, 1, None, None)
+            .list_objects_page(dir_prefix, None, 2, None, None)
             .await
         {
-            Ok(page) => Ok(!page.items.is_empty() || !page.prefixes.is_empty()),
+            Ok(page) => Ok(
+                page.items.iter().any(|obj| obj.name != dir_prefix) || !page.prefixes.is_empty()
+            ),
             // No bucket, so no such directory.
             Err(e) if e.kind == ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
@@ -379,7 +381,8 @@ impl GcsBackend {
             .as_ref()
             .map(|g| rship_core::types::NodeId(g.clone()));
         let mtime_ns = obj.parsed_mtime_ns();
-        if rel_raw.ends_with('/') {
+        let size = obj.parsed_size()?;
+        if rel_raw.ends_with('/') && size == 0 {
             let trimmed = rel_raw.trim_end_matches('/');
             if trimmed.is_empty() {
                 return Ok(None);
@@ -399,16 +402,6 @@ impl GcsBackend {
             }));
         }
         let nfc_path = RelPath::parse(rel_raw)?;
-        let size = obj
-            .size
-            .as_deref()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .ok_or_else(|| {
-                Error::network(format!(
-                    "GCS object `{}` has no valid size ({:?})",
-                    obj.name, obj.size
-                ))
-            })?;
         Ok(Some(Entry {
             node_id,
             parent_id: None,
@@ -697,11 +690,16 @@ struct GcsObject {
 }
 
 impl GcsObject {
-    fn parsed_size(&self) -> u64 {
+    fn parsed_size(&self) -> Result<u64> {
         self.size
             .as_deref()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0)
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .ok_or_else(|| {
+                Error::network(format!(
+                    "GCS object {} has no valid size ({:?})",
+                    self.name, self.size
+                ))
+            })
     }
 
     fn parsed_mtime_ns(&self) -> i64 {

@@ -34,16 +34,96 @@ use crate::gdrive::query::{
 };
 
 use super::streams::GdriveRangeReader;
-use super::tree::{EnsuredDir, ProbeFileOutcome};
+use super::tree::{EnsuredDir, ProbeFileOutcome, UploadDestination};
 use super::{DriveFile, ExpectedNode, GdriveBackend, GdriveSessionMeta};
 
 struct PreparedUploadTarget {
     file_name: String,
     parent: EnsuredDir,
-    existing_id: Option<String>,
+    destination: UploadDestination,
+}
+
+impl UploadDestination {
+    fn update_id(&self) -> Option<&str> {
+        match self {
+            Self::Update(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn shortcut(&self) -> Option<&str> {
+        match self {
+            Self::ReplaceShortcut(id) => Some(id),
+            _ => None,
+        }
+    }
 }
 
 impl GdriveBackend {
+    async fn retire_shortcut(
+        &self,
+        id: Option<&str>,
+        replacement: &DriveFile,
+        expected_size: u64,
+        expected_id: Option<&str>,
+    ) -> Result<()> {
+        let Some(id) = id else { return Ok(()) };
+        if replacement.id.is_empty()
+            || replacement.id == id
+            || expected_id.is_some_and(|expected| expected != replacement.id)
+            || replacement.trashed
+            || replacement.size != Some(expected_size)
+            || replacement.mime_type == SHORTCUT_MIME
+            || replacement.mime_type == FOLDER_MIME
+        {
+            return Err(Error::conflict("invalid Google Drive shortcut replacement"));
+        }
+        let Some(shortcut) = self.get_file_by_id(id).await? else {
+            return Ok(());
+        };
+        if shortcut.trashed {
+            return Ok(());
+        }
+        if shortcut.mime_type != SHORTCUT_MIME
+            || !super::tree::drive_name_matches(&shortcut.name, &replacement.name)
+            || !shortcut
+                .parents
+                .iter()
+                .any(|id| replacement.parents.contains(id))
+        {
+            return Err(Error::conflict(
+                "Google Drive shortcut changed during replacement",
+            ));
+        }
+        self.delete_node_by_id(id, false).await
+    }
+
+    async fn complete_resumable_file(
+        &self,
+        op: &OperationRecord,
+        file: &DriveFile,
+    ) -> Result<Entry> {
+        let meta = serde_json::from_str::<GdriveSessionMeta>(&op.backend_meta).ok();
+        if let Some(ref meta) = meta {
+            verify_gdrive_md5(
+                "GDrive resumable MD5",
+                file.md5_checksum.as_deref(),
+                meta.expected_md5.as_deref(),
+                &[],
+            )?;
+            self.retire_shortcut(
+                meta.replaced_shortcut.as_deref(),
+                file,
+                op.src_version.size,
+                Some(&meta.file_id),
+            )
+            .await?;
+        }
+        self.cache_node(file, meta.as_ref().map(|m| m.parent_id.as_str()))
+            .await;
+        Ok(self.drive_file_to_entry(file, op.dst_raw_path.clone(), op.dst_nfc_path.clone()))
+    }
+
     pub(super) async fn open_read_impl(
         &self,
         path: &BackendPath,
@@ -172,7 +252,11 @@ impl GdriveBackend {
                 if expected_sha256.is_none() {
                     expected_sha256 = f.checksum_for(HashKind::Sha256).map(|c| c.hex);
                 }
-                (f.id, f.size)
+                (
+                    f.id,
+                    f.size
+                        .ok_or_else(|| Error::protocol("Google Drive download has no size"))?,
+                )
             }
         };
         Ok(DataSource::RemoteRangeReadable(Arc::new(
@@ -204,13 +288,13 @@ impl GdriveBackend {
             Some(stale) => self.ensure_dir_chain_bypassing(&parent_rel, stale).await?,
             None => self.ensure_dir_chain(&parent_rel).await?,
         };
-        let existing_id = self
-            .resolve_existing_file_id_for_upload(init, &parent.id, &file_name)
+        let destination = self
+            .upload_destination(init, &parent.id, &file_name)
             .await?;
         Ok(PreparedUploadTarget {
             file_name,
             parent,
-            existing_id,
+            destination,
         })
     }
 
@@ -227,15 +311,15 @@ impl GdriveBackend {
         let PreparedUploadTarget {
             file_name,
             parent,
-            existing_id,
+            destination,
         } = target;
         let parent_id = parent.id;
         let cached_ancestors = parent.cached_ancestors;
 
         let mtime_rfc3339 = format_rfc3339_millis(init.src_mtime_ns);
-        let (method, url, meta_json, new_file_id) = if let Some(fid) = existing_id {
+        let (method, url, meta_json, new_file_id) = if let Some(fid) = destination.update_id() {
             let url = self.upload_url(
-                &["files", &fid],
+                &["files", fid],
                 &[
                     ("uploadType", "multipart"),
                     ("fields", FILE_FIELDS),
@@ -352,7 +436,7 @@ impl GdriveBackend {
             && let Some(ref pre_id) = new_file_id
             && let Ok(Some(existing)) = self.get_file_by_id(pre_id).await
             && !existing.trashed
-            && existing.size == init.total_size
+            && existing.size == Some(init.total_size)
             && existing
                 .app_properties
                 .get("rship_op_id")
@@ -366,6 +450,13 @@ impl GdriveBackend {
                 &init.checksums,
             )?;
             self.inner.data_limiter.record_success(false, false);
+            self.retire_shortcut(
+                destination.shortcut(),
+                &existing,
+                init.total_size,
+                Some(pre_id),
+            )
+            .await?;
             self.cache_node(&existing, Some(&parent_id)).await;
             return Ok(self.drive_file_to_entry(
                 &existing,
@@ -411,6 +502,13 @@ impl GdriveBackend {
             streamed_md5.as_deref(),
             &init.checksums,
         )?;
+        self.retire_shortcut(
+            destination.shortcut(),
+            &created,
+            init.total_size,
+            new_file_id.as_deref(),
+        )
+        .await?;
         self.cache_node(&created, Some(&parent_id)).await;
 
         Ok(self.drive_file_to_entry(&created, init.dst_path.as_str(), init.dst_path.clone()))
@@ -450,52 +548,53 @@ impl GdriveBackend {
         let PreparedUploadTarget {
             file_name,
             parent,
-            existing_id,
+            destination,
         } = self.prepare_upload_target(init, stale_dir_ids).await?;
         let parent_id = parent.id;
         let cached_ancestors = parent.cached_ancestors;
 
         let mtime_rfc3339 = format_rfc3339_millis(init.src_mtime_ns);
-        let (method, url, meta_json, file_id, is_update) = if let Some(fid) = existing_id {
-            let url = self.upload_url(
-                &["files", &fid],
-                &[
-                    ("uploadType", "resumable"),
-                    ("fields", FILE_FIELDS),
-                    ("supportsAllDrives", "true"),
-                ],
-            )?;
-            let meta = serde_json::json!({
-                "modifiedTime": mtime_rfc3339,
-                "appProperties": {
-                    "rship_op_id": init.op_id,
-                }
-            });
-            (Method::PATCH, url, meta, fid, true)
-        } else {
-            let pre_id = match &init.pregenerated_id {
-                Some(id) => id.0.clone(),
-                None => self.generate_file_id().await?,
+        let (method, url, meta_json, file_id, is_update) =
+            if let Some(fid) = destination.update_id() {
+                let url = self.upload_url(
+                    &["files", fid],
+                    &[
+                        ("uploadType", "resumable"),
+                        ("fields", FILE_FIELDS),
+                        ("supportsAllDrives", "true"),
+                    ],
+                )?;
+                let meta = serde_json::json!({
+                    "modifiedTime": mtime_rfc3339,
+                    "appProperties": {
+                        "rship_op_id": init.op_id,
+                    }
+                });
+                (Method::PATCH, url, meta, fid.to_owned(), true)
+            } else {
+                let pre_id = match &init.pregenerated_id {
+                    Some(id) => id.0.clone(),
+                    None => self.generate_file_id().await?,
+                };
+                let url = self.upload_url(
+                    &["files"],
+                    &[
+                        ("uploadType", "resumable"),
+                        ("fields", FILE_FIELDS),
+                        ("supportsAllDrives", "true"),
+                    ],
+                )?;
+                let meta = serde_json::json!({
+                    "id": pre_id,
+                    "name": file_name,
+                    "parents": [parent_id],
+                    "modifiedTime": mtime_rfc3339,
+                    "appProperties": {
+                        "rship_op_id": init.op_id,
+                    }
+                });
+                (Method::POST, url, meta, pre_id, false)
             };
-            let url = self.upload_url(
-                &["files"],
-                &[
-                    ("uploadType", "resumable"),
-                    ("fields", FILE_FIELDS),
-                    ("supportsAllDrives", "true"),
-                ],
-            )?;
-            let meta = serde_json::json!({
-                "id": pre_id,
-                "name": file_name,
-                "parents": [parent_id],
-                "modifiedTime": mtime_rfc3339,
-                "appProperties": {
-                    "rship_op_id": init.op_id,
-                }
-            });
-            (Method::POST, url, meta, pre_id, false)
-        };
 
         let meta_bytes = serde_json::to_vec(&meta_json)
             .map_err(|e| Error::protocol(format!("encode resumable init JSON: {e}")))?;
@@ -588,6 +687,13 @@ impl GdriveBackend {
 
         let backend_meta = serde_json::to_string(&GdriveSessionMeta {
             file_id: file_id.clone(),
+            replaced_shortcut: destination.shortcut().map(str::to_owned),
+            expected_md5: init
+                .checksums
+                .iter()
+                .find(|c| c.kind == HashKind::Md5)
+                .map(|c| c.hex.trim().to_owned())
+                .filter(|s| !s.is_empty()),
             parent_id,
             is_update,
             total_size: init.total_size,
@@ -691,15 +797,7 @@ impl GdriveBackend {
             QueryUploadRaw::SequentialOffset(off) => Ok(UploadProgress::SequentialOffset(off)),
             QueryUploadRaw::Expired => Ok(UploadProgress::Expired),
             QueryUploadRaw::Completed(file) => {
-                let fallback_parent = serde_json::from_str::<GdriveSessionMeta>(&op.backend_meta)
-                    .ok()
-                    .map(|m| m.parent_id);
-                self.cache_node(&file, fallback_parent.as_deref()).await;
-                let entry = self.drive_file_to_entry(
-                    &file,
-                    op.dst_raw_path.clone(),
-                    op.dst_nfc_path.clone(),
-                );
+                let entry = self.complete_resumable_file(op, &file).await?;
                 Ok(UploadProgress::AlreadyCompleted(entry))
             }
         }
@@ -798,12 +896,7 @@ impl GdriveBackend {
             self.inner.data_limiter.record_success(false, false);
             let file: DriveFile = serde_json::from_slice(&resp_body)
                 .map_err(|e| Error::protocol(format!("decode upload_chunk final JSON: {e}")))?;
-            let fallback_parent = serde_json::from_str::<GdriveSessionMeta>(&op.backend_meta)
-                .ok()
-                .map(|m| m.parent_id);
-            self.cache_node(&file, fallback_parent.as_deref()).await;
-            let entry =
-                self.drive_file_to_entry(&file, op.dst_raw_path.clone(), op.dst_nfc_path.clone());
+            let entry = self.complete_resumable_file(op, &file).await?;
             return Ok(ChunkAck {
                 next_offset: Some(chunk.total_size),
                 etag: entry.etag.clone(),
@@ -928,27 +1021,15 @@ impl GdriveBackend {
 
         // 3. Check `existing_dst_node_id` (in-place PATCH overwrites). Note: if the existing
         //    node was a shortcut that got replaced by a new file, `existing_dst_node_id`
-        //    will be missing or trashed as `SHORTCUT_MIME` — fall through to `find_child_by_op_id`!
+        //    may still be live until we identify the committed replacement by op id.
         let mut replaced_shortcut = false;
         if probed.is_none()
             && let Some(ref existing_id) = op.existing_dst_node_id
             && op.remote_op_id.as_deref() != Some(existing_id.0.as_str())
         {
             match self.get_file_by_id(&existing_id.0).await? {
-                Some(f) if f.mime_type == SHORTCUT_MIME => {
-                    replaced_shortcut = true;
-                }
-                Some(f) => {
-                    probed = Some((f, None));
-                }
-                None => {
-                    if self.lookup_shortcut_target(&existing_id.0).is_some() {
-                        replaced_shortcut = true;
-                    } else {
-                        // Could be a shortcut deleted before reconcile or disappeared target.
-                        replaced_shortcut = true;
-                    }
-                }
+                Some(f) if f.mime_type != SHORTCUT_MIME => probed = Some((f, None)),
+                _ => replaced_shortcut = true,
             }
         }
 
@@ -1020,27 +1101,41 @@ impl GdriveBackend {
             .get("rship_op_id")
             .is_some_and(|v| v == &op.op_id);
 
-        // 1. Exact `rship_op_id` + size match proves our exact operation committed!
-        if op_id_matches && entry.size == op.src_version.size {
+        let shortcut = meta
+            .as_ref()
+            .and_then(|m| m.replaced_shortcut.as_deref())
+            .or_else(|| {
+                op.existing_dst_node_id
+                    .as_ref()
+                    .map(|id| id.0.as_str())
+                    .filter(|id| *id != file.id)
+            });
+
+        // The operation ID proves ownership. A new, pre-generated file ID also
+        // suffices when Drive did not return appProperties.
+        let unique_create =
+            (!is_update || replaced_shortcut) && !file.app_properties.contains_key("rship_op_id");
+        if (op_id_matches || unique_create) && entry.size == op.src_version.size {
+            if let Some(ref meta) = meta {
+                verify_gdrive_md5(
+                    "GDrive reconcile MD5",
+                    file.md5_checksum.as_deref(),
+                    meta.expected_md5.as_deref(),
+                    &[],
+                )?;
+            }
+            self.retire_shortcut(
+                shortcut,
+                &file,
+                op.src_version.size,
+                meta_file_id.as_deref(),
+            )
+            .await?;
             self.cache_node(&file, fallback_parent.as_deref()).await;
             return Ok(ReconcileOutcome::Committed(entry));
         }
 
-        // 2. For a new object created with a pre-generated unique `fileId`, finding
-        //    the live object with matching size proves commitment even if the server
-        //    stripped or did not return `appProperties` (as long as no different op_id is set).
-        if (!is_update || replaced_shortcut)
-            && entry.size == op.src_version.size
-            && !file
-                .app_properties
-                .get("rship_op_id")
-                .is_some_and(|v| v != &op.op_id)
-        {
-            self.cache_node(&file, fallback_parent.as_deref()).await;
-            return Ok(ReconcileOutcome::Committed(entry));
-        }
-
-        // 3. For an overwrite, if the destination still matches the pre-upload
+        // For an overwrite, if the destination still matches the pre-upload
         //    precondition (old size & mtime) and does NOT carry our `rship_op_id`,
         //    then our overwrite clearly never committed -> safe to restart!
         if let DstPrecondition::Existing {
@@ -1208,7 +1303,7 @@ impl GdriveBackend {
         let target = self.prepare_upload_target(init, None).await?;
 
         // Preserve fileId & revision history on overwrite by falling back to PATCH upload.
-        if target.existing_id.is_some() {
+        if target.destination.update_id().is_some() {
             return Ok(None);
         }
 
@@ -1235,6 +1330,7 @@ impl GdriveBackend {
             })
         };
 
+        let mut destination = target.destination;
         let mut parent_id = target.parent.id;
         let copied = match self
             .control_create_with_id(
@@ -1258,7 +1354,7 @@ impl GdriveBackend {
                 let stale_ids: HashSet<String> =
                     target.parent.cached_ancestors.into_iter().collect();
                 let fresh = self.prepare_upload_target(init, Some(&stale_ids)).await?;
-                if fresh.existing_id.is_some() {
+                if fresh.destination.update_id().is_some() {
                     return Ok(None);
                 }
                 if fresh.parent.id == parent_id {
@@ -1266,6 +1362,7 @@ impl GdriveBackend {
                     return Err(err);
                 }
                 parent_id = fresh.parent.id;
+                destination = fresh.destination;
                 self.control_create_with_id(
                     "files.copy",
                     url,
@@ -1282,6 +1379,19 @@ impl GdriveBackend {
             }
             Err(err) => return Err(err),
         };
+        verify_gdrive_md5(
+            "GDrive copy MD5",
+            copied.md5_checksum.as_deref(),
+            None,
+            &init.checksums,
+        )?;
+        self.retire_shortcut(
+            destination.shortcut(),
+            &copied,
+            init.total_size,
+            Some(&copy_id),
+        )
+        .await?;
         self.cache_node(&copied, Some(&parent_id)).await;
 
         Ok(Some(self.drive_file_to_entry(

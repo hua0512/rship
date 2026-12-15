@@ -13,7 +13,7 @@ use sha2::Digest;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::mpsc;
 
 use crate::common::http::{Idempotency, PolicyDecision, ReconcileAction};
 use crate::common::objstore::SkippedListingKeys;
@@ -142,7 +142,7 @@ impl S3Backend {
                 .get(http::header::CONTENT_LENGTH)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
+                .ok_or_else(|| Error::protocol("S3 HeadObject lacks a valid content length"))?;
             let kind = if raw_rel.ends_with('/') && content_len == 0 {
                 EntryKind::Directory
             } else {
@@ -169,7 +169,7 @@ impl S3Backend {
                     .get(http::header::CONTENT_LENGTH)
                     .and_then(|v| v.to_str().ok())
                     .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0);
+                    .ok_or_else(|| Error::protocol("S3 HeadObject lacks a valid content length"))?;
                 if content_len == 0 {
                     return Ok(Some(self.headers_to_entry(
                         &headers,
@@ -364,7 +364,8 @@ impl S3Backend {
             HeaderValue::from_static("application/x-directory"),
         );
         self.apply_sse_headers(&mut headers)?;
-        let _ = self
+        headers.insert(http::header::IF_NONE_MATCH, HeaderValue::from_static("*"));
+        let result = self
             .control_signed_request(
                 "PutObject(dir_marker)",
                 SignedRequest {
@@ -377,8 +378,25 @@ impl S3Backend {
                 false,
                 false,
             )
-            .await?;
-        Ok(())
+            .await;
+        match result {
+            Err(e) if e.kind == ErrorKind::PreconditionFailed => {
+                if self
+                    .head_object_raw(&dir_key)
+                    .await?
+                    .is_some_and(|headers| {
+                        headers
+                            .get(http::header::CONTENT_LENGTH)
+                            .is_some_and(|value| value == "0")
+                    })
+                {
+                    Ok(())
+                } else {
+                    Err(e)
+                }
+            }
+            other => other.map(|_| ()),
+        }
     }
 
     pub(super) async fn delete_impl(&self, path: &BackendPath) -> Result<()> {
@@ -387,32 +405,24 @@ impl S3Backend {
         }
         let raw_rel = path.raw_path();
         let key = self.full_key(raw_rel);
-        // Branch strictly on `path.kind` so deleting a directory marker (`"foo/"`) NEVER
-        // deletes a live file named `"foo"`, and deleting a known file emits 1 RPC.
-        match path.kind {
-            Some(EntryKind::File) => self.delete_object_key("DeleteObject", &key).await,
-            Some(EntryKind::Directory) => {
-                let dir_key = format!("{}/", key.trim_end_matches('/'));
-                self.ensure_dir_empty(path, &dir_key).await?;
-                self.delete_object_key("DeleteObject(dir_marker)", &dir_key)
-                    .await
-            }
-            _ => {
-                // Unknown kind: an existing object `key` is a file and is all that goes.
-                // Otherwise `key` names a directory: refuse while `"{key}/"` has children,
-                // then remove its marker (idempotent).
-                if self.head_object_raw(&key).await?.is_some() {
-                    return self.delete_object_key("DeleteObject", &key).await;
-                }
-                let dir_key = format!("{}/", key.trim_end_matches('/'));
-                self.ensure_dir_empty(path, &dir_key).await?;
-                self.delete_object_key("DeleteObject(dir_marker)", &dir_key)
-                    .await
-            }
+        // An exact file key and its directory marker are independent objects.
+        if path.kind == Some(EntryKind::File)
+            || (path.kind.is_none() && self.head_object_raw(&key).await?.is_some())
+        {
+            return self
+                .delete_object_key("DeleteObject", &key, HeaderMap::new())
+                .await;
         }
+        let dir_key = format!("{}/", key.trim_end_matches('/'));
+        self.delete_empty_dir(path, &dir_key).await
     }
 
-    async fn delete_object_key(&self, context: &str, key: &str) -> Result<()> {
+    async fn delete_object_key(
+        &self,
+        context: &str,
+        key: &str,
+        extra_headers: HeaderMap,
+    ) -> Result<()> {
         let _ = self
             .control_signed_request(
                 context,
@@ -420,7 +430,7 @@ impl S3Backend {
                     method: Method::DELETE,
                     full_key: key,
                     query_pairs: &[],
-                    extra_headers: HeaderMap::new(),
+                    extra_headers,
                     body: Bytes::new(),
                 },
                 true,
@@ -433,7 +443,7 @@ impl S3Backend {
     /// Fail with `DirectoryNotEmpty` when any key other than the marker `dir_key`
     /// (`"<dir>/"`) exists under it. Raw keys count, including ones the listing cannot
     /// represent as paths, so `delete` is never recursive (contract C2).
-    async fn ensure_dir_empty(&self, path: &BackendPath, dir_key: &str) -> Result<()> {
+    async fn delete_empty_dir(&self, path: &BackendPath, dir_key: &str) -> Result<()> {
         // `max-keys=2`: the marker sorts first, so a second key is a child when it exists.
         let page = match self.list_v2_page(dir_key, None, None, None, Some(2)).await {
             Ok(page) => page,
@@ -441,13 +451,31 @@ impl S3Backend {
             Err(e) if e.kind == ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
-        if let Some(child) = page.objects.iter().find(|o| o.key != dir_key) {
+        if page.is_truncated
+            || !page.common_prefixes.is_empty()
+            || page.objects.iter().any(|o| o.key != dir_key || o.size != 0)
+        {
             return Err(Error::directory_not_empty(format!(
-                "S3 directory `{}` is not empty (contains `{}`)",
-                path.nfc_path, child.key
+                "S3 directory `{}` is not empty",
+                path.nfc_path
             )));
         }
-        Ok(())
+        let Some(marker) = page.objects.first() else {
+            return Ok(());
+        };
+        let etag = marker
+            .etag
+            .as_deref()
+            .filter(|e| !e.is_empty() && *e != "*")
+            .ok_or_else(|| Error::protocol("S3 directory marker lacks an ETag"))?;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::IF_MATCH,
+            HeaderValue::from_str(etag)
+                .map_err(|e| Error::protocol(format!("S3 marker If-Match header: {e}")))?,
+        );
+        self.delete_object_key("DeleteObject(dir_marker)", dir_key, headers)
+            .await
     }
 
     pub(super) async fn delete_batch_impl(
@@ -963,9 +991,13 @@ async fn list_prefix_split(
     tx: &mpsc::Sender<Result<Entry>>,
     skipped: &Arc<SkippedListingKeys>,
 ) -> Result<()> {
-    // 1. Discover top-level `CommonPrefixes` + top-level objects using `delimiter="/"`.
-    let mut sub_prefixes = Vec::new();
-    let mut seen_prefixes = HashSet::new();
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut last_prefix = None;
+    let join_error = |err| {
+        Error::protocol(format!(
+            "S3 sub-prefix listing task under `{search_prefix}` did not complete: {err}"
+        ))
+    };
     let mut cursor = ListCursor::Start;
     let mut first_page = Some(first_page);
 
@@ -988,9 +1020,24 @@ async fn list_prefix_split(
             .await;
 
         for cp in page.common_prefixes {
-            if cp != search_prefix && seen_prefixes.insert(cp.clone()) {
-                sub_prefixes.push(cp);
+            if cp == search_prefix || last_prefix.as_ref() == Some(&cp) {
+                continue;
             }
+            if tx.is_closed() {
+                return Ok(());
+            }
+            if tasks.len() >= concurrency
+                && let Some(joined) = tasks.join_next().await
+            {
+                joined.map_err(join_error)??;
+            }
+            last_prefix = Some(cp.clone());
+            let b = backend.clone();
+            let tx_c = tx.clone();
+            let skipped_c = skipped.clone();
+            tasks.spawn(async move {
+                list_single_prefix(&b, &cp, true, false, None, &tx_c, &skipped_c).await
+            });
         }
         for obj in page.objects {
             if tx.is_closed() {
@@ -1019,41 +1066,8 @@ async fn list_prefix_split(
         }
     }
 
-    // 2. Fan out listing each discovered sub-prefix concurrently under bounded semaphore.
-    //    Only real `"{dir}/"` marker objects inside `list_single_prefix` emit `EntryKind::Directory`
-    //    (matching `list_single_prefix` and `list_ordered_page_impl` without synthesizing phantom dirs).
-    let sem = Arc::new(Semaphore::new(concurrency.max(1)));
-    let mut tasks = tokio::task::JoinSet::new();
-    for sp in sub_prefixes {
-        if tx.is_closed() {
-            break;
-        }
-        let permit = sem
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| Error::cancelled("prefix split semaphore closed"))?;
-        let b = backend.clone();
-        let tx_c = tx.clone();
-        let skipped_c = skipped.clone();
-        tasks.spawn(async move {
-            let _permit = permit;
-            list_single_prefix(&b, &sp, true, false, None, &tx_c, &skipped_c).await
-        });
-    }
-
-    // Every sub-prefix must finish: a task that failed or panicked leaves its whole
-    // sub-tree unlisted, so it is an error, never a shorter listing reported as complete.
     while let Some(joined) = tasks.join_next().await {
-        let res = joined.unwrap_or_else(|join_err| {
-            Err(Error::protocol(format!(
-                "S3 sub-prefix listing task under `{search_prefix}` did not complete: {join_err}"
-            )))
-        });
-        if let Err(e) = res {
-            tasks.abort_all();
-            return Err(e);
-        }
+        joined.map_err(join_error)??;
     }
     Ok(())
 }

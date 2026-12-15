@@ -24,7 +24,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use super::SftpBackend;
-use super::ops::{attrs_to_entry, is_regular_file_attrs, is_special_node};
+use super::ops::{attrs_to_entry, file_size, is_regular_file_attrs, is_special_node};
 use super::pool::{
     PooledSftpConn, SftpOpError, is_sftp_connection_error, is_sftp_not_found, map_sftp_err,
     map_sftp_io_err,
@@ -326,7 +326,7 @@ async fn check_dst_precondition_sftp(
                             "SFTP destination `{final_remote}` is no longer a regular file (precondition Existing)"
                         ))));
                     }
-                    let actual_size = meta.size.unwrap_or(0);
+                    let actual_size = file_size(&meta, final_remote)?;
                     let actual_secs = meta.mtime.map(i64::from).unwrap_or(0);
                     let expected_secs = mtime_ns.div_euclid(1_000_000_000);
                     if actual_size != *size || actual_secs != expected_secs {
@@ -621,36 +621,50 @@ impl SftpBackend {
         })))
     }
 
+    async fn open_staging(
+        &self,
+        init: &UploadInit,
+        final_remote: &str,
+        part_remote: &str,
+    ) -> Result<(PooledSftpConn, SftpFile)> {
+        let open = || async {
+            self.ensure_parent_dirs(&init.dst_path).await?;
+            self.open_with_sftp_retry("open SFTP staging file", |sftp| async move {
+                self.check_dst_precondition_settling(
+                    &sftp,
+                    final_remote,
+                    &init.op_id,
+                    &init.precondition,
+                )
+                .await?;
+                sftp.open_with_flags(
+                    part_remote,
+                    OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
+                )
+                .await
+                .map_err(SftpOpError::Sftp)
+            })
+            .await
+        };
+        match open().await {
+            Err(err) if err.kind == ErrorKind::NotFound && init.dst_path.as_str().contains('/') => {
+                // A cached ancestor may have disappeared. No body bytes have been polled yet.
+                self.forget_dir_chain(&init.dst_path);
+                open().await
+            }
+            other => other,
+        }
+    }
+
     pub(super) async fn put_single_shot_impl(
         &self,
         init: &UploadInit,
         mut body: ByteStream,
     ) -> Result<Entry> {
-        self.ensure_parent_dirs(&init.dst_path).await?;
         let final_remote = self.remote_path(init.dst_path.as_str())?;
         let part_remote = self.staging_remote_path(&final_remote, &init.op_id);
 
-        let (mut conn, file) = self
-            .open_with_sftp_retry("open staging file", |sftp| {
-                let final_remote = final_remote.clone();
-                let part_remote = part_remote.clone();
-                async move {
-                    self.check_dst_precondition_settling(
-                        &sftp,
-                        &final_remote,
-                        &init.op_id,
-                        &init.precondition,
-                    )
-                    .await?;
-                    sftp.open_with_flags(
-                        &part_remote,
-                        OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
-                    )
-                    .await
-                    .map_err(SftpOpError::Sftp)
-                }
-            })
-            .await?;
+        let (mut conn, file) = self.open_staging(init, &final_remote, &part_remote).await?;
 
         let io_timeout = self.inner.cfg.io_timeout;
         write_stream_to_sftp_file(
@@ -734,7 +748,7 @@ impl SftpBackend {
         let entry = match conn.session().symlink_metadata(&final_remote).await {
             Ok(meta) => {
                 conn.mark_healthy();
-                attrs_to_entry(&meta, init.dst_path.as_str(), init.dst_path.clone()).ok_or_else(
+                attrs_to_entry(&meta, init.dst_path.as_str(), init.dst_path.clone())?.ok_or_else(
                     || {
                         Error::protocol(format!(
                             "committed SFTP path `{final_remote}` is non-regular"
@@ -752,32 +766,11 @@ impl SftpBackend {
     }
 
     pub(super) async fn begin_upload_impl(&self, init: &UploadInit) -> Result<UploadSessionInit> {
-        self.ensure_parent_dirs(&init.dst_path).await?;
         let final_remote = self.remote_path(init.dst_path.as_str())?;
         let part_remote = self.staging_remote_path(&final_remote, &init.op_id);
         let io_timeout = self.inner.cfg.io_timeout;
 
-        let (mut conn, mut file) = self
-            .open_with_sftp_retry("begin SFTP staging file", |sftp| {
-                let final_remote = final_remote.clone();
-                let part_remote = part_remote.clone();
-                async move {
-                    self.check_dst_precondition_settling(
-                        &sftp,
-                        &final_remote,
-                        &init.op_id,
-                        &init.precondition,
-                    )
-                    .await?;
-                    sftp.open_with_flags(
-                        &part_remote,
-                        OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
-                    )
-                    .await
-                    .map_err(SftpOpError::Sftp)
-                }
-            })
-            .await?;
+        let (mut conn, mut file) = self.open_staging(init, &final_remote, &part_remote).await?;
 
         if let Err(e) = timed_file_io(io_timeout, "close SFTP staging file", file.shutdown()).await
         {
@@ -804,7 +797,7 @@ impl SftpBackend {
                     if !is_regular_file_attrs(&meta) || meta.is_dir() || meta.is_symlink() {
                         return Ok(UploadProgress::Expired);
                     }
-                    let remote_len = meta.size.unwrap_or(0);
+                    let remote_len = file_size(&meta, part_remote)?;
                     // Trust at most the durable journal checkpoint prefix (`min(remote_len, confirmed_offset)`).
                     // Never trust `remote_len` when `confirmed_offset == 0` because 32-deep pipelined writes
                     // may have written out-of-order packets leaving a sparse zero hole before offset 0..N.
@@ -953,7 +946,7 @@ impl SftpBackend {
                         "SFTP staging path `{part_remote}` is not a regular file"
                     ))));
                 }
-                let actual_size = part_meta.size.unwrap_or(0);
+                let actual_size = file_size(&part_meta, part_remote)?;
                 if actual_size != op.src_version.size {
                     return Err(SftpOpError::Core(Error::protocol(format!(
                         "SFTP staged part `{part_remote}` size mismatch: expected {}, got {actual_size}",
@@ -996,7 +989,7 @@ impl SftpBackend {
             let final_remote = final_remote.clone();
             async move {
                 let meta = sftp.symlink_metadata(&final_remote).await?;
-                attrs_to_entry(&meta, dst_raw, op.dst_nfc_path.clone()).ok_or_else(|| {
+                attrs_to_entry(&meta, dst_raw, op.dst_nfc_path.clone())?.ok_or_else(|| {
                     SftpOpError::Core(Error::protocol(format!(
                         "committed SFTP path `{final_remote}` is non-regular"
                     )))
@@ -1075,7 +1068,7 @@ impl SftpBackend {
                     match sftp.symlink_metadata(&final_remote).await {
                         Ok(meta) if is_regular_file_attrs(&meta) && !meta.is_dir() => {
                             if let Some(entry) =
-                                attrs_to_entry(&meta, dst_raw, op.dst_nfc_path.clone())
+                                attrs_to_entry(&meta, dst_raw, op.dst_nfc_path.clone())?
                             {
                                 let pre_op =
                                     crate::common::reconcile::PreOpState::from_precondition(

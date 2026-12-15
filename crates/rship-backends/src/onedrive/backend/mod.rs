@@ -13,6 +13,7 @@ use rship_core::backend::{
 };
 use rship_core::path::RelPath;
 use rship_core::source::{ByteStream, DataSource};
+use rship_core::state::InProcessScopeLocker;
 use rship_core::state::OperationRecord;
 use rship_core::types::{
     ByteRange, Capabilities, Checksum, ChunkAlignment, Entry, EntryKind, HashKind, NodeId,
@@ -23,7 +24,6 @@ use rship_transport::{HttpTransport, LimiterScope, ScopedLimiter, parse_retry_af
 use serde::Deserialize;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex;
 
 use crate::common::http::{
     Idempotency, PolicyDecision, ReconcileAction, RetryPolicyConfig, bearer_header_value,
@@ -38,14 +38,14 @@ use crate::onedrive::config::{
 pub use transfer::parse_expected_range_start;
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(remote = "Self", rename_all = "camelCase")]
 struct GraphItem {
     #[serde(default)]
     id: String,
     #[serde(default)]
     name: String,
     #[serde(default)]
-    size: u64,
+    size: Option<u64>,
     #[serde(default)]
     e_tag: Option<String>,
     #[serde(default)]
@@ -64,6 +64,20 @@ struct GraphItem {
     parent_reference: Option<GraphParentRef>,
     #[serde(rename = "@microsoft.graph.downloadUrl", default)]
     download_url: Option<String>,
+}
+
+// A mounted item's own size can be absent. Its nested remoteItem is decoded
+// through the same check and supplies the effective file size.
+impl<'de> Deserialize<'de> for GraphItem {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let item = Self::deserialize(deserializer)?;
+        if item.effective().size.is_none() && !item.is_folder() && !item.is_package() {
+            return Err(serde::de::Error::custom("OneDrive file has no size"));
+        }
+        Ok(item)
+    }
 }
 
 impl GraphItem {
@@ -228,7 +242,7 @@ struct OnedriveInner {
     transport: HttpTransport,
     control_limiter: Arc<ScopedLimiter>,
     data_limiter: Arc<ScopedLimiter>,
-    mkdir_lock: Mutex<()>,
+    mkdir_lock: InProcessScopeLocker,
     /// Running QuickXorHash of every upload session this process opened, keyed by
     /// `op_id`. See [`transfer::SessionQuickXorMap`].
     session_quickxor: transfer::SessionQuickXorMap,
@@ -262,7 +276,7 @@ impl OnedriveBackend {
                 transport,
                 control_limiter,
                 data_limiter,
-                mkdir_lock: Mutex::new(()),
+                mkdir_lock: InProcessScopeLocker::default(),
                 session_quickxor: transfer::SessionQuickXorMap::default(),
             }),
         })
@@ -611,7 +625,11 @@ impl OnedriveBackend {
             } else {
                 EntryKind::File
             },
-            size: if is_dir { 0 } else { eff.size },
+            size: if is_dir {
+                0
+            } else {
+                eff.size.unwrap_or_default()
+            },
             mtime_ns,
             ctime_ns: None,
             etag: eff.e_tag.clone().or_else(|| item.e_tag.clone()),

@@ -756,6 +756,8 @@ impl VirtualNode {
 
 #[derive(Default)]
 struct VirtualFsState {
+    omit_size: HashSet<String>,
+    mkdir_barrier: Option<Arc<tokio::sync::Barrier>>,
     /// Canonical absolute virtual paths: `"/"`, `"/dir"`, `"/dir/file.txt"`.
     nodes: BTreeMap<String, VirtualNode>,
     /// Optional paths recorded for `opendir`/`lstat`/`open` assertions.
@@ -1278,10 +1280,11 @@ impl russh_sftp::server::Handler for VirtualSftpHandler {
         }
         let fs = self.fs.lock().unwrap();
         let node = fs.nodes.get(&abs).ok_or(StatusCode::NoSuchFile)?;
-        Ok(Attrs {
-            id,
-            attrs: node.to_attrs(),
-        })
+        let mut attrs = node.to_attrs();
+        if fs.omit_size.contains(&abs) {
+            attrs.size = None;
+        }
+        Ok(Attrs { id, attrs })
     }
 
     async fn stat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
@@ -1338,7 +1341,11 @@ impl russh_sftp::server::Handler for VirtualSftpHandler {
         for (p, node) in &fs.nodes {
             if VirtualFsState::parent_of(p) == Some(abs.as_str()) {
                 let name = p.rsplit('/').next().unwrap_or("").to_string();
-                entries.push_back(SftpDirFile::new(name, node.to_attrs()));
+                let mut attrs = node.to_attrs();
+                if fs.omit_size.contains(p) {
+                    attrs.size = None;
+                }
+                entries.push_back(SftpDirFile::new(name, attrs));
             }
         }
         drop(fs);
@@ -1411,6 +1418,10 @@ impl russh_sftp::server::Handler for VirtualSftpHandler {
         _attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
         let raw = path.to_string();
+        let barrier = self.fs.lock().unwrap().mkdir_barrier.clone();
+        if let Some(barrier) = barrier {
+            barrier.wait().await;
+        }
         let mut fs = self.fs.lock().unwrap();
         let abs = fs.normalize(&raw);
         if fs.nodes.contains_key(&abs) {
@@ -3358,6 +3369,83 @@ async fn collect_listing(
     }
     paths.sort();
     (paths, errors)
+}
+
+#[tokio::test]
+async fn sftp_file_length_must_be_known_even_for_empty_files() {
+    let fs = Arc::new(StdMutex::new(VirtualFsState::new_rooted()));
+    {
+        let mut g = fs.lock().unwrap();
+        g.seed_file("/unknown", b"data", 1_700_000_000);
+        g.seed_file("/empty", b"", 1_700_000_000);
+        g.omit_size.insert("/unknown".into());
+    }
+    let port =
+        start_virtual_sftp_server(fs, vec![ed25519_host_key(31)], VirtualSftpOpts::default()).await;
+    let backend = virtual_backend(port, "unknown-size");
+    let bp = BackendPath::from_rel(RelPath::parse("unknown").unwrap());
+    assert_eq!(
+        backend.stat(&bp).await.unwrap_err().kind(),
+        rship_core::ErrorKind::Protocol
+    );
+    assert!(backend.open_read(&bp, None).await.is_err());
+    let (paths, errors) = collect_listing(&backend, "", true).await;
+    assert_eq!(paths, ["empty"]);
+    assert_eq!(errors.len(), 1);
+}
+
+#[tokio::test]
+async fn sftp_independent_mkdir_requests_overlap() {
+    let fs = Arc::new(StdMutex::new(VirtualFsState::new_rooted()));
+    fs.lock().unwrap().mkdir_barrier = Some(Arc::new(tokio::sync::Barrier::new(2)));
+    let port =
+        start_virtual_sftp_server(fs, vec![ed25519_host_key(32)], VirtualSftpOpts::default()).await;
+    let backend = virtual_backend(port, "parallel-mkdir");
+    let a = RelPath::parse("a").unwrap();
+    let b = RelPath::parse("b").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(backend.mkdir(&a), backend.mkdir(&b))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+}
+
+#[tokio::test]
+async fn sftp_recovers_when_cached_parent_was_removed() {
+    let tmp = TempDir::new().unwrap();
+    let backend = make_sftp_backend(start_test_sftp_server(tmp.path()).await);
+    let dir = RelPath::parse("a/b").unwrap();
+    backend.mkdir(&dir).await.unwrap();
+    fs::remove_dir_all(tmp.path().join("a")).unwrap();
+    let init = UploadInit {
+        op_id: "stale".into(),
+        dst_path: RelPath::parse("a/b/file").unwrap(),
+        existing_node_id: None,
+        pregenerated_id: None,
+        total_size: 4,
+        src_mtime_ns: 1_700_000_000_000_000_000,
+        planned_chunk_size: 64 * 1024,
+        checksums: vec![],
+        precondition: DstPrecondition::Absent,
+        src_etag: None,
+    };
+    backend
+        .put_single_shot(
+            &init,
+            Box::pin(futures::stream::once(async {
+                Ok(Bytes::from_static(b"data"))
+            })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fs::read(tmp.path().join("a/b/file")).unwrap(), b"data");
+    fs::remove_dir_all(tmp.path().join("a")).unwrap();
+    backend.begin_upload(&init).await.unwrap();
+    assert!(tmp.path().join("a/b").is_dir());
+    fs::remove_dir_all(tmp.path().join("a")).unwrap();
+    backend.mkdir(&dir).await.unwrap();
+    assert!(tmp.path().join("a/b").is_dir());
 }
 
 #[tokio::test]

@@ -35,7 +35,7 @@ use crate::engine::diff::{
 };
 use crate::engine::{
     CancelFlag, DurabilityFence, FileTransferResult, MAX_REPORT_ERRORS, ProtectedDirs,
-    TransferErrorInfo, check_overlapping_roots, make_prefixed_pair_key, strip_raw_prefix,
+    TransferErrorInfo, check_backend_roots, make_prefixed_pair_key, strip_raw_prefix,
 };
 use crate::error::{Error, ErrorKind, Result, RetryClass};
 use crate::filter::FilterSet;
@@ -1034,10 +1034,10 @@ impl BisyncEngine {
         let mut run_cfg = cfg.clone();
         run_cfg.run_retry_quota = Some(Arc::new(crate::engine::TokenBucketRetryQuota::default()));
         let cfg = &run_cfg;
-        check_overlapping_roots(
-            &self.side_a.endpoint_identity(),
+        check_backend_roots(
+            self.side_a.as_ref(),
             &cfg.a_prefix,
-            &self.side_b.endpoint_identity(),
+            self.side_b.as_ref(),
             &cfg.b_prefix,
             &cfg.filter,
         )?;

@@ -1130,6 +1130,13 @@ async fn tier1_webdav_single_shot_put_stat_list_open_read_range_and_delete() {
     .await
     .expect("read partial");
     assert_eq!(partial, &payload[7..19]);
+    srv.assert_rejects_bad_ranges(
+        client
+            .open_read("dav:docs/sub/hello.txt", None)
+            .await
+            .unwrap(),
+    )
+    .await;
 
     client
         .delete("dav:docs/sub/hello.txt")

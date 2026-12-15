@@ -122,15 +122,8 @@ impl AzureBlobConfig {
     }
 
     pub fn full_key(&self, rel: &str) -> String {
-        let p = self.normalized_prefix();
-        let r = rel.trim_start_matches('/');
-        if p.is_empty() {
-            r.to_string()
-        } else if r.is_empty() {
-            p
-        } else {
-            format!("{p}{r}")
-        }
+        // A leading slash in a listed raw key is object data (e.g. "p//x" under "p/").
+        self.normalized_prefix() + rel
     }
 
     pub(crate) fn dir_marker_key(&self, rel: &str) -> String {
@@ -200,7 +193,7 @@ pub fn azure_encode_segment(seg: &str) -> String {
 
 /// Percent-encode each `/`-delimited segment of an Azure Blob path, preserving `/` separators.
 pub fn azure_encode_blob_path(path: &str) -> String {
-    crate::common::http::percent_encode_path(path.trim_start_matches('/'))
+    crate::common::http::percent_encode_path(path)
 }
 
 #[cfg(test)]

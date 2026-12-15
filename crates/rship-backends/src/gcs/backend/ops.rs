@@ -80,6 +80,7 @@ impl GcsBackend {
         let dir_prefix = format!("{}/", full_key.trim_end_matches('/'));
         if let Some(obj) = self.get_object_meta(&dir_prefix).await?
             && let Some(entry) = self.object_to_entry(&obj)?
+            && entry.kind == EntryKind::Directory
         {
             return Ok(Some(entry));
         }
@@ -332,25 +333,16 @@ impl GcsBackend {
                     continue;
                 }
                 last_wire_key = Some(rel_raw.to_string());
-                if rel_raw.ends_with('/') {
-                    let trimmed = rel_raw.trim_end_matches('/');
-                    if !trimmed.is_empty() && last_dir.as_deref() != Some(trimmed) {
-                        match self.object_to_entry_rel(&obj, rel_raw) {
-                            Ok(Some(entry)) => {
-                                last_dir = Some(trimmed.to_string());
-                                entries.push(entry);
-                            }
-                            Ok(None) => {}
-                            Err(e) if e.kind == ErrorKind::InvalidPath => {
-                                skipped.record(&obj.name, &e);
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    continue;
-                }
                 match self.object_to_entry_rel(&obj, rel_raw) {
-                    Ok(Some(entry)) => entries.push(entry),
+                    Ok(Some(entry)) => {
+                        if entry.kind == EntryKind::Directory {
+                            if last_dir.as_deref() == Some(entry.raw_path()) {
+                                continue;
+                            }
+                            last_dir = Some(entry.raw_path().to_string());
+                        }
+                        entries.push(entry);
+                    }
                     Ok(None) => {}
                     Err(e) if e.kind == ErrorKind::InvalidPath => skipped.record(&obj.name, &e),
                     Err(e) => return Err(e),
@@ -358,13 +350,13 @@ impl GcsBackend {
             }
 
             next_cursor = page.next_page_token.filter(|t| !t.is_empty());
-            if !entries.is_empty() || next_cursor.is_none() {
-                break;
-            }
-            if current_continuation.as_deref() == next_cursor.as_deref() {
+            if next_cursor.is_some() && current_continuation == next_cursor {
                 return Err(Error::protocol(
                     "GCS list_ordered_page returned duplicate nextPageToken",
                 ));
+            }
+            if !entries.is_empty() || next_cursor.is_none() {
+                break;
             }
             current_continuation = next_cursor.clone();
         }
@@ -392,6 +384,7 @@ impl GcsBackend {
             let mut qp = url.query_pairs_mut();
             qp.append_pair("uploadType", "media");
             qp.append_pair("name", &marker_key);
+            qp.append_pair("ifGenerationMatch", "0");
             self.append_user_project_pair(&mut qp);
         }
         let mut headers = HeaderMap::new();
@@ -399,7 +392,7 @@ impl GcsBackend {
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/x-directory"),
         );
-        let _ = self
+        let result = self
             .control_request(
                 "GCS mkdir marker",
                 Method::POST,
@@ -408,8 +401,21 @@ impl GcsBackend {
                 Some(Bytes::new()),
                 false,
             )
-            .await?;
-        Ok(())
+            .await;
+        match result {
+            Err(e) if e.kind == ErrorKind::PreconditionFailed => {
+                if self
+                    .get_object_meta(&marker_key)
+                    .await?
+                    .is_some_and(|obj| obj.size.as_deref() == Some("0"))
+                {
+                    Ok(())
+                } else {
+                    Err(e)
+                }
+            }
+            other => other.map(|_| ()),
+        }
     }
 
     pub(super) async fn delete_impl(&self, path: &BackendPath) -> Result<()> {
@@ -421,12 +427,12 @@ impl GcsBackend {
         match path.kind {
             Some(EntryKind::Directory) => self.delete_empty_dir(path, &marker).await,
             Some(EntryKind::File) => self
-                .delete_object("GCS delete", &full_key)
+                .delete_object("GCS delete", &full_key, None)
                 .await
                 .map(|_| ()),
             _ => {
                 // Unknown kind: the object `full_key` if it exists, else the directory.
-                if self.delete_object("GCS delete", &full_key).await? {
+                if self.delete_object("GCS delete", &full_key, None).await? {
                     return Ok(());
                 }
                 self.delete_empty_dir(path, &marker).await
@@ -435,8 +441,17 @@ impl GcsBackend {
     }
 
     /// `DELETE` one object; `Ok(false)` when it did not exist.
-    async fn delete_object(&self, context: &str, full_key: &str) -> Result<bool> {
-        let url = self.object_api_url(full_key)?;
+    async fn delete_object(
+        &self,
+        context: &str,
+        full_key: &str,
+        generation: Option<&str>,
+    ) -> Result<bool> {
+        let mut url = self.object_api_url(full_key)?;
+        if let Some(generation) = generation {
+            url.query_pairs_mut()
+                .append_pair("ifGenerationMatch", generation);
+        }
         let (status, _, _) = self
             .control_request(
                 context,
@@ -460,13 +475,29 @@ impl GcsBackend {
             Err(e) if e.kind == ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
-        if let Some(child) = page.items.iter().find(|o| o.name != marker) {
+        if !page.prefixes.is_empty()
+            || page.next_page_token.is_some_and(|t| !t.is_empty())
+            || page.items.iter().any(|o| o.name != marker)
+        {
             return Err(Error::directory_not_empty(format!(
-                "GCS directory `{}` is not empty (contains `{}`)",
-                path.nfc_path, child.name
+                "GCS directory {} is not empty",
+                path.nfc_path
             )));
         }
-        self.delete_object("GCS delete dir marker", marker)
+        let Some(obj) = page.items.first() else {
+            return Ok(());
+        };
+        if obj.parsed_size()? != 0 {
+            return Err(Error::directory_not_empty(format!(
+                "GCS object {marker} contains data"
+            )));
+        }
+        let generation = obj
+            .generation
+            .as_deref()
+            .filter(|g| !g.is_empty())
+            .ok_or_else(|| Error::protocol("GCS directory marker lacks a generation"))?;
+        self.delete_object("GCS delete dir marker", marker, Some(generation))
             .await
             .map(|_| ())
     }
@@ -624,7 +655,7 @@ impl GcsBackend {
                                 .as_ref()
                                 .and_then(|m| m.get(META_OP_ID))
                                 .is_some_and(|id| *id == init.op_id);
-                            if ours && obj.parsed_size() == init.total_size {
+                            if ours && obj.parsed_size()? == init.total_size {
                                 return Ok(ReconcileAction::Resolved(RewriteStep::Reconciled(
                                     Box::new(obj),
                                 )));
@@ -687,13 +718,9 @@ impl GcsBackend {
         };
         let src_raw = src_path.raw_path();
         let src_full_key = if src_pfx.is_empty() {
-            src_raw.trim_start_matches('/').to_string()
+            src_raw.to_string()
         } else {
-            format!(
-                "{}/{}",
-                src_pfx.trim_matches('/'),
-                src_raw.trim_start_matches('/')
-            )
+            format!("{src_pfx}/{src_raw}")
         };
         let dst_full_key = self.inner.cfg.full_key(init.dst_path.as_str());
         self.rewrite_object(
@@ -732,7 +759,7 @@ impl GcsBackend {
             return Err(Error::invalid_path("cannot rename empty GCS path"));
         }
         let dst_raw_rel = match src_raw_rel.rsplit_once('/') {
-            Some((parent_raw, _)) if !parent_raw.is_empty() => format!("{parent_raw}/{new_name}"),
+            Some((parent_raw, _)) => format!("{parent_raw}/{new_name}"),
             _ => new_name.to_string(),
         };
         let new_rel = RelPath::parse(&dst_raw_rel)?;
@@ -752,6 +779,21 @@ impl GcsBackend {
             return Ok(existing);
         }
 
+        let generation = existing
+            .node_id
+            .as_ref()
+            .filter(|n| !n.0.trim().is_empty())
+            .ok_or_else(|| Error::protocol("GCS rename source lacks a generation"))?;
+        if path
+            .node_id
+            .as_ref()
+            .is_some_and(|expected| expected != generation)
+        {
+            return Err(Error::source_mutated(
+                "GCS rename source generation changed",
+            ));
+        }
+        let pinned = path.clone().with_node_id(Some(generation.clone()));
         let seq = RENAME_OP_SEQ.fetch_add(1, Ordering::Relaxed);
         let now_ns = rship_core::time::now_unix_nanos();
         let src_full_key = self.inner.cfg.full_key(src_raw_rel);
@@ -772,14 +814,19 @@ impl GcsBackend {
             .rewrite_object(
                 &self.inner.cfg.bucket,
                 &src_full_key,
-                path,
+                &pinned,
                 &dst_full_key,
                 &init,
                 false,
             )
             .await?
             .ok_or_else(|| Error::protocol("GCS rename rewriteTo failed"))?;
-        self.delete_impl(path).await?;
+        self.delete_object(
+            "GCS delete renamed source",
+            &src_full_key,
+            Some(&generation.0),
+        )
+        .await?;
         Ok(entry)
     }
 }
