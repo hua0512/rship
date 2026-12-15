@@ -1297,7 +1297,7 @@ const GDRIVE_RSS_STATE_DIR_ENV: &str = "RSHIP_GDRIVE_RSS_STATE_DIR";
 fn acceptance_gdrive_sync_changes_mem_cap_rss_under_64mib() {
     use rship_backends::gdrive::{GdriveBackend, GdriveConfig};
     use rship_core::state::{
-        BootstrapBegin, DeltaInventoryStore, DeltaNodeRecord, DeltaScope, MetadataCacheMode,
+        BootstrapBegin, DeltaInventoryStore, DeltaNodeRecord, MetadataCacheMode,
     };
     use rship_transport::oauth::StaticBearerAuth;
     use rship_transport::{HttpTransport, TransportConfig};
@@ -1318,7 +1318,15 @@ fn acceptance_gdrive_sync_changes_mem_cap_rss_under_64mib() {
         //    so seeding does not pollute the child subprocess's `VmHWM` peak RSS.
         rt.block_on(async {
             let actor = StateActor::open(&state_dir).unwrap();
-            let scope = DeltaScope::new(REMOTE_NAME, PRINCIPAL, "root", "root");
+            let scope = GdriveBackend::new(
+                GdriveConfig::new(REMOTE_NAME),
+                HttpTransport::new(TransportConfig::default()).unwrap(),
+                Arc::new(StaticBearerAuth::new(PRINCIPAL, "tok-rss")),
+                None,
+                None,
+                None,
+            )
+            .scope();
             let session = match actor
                 .begin_bootstrap(&scope, 1_700_000_000, "rss-seed")
                 .await

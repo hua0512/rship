@@ -103,7 +103,8 @@ async fn gcs_contract_missing_bucket_is_not_found_from_the_call() {
 #[tokio::test]
 async fn gcs_contract_dir_delete_is_non_recursive() {
     let (base_url, state) = spawn_mock_gcs().await;
-    let b = make_backend(&base_url);
+    let b =
+        crate::mock_server::make_backend_with_config(&base_url, |cfg| cfg.directory_markers = true);
     assert_dir_delete_is_non_recursive(b.clone() as Arc<dyn StorageBackend>, SystemClock::shared())
         .await;
 
@@ -301,7 +302,8 @@ async fn gcs_unrepresentable_names_are_skipped_without_ending_the_listing() {
 #[tokio::test]
 async fn gcs_rename_preserves_a_replaced_source_generation() {
     let (url, state) = spawn_mock_gcs().await;
-    let backend = make_backend(&url);
+    let backend =
+        crate::mock_server::make_backend_with_config(&url, |c| c.directory_markers = true);
     {
         let mut g = state.lock().unwrap();
         g.seed_object("src", b"old".to_vec());
@@ -320,7 +322,8 @@ async fn gcs_rename_preserves_a_replaced_source_generation() {
 #[tokio::test]
 async fn gcs_nonempty_ordered_page_rejects_repeated_cursor() {
     let (url, state) = spawn_mock_gcs().await;
-    let backend = make_backend(&url);
+    let backend =
+        crate::mock_server::make_backend_with_config(&url, |c| c.directory_markers = true);
     let body = r#"{
         "kind":"storage#objects",
         "items":[{"name":"x","size":"1"}],
@@ -363,7 +366,7 @@ async fn gcs_raw_keys_roundtrip_across_stat_rename_delete() {
 #[tokio::test]
 async fn gcs_mkdir_preserves_nonempty_trailing_slash_keys() {
     let (url, state) = spawn_mock_gcs().await;
-    let b = make_backend(&url);
+    let b = crate::mock_server::make_backend_with_config(&url, |c| c.directory_markers = true);
     state.lock().unwrap().seed_object("file/", b"keep".to_vec());
     assert!(b.mkdir(&RelPath::parse("file").unwrap()).await.is_err());
     assert_eq!(state.lock().unwrap().objects["file/"].data, b"keep");
@@ -375,7 +378,7 @@ async fn gcs_mkdir_preserves_nonempty_trailing_slash_keys() {
 #[tokio::test]
 async fn gcs_dir_cleanup_only_deletes_a_verified_marker() {
     let (url, state) = spawn_mock_gcs().await;
-    let b = make_backend(&url);
+    let b = crate::mock_server::make_backend_with_config(&url, |c| c.directory_markers = true);
     state.lock().unwrap().seed_object("file/", b"keep".to_vec());
     let path = BackendPath::from_rel(RelPath::parse("file").unwrap());
     for candidate in [
@@ -411,7 +414,7 @@ async fn gcs_dir_cleanup_only_deletes_a_verified_marker() {
 #[tokio::test]
 async fn gcs_dir_cleanup_preserves_a_replaced_marker() {
     let (url, state) = spawn_mock_gcs().await;
-    let b = make_backend(&url);
+    let b = crate::mock_server::make_backend_with_config(&url, |c| c.directory_markers = true);
     let dir =
         BackendPath::from_rel(RelPath::parse("dir").unwrap()).with_kind(Some(EntryKind::Directory));
     b.mkdir(&dir.nfc_path).await.unwrap();
@@ -439,7 +442,7 @@ async fn gcs_move_with_dir_cleanup_transfers_slash_file_bytes() {
     use rship_core::engine::{CancelFlag, EngineConfig, TransferEngine};
     use rship_core::state::{JobMode, MemoryJournalStore, MemorySyncIndex};
     let (url, state) = spawn_mock_gcs().await;
-    let b = make_backend(&url);
+    let b = crate::mock_server::make_backend_with_config(&url, |c| c.directory_markers = true);
     state.lock().unwrap().seed_object("file/", b"keep".to_vec());
     let temp = tempfile::TempDir::new().unwrap();
     let local = Arc::new(LocalBackend::new("local", temp.path()).unwrap());
@@ -464,7 +467,7 @@ async fn gcs_move_with_dir_cleanup_transfers_slash_file_bytes() {
 #[tokio::test]
 async fn gcs_missing_size_never_implies_an_empty_object() {
     let (url, state) = spawn_mock_gcs().await;
-    let b = make_backend(&url);
+    let b = crate::mock_server::make_backend_with_config(&url, |c| c.directory_markers = true);
     let path = BackendPath::from_rel(RelPath::parse("file").unwrap());
     let invalid = InjectedFault::json_error(StatusCode::OK, r#"{"name":"file","generation":"1"}"#);
     state
@@ -483,4 +486,60 @@ async fn gcs_missing_size_never_implies_an_empty_object() {
         ),
     );
     assert!(collect(&b, "").await.is_err());
+}
+
+#[tokio::test]
+async fn parity_implicit_directory_is_virtual() {
+    let (url, state) = spawn_mock_gcs().await;
+    let b = make_backend(&url);
+    b.mkdir(&RelPath::parse("empty").unwrap()).await.unwrap();
+    assert!(!state.lock().unwrap().objects.contains_key("empty/"));
+}
+
+#[tokio::test]
+async fn parity_upload_creates_enabled_parent_markers() {
+    let (url, state) = spawn_mock_gcs().await;
+    let b = make_backend_with_config(&url, |cfg| cfg.directory_markers = true);
+    let init = rship_core::backend::UploadInit {
+        op_id: "nested".into(),
+        dst_path: RelPath::parse("one/two/file").unwrap(),
+        existing_node_id: None,
+        pregenerated_id: None,
+        total_size: 3,
+        src_mtime_ns: 1_700_000_000_000_000_000,
+        planned_chunk_size: 4096,
+        checksums: vec![],
+        precondition: rship_core::state::DstPrecondition::Absent,
+        src_etag: None,
+    };
+    b.put_single_shot(
+        &init,
+        Box::pin(futures::stream::once(async {
+            Ok(bytes::Bytes::from_static(b"abc"))
+        })),
+    )
+    .await
+    .unwrap();
+    for dir in ["one/", "one/two/"] {
+        assert!(state.lock().unwrap().objects.contains_key(dir), "{dir}");
+    }
+}
+
+#[tokio::test]
+async fn rename_trailing_slash_file_uses_exact_generation_and_key() {
+    let (url, state) = spawn_mock_gcs().await;
+    let backend = make_backend(&url);
+    state.lock().unwrap().seed_object("x/", b"OLD".to_vec());
+    let src = collect(&backend, "").await.unwrap().remove(0);
+    assert_eq!(src.raw_path(), "x/");
+    state.lock().unwrap().seed_object("x", b"NEIGHBOR".to_vec());
+    let dst = backend
+        .rename(&BackendPath::from_entry(&src), "y")
+        .await
+        .unwrap();
+    assert_eq!(dst.raw_path(), "y");
+    let g = state.lock().unwrap();
+    assert_eq!(g.objects["x"].data, b"NEIGHBOR");
+    assert_eq!(g.objects["y"].data, b"OLD");
+    assert!(!g.objects.contains_key("x/"));
 }

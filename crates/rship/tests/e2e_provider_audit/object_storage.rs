@@ -977,7 +977,7 @@ async fn tier1_s3_server_side_copy_and_range_read() {
 async fn tier1_s3_delete_batch_and_mkdir() {
     let srv = MockHttpServer::start_with_handler(|req| {
             match (req.method.as_str(), req.path.as_str(), req.query.as_deref()) {
-                ("PUT", "/del-bkt/sub/dir/", _) => {
+                ("PUT", "/del-bkt/sub/dir/" | "/del-bkt/sub/", _) => {
                     assert_eq!(req.header("content-type"), Some("application/x-directory"));
                     assert!(req.body.is_empty());
                     MockAction::Respond(MockResponse::empty(200))
@@ -1008,6 +1008,7 @@ async fn tier1_s3_delete_batch_and_mkdir() {
         "del-bkt",
         S3Credentials::new("AK", "SK"),
     )
+    .with_directory_markers(true)
     .with_endpoint(srv.base_url())
     .with_force_path_style(true);
     let backend = make_s3_backend(cfg);
@@ -2244,7 +2245,7 @@ async fn tier1_gcs_mkdir_and_delete() {
         MockHttpServer::start_with_handler(|req| match (req.method.as_str(), req.path.as_str()) {
             ("POST", "/upload/storage/v1/b/gcs-bkt/o")
                 if req.query_get("uploadType").as_deref() == Some("media")
-                    && req.query_get("name").as_deref() == Some("dir/sub/") =>
+                    && matches!(req.query_get("name").as_deref(),Some("dir/sub/"|"dir/")) =>
             {
                 assert_eq!(req.header("content-type"), Some("application/x-directory"));
                 MockAction::Respond(MockResponse::json(
@@ -2272,6 +2273,7 @@ async fn tier1_gcs_mkdir_and_delete() {
         .await;
 
     let cfg = GcsRemoteConfig::new()
+        .with_directory_markers(true)
         .with_bucket("gcs-bkt")
         .with_api_base_url(srv.url("/storage/v1"))
         .with_upload_base_url(srv.url("/upload/storage/v1"))
@@ -4208,8 +4210,8 @@ async fn tier2_azureblob_preconditions_capabilities_and_listing_edge_cases() {
     assert!(
         root_entries
             .iter()
-            .any(|e| e.nfc_path.as_str() == "a b\tc.txt"),
-        "Azure list_stream must decode <Name Encoded=\"true\">, got: {root_entries:?}"
+            .any(|e| e.nfc_path.as_str() == "␀a b\tc.txt"),
+        "Azure must decode XML escapes and distinguish a legacy raw tab, got {root_entries:?}"
     );
     let hns = root_entries
         .iter()

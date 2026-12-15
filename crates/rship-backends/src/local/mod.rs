@@ -20,6 +20,9 @@ mod walk;
 
 pub use fs_util::to_os_path;
 
+#[cfg(windows)]
+pub use fs_util::windows_file_path;
+
 use crate::common::digest::{StreamingMd5, StreamingSha1};
 use crate::common::{crc32c_update, crc64_nvme_update};
 use async_trait::async_trait;

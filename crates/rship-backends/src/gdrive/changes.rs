@@ -657,6 +657,21 @@ fn encoded_child_paths(
     ))
 }
 
+pub(crate) fn stored_checksum(s: &str) -> Checksum {
+    if s.starts_with("export:")
+        && let Some((_, hex)) = s.rsplit_once(':')
+    {
+        Checksum {
+            kind: HashKind::Sha256,
+            hex: hex.into(),
+        }
+    } else {
+        Checksum {
+            kind: HashKind::Md5,
+            hex: s.into(),
+        }
+    }
+}
 pub(crate) fn delta_node_to_entry(
     node: DeltaNodeRecord,
     raw_path: impl AsRef<str>,
@@ -683,10 +698,7 @@ pub(crate) fn delta_node_to_entry(
     let checksum = if node.kind == EntryKind::Directory {
         None
     } else {
-        node.md5.as_ref().map(|hex| Checksum {
-            kind: HashKind::Md5,
-            hex: hex.clone(),
-        })
+        node.md5.as_ref().map(|s| stored_checksum(s))
     };
     Entry {
         node_id: Some(NodeId(node.file_id)),
@@ -734,10 +746,7 @@ pub(crate) fn shortcut_target_to_entry(
         };
     }
     let (size, mtime_ns, etag, checksum) = if let Some(t) = target {
-        let ck = t.md5.as_ref().map(|hex| Checksum {
-            kind: HashKind::Md5,
-            hex: hex.clone(),
-        });
+        let ck = t.md5.as_ref().map(|s| stored_checksum(s));
         (t.size, t.mtime_ns, t.md5.clone(), ck)
     } else {
         (0, shortcut_mtime_ns, None, None)

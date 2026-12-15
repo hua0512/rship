@@ -7,6 +7,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::lock_unpoisoned;
 
+/// Compute a sibling key without changing the source key used for copy and delete.
+/// Trailing separators belong to the file, interior separators to its raw parent.
+#[cfg(any(feature = "gcs", feature = "azureblob"))]
+pub(crate) fn rename_target(raw: &str, new_name: &str) -> Result<String> {
+    let source = raw.trim_end_matches('/');
+    if source.is_empty()
+        || matches!(new_name, "" | "." | "..")
+        || new_name.contains(['/', '\\', '\0'])
+    {
+        return Err(Error::invalid_path(
+            "object rename requires a source and a single filename",
+        ));
+    }
+    Ok(match source.rsplit_once('/') {
+        Some((parent, _)) => format!("{parent}/{new_name}"),
+        None => new_name.to_owned(),
+    })
+}
+
 /// Check that a ranged `GET` reply carries exactly the bytes that were asked for.
 ///
 /// A `206` must name the requested range in `Content-Range: bytes <start>-<end>/<total>`;

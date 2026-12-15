@@ -566,6 +566,7 @@ async fn listing_self_marker_dot_segments_encoded_names_and_hns_dirs() {
         add("sub/../escape.txt", false, None, false);
         add("sub/.", false, None, false);
         add("encoded/a b\tc.txt", true, None, false);
+        add("encoded/a b␉c.txt", true, None, false);
         add("hns-dir", false, Some("directory"), true);
         add("hns-dir/inside.txt", false, None, false);
     }
@@ -635,7 +636,22 @@ async fn listing_self_marker_dot_segments_encoded_names_and_hns_dirs() {
         .into_iter()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
-    assert_eq!(enc_entries[0].nfc_path.as_str(), "encoded/a b\tc.txt");
+    // XML percent escapes are decoded first. A legacy raw tab and a
+    // canonical control picture must still address different blobs.
+    assert_eq!(enc_entries.len(), 2);
+    for expected in ["encoded/␀a b\tc.txt", "encoded/a b\tc.txt"] {
+        let entry = enc_entries
+            .iter()
+            .find(|e| e.nfc_path.as_str() == expected)
+            .unwrap();
+        let actual = backend
+            .stat(&BackendPath::from_entry(entry))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(actual.etag, entry.etag);
+        assert!(actual.etag.is_some());
+    }
 
     // 3. `list_ordered_page` also skips `.`/`..` safely without erroring or returning empty truncated pages!
     let mut ordered_names = Vec::new();

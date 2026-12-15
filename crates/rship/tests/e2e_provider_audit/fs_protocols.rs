@@ -2722,6 +2722,8 @@ async fn tier1_sftp_secret_redaction_in_debug_for_remote_and_backend_config() {
     assert!(!format!("{backend_cfg:?}").contains("cfg-secret"));
 
     let imported = ImportedSftpRemote {
+        copy_is_hardlink: None,
+        disable_hashcheck: None,
         name: "sf".into(),
         host: "example.org".into(),
         port: 22,

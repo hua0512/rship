@@ -228,6 +228,12 @@ impl S3Credentials {
 #[non_exhaustive]
 pub struct S3Config {
     pub remote_name: String,
+    pub directory_markers: bool,
+    pub list_url_encode: bool,
+    pub requester_pays: bool,
+    pub list_version: u8,
+    pub list_chunk: u32,
+
     pub provider: S3Provider,
     /// Target bucket name.
     pub bucket: String,
@@ -281,6 +287,27 @@ pub struct S3Config {
 }
 
 impl S3Config {
+    pub fn with_directory_markers(mut self, value: bool) -> Self {
+        self.directory_markers = value;
+        self
+    }
+    pub fn with_requester_pays(mut self, value: bool) -> Self {
+        self.requester_pays = value;
+        self
+    }
+    pub fn with_list_url_encode(mut self, value: bool) -> Self {
+        self.list_url_encode = value;
+        self
+    }
+    pub fn with_list_version(mut self, value: u8) -> Self {
+        self.list_version = value;
+        self
+    }
+    pub fn with_list_chunk(mut self, value: u32) -> Self {
+        self.list_chunk = value;
+        self
+    }
+
     pub fn new(
         remote_name: impl Into<String>,
         provider: S3Provider,
@@ -290,6 +317,12 @@ impl S3Config {
         let prof = provider.profile();
         Self {
             remote_name: remote_name.into(),
+            directory_markers: false,
+            list_url_encode: provider != S3Provider::DigitalOcean,
+            requester_pays: false,
+            list_version: if provider == S3Provider::Cos { 1 } else { 2 },
+            list_chunk: 1000,
+
             provider,
             bucket: bucket.into(),
             prefix: String::new(),

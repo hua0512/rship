@@ -22,6 +22,9 @@ pub const AZURITE_ENDPOINT: &str = "http://127.0.0.1:10000/devstoreaccount1";
 #[derive(Debug, Clone)]
 pub struct AzureBlobConfig {
     pub remote_name: String,
+    pub copy_cutoff: u64,
+    pub copy_concurrency: usize,
+
     pub account: String,
     pub container: String,
     pub prefix: String,
@@ -43,6 +46,15 @@ pub struct AzureBlobConfig {
 }
 
 impl AzureBlobConfig {
+    pub fn with_copy_cutoff(mut self, value: u64) -> Self {
+        self.copy_cutoff = value;
+        self
+    }
+    pub fn with_copy_concurrency(mut self, value: usize) -> Self {
+        self.copy_concurrency = value;
+        self
+    }
+
     pub fn new(
         remote_name: impl Into<String>,
         account: impl Into<String>,
@@ -51,6 +63,9 @@ impl AzureBlobConfig {
         let retry = RetryPolicyConfig::default();
         Self {
             remote_name: remote_name.into(),
+            copy_cutoff: 8 * 1024 * 1024,
+            copy_concurrency: 4,
+
             account: account.into(),
             container: container.into(),
             prefix: String::new(),
@@ -123,7 +138,7 @@ impl AzureBlobConfig {
 
     pub fn full_key(&self, rel: &str) -> String {
         // A leading slash in a listed raw key is object data (e.g. "p//x" under "p/").
-        self.normalized_prefix() + rel
+        self.normalized_prefix() + &crate::common::wire::Wire::Azure.encode(rel)
     }
 
     pub(crate) fn dir_marker_key(&self, rel: &str) -> String {

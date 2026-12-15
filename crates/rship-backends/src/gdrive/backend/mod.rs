@@ -1,6 +1,7 @@
 //! Production Google Drive v3 [`StorageBackend`] implementation.
 
 mod dir_cache;
+mod export;
 mod inventory;
 mod streams;
 mod transfer;
@@ -99,6 +100,14 @@ impl<'de> Deserialize<'de> for DriveFile {
 
 impl DriveFile {
     pub(crate) fn checksum_for(&self, kind: HashKind) -> Option<Checksum> {
+        if let Some(tag) = self
+            .md5_checksum
+            .as_deref()
+            .filter(|s| s.starts_with("export:"))
+        {
+            let c = crate::gdrive::changes::stored_checksum(tag);
+            return (c.kind == kind).then_some(c);
+        }
         let raw = match kind {
             HashKind::Md5 => self.md5_checksum.as_deref(),
             HashKind::Sha1 => self.sha1_checksum.as_deref(),
@@ -408,7 +417,11 @@ impl GdriveBackend {
             principal: self.inner.auth.principal().to_string(),
             corpus_id: self.inner.cfg.corpus_id().to_string(),
             root_id: self.inner.cfg.effective_root_id().to_string(),
-            view_flags,
+            view_flags: if self.inner.cfg.skip_gdocs {
+                view_flags
+            } else {
+                format!("{view_flags}|exports={}", self.inner.cfg.export_formats)
+            },
         }
     }
 
@@ -1237,6 +1250,9 @@ impl StorageBackend for GdriveBackend {
             };
             found.own_id().to_string()
         };
+        if let Some(f) = self.get_file_by_id(&file_id).await? {
+            f.protect_export()?;
+        }
         let drive_name = crate::gdrive::names::segment_to_drive_name(new_name)?;
         let updated = self.rename_node(&file_id, &drive_name).await?;
         let new_rel = match path.nfc_path.parent() {

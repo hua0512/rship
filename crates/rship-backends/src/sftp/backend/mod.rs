@@ -43,8 +43,7 @@ pub struct SftpBackend {
     inner: Arc<SftpInner>,
 }
 
-fn normalize_root_path(raw: &str) -> String {
-    let s = raw.trim();
+fn normalize_root_path(s: &str) -> String {
     if s.is_empty() || s == "~" || s == "~/" {
         return String::new();
     }
@@ -74,6 +73,31 @@ impl SftpBackend {
         })
     }
 
+    /// Native SFTP rename to a vacant path on the same endpoint. The journaled
+    /// transfer engine keeps its verified copy and delete protocol for Move.
+    pub async fn move_remote(&self, src: &BackendPath, dst: &BackendPath) -> Result<Entry> {
+        if src.nfc_path.is_root() || dst.nfc_path.is_root() {
+            return Err(Error::invalid_path("SFTP root move"));
+        }
+        if self.stat(dst).await?.is_some() {
+            return Err(Error::already_exists("SFTP rename target exists"));
+        }
+        self.ensure_parent_dirs(&dst.nfc_path).await?;
+        let mut conn = self.acquire_conn().await?;
+        conn.session()
+            .rename(
+                self.remote_path(src.raw_path())?,
+                self.remote_path(dst.raw_path())?,
+            )
+            .await
+            .map_err(|e| pool::map_sftp_err("rename", e))?;
+        conn.mark_healthy();
+        drop(conn);
+        self.forget_dir_chain(&src.nfc_path);
+        self.stat(dst)
+            .await?
+            .ok_or_else(|| Error::conflict("SFTP rename destination disappeared"))
+    }
     /// The server path of `rel`. A name holding `\` is listed under an encoded segment
     /// (see [`NameCodec::Posix`]); every operation addresses the server through here, which
     /// decodes it back to the exact name.
@@ -162,13 +186,11 @@ impl StorageBackend for SftpBackend {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities {
-            // SFTP v3 has no content-hash request (the `check-file` extension is rarely
-            // implemented, and running `sha256sum` over the SSH channel would be a separate
-            // exec privilege). So no hash is advertised, `compute_hash` returns `None`,
-            // `Entry::checksum` is always `None`, and uploads and downloads are UNVERIFIED end
-            // to end: only byte counts are enforced (strict upload length, exact download
-            // length, staging-file size on resume). Nothing here may claim otherwise.
-            hashes: vec![],
+            hashes: if self.inner.cfg.disable_hashcheck {
+                vec![]
+            } else {
+                vec![HashKind::Sha256, HashKind::Sha1, HashKind::Md5]
+            },
             mtime_granularity: Duration::from_secs(1),
             can_set_mtime: true,
             upload_topology: UploadTopology::Sequential,
@@ -187,7 +209,7 @@ impl StorageBackend for SftpBackend {
             supports_ordered_utf8_list: false,
             supports_conditional_write: false,
             supports_change_feed: false,
-            supports_server_side_copy: false,
+            supports_server_side_copy: self.inner.cfg.copy_is_hardlink,
             default_write_qps: None,
             io_profile: rship_core::types::IoProfile::NETWORK,
         }
@@ -226,9 +248,133 @@ impl StorageBackend for SftpBackend {
         self.delete_impl(path).await
     }
 
-    /// SFTP exposes no remote content hash; see [`Self::capabilities`].
-    async fn compute_hash(&self, _path: &BackendPath, _kind: HashKind) -> Result<Option<Checksum>> {
-        Ok(None)
+    async fn compute_hash(&self, path: &BackendPath, kind: HashKind) -> Result<Option<Checksum>> {
+        if self.inner.cfg.disable_hashcheck || path.nfc_path.is_root() {
+            return Ok(None);
+        }
+        let (tool, len) = match kind {
+            HashKind::Sha256 => ("sha256sum", 64),
+            HashKind::Sha1 => ("sha1sum", 40),
+            HashKind::Md5 => ("md5sum", 32),
+            _ => return Ok(None),
+        };
+        let remote = self.remote_path(path.raw_path())?;
+        // Only octal digits enter the shell. A sentinel preserves trailing line breaks
+        // across command substitution. Redirection avoids option and filename parsing.
+        use std::fmt::Write as _;
+        let mut octal = String::new();
+        for byte in remote.bytes() {
+            let _ = write!(octal, "\\{byte:03o}");
+        }
+        let command = format!("p=$(printf '{octal}x') && {tool} < \"${{p%x}}\"");
+        let mut conn = self.acquire_conn().await?;
+        let Ok(Some(out)) = tokio::time::timeout(
+            self.inner.cfg.io_timeout.min(Duration::from_secs(60)),
+            conn.checksum_output(command),
+        )
+        .await
+        else {
+            return Ok(None);
+        };
+        conn.mark_healthy();
+        let Some(value) = std::str::from_utf8(&out)
+            .ok()
+            .and_then(|s| s.trim_end().strip_suffix("  -"))
+        else {
+            return Ok(None);
+        };
+        Ok(
+            (value.len() == len && value.bytes().all(|b| b.is_ascii_hexdigit())).then(|| {
+                Checksum {
+                    kind,
+                    hex: value.to_ascii_lowercase(),
+                }
+            }),
+        )
+    }
+
+    fn can_server_side_copy_from(&self, endpoint: &str) -> bool {
+        self.inner.cfg.copy_is_hardlink && endpoint == self.endpoint_identity()
+    }
+    async fn server_side_copy(
+        &self,
+        endpoint: &str,
+        src: &BackendPath,
+        init: &UploadInit,
+    ) -> Result<Option<Entry>> {
+        if !self.can_server_side_copy_from(endpoint)
+            || src.nfc_path == init.dst_path
+            || matches!(
+                init.precondition,
+                rship_core::state::DstPrecondition::Existing { .. }
+            )
+        {
+            return Ok(None);
+        }
+        let dst = BackendPath::from_rel(init.dst_path.clone());
+        if self.stat(&dst).await?.is_some() {
+            return Ok(None);
+        }
+        let source = self
+            .stat(src)
+            .await?
+            .ok_or_else(|| Error::not_found("SFTP link source missing"))?;
+        if source.kind != rship_core::types::EntryKind::File
+            || source.size != init.total_size
+            || source.mtime_ns != init.src_mtime_ns
+        {
+            return Ok(None);
+        }
+        self.ensure_parent_dirs(&init.dst_path).await?;
+        let mut conn = self.acquire_conn().await?;
+        let result = conn
+            .session()
+            .hardlink(
+                self.remote_path(src.raw_path())?,
+                self.remote_path(dst.raw_path())?,
+            )
+            .await;
+        match result {
+            Ok(false) => {
+                conn.mark_healthy();
+                return Ok(None);
+            }
+            Err(russh_sftp::client::error::Error::Status(s))
+                if matches!(
+                    s.status_code,
+                    russh_sftp::protocol::StatusCode::OpUnsupported
+                        | russh_sftp::protocol::StatusCode::Failure
+                ) =>
+            {
+                conn.mark_healthy();
+                return Ok(None);
+            }
+            Err(e) => return Err(pool::map_sftp_err("hardlink", e)),
+            Ok(true) => conn.mark_healthy(),
+        }
+        drop(conn);
+        let entry = self
+            .stat(&dst)
+            .await?
+            .ok_or_else(|| Error::conflict("SFTP link disappeared"))?;
+        if entry.size != source.size || entry.mtime_ns != source.mtime_ns {
+            return Err(Error::source_mutated("SFTP link changed"));
+        }
+        Ok(Some(entry))
+    }
+
+    async fn rename(&self, path: &BackendPath, new_name: &str) -> Result<Entry> {
+        let parent = path
+            .nfc_path
+            .parent()
+            .ok_or_else(|| Error::invalid_path("cannot rename SFTP root"))?;
+        let rel = parent.join(new_name)?;
+        let raw = path
+            .raw_path()
+            .rsplit_once('/')
+            .map_or_else(|| new_name.to_string(), |(p, _)| format!("{p}/{new_name}"));
+        self.move_remote(path, &BackendPath::new(raw, rel, None))
+            .await
     }
 
     async fn open_read(&self, path: &BackendPath, range: Option<ByteRange>) -> Result<DataSource> {
@@ -287,6 +433,17 @@ mod tests {
         let mut cfg = SftpConfig::new("r", "host.test", "alice", SftpAuth::Password("pw".into()));
         cfg.root_path = root_path.to_string();
         SftpBackend::new(cfg).unwrap()
+    }
+
+    #[test]
+    fn sftp_root_preserves_leading_and_trailing_spaces() {
+        let root = make_backend_with_root(" backup ");
+        assert_eq!(root.remote_path("log ").unwrap(), " backup /log ");
+        assert_ne!(
+            root.endpoint_identity(),
+            make_backend_with_root("backup").endpoint_identity()
+        );
+        assert_eq!(make_backend_with_root(" ").remote_path("").unwrap(), " ");
     }
 
     #[test]

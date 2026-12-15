@@ -10,6 +10,7 @@ use crate::gcs::config::resolve_gcs_scope;
 
 #[derive(Clone)]
 pub struct ImportedRcloneGcs {
+    pub directory_markers: Option<bool>,
     pub name: String,
     pub client_id: Option<String>,
     pub client_secret: Option<String>,
@@ -170,6 +171,7 @@ pub fn parse_rclone_gcs_conf(content: &str) -> Result<RcloneGcsImportReport> {
         }
 
         report.remotes.push(ImportedRcloneGcs {
+            directory_markers: sec.get_bool("directory_markers").or(Some(false)),
             name,
             client_id,
             client_secret,

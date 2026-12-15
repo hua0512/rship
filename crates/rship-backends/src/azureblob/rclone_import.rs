@@ -9,6 +9,9 @@ use crate::azureblob::config::{
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ImportedRcloneAzureBlob {
+    pub copy_cutoff: Option<u64>,
+    pub copy_concurrency: Option<usize>,
+    pub chunk_size: Option<u64>,
     pub name: String,
     pub account: Option<String>,
     pub key: Option<String>,
@@ -250,6 +253,11 @@ pub fn parse_rclone_azureblob_conf(content: &str) -> Result<RcloneAzureBlobImpor
         }
 
         report.remotes.push(ImportedRcloneAzureBlob {
+            chunk_size: sec.get_size("chunk_size")?,
+            copy_cutoff: sec.get_size("copy_cutoff")?,
+            copy_concurrency: sec
+                .get_non_empty("copy_concurrency")
+                .and_then(|v| v.parse().ok()),
             name,
             account,
             key,

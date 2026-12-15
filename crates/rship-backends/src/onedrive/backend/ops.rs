@@ -93,7 +93,7 @@ impl OnedriveBackend {
                 self.item_path_url(&cur_rel, "children")
             };
             let payload = serde_json::json!({
-                "name": seg,
+                "name": crate::common::wire::Wire::OneDrive.encode(seg),
                 "folder": {},
                 "@microsoft.graph.conflictBehavior": "fail"
             });
@@ -552,7 +552,8 @@ impl OnedriveBackend {
             )));
         };
         let url = self.drive_item_url(remote_drive_id.as_deref(), &item.id, "");
-        let payload = serde_json::json!({ "name": new_name });
+        let payload =
+            serde_json::json!({ "name": crate::common::wire::Wire::OneDrive.encode(new_name) });
         let (_, _, body) = self
             .graph_request("rename", Method::PATCH, &url, Some(&payload), false)
             .await?;
@@ -738,7 +739,7 @@ impl OnedriveBackend {
                 "driveId": drive_id,
                 "id": parent_id
             },
-            "name": dst_name
+            "name": crate::common::wire::Wire::OneDrive.encode(dst_name)
         });
 
         // `items.copy` is not idempotent: a replay after a lost 202 gets 409

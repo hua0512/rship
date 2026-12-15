@@ -4919,7 +4919,7 @@ async fn tier2_dropbox_api_path_preserves_leading_and_trailing_spaces() {
     {
         let mut st = state.lock().unwrap();
         st.put_folder("/ root ");
-        st.put_file("/ root / lead ", b"spaced".to_vec());
+        st.put_file("/ root / lead␠", b"spaced".to_vec());
     }
     let srv = start_mock_dbx(state).await;
     let client = dropbox_client_for(&srv, Some("/ root "));
@@ -4939,11 +4939,11 @@ async fn tier2_dropbox_api_path_preserves_leading_and_trailing_spaces() {
     let reqs = srv.requests();
     assert!(reqs.iter().any(|r| {
         r.path == "/api/2/files/get_metadata"
-            && r.body_json().is_ok_and(|j| j["path"] == "/ root / lead ")
+            && r.body_json().is_ok_and(|j| j["path"] == "/ root / lead␠")
     }));
     assert!(reqs.iter().any(|r| {
         r.path == "/content/2/files/download"
-            && dropbox_api_arg_json(r).is_some_and(|j| j["path"] == "/ root / lead ")
+            && dropbox_api_arg_json(r).is_some_and(|j| j["path"] == "/ root / lead␠")
     }));
 }
 

@@ -126,7 +126,10 @@ async fn s3_contract_missing_bucket_is_not_found_from_the_call() {
 #[tokio::test]
 async fn s3_contract_dir_delete_is_non_recursive() {
     let srv = MockS3Server::start("c2-bucket", "us-east-1").await;
-    let b = backend(srv.config(S3Provider::Aws, "c2-bucket", "us-east-1"));
+    let b = backend(
+        srv.config(S3Provider::Aws, "c2-bucket", "us-east-1")
+            .with_directory_markers(true),
+    );
     let clock: Arc<dyn Clock> = SystemClock::shared();
     assert_dir_delete_is_non_recursive(b.clone() as Arc<dyn StorageBackend>, clock).await;
 
@@ -621,7 +624,10 @@ async fn s3_split_listing_stops_dispatching_after_failed_first_wave() {
 #[tokio::test]
 async fn s3_mkdir_preserves_nonempty_trailing_slash_keys() {
     let srv = MockS3Server::start("dirs", "us-east-1").await;
-    let b = backend(srv.config(S3Provider::Aws, "dirs", "us-east-1"));
+    let b = backend(
+        srv.config(S3Provider::Aws, "dirs", "us-east-1")
+            .with_directory_markers(true),
+    );
     seed(&srv, "file/", b"keep");
     assert!(b.mkdir(&RelPath::parse("file").unwrap()).await.is_err());
     assert_eq!(srv.state.lock().unwrap().objects["file/"].data, b"keep");
@@ -633,7 +639,10 @@ async fn s3_mkdir_preserves_nonempty_trailing_slash_keys() {
 #[tokio::test]
 async fn s3_dir_cleanup_only_deletes_a_verified_marker() {
     let srv = MockS3Server::start("dirs", "us-east-1").await;
-    let b = backend(srv.config(S3Provider::Aws, "dirs", "us-east-1"));
+    let b = backend(
+        srv.config(S3Provider::Aws, "dirs", "us-east-1")
+            .with_directory_markers(true),
+    );
     seed(&srv, "file/", b"keep");
     let path = BackendPath::from_rel(RelPath::parse("file").unwrap());
     for candidate in [
@@ -669,7 +678,10 @@ async fn s3_dir_cleanup_only_deletes_a_verified_marker() {
 #[tokio::test]
 async fn s3_dir_cleanup_preserves_a_replaced_marker() {
     let srv = MockS3Server::start("dirs", "us-east-1").await;
-    let b = backend(srv.config(S3Provider::Aws, "dirs", "us-east-1"));
+    let b = backend(
+        srv.config(S3Provider::Aws, "dirs", "us-east-1")
+            .with_directory_markers(true),
+    );
     let dir =
         BackendPath::from_rel(RelPath::parse("dir").unwrap()).with_kind(Some(EntryKind::Directory));
     b.mkdir(&dir.nfc_path).await.unwrap();
@@ -687,4 +699,97 @@ async fn s3_dir_cleanup_preserves_a_replaced_marker() {
         ErrorKind::PreconditionFailed
     );
     assert_eq!(srv.state.lock().unwrap().objects["dir/"].data, b"new");
+}
+
+#[tokio::test]
+async fn parity_implicit_directory_is_virtual() {
+    let srv = MockS3Server::start("dirs", "us-east-1").await;
+    let b = backend(srv.config(S3Provider::Aws, "dirs", "us-east-1"));
+    let state = &srv.state;
+    b.mkdir(&RelPath::parse("empty").unwrap()).await.unwrap();
+    assert!(!state.lock().unwrap().objects.contains_key("empty/"));
+}
+
+#[tokio::test]
+async fn parity_legacy_list_pagination_and_backslash() {
+    let srv = MockS3Server::start("legacy", "us-east-1").await;
+    let b = backend(
+        srv.config(S3Provider::Generic, "legacy", "us-east-1")
+            .with_list_url_encode(false)
+            .with_requester_pays(true)
+            .with_list_version(1)
+            .with_list_chunk(1),
+    );
+    for name in ["a", "b", r"c\d"] {
+        seed(&srv, name, b"abc")
+    }
+    let entries = collect(&b, "").await.unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[2].nfc_path.as_str(), "c＼d");
+    assert_eq!(b.ordered_wire_path(entries[2].raw_path()), r"c\d");
+    let path = BackendPath::from_entry(&entries[2]);
+    assert_eq!(b.stat(&path).await.unwrap().unwrap().size, 3);
+    assert_eq!(
+        srv.state.lock().unwrap().counters.list_requests,
+        vec![(true, 1); 3]
+    );
+    assert_eq!(
+        srv.state.lock().unwrap().counters.unencoded_requester_lists,
+        3
+    );
+}
+
+#[tokio::test]
+async fn parity_upload_creates_enabled_parent_markers() {
+    let srv = MockS3Server::start("dirs", "us-east-1").await;
+    let b = backend(
+        srv.config(S3Provider::Aws, "dirs", "us-east-1")
+            .with_directory_markers(true),
+    );
+    let state = &srv.state;
+    let init = rship_core::backend::UploadInit {
+        op_id: "nested".into(),
+        dst_path: RelPath::parse("one/two/file").unwrap(),
+        existing_node_id: None,
+        pregenerated_id: None,
+        total_size: 3,
+        src_mtime_ns: 1_700_000_000_000_000_000,
+        planned_chunk_size: 4096,
+        checksums: vec![],
+        precondition: rship_core::state::DstPrecondition::Absent,
+        src_etag: None,
+    };
+    b.put_single_shot(
+        &init,
+        Box::pin(futures::stream::once(async {
+            Ok(bytes::Bytes::from_static(b"abc"))
+        })),
+    )
+    .await
+    .unwrap();
+    for dir in ["one/", "one/two/"] {
+        assert!(state.lock().unwrap().objects.contains_key(dir), "{dir}");
+    }
+}
+
+#[tokio::test]
+async fn stat_finds_child_behind_nonempty_marker_with_tiny_pages() {
+    let srv = MockS3Server::start("s3test", "us-east-1").await;
+    seed(&srv, "x/", b"payload");
+    seed(&srv, "x/child", b"keep");
+    for limit in [2, 1] {
+        let b = backend(
+            srv.config(S3Provider::Aws, "s3test", "us-east-1")
+                .with_list_chunk(limit),
+        );
+        let res = b
+            .stat(&BackendPath::from_rel(RelPath::parse("x").unwrap()))
+            .await;
+        assert!(res.unwrap().is_some_and(|e| e.kind == EntryKind::Directory));
+        let page = b
+            .list_ordered_page(&RelPath::root(), None, None, 100)
+            .await
+            .unwrap();
+        assert_eq!(page.is_truncated, limit == 1);
+    }
 }

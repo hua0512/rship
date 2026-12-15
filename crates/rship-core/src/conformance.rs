@@ -691,6 +691,26 @@ async fn test_special_filenames_roundtrip(
         names.push("query?a=1&b=2<tag>.txt");
     }
 
+    if kind != "sftp" || !cfg!(windows) {
+        names.extend([
+            "tail.",
+            "tail．",
+            "space ",
+            "space␠",
+            "quote‛␠",
+            "~tilde",
+            "～tilde",
+        ]);
+    }
+    if matches!(kind, "onedrive" | "local") {
+        names.extend(["a:b?<>|*", "a：b？＜＞｜＊", "NUL.txt"]);
+    }
+    if matches!(
+        kind,
+        "gcs" | "azureblob" | "onedrive" | "local" | "gdrive" | "s3"
+    ) {
+        names.extend(["a\r\nb", "a␍␊b"]);
+    }
     let mtime = clock.now_unix_nanos();
     let mut created = Vec::new();
     for (idx, name) in names.iter().enumerate() {

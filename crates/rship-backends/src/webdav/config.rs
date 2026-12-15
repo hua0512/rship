@@ -28,6 +28,8 @@ pub enum WebdavVendor {
     Alist,
     Synology,
     Infinicloud,
+    #[serde(rename = "sharepoint-ntlm")]
+    SharepointNtlm,
     #[default]
     Generic,
 }
@@ -39,6 +41,7 @@ impl WebdavVendor {
             "owncloud" => Some(Self::Owncloud),
             "alist" | "openlist" => Some(Self::Alist),
             "synology" => Some(Self::Synology),
+            "sharepoint-ntlm" => Some(Self::SharepointNtlm),
             "infinicloud" => Some(Self::Infinicloud),
             "other" | "generic" | "" => Some(Self::Generic),
             _ => None,
@@ -52,6 +55,7 @@ impl WebdavVendor {
             Self::Alist => "alist",
             Self::Synology => "synology",
             Self::Infinicloud => "infinicloud",
+            Self::SharepointNtlm => "sharepoint-ntlm",
             Self::Generic => "generic",
         }
     }
@@ -211,7 +215,7 @@ impl WebdavConfig {
 
     /// Resolve the Nextcloud/OwnCloud/oCIS v2 chunked upload base URL if chunking is supported.
     pub fn resolve_chunked_upload_root(&self) -> Option<String> {
-        if !self.vendor.supports_chunked_v2() {
+        if self.default_chunk_size == Some(0) || !self.vendor.supports_chunked_v2() {
             return None;
         }
         if let Some(custom) = &self.chunked_upload_root {

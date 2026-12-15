@@ -276,7 +276,12 @@ impl GdriveBackend {
             };
             report.pages_processed += 1;
             let mut needs_resync = false;
-            for raw in page.changes {
+            for mut raw in page.changes {
+                if !raw.removed
+                    && let Some(f) = &mut raw.file
+                {
+                    self.project_export(f).await?;
+                }
                 let ch = match self.classify_change(raw) {
                     ChangeKind::File(ch) => ch,
                     ChangeKind::Ignore => continue,
@@ -818,7 +823,7 @@ impl ChangePlanner<'_> {
             if identity_changed {
                 backend.invalidate_dir_cache_for_id(&file.id);
             }
-        } else if file.mime_type != SHORTCUT_MIME {
+        } else if file.mime_type != SHORTCUT_MIME && file.mime_type != "rship/export" {
             backend.record_regular_file(&file.id);
         }
         let moved_in = is_dir && was_known.is_none();

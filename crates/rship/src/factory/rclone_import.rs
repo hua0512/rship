@@ -172,6 +172,11 @@ impl RcloneImport<'_> {
                 gd.service_account_file.is_some() || gd.service_account_credentials.is_some()
             );
             let cfg = crate::config::GdriveRemoteConfig {
+                upload_cutoff: gd.upload_cutoff,
+                chunk_size: gd.chunk_size,
+                skip_gdocs: gd.skip_gdocs,
+                export_formats: gd.export_formats,
+
                 client_id: gd.client_id,
                 client_secret: gd.client_secret,
                 root_folder_id: gd.root_folder_id,
@@ -202,6 +207,15 @@ impl RcloneImport<'_> {
                 s3.provider.as_str()
             );
             let cfg = crate::config::S3RemoteConfig {
+                copy_cutoff: s3.copy_cutoff,
+                upload_cutoff: s3.upload_cutoff,
+                chunk_size: s3.chunk_size,
+                directory_markers: s3.directory_markers,
+                list_url_encode: s3.list_url_encode,
+                requester_pays: s3.requester_pays,
+                list_version: s3.list_version,
+                list_chunk: s3.list_chunk,
+
                 provider: s3.provider.as_str().to_string(),
                 region: s3.region,
                 endpoint: s3.endpoint,
@@ -278,6 +292,7 @@ impl RcloneImport<'_> {
             );
             let cfg = crate::config::WebdavRemoteConfig {
                 url: dav.url,
+                nextcloud_chunk_size: dav.nextcloud_chunk_size,
                 vendor: Some(dav.vendor.as_str().to_string()),
                 username: dav.user,
                 password: dav.pass,
@@ -303,6 +318,9 @@ impl RcloneImport<'_> {
                 sf.name, sf.user, sf.host, sf.port
             );
             let cfg = crate::config::SftpRemoteConfig {
+                copy_is_hardlink: sf.copy_is_hardlink,
+                disable_hashcheck: sf.disable_hashcheck,
+
                 host: sf.host,
                 port: Some(sf.port),
                 user: sf.user,
@@ -347,6 +365,11 @@ impl RcloneImport<'_> {
                 dbx.token.is_some()
             );
             let cfg = crate::config::DropboxRemoteConfig {
+                chunk_size: dbx.chunk_size,
+                batch_mode: dbx.batch_mode,
+                batch_size: dbx.batch_size,
+                batch_timeout_ms: dbx.batch_timeout_ms,
+
                 client_id: dbx.client_id,
                 client_secret: dbx.client_secret,
                 root_namespace: dbx.root_namespace,
@@ -399,6 +422,8 @@ impl RcloneImport<'_> {
             }
             let desc = format!("gcs remote `{}`", gcs.name);
             let cfg = crate::config::GcsRemoteConfig {
+                directory_markers: gcs.directory_markers,
+
                 project_number: gcs.project_number,
                 user_project: gcs.user_project,
                 storage_class: gcs.storage_class,
@@ -426,6 +451,10 @@ impl RcloneImport<'_> {
         for az in rep.remotes {
             let desc = format!("azureblob remote `{}`", az.name);
             let cfg = crate::config::AzureblobRemoteConfig {
+                chunk_size: az.chunk_size,
+                copy_cutoff: az.copy_cutoff,
+                copy_concurrency: az.copy_concurrency,
+
                 account: az.account,
                 container: az.container,
                 key: az.key,
@@ -507,6 +536,155 @@ mod tests {
         assert!(matches!(err.kind, ErrorKind::Protocol | ErrorKind::Config));
     }
 
+    #[cfg(all(
+        feature = "s3",
+        feature = "gcs",
+        feature = "gdrive",
+        feature = "sftp",
+        feature = "azureblob",
+        feature = "dropbox",
+        feature = "webdav"
+    ))]
+    #[test]
+    fn parity_import_options_and_legacy_marker_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(tmp.path().join("config.toml"), tmp.path().join("state"));
+        let mut app = AppConfig::new();
+        import_rclone_conf(
+            &mut app,
+            r#"
+[ceph]
+type=s3
+provider=Ceph
+requester_pays=true
+list_chunk=23
+chunk_size=12Mi
+upload_cutoff=64M
+copy_cutoff=5GiB
+[obs]
+type=s3
+provider=HuaweiOBS
+directory_markers=true
+list_version=2
+[gcs]
+type=google cloud storage
+anonymous=true
+[docs]
+type=drive
+export_formats=pdf,docx
+skip_gdocs=true
+chunk_size=512K
+[ssh]
+type=sftp
+host=host
+user=u
+copy_is_hardlink=true
+[az]
+type=azureblob
+account=example
+anonymous=true
+copy_cutoff=12Mi
+copy_concurrency=3
+[db]
+type=dropbox
+batch_timeout=75ms
+batch_size=7
+[dav]
+type=webdav
+url=https://example.org
+vendor=sharepoint-ntlm
+"#,
+            &paths,
+            true,
+            false,
+        )
+        .unwrap();
+        let text = toml::to_string(&app).unwrap();
+        let app: AppConfig = toml::from_str(&text).unwrap();
+        let RemoteConfig::S3(s) = &app.remotes["ceph"] else {
+            panic!()
+        };
+        assert_eq!(
+            (
+                s.force_path_style,
+                s.list_version,
+                s.list_chunk,
+                s.directory_markers
+            ),
+            (Some(true), Some(1), Some(23), Some(false))
+        );
+        assert_eq!(
+            (s.requester_pays, s.list_url_encode),
+            (Some(true), Some(false))
+        );
+        assert_eq!(
+            (s.chunk_size, s.upload_cutoff, s.copy_cutoff),
+            (Some(12 << 20), Some(64 << 20), Some(5 << 30))
+        );
+        let RemoteConfig::S3(s) = &app.remotes["obs"] else {
+            panic!()
+        };
+        assert_eq!(
+            (s.force_path_style, s.list_version, s.directory_markers),
+            (Some(false), Some(2), Some(true))
+        );
+        let RemoteConfig::Gcs(gc) = &app.remotes["gcs"] else {
+            panic!()
+        };
+        assert_eq!(gc.directory_markers, Some(false));
+        let RemoteConfig::Gdrive(g) = &app.remotes["docs"] else {
+            panic!()
+        };
+        assert_eq!(
+            (g.skip_gdocs, g.export_formats.as_deref(), g.chunk_size),
+            (Some(true), Some("pdf,docx"), Some(512 << 10))
+        );
+        let RemoteConfig::Sftp(sf) = &app.remotes["ssh"] else {
+            panic!()
+        };
+        assert_eq!(
+            (sf.copy_is_hardlink, sf.disable_hashcheck),
+            (Some(true), Some(false))
+        );
+        let RemoteConfig::Azureblob(az) = &app.remotes["az"] else {
+            panic!()
+        };
+        assert_eq!(
+            (az.copy_cutoff, az.copy_concurrency),
+            (Some(12 << 20), Some(3))
+        );
+        let RemoteConfig::Dropbox(db) = &app.remotes["db"] else {
+            panic!()
+        };
+        assert_eq!(
+            (db.batch_mode.as_deref(), db.batch_size, db.batch_timeout_ms),
+            (Some("sync"), Some(7), Some(75))
+        );
+        let RemoteConfig::Webdav(dav) = &app.remotes["dav"] else {
+            panic!()
+        };
+        assert_eq!(dav.vendor.as_deref(), Some("sharepoint-ntlm"));
+        assert_eq!(
+            toml::from_str::<crate::config::GcsRemoteConfig>("")
+                .unwrap()
+                .directory_markers,
+            None
+        );
+        assert_eq!(
+            toml::from_str::<crate::config::S3RemoteConfig>("provider='aws'")
+                .unwrap()
+                .directory_markers,
+            None
+        );
+        assert_eq!(
+            crate::config::GcsRemoteConfig::new().directory_markers,
+            Some(false)
+        );
+        assert_eq!(
+            crate::config::S3RemoteConfig::new("aws").directory_markers,
+            Some(false)
+        );
+    }
     #[cfg(feature = "s3")]
     #[test]
     fn imports_s3_sse_kms_profile_and_disable_checksum() {
@@ -737,6 +915,7 @@ shared_folders = true
 type = webdav
 url = https://dav.example.com/root
 vendor = nextcloud
+nextcloud_chunk_size = 8MiB
 headers = X-Custom,"a, b",X-Two,val2
 bearer_token_command = /usr/local/bin/get-token --scope dav
 "#;
@@ -751,6 +930,7 @@ bearer_token_command = /usr/local/bin/get-token --scope dav
 
         match cfg.remotes.get("dav_hdrs") {
             Some(RemoteConfig::Webdav(w)) => {
+                assert_eq!(w.nextcloud_chunk_size, Some(8 * 1024 * 1024));
                 assert_eq!(
                     w.headers,
                     vec![

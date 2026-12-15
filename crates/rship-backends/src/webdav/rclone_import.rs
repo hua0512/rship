@@ -8,6 +8,7 @@ use crate::webdav::config::WebdavVendor;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ImportedWebdavRemote {
+    pub nextcloud_chunk_size: Option<u64>,
     pub name: String,
     pub url: String,
     pub vendor: WebdavVendor,
@@ -210,6 +211,7 @@ pub fn try_parse_rclone_webdav_conf(raw: &str) -> Result<RcloneWebdavImportRepor
             None => Vec::new(),
         };
         report.remotes.push(ImportedWebdavRemote {
+            nextcloud_chunk_size: sec.get_size("nextcloud_chunk_size")?,
             name,
             url,
             vendor,

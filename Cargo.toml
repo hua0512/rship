@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
@@ -79,12 +79,12 @@ windows-sys = { version = "0.101", features = [
 ] }
 zeroize = "1.9"
 
-rship-core = { version = "0.1.2", path = "crates/rship-core" }
-rship-crypto = { version = "0.1.2", path = "crates/rship-crypto" }
-rship-state = { version = "0.1.2", path = "crates/rship-state" }
-rship-transport = { version = "0.1.2", path = "crates/rship-transport" }
-rship-backends = { version = "0.1.2", path = "crates/rship-backends", default-features = false }
-rship = { version = "0.1.2", path = "crates/rship", default-features = false }
+rship-core = { version = "0.1.3", path = "crates/rship-core" }
+rship-crypto = { version = "0.1.3", path = "crates/rship-crypto" }
+rship-state = { version = "0.1.3", path = "crates/rship-state" }
+rship-transport = { version = "0.1.3", path = "crates/rship-transport" }
+rship-backends = { version = "0.1.3", path = "crates/rship-backends", default-features = false }
+rship = { version = "0.1.3", path = "crates/rship", default-features = false }
 
 [workspace.lints.clippy]
 dbg_macro = "warn"

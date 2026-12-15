@@ -84,7 +84,9 @@ impl GdriveBackend {
         if shortcut.trashed {
             return Ok(());
         }
+        shortcut.protect_export()?;
         if shortcut.mime_type != SHORTCUT_MIME
+            || shortcut.shortcut_details.is_none()
             || !super::tree::drive_name_matches(&shortcut.name, &replacement.name)
             || !shortcut
                 .parents
@@ -149,6 +151,27 @@ impl GdriveBackend {
                 "cannot open directory `{}` for reading",
                 path.nfc_path
             )));
+        }
+        if let Some(tag) = entry
+            .etag
+            .as_deref()
+            .and_then(|v| v.strip_prefix("export:"))
+        {
+            use sha2::{Digest, Sha256};
+            let mut parts = tag.split(':');
+            let (Some(ext), Some(id), Some(hash), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                return Err(Error::protocol("invalid export identity"));
+            };
+            let bytes = self.export_bytes(id, ext).await?;
+            if entry.size != bytes.len() as u64 || hex::encode(Sha256::digest(&bytes)) != hash {
+                return Err(Error::source_mutated("Drive export changed since listing"));
+            }
+            return Ok(DataSource::SequentialStream {
+                total_len: Some(entry.size),
+                stream: Box::pin(futures::stream::once(async move { Ok(bytes) })),
+            });
         }
         let mut expected_md5 = entry
             .checksum
@@ -1186,6 +1209,13 @@ impl GdriveBackend {
         if !self.can_server_side_copy_from(src_endpoint) {
             return Ok(None);
         }
+        if init
+            .src_etag
+            .as_deref()
+            .is_some_and(|s| s.starts_with("export:"))
+        {
+            return Ok(None);
+        }
         let src_file_id = match &src_path.node_id {
             Some(nid) => {
                 let mut cur_id = nid.0.clone();
@@ -1279,7 +1309,9 @@ impl GdriveBackend {
                         }
                         target.id
                     } else {
-                        self.record_regular_file(&f.id);
+                        if f.mime_type != "rship/export" {
+                            self.record_regular_file(&f.id);
+                        }
                         f.id
                     }
                 }

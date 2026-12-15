@@ -276,7 +276,7 @@ async fn gdrive_folder_delete_refuses_folders_whose_children_the_listing_hides()
             },
         ],
     );
-    let backend = srv.backend("gd-hidden-children");
+    let backend = srv.configured(srv.config("gd-hidden-children").with_skip_gdocs(true));
 
     for (dir, hidden_child) in [
         ("Docs", "plan"),
@@ -324,7 +324,8 @@ async fn gdrive_move_with_delete_empty_src_dirs_keeps_folders_holding_google_doc
             mock_file("empty", "Empty", FOLDER_MIME, "projects"),
         ],
     );
-    let gdrive: Arc<dyn StorageBackend> = Arc::new(srv.backend("gd-move"));
+    let gdrive: Arc<dyn StorageBackend> =
+        Arc::new(srv.configured(srv.config("gd-move").with_skip_gdocs(true)));
     let tmp = tempfile::TempDir::new().unwrap();
     let local: Arc<dyn StorageBackend> =
         Arc::new(rship_backends::local::LocalBackend::new("local", tmp.path()).unwrap());
@@ -1256,7 +1257,7 @@ async fn gdrive_requires_a_valid_file_size_in_stat_read_and_listing() {
     use futures::TryStreamExt;
     use serde_json::json;
     let srv = MockGdriveServer::start().await;
-    let backend = srv.backend("gd-size");
+    let backend = srv.configured(srv.config("gd-size").with_skip_gdocs(true));
     let faults = srv.fault_injector();
     let path = BackendPath::new(
         "unknown",
@@ -1305,4 +1306,230 @@ async fn gdrive_requires_a_valid_file_size_in_stat_read_and_listing() {
     let doc = json!({"id":"f","name":"unknown","mimeType":"application/vnd.google-apps.document"});
     faults.push("files.get", reply(doc));
     assert!(backend.stat(&path).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn parity_workspace_exports() {
+    let srv = MockGdriveServer::start().await;
+    insert_files(
+        &srv,
+        [mock_file(
+            "doc",
+            "Report",
+            "application/vnd.google-apps.document",
+            "root",
+        )],
+    );
+    let b = srv.backend("exports");
+    let listing = collect_listing(&b, "", &ListOptions::new()).await.unwrap();
+    assert_eq!(paths(&listing), ["Report.docx"]);
+    let path = BackendPath::from_rel(RelPath::parse("Report.docx").unwrap());
+    let e = b.stat(&path).await.unwrap().unwrap();
+    assert_eq!(e.size, 8);
+    assert!(b.delete(&path).await.is_err());
+    assert!(is_live(&srv, "doc"));
+}
+
+#[tokio::test]
+async fn parity_workspace_sqlite_shortcuts_delta_and_safe_move() {
+    let srv = MockGdriveServer::start().await;
+    let mut doc = mock_file("doc", "Report", GDOC, "root");
+    insert_files(
+        &srv,
+        [doc.clone(), shortcut("alias", "Alias", "root", "doc", GDOC)],
+    );
+    srv.state.lock().unwrap().start_page_token = "before".into();
+    let (b, _actor) = cached_backend(&srv, "export-cache", "root");
+    assert!(b.bootstrap_inventory().await.unwrap().bootstrapped);
+    let before = b
+        .project_cached_entries(&RelPath::root(), true)
+        .await
+        .unwrap();
+    assert_eq!(before.len(), 2);
+    for e in before {
+        assert_eq!(e.size, 8);
+        let path = BackendPath::from_entry(&e);
+        let source = b.open_read_entry(&e, &path, None).await.unwrap();
+        let rship_core::source::DataSource::SequentialStream { mut stream, .. } = source else {
+            panic!("expected export")
+        };
+        assert_eq!(stream.next().await.unwrap().unwrap().as_ref(), b"exported");
+        assert!(b.delete(&path).await.is_err());
+    }
+    doc.name = "Updated".into();
+    insert_files(&srv, [doc.clone()]);
+    srv.state.lock().unwrap().changes_by_token.insert(
+        "before".into(),
+        MockChangePage {
+            items: vec![MockChangeItem {
+                file_id: "doc".into(),
+                file: Some(doc),
+                removed: false,
+            }],
+            next_page_token: None,
+            new_start_page_token: Some("after".into()),
+        },
+    );
+    b.sync_changes().await.unwrap();
+    let entries = b
+        .project_cached_entries(&RelPath::root(), true)
+        .await
+        .unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.nfc_path.as_str() == "Updated.docx" && e.size == 8)
+    );
+    for mode in [JobMode::Copy, JobMode::Sync, JobMode::Move] {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = TransferEngine::new(
+            Arc::new(srv.backend("exports")),
+            Arc::new(rship_backends::local::LocalBackend::new("local", tmp.path()).unwrap()),
+            Arc::new(StateActor::open_in_memory().unwrap()),
+            BufferPool::new(1024 * 1024, 256 * 1024).unwrap(),
+            SystemClock::shared(),
+            CancelFlag::new(),
+        );
+        let report = engine
+            .run(
+                &EngineConfig::new("exports", mode, "drive", "local"),
+                Arc::new(SqliteSyncIndex::open_in_memory().unwrap()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            report.errors.is_empty(),
+            mode != JobMode::Move,
+            "{report:?}"
+        );
+        assert_eq!(
+            std::fs::read(tmp.path().join("Updated.docx")).unwrap(),
+            b"exported"
+        );
+        assert!(is_live(&srv, "doc") && is_live(&srv, "alias"));
+    }
+}
+#[tokio::test]
+async fn parity_workspace_override_collision_and_empty_response() {
+    let srv = MockGdriveServer::start().await;
+    insert_files(&srv, [mock_file("pdf-doc", "Report", GDOC, "root")]);
+    let b = srv.configured(srv.config("formats").with_export_formats("pdf".into()));
+    let path = BackendPath::from_rel(RelPath::parse("Report.pdf").unwrap());
+    assert_eq!(b.stat(&path).await.unwrap().unwrap().size, 3);
+    insert_files(&srv, [mock_file("pdf", "Report.pdf", BIN, "root")]);
+    assert!(b.stat(&path).await.is_err());
+    insert_files(&srv, [mock_file("empty-doc", "Empty", GDOC, "root")]);
+    assert!(
+        collect_listing(&b, "", &ListOptions::recursive())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn parity_workspace_default_mime_and_skip() {
+    let srv = MockGdriveServer::start().await;
+    let b = srv.backend("defaults");
+    for (id, kind, ext, expected) in [
+        ("sheet", "spreadsheet", "xlsx", "sheet"),
+        ("slides", "presentation", "pptx", "slides"),
+        ("drawing", "drawing", "svg", "drawing"),
+    ] {
+        insert_files(
+            &srv,
+            [mock_file(
+                &format!("{id}-native"),
+                id,
+                &format!("application/vnd.google-apps.{kind}"),
+                "root",
+            )],
+        );
+        let path = BackendPath::from_rel(RelPath::parse(&format!("{id}.{ext}")).unwrap());
+        let rship_core::source::DataSource::SequentialStream { mut stream, .. } =
+            b.open_read(&path, None).await.unwrap()
+        else {
+            panic!("expected export")
+        };
+        assert_eq!(
+            stream.next().await.unwrap().unwrap().as_ref(),
+            expected.as_bytes()
+        );
+    }
+    let skip = srv.configured(srv.config("skip").with_skip_gdocs(true));
+    assert!(
+        collect_listing(&skip, "", &ListOptions::recursive())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn stat_skips_unrelated_native_export() {
+    let srv = MockGdriveServer::start().await;
+    insert_files(
+        &srv,
+        [
+            mock_file("empty-doc", "Budget", GDOC, "root"),
+            mock_file("bin", "Budget.xlsx", BIN, "root"),
+        ],
+    );
+    let b = srv.backend("rereview");
+    let res = b
+        .stat(&BackendPath::from_rel(
+            RelPath::parse("Budget.xlsx").unwrap(),
+        ))
+        .await;
+    assert_eq!(res.unwrap().unwrap().node_id.unwrap().0, "bin");
+    assert_eq!(srv.state.lock().unwrap().counters.export_calls, 0);
+}
+
+#[tokio::test]
+async fn cached_export_shortcut_is_read_only_after_restart() {
+    let srv = MockGdriveServer::start().await;
+    insert_files(
+        &srv,
+        [
+            mock_file("doc", "Secret", GDOC, "root"),
+            shortcut("alias", "Alias", "root", "doc", GDOC),
+        ],
+    );
+    srv.state.lock().unwrap().start_page_token = "before".into();
+    let (b, actor) = cached_backend(&srv, "export-cache", "root");
+    assert!(b.bootstrap_inventory().await.unwrap().bootstrapped);
+    drop(b);
+    let b = GdriveBackend::new(
+        srv.config("export-cache")
+            .with_root_folder_id("root")
+            .with_metadata_cache(MetadataCacheMode::Full),
+        HttpTransport::new(TransportConfig::default()).unwrap(),
+        Arc::new(StaticBearerAuth::new("alice", "tok")),
+        Some(actor.clone()),
+        Some(actor.clone()),
+        None,
+    );
+    let entries = b
+        .project_cached_entries(&RelPath::root(), true)
+        .await
+        .unwrap();
+    let alias = entries
+        .iter()
+        .find(|e| e.nfc_path.as_str() == "Alias.docx")
+        .unwrap();
+    let mut init = single_shot(
+        "Alias.docx",
+        b"data-source",
+        DstPrecondition::Existing {
+            node_id: alias.node_id.clone(),
+            etag: alias.etag.clone(),
+            size: alias.size,
+            mtime_ns: alias.mtime_ns,
+        },
+    );
+    init.existing_node_id = alias.node_id.clone();
+    let result = b.put_single_shot(&init, body(b"data-source")).await;
+    assert!(is_live(&srv, "alias"));
+    assert!(is_live(&srv, "doc"));
+    assert_eq!(result.unwrap_err().kind, rship_core::ErrorKind::Conflict);
+    assert_eq!(srv.state.lock().unwrap().counters.multipart_post, 0);
 }

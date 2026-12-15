@@ -1420,3 +1420,22 @@ async fn webdav_c3_generic_vendor_sends_no_checksum_headers_and_stays_unverified
         "no OC-Checksum for generic servers"
     );
 }
+
+#[tokio::test]
+async fn parity_zero_nextcloud_chunk_size_disables_sessions() {
+    let mut cfg = make_nextcloud_config("localhost:12345", "chunk-size");
+    for size in [0, 8388608] {
+        cfg.default_chunk_size = Some(size);
+        cfg.single_shot_max_bytes = Some(size);
+        let b = WebdavBackend::new(
+            cfg.clone(),
+            HttpTransport::new(TransportConfig::default()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            b.capabilities().single_shot_max_bytes,
+            if size == 0 { u64::MAX } else { size }
+        );
+        assert_ne!(b.capabilities().default_chunk_size, 0);
+    }
+}

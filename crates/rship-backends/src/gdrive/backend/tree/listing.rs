@@ -765,7 +765,7 @@ impl LiveWalk {
             if self.bounds.prunes(&slot.nfc) {
                 return Ok(());
             }
-        } else {
+        } else if file.mime_type != "rship/export" {
             self.backend.record_regular_file(&file.id);
         }
         let entry = self

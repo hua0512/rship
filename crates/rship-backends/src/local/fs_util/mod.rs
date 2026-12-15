@@ -564,9 +564,22 @@ fn identity_segment_to_name(seg: &str) -> Result<Cow<'_, str>> {
     })
 }
 
+/// Convert an explicit Win32 leaf to the same logical name as a directory walk.
+#[cfg(windows)]
+pub fn windows_file_path(name: &str) -> Result<RelPath> {
+    let decoded = decode_local_rel_path(EncodingMode::Identity, name)?;
+    let path = RelPath::parse(&decoded)?;
+    if path.is_root() || encode_local_segment(EncodingMode::Identity, path.as_str())? != name {
+        return Err(Error::invalid_path(format!(
+            "cannot address Windows name `{name}` unambiguously"
+        )));
+    }
+    Ok(path)
+}
+
 #[cfg(windows)]
 fn identity_segment_to_name(seg: &str) -> Result<Cow<'_, str>> {
-    Ok(Cow::Borrowed(seg))
+    Ok(Cow::Owned(crate::common::wire::Wire::Windows.encode(seg)))
 }
 
 /// Path segments of the on-disk relative path `disk_rel` (`/`-separated), the single
@@ -609,7 +622,19 @@ fn identity_names_to_segments(disk_rel: &str) -> Result<Cow<'_, str>> {
 
 #[cfg(windows)]
 fn identity_names_to_segments(disk_rel: &str) -> Result<Cow<'_, str>> {
-    Ok(Cow::Borrowed(disk_rel))
+    let wire = crate::common::wire::Wire::Windows;
+    let decoded = wire.decode(disk_rel);
+    if (disk_rel.contains(['\u{201b}', '\x7f'])
+        || disk_rel.ends_with(['.', ' '])
+        || disk_rel.contains("./")
+        || disk_rel.contains(" /"))
+        && wire.encode(&decoded) != disk_rel
+    {
+        return Err(Error::invalid_path(format!(
+            "ambiguous Windows name `{disk_rel}`"
+        )));
+    }
+    Ok(Cow::Owned(decoded))
 }
 
 pub(super) fn entry_raw_override(

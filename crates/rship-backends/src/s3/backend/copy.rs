@@ -545,7 +545,7 @@ fn build_copy_source(
     src_prefix: &str,
     src_path: &BackendPath,
 ) -> (String, String) {
-    let raw_rel = src_path.raw_path();
+    let raw_rel = crate::common::wire::Wire::S3.encode(src_path.raw_path());
     let src_full_key = match (src_prefix.is_empty(), raw_rel.is_empty()) {
         (true, true) => String::new(),
         (true, false) => raw_rel.to_string(),

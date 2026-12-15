@@ -365,3 +365,109 @@ async fn move_v2_nfd_parent_preserved_and_case_only_rename_reconcile_checks_leaf
     let renamed_post = dbx.rename(&case_bp2, "Old.txt").await.unwrap();
     assert_eq!(renamed_post.nfc_path.as_str(), "dir/Old.txt");
 }
+
+#[tokio::test]
+async fn parity_batch_independent_results_and_timeout() {
+    let (base_url, state) = spawn_mock_dropbox().await;
+    let dbx = crate::mock_server::batch_backend(&base_url);
+    let send = |name: &'static str| {
+        let dbx = dbx.clone();
+        async move {
+            let payload = b"session-payload-bytes".to_vec();
+            let rel = RelPath::parse(name).unwrap();
+            let init = UploadInit {
+                op_id: "op-finish".into(),
+                dst_path: rel.clone(),
+                existing_node_id: None,
+                pregenerated_id: None,
+                total_size: payload.len() as u64,
+                src_mtime_ns: 1_700_000_000_000_000_000,
+                planned_chunk_size: 64 * 1024,
+                checksums: vec![],
+                precondition: DstPrecondition::Any,
+                src_etag: None,
+            };
+            let sess = dbx.begin_upload(&init).await.unwrap();
+            let op = OperationRecord {
+                op_id: init.op_id.clone(),
+                session_key: "sk-finish".into(),
+                job_id: "job".into(),
+                src_endpoint: "local://src".into(),
+                dst_endpoint: dbx.endpoint_identity(),
+                src_raw_path: rel.as_str().into(),
+                dst_raw_path: rel.as_str().into(),
+                dst_nfc_path: rel.clone(),
+                src_version: SourceVersion {
+                    node_id: None,
+                    size: payload.len() as u64,
+                    mtime_ns: init.src_mtime_ns,
+                    ctime_ns: None,
+                    etag: None,
+                },
+                dst_precondition: DstPrecondition::Any,
+                existing_dst_node_id: None,
+                remote_op_id: sess.remote_op_id,
+                backend_kind: "dropbox".into(),
+                session_token: Some(sess.session_token),
+                backend_meta: sess.backend_meta,
+                planned_chunk_size: 64 * 1024,
+                confirmed_offset: payload.len() as u64,
+                state: OperationState::Completing,
+                created_at: 0,
+                updated_at: 0,
+                expires_at: None,
+            };
+
+            dbx.upload_chunk(
+                &op,
+                rship_core::backend::ChunkUpload::new(
+                    1,
+                    0,
+                    payload.len() as u64,
+                    payload.len() as u64,
+                    Box::pin(futures::stream::once(async move { Ok(payload.into()) })),
+                ),
+            )
+            .await
+        }
+    };
+    let (ok, bad) = tokio::join!(send("good"), send("bad"));
+    assert!(ok.unwrap().completed.is_some());
+    assert!(bad.is_err());
+    assert!(send("corrupt").await.unwrap_err().is_integrity());
+    let faults = state.lock().unwrap().fault_injector();
+    faults.push("finish_batch", InjectedFault::commit_then_reset());
+    assert!(send("lost").await.unwrap().completed.is_some());
+    assert!(faults.op_requests("finish_batch") >= 4);
+    let cancelled = tokio::spawn(send("cancelled"));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if state
+                .lock()
+                .unwrap()
+                .seen_upload_args
+                .iter()
+                .filter(|v| v["close"] == true)
+                .count()
+                >= 5
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    cancelled.abort();
+    let _ = cancelled.await;
+    tokio::time::sleep(Duration::from_millis(210)).await;
+    assert!(!state.lock().unwrap().entries.contains_key("/cancelled"));
+    let g = state.lock().unwrap();
+    assert_eq!(
+        g.seen_upload_args
+            .iter()
+            .filter_map(|v| v["entries"].as_array().map(Vec::len))
+            .collect::<Vec<_>>(),
+        [2, 1, 1, 1]
+    );
+}

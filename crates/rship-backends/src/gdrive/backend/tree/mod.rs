@@ -209,13 +209,14 @@ impl GdriveBackend {
         if status == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let file: DriveFile = serde_json::from_slice(&body)
+        let mut file: DriveFile = serde_json::from_slice(&body)
             .map_err(|e| Error::protocol(format!("decode files.get JSON: {e}")))?;
         if file.mime_type == SHORTCUT_MIME
             && let Some(sd) = &file.shortcut_details
         {
             self.record_shortcut_target(&file.id, &sd.target_id, &sd.target_mime_type);
         }
+        self.project_export(&mut file).await?;
         Ok(Some(file))
     }
 
@@ -225,7 +226,7 @@ impl GdriveBackend {
     ) -> Result<ProbeFileOutcome> {
         let url = self.build_file_url(file_id)?;
         let cfg = self.retry_policy_config(false);
-        let outcome = execute_with_auth_policy(
+        let mut outcome = execute_with_auth_policy(
             &self.inner.transport,
             &self.inner.control_limiter,
             "files.get",
@@ -281,6 +282,9 @@ impl GdriveBackend {
             },
         )
         .await?;
+        if let ProbeFileOutcome::Found(f) = &mut outcome {
+            self.project_export(f).await?;
+        }
         if let ProbeFileOutcome::Found(ref file) = outcome
             && file.mime_type == SHORTCUT_MIME
             && let Some(sd) = &file.shortcut_details
@@ -364,8 +368,11 @@ impl GdriveBackend {
         let (_, _, body) = self
             .control_request("files.list", Method::GET, url, None, false, false)
             .await?;
-        let page: FileListResponse = serde_json::from_slice(&body)
+        let mut page: FileListResponse = serde_json::from_slice(&body)
             .map_err(|e| Error::protocol(format!("decode files.list JSON: {e}")))?;
+        for f in &mut page.files {
+            self.project_export(f).await?;
+        }
         let next_page_token = page.next_page_token.filter(|tok| !tok.is_empty());
         Ok(RemoteChildrenPage {
             files: page.files,
@@ -417,8 +424,8 @@ impl GdriveBackend {
                 format!("'{}' in parents", escape_query_literal(parent_id))
             };
         let mut q = format!(
-            "{parent_clause} and name = '{}' and trashed = {trashed_val}",
-            escape_query_literal(name)
+            "{parent_clause} and {} and trashed = {trashed_val}",
+            self.name_clause(name)
         );
         match filter {
             ChildFilter::Any => {}
@@ -436,9 +443,9 @@ impl GdriveBackend {
             let page = self
                 .lookup_page("files.list(find)", &q, page_token.as_deref())
                 .await?;
-            for f in page.files {
+            for mut f in page.files {
                 // Drive's `name = '…'` is case-insensitive; only an exact name is this path.
-                if !drive_name_matches(&f.name, name)
+                if !self.project_candidate(&mut f, Some(name)).await?
                     || (!self.inner.cfg.trashed_only && f.trashed)
                     || is_exportable_workspace_doc(&f.mime_type)
                 {
@@ -450,7 +457,14 @@ impl GdriveBackend {
                     self.record_shortcut_target(&f.id, &sd.target_id, &sd.target_mime_type);
                 }
                 match filter {
-                    ChildFilter::Any => return Ok(Some(f)),
+                    ChildFilter::Any => {
+                        if self.export_base(name).is_none() {
+                            return Ok(Some(f));
+                        }
+                        if fallback_shortcut.replace(f).is_some() {
+                            return Err(Error::conflict("ambiguous Drive export path"));
+                        }
+                    }
                     ChildFilter::DirOrFolderShortcut => {
                         if f.mime_type == FOLDER_MIME {
                             return Ok(Some(f));
@@ -494,8 +508,8 @@ impl GdriveBackend {
                 format!("'{}' in parents", escape_query_literal(parent_id))
             };
         let q = format!(
-            "{parent_clause} and name = '{}' and mimeType != '{FOLDER_MIME}' and trashed = {trashed_val}",
-            escape_query_literal(name)
+            "{parent_clause} and {} and mimeType != '{FOLDER_MIME}' and trashed = {trashed_val}",
+            self.name_clause(name)
         );
         let mut regular_files = Vec::new();
         let mut shortcuts = Vec::new();
@@ -505,8 +519,8 @@ impl GdriveBackend {
             let page = self
                 .lookup_page("files.list(find_non_dir)", &q, page_token.as_deref())
                 .await?;
-            for f in page.files {
-                if !drive_name_matches(&f.name, name)
+            for mut f in page.files {
+                if !self.project_candidate(&mut f, Some(name)).await?
                     || (!self.inner.cfg.trashed_only && f.trashed)
                     || f.mime_type == FOLDER_MIME
                     || is_exportable_workspace_doc(&f.mime_type)
@@ -1216,7 +1230,9 @@ impl GdriveBackend {
                 }
                 if found.mime_type == FOLDER_MIME {
                     self.insert_dir_cache(&parent_id, seg, &found.id);
-                } else if !is_exportable_workspace_doc(&found.mime_type) {
+                } else if !is_exportable_workspace_doc(&found.mime_type)
+                    && found.mime_type != "rship/export"
+                {
                     self.record_regular_file(&found.id);
                 }
                 return Ok(Some(ResolvedDriveNode {
@@ -1268,7 +1284,14 @@ impl GdriveBackend {
                     init.dst_path
                 )));
             }
-            let mut is_shortcut = self.lookup_shortcut_target(&existing.0).is_some();
+
+            let target = self.lookup_shortcut_target(&existing.0);
+            if target.as_ref().is_some_and(|(_, mime)| {
+                mime == "rship/export" || is_exportable_workspace_doc(mime)
+            }) {
+                return Err(Error::conflict("Drive export shortcut is read-only"));
+            }
+            let mut is_shortcut = target.is_some();
             if !is_shortcut && !self.is_known_regular_file(&existing.0) {
                 let scope = self.scope();
                 let cached_rec = if self.ensure_l1_ready_for_point_op(&scope).await? {
@@ -1281,12 +1304,29 @@ impl GdriveBackend {
                 } else {
                     None
                 };
-                if let Some(rec) = cached_rec {
-                    is_shortcut = rec.kind == EntryKind::Symlink;
-                    if !is_shortcut && rec.kind == EntryKind::File {
+                // Cached shortcut references carry an ID and coarse kind, not the target MIME.
+                // Recheck the shortcut itself before creating a replacement, including old caches.
+                let cached_shortcut = cached_rec
+                    .as_ref()
+                    .is_some_and(|r| r.kind == EntryKind::Symlink);
+                if let Some(rec) = cached_rec
+                    && !cached_shortcut
+                {
+                    if rec.md5.as_deref().is_some_and(|s| s.starts_with("export:")) {
+                        return Err(Error::conflict("Drive export is read-only"));
+                    }
+                    if rec.kind == EntryKind::File {
                         self.record_regular_file(&existing.0);
                     }
                 } else if let Some(f) = self.get_file_by_id(&existing.0).await? {
+                    if cached_shortcut
+                        && (f.trashed
+                            || f.mime_type != SHORTCUT_MIME
+                            || f.shortcut_details.is_none())
+                    {
+                        return Err(Error::conflict("Drive shortcut changed before replacement"));
+                    }
+                    f.protect_export()?;
                     is_shortcut = f.mime_type == SHORTCUT_MIME;
                     if !is_shortcut
                         && f.mime_type != FOLDER_MIME
@@ -1294,6 +1334,10 @@ impl GdriveBackend {
                     {
                         self.record_regular_file(&existing.0);
                     }
+                } else if cached_shortcut {
+                    return Err(Error::conflict(
+                        "Drive shortcut disappeared before replacement",
+                    ));
                 }
             }
             return Ok(if is_shortcut {
@@ -1306,6 +1350,9 @@ impl GdriveBackend {
         let (regular_files, shortcuts) = self
             .find_non_folder_children_in_parent(parent_id, file_name)
             .await?;
+        for f in regular_files.iter().chain(&shortcuts) {
+            f.protect_export()?;
+        }
         if matches!(init.precondition, DstPrecondition::Absent) {
             let has_conflict = !shortcuts.is_empty()
                 || regular_files
@@ -1451,6 +1498,7 @@ impl GdriveBackend {
             return Ok(());
         };
 
+        file.protect_export()?;
         let is_folder = file.mime_type == FOLDER_MIME;
         if is_folder {
             if file.id == self.inner.cfg.effective_root_id() {

@@ -198,6 +198,7 @@ client.shutdown().await?;
 
 ## Documentation
 
+- **[rclone compatibility and regression tests](docs/RCLONE_PARITY.md)** — Provider defaults, migration notes, test coverage and limitations
 - **[Public Documentation Site](https://hua0512.github.io/rship/)** — Guides, CLI reference, provider matrix, benchmarks, and SDK docs
 - **[Rust SDK & Production Embedding](docs/EMBEDDING_RUST.md)** — Embedding `RshipClient`, `FailoverPool`, and headless `rclone` flag mapping
 - **[Google Drive OAuth Setup](docs/GOOGLE_OAUTH_SETUP.md)** — 5-minute Desktop Client ID, Service Accounts, and verification checklist

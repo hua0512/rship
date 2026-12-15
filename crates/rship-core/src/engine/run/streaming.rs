@@ -11,9 +11,7 @@ use crate::progress::TransferPhase;
 use crate::state::JobRecord;
 use crate::types::EntryKind;
 
-use super::super::diff::{
-    DiffItem, SafeWatermarkTracker, StreamingMergeDiffSource, entry_wire_key,
-};
+use super::super::diff::{DiffItem, SafeWatermarkTracker, StreamingMergeDiffSource, provider_key};
 use super::super::safety;
 use super::super::{ProtectedDirs, RunReport, TransferEngine};
 use super::consumer::{FinishedPass, SourceItem, SourcePass};
@@ -227,7 +225,7 @@ impl TransferEngine {
                 if let Some(wm) = watermark {
                     wm.set_buffered_floor(diff.min_buffered_src_wire_key());
                     if let Some(src) = merged_source(&item) {
-                        wm.mark_completed(&entry_wire_key(src), false);
+                        wm.mark_completed(&provider_key(self.src.as_ref(), src), false);
                     }
                 }
                 dst.listing_failed = true;
@@ -252,7 +250,7 @@ impl TransferEngine {
                         dst.keep.protect_ancestors(&d.nfc_path);
                     }
                     if let (Some(wm), Some(s)) = (watermark, src) {
-                        wm.mark_completed(&entry_wire_key(&s), false);
+                        wm.mark_completed(&provider_key(self.src.as_ref(), &s), false);
                     }
                 }
                 DiffItem::DstOnly(dst_entry) => {
@@ -261,7 +259,7 @@ impl TransferEngine {
                     {
                         dst.observed_files += 1;
                     }
-                    let wk = entry_wire_key(&dst_entry);
+                    let wk = provider_key(self.dst.as_ref(), &dst_entry);
                     let planned = dst
                         .deletes
                         .plan(cfg, dst_entry, false, plan_opts, &mut dst.keep)
@@ -271,7 +269,7 @@ impl TransferEngine {
                     }
                 }
                 DiffItem::SrcOnly(src_entry) => {
-                    let wk = entry_wire_key(&src_entry);
+                    let wk = provider_key(self.src.as_ref(), &src_entry);
                     if !cfg.filter.matches_entry(&src_entry, scan_started_ns) {
                         if let Some(wm) = watermark {
                             wm.mark_skipped(&wk);
@@ -295,7 +293,7 @@ impl TransferEngine {
                     {
                         dst.observed_files += 1;
                     }
-                    let wk = entry_wire_key(&src);
+                    let wk = provider_key(self.src.as_ref(), &src);
                     // `paired` survives either way. If `src` is excluded (path rules,
                     // `--min/max-size`, `--min/max-age`), neither is it transferred.
                     let admitted = safety::admit_source_entry(

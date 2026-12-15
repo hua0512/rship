@@ -415,6 +415,31 @@ pub(super) type PooledSftpConn = Pooled<SftpSession>;
 pub(super) type PooledRawConn = Pooled<RawSftpSession>;
 
 impl<S: PooledSession> Pooled<S> {
+    pub(super) async fn checksum_output(&self, command: String) -> Option<Vec<u8>> {
+        let handle = &self.live.as_ref()?.ssh;
+        if !handle.try_reserve_channel() {
+            return None;
+        }
+        let _lease = ChannelLeaseGuard::new(handle.clone());
+        let mut channel = handle.ssh.channel_open_session().await.ok()?;
+        channel.exec(true, command).await.ok()?;
+        channel.eof().await.ok()?;
+        let mut out = Vec::new();
+        let mut success = false;
+        while let Some(msg) = channel.wait().await {
+            use russh::ChannelMsg;
+            match msg {
+                ChannelMsg::Data { data } if out.len() + data.len() <= 256 => {
+                    out.extend_from_slice(&data)
+                }
+                ChannelMsg::ExitStatus { exit_status: 0 } => success = true,
+                ChannelMsg::Success | ChannelMsg::Eof => {}
+                ChannelMsg::Close => break,
+                _ => return None,
+            }
+        }
+        success.then_some(out)
+    }
     pub(super) fn session(&self) -> &S {
         &self.live.as_ref().expect("active sftp lease").sftp
     }

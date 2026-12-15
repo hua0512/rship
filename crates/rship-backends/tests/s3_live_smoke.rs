@@ -40,7 +40,8 @@ fn live_s3_backend(prefix: &str) -> Option<S3Backend> {
     let region = std::env::var("RSHIP_LIVE_S3_REGION").unwrap_or_else(|_| "us-east-1".to_string());
 
     let creds = S3Credentials::new(ak, sk);
-    let mut cfg = S3Config::new("live-s3", provider, bucket, creds);
+    // The shared conformance suite requires empty directories to survive mkdir.
+    let mut cfg = S3Config::new("live-s3", provider, bucket, creds).with_directory_markers(true);
     cfg.endpoint = Some(endpoint);
     cfg.region = region;
     cfg.prefix = prefix.to_string();

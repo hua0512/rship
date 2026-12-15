@@ -412,10 +412,7 @@ async fn tight_pool_1slab_and_2slab_single_shot_encrypt_no_deadlock() {
     assert_eq!(dec1, pipelined_payload_a);
     assert_eq!(dec2, pipelined_payload_b);
     assert_pool_clean(&pool2);
-    assert_eq!(
-        encrypt_pipeline_slots().available_permits(),
-        MAX_GLOBAL_ENCRYPT_PIPELINES
-    );
+    super::assert_pipeline_slots_released().await;
 }
 
 #[tokio::test]
@@ -699,8 +696,5 @@ async fn tight_pool_1slab_and_2slab_parallel_multipart_encrypt_decrypt_no_deadlo
         assert_eq!(right, payload[mid..]);
         assert_pool_clean(&pool2);
     }
-    assert_eq!(
-        encrypt_pipeline_slots().available_permits(),
-        MAX_GLOBAL_ENCRYPT_PIPELINES
-    );
+    super::assert_pipeline_slots_released().await;
 }

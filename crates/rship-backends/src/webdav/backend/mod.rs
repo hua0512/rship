@@ -187,7 +187,11 @@ impl WebdavBackend {
         if trimmed.is_empty() {
             self.inner.base_url.clone()
         } else {
-            format!("{}/{}", self.inner.base_url, encode_url_path(trimmed))
+            format!(
+                "{}/{}",
+                self.inner.base_url,
+                self.encode_remote_path(trimmed)
+            )
         }
     }
 
@@ -196,7 +200,11 @@ impl WebdavBackend {
         if trimmed.is_empty() {
             format!("{}/", self.inner.base_url)
         } else {
-            format!("{}/{}/", self.inner.base_url, encode_url_path(trimmed))
+            format!(
+                "{}/{}/",
+                self.inner.base_url,
+                self.encode_remote_path(trimmed)
+            )
         }
     }
 
@@ -253,10 +261,26 @@ impl WebdavBackend {
         if rel_raw.is_empty() {
             return Some((String::new(), RelPath::root()));
         }
+        let decoded;
+        let rel_raw =
+            if self.inner.cfg.vendor == crate::webdav::config::WebdavVendor::SharepointNtlm {
+                decoded = crate::common::wire::Wire::Sharepoint.decode(rel_raw);
+                decoded.as_str()
+            } else {
+                rel_raw
+            };
         let rel = RelPath::parse(rel_raw).ok()?;
         Some((rel_raw.to_string(), rel))
     }
 
+    /// Apply vendor name rules before escaping URL path components.
+    fn encode_remote_path(&self, rel: &str) -> String {
+        if self.inner.cfg.vendor == crate::webdav::config::WebdavVendor::SharepointNtlm {
+            encode_url_path(&crate::common::wire::Wire::Sharepoint.encode(rel))
+        } else {
+            encode_url_path(rel)
+        }
+    }
     /// The configured base path, percent-decoded, for messages.
     fn decoded_base_path(&self) -> String {
         let decoded = percent_decode_path(&self.inner.base_path);
@@ -975,6 +999,7 @@ impl StorageBackend for WebdavBackend {
             .inner
             .cfg
             .default_chunk_size
+            .filter(|&n| n > 0)
             .unwrap_or(DEFAULT_WEBDAV_CHUNK_SIZE);
 
         Capabilities {

@@ -1189,3 +1189,62 @@ fn cli_auth_rerun_preserves_quota_group_and_max_concurrent_processes() {
     assert!(cfg.contains("quota_group = \"acct-az\""), "{cfg}");
     assert!(cfg.contains("max_concurrent_processes = 4"), "{cfg}");
 }
+
+#[test]
+fn parity_provider_flags_persist_in_native_config() {
+    let tmp = TempDir::new().unwrap();
+    let config = tmp.path().join("config.toml");
+    let state = tmp.path().join("state");
+    for args in [
+        "s3 obj --provider Ceph --endpoint https://store.example --bucket bucket --access-key-id test --secret-access-key test --directory-markers true --requester-pays true --list-chunk 37",
+        "gcs cloud --bucket public-test --anonymous --directory-markers true",
+        "webdav dav --vendor nextcloud --url https://dav.example --username test --password pw --nextcloud-chunk-size 0",
+        "dropbox db --access-token test --batch-mode sync --batch-size 9 --batch-timeout-ms 250",
+        "sftp ssh --host ssh.example --user alice --password test --disable-hashcheck false --copy-is-hardlink true",
+        "azureblob blob --account test --container stuff --key c2VjcmV0 --copy-cutoff 42 --copy-concurrency 3",
+        "gdrive drive --skip-gdocs false --export-formats pdf,docx --guide",
+    ] {
+        let out = Command::new(rship_bin())
+            .args(["--non-interactive", "--config"])
+            .arg(&config)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("auth")
+            .args(args.split_ascii_whitespace())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let cfg: toml::Value = toml::from_str(&std::fs::read_to_string(config).unwrap()).unwrap();
+    let remotes = &cfg["remotes"];
+    for (name, key, expected) in [
+        ("obj", "directory_markers", true),
+        ("obj", "list_url_encode", false),
+        ("obj", "requester_pays", true),
+        ("cloud", "directory_markers", true),
+        ("ssh", "disable_hashcheck", false),
+        ("ssh", "copy_is_hardlink", true),
+    ] {
+        assert_eq!(remotes[name][key].as_bool(), Some(expected), "{name}.{key}");
+    }
+    for (name, key, expected) in [
+        ("obj", "list_version", 1),
+        ("obj", "list_chunk", 37),
+        ("dav", "nextcloud_chunk_size", 0),
+        ("db", "batch_size", 9),
+        ("db", "batch_timeout_ms", 250),
+        ("blob", "copy_cutoff", 42),
+        ("blob", "copy_concurrency", 3),
+    ] {
+        assert_eq!(
+            remotes[name][key].as_integer(),
+            Some(expected),
+            "{name}.{key}"
+        );
+    }
+    assert_eq!(remotes["db"]["batch_mode"].as_str(), Some("sync"));
+}

@@ -416,3 +416,43 @@ async fn azureblob_move_with_dir_cleanup_transfers_slash_file_bytes() {
     assert_eq!(std::fs::read(temp.path().join("file")).unwrap(), b"keep");
     assert!(!state.lock().unwrap().blobs.contains_key("file/"));
 }
+
+#[tokio::test]
+async fn parity_legacy_terminal_dot_cannot_delete_encoded_neighbor() {
+    let (url, key, state) = spawn_mock_azure().await;
+    let backend = backend_for(&url, &key, "test-container", 0);
+    seed(&state, "x.", b"old");
+    seed(&state, "x．", b"neighbor");
+    let entries = collect(&backend, "").await.unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_ne!(entries[0].nfc_path, entries[1].nfc_path);
+    let path = BackendPath::from_entry(entries.iter().find(|e| e.size == 3).unwrap());
+    assert_eq!(backend.stat(&path).await.unwrap().unwrap().size, 3);
+    backend.delete(&path).await.unwrap();
+    let g = state.lock().unwrap();
+    assert_eq!(g.blobs["x．"].data, b"neighbor");
+    assert!(!g.blobs.contains_key("x."));
+}
+
+#[tokio::test]
+async fn rename_trailing_slash_file_preserves_child() {
+    let (url, key, state) = spawn_mock_azure().await;
+    let backend = backend_for(&url, &key, "test-container", 0);
+    seed(&state, "x/", b"OLD");
+    seed(&state, "x/y", b"NEIGHBOR");
+    let src = collect(&backend, "")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| e.raw_path() == "x/")
+        .unwrap();
+    let dst = backend
+        .rename(&BackendPath::from_entry(&src), "y")
+        .await
+        .unwrap();
+    assert_eq!(dst.raw_path(), "y");
+    let g = state.lock().unwrap();
+    assert_eq!(g.blobs["x/y"].data, b"NEIGHBOR");
+    assert_eq!(g.blobs["y"].data, b"OLD");
+    assert!(!g.blobs.contains_key("x/"));
+}

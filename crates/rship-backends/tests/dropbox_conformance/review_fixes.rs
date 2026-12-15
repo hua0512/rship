@@ -195,3 +195,32 @@ async fn dropbox_requires_a_valid_file_size_in_stat_read_and_listing() {
     faults.push("get_metadata", reply(paper));
     assert!(backend.stat(&path).await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn legacy_quote_delete_only_removes_the_listed_file() {
+    let (url, state) = spawn_mock_dropbox().await;
+    let (single, double) = ("/a\u{201b}z", "/a\u{201b}\u{201b}z");
+    {
+        let mut g = state.lock().unwrap();
+        insert(&mut g, single, false);
+        insert(&mut g, double, false);
+    }
+    let backend = make_backend(&url);
+    let mut list = backend.list_stream(&RelPath::root(), true).await.unwrap();
+    let mut entries = Vec::new();
+    while let Some(it) = list.next().await {
+        entries.push(it.unwrap());
+    }
+    assert_eq!(entries.len(), 2);
+    let first = entries
+        .iter()
+        .find(|e| e.size == single.len() as u64)
+        .unwrap();
+    backend
+        .delete(&BackendPath::from_entry(first))
+        .await
+        .unwrap();
+    assert!(exists(&state, double));
+    assert!(!exists(&state, single));
+    assert_ne!(entries[0].nfc_path, entries[1].nfc_path);
+}

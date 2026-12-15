@@ -15,6 +15,21 @@ pub(super) fn pipeline_slot_test_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+/// The semaphore is process-wide. Other crypto tests may still be using it
+/// when our uploads finish. Acquire the entire budget atomically so a leaked
+/// permit still fails the test without racing concurrent producers.
+pub(super) async fn assert_pipeline_slots_released() {
+    let slots = encrypt_pipeline_slots();
+    let _all = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        slots.acquire_many(MAX_GLOBAL_ENCRYPT_PIPELINES as u32),
+    )
+    .await
+    .expect("encryption pipeline permits did not drain")
+    .expect("encryption pipeline semaphore closed");
+    assert_eq!(slots.available_permits(), 0, "pipeline budget grew");
+}
+
 pub(super) fn assert_pool_clean(pool: &BufferPool) {
     assert_eq!(
         pool.available_bytes(),
