@@ -148,7 +148,7 @@ impl LocalBackedSftpServer {
     }
 
     fn resolve(&self, raw: &str) -> PathBuf {
-        let trimmed = raw.trim().trim_start_matches('/');
+        let trimmed = raw.trim_start_matches('/');
         if trimmed.is_empty() || trimmed == "." {
             return self.root.clone();
         }
@@ -856,12 +856,8 @@ impl VirtualFsState {
     }
 
     fn normalize(&self, raw: &str) -> String {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed == "." || trimmed == "/" {
-            return "/".to_string();
-        }
         let mut out = String::new();
-        for seg in trimmed.split('/').filter(|s| !s.is_empty() && *s != ".") {
+        for seg in raw.split('/').filter(|s| !s.is_empty() && *s != ".") {
             out.push('/');
             out.push_str(seg);
         }
@@ -1919,6 +1915,38 @@ async fn sftp_list_preserves_nfd_subtrees_unix_backslash_and_max_depth_zero() {
         };
         assert_eq!(data_bytes, expected);
     }
+}
+
+#[tokio::test]
+async fn sftp_trailing_space_is_part_of_the_file_name() {
+    let fs = Arc::new(StdMutex::new(VirtualFsState::new_rooted()));
+    {
+        let mut state = fs.lock().unwrap();
+        state.seed_file("/space", b"keep", 1_700_000_000);
+        state.seed_file("/space ", b"remove", 1_700_000_000);
+    }
+    let port = start_virtual_sftp_server(
+        Arc::clone(&fs),
+        vec![ed25519_host_key(4)],
+        VirtualSftpOpts::default(),
+    )
+    .await;
+    let backend = virtual_backend(port, "spaces");
+    let (paths, errors) = collect_listing(&backend, "", true).await;
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(paths, ["space", "space "]);
+    let path = BackendPath::from_rel(RelPath::parse("space ").unwrap());
+    let entry = backend.stat(&path).await.unwrap().unwrap();
+    assert_eq!(entry.size, 6);
+    backend
+        .delete(&BackendPath::from_entry(&entry))
+        .await
+        .unwrap();
+    assert_eq!(
+        file_data(&fs, "/space").as_deref(),
+        Some(b"keep".as_slice())
+    );
+    assert!(file_data(&fs, "/space ").is_none());
 }
 
 #[tokio::test]

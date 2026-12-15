@@ -43,8 +43,7 @@ pub struct SftpBackend {
     inner: Arc<SftpInner>,
 }
 
-fn normalize_root_path(raw: &str) -> String {
-    let s = raw.trim();
+fn normalize_root_path(s: &str) -> String {
     if s.is_empty() || s == "~" || s == "~/" {
         return String::new();
     }
@@ -434,6 +433,17 @@ mod tests {
         let mut cfg = SftpConfig::new("r", "host.test", "alice", SftpAuth::Password("pw".into()));
         cfg.root_path = root_path.to_string();
         SftpBackend::new(cfg).unwrap()
+    }
+
+    #[test]
+    fn sftp_root_preserves_leading_and_trailing_spaces() {
+        let root = make_backend_with_root(" backup ");
+        assert_eq!(root.remote_path("log ").unwrap(), " backup /log ");
+        assert_ne!(
+            root.endpoint_identity(),
+            make_backend_with_root("backup").endpoint_identity()
+        );
+        assert_eq!(make_backend_with_root(" ").remote_path("").unwrap(), " ");
     }
 
     #[test]
