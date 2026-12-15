@@ -4,12 +4,27 @@ All notable changes to `rship` are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-15
+
+This release protects files during moves, renames and directory cleanup. It also expands the settings that rship can import from rclone. See the [provider compatibility guide](docs/RCLONE_PARITY.md) for supported settings and limits.
+
 ### Upgrade notes
 
 - Google Drive inventory caches upgrade to schema v4 on first use. Older versions cannot open upgraded shards. If the current snapshot lists any zero-byte regular file, rship rebuilds the snapshot once because older versions also recorded unknown sizes as zero. The upgrade leaves remote files, the journal and sync baselines untouched.
+- Google Drive can now list native documents as read-only exports. Set `skip_gdocs = true` to keep them out of transfers. Preview syncs with `--dry-run` before applying changes.
+- New S3 and GCS configurations and rclone imports use virtual directories by default. Set `directory_markers = true` to persist empty directories. Existing native configurations without this setting keep marker support.
+- Check a dry run if you have names containing trailing spaces or dots, fullwidth punctuation, or the escape characters U+201B and U+2400. SFTP preserves whitespace at both ends of a configured root. Check the root before syncing if you previously relied on trimming.
+
+### Added
+
+- S3 listing profiles, requester-pays support, Azure Blob block copies and Dropbox upload batching.
+- Configurable Google Drive export formats, WebDAV chunk sizes and optional SFTP checksum commands and hard links. Hard links share file contents with the source.
 
 ### Fixed
 
+- Windows resolves explicit local file names using the same mapping as directory listings and rejects ambiguous names before moving files. Dropbox and OneDrive keep distinct legacy spellings separate.
+- Azure Blob and GCS use exact source keys when renaming nonempty objects ending in a slash. S3 finds children behind these objects even with `list_chunk = 1`.
+- Google Drive protects export shortcuts after restarting with a cached inventory and skips unrelated document exports during path lookups.
 - `move` and `moveto` check for local file aliases, including Windows paths with trailing dots or spaces, and check the source version again after the destination and journal are durable.
 - Google Drive, OneDrive and Dropbox reject missing or malformed sizes for downloadable files. OneDrive also verifies that a server-side copy still occupies the requested path before and after setting its modification time.
 - S3, Google Cloud Storage and Azure Blob preserve nonempty objects with trailing slashes during directory cleanup. Deleting a verified empty marker requires its ETag or generation.
