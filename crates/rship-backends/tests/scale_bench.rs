@@ -376,11 +376,28 @@ async fn bench_s3_handler(
             {
                 return StatusCode::PRECONDITION_FAILED.into_response();
             }
-            return Response::builder()
-                .status(StatusCode::PARTIAL_CONTENT)
-                .header("content-length", data.len().to_string())
-                .header("etag", etag.as_str())
-                .body(Body::from(data.clone()))
+            let mut response = Response::builder().header("etag", etag.as_str());
+            let mut payload = data.as_slice();
+            if let Some(range) = headers.get(http::header::RANGE) {
+                let total = data.len();
+                let Some((start, end)) = range
+                    .to_str()
+                    .ok()
+                    .and_then(|v| v.strip_prefix("bytes="))
+                    .and_then(|v| v.split_once('-'))
+                    .and_then(|(s, e)| Some((s.parse::<usize>().ok()?, e.parse::<usize>().ok()?)))
+                    .filter(|&(start, end)| start <= end && end < total)
+                else {
+                    return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+                };
+                payload = &data[start..=end];
+                response = response
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header("content-range", format!("bytes {start}-{end}/{total}"));
+            }
+            return response
+                .header("content-length", payload.len().to_string())
+                .body(Body::from(payload.to_vec()))
                 .unwrap();
         }
         return StatusCode::NOT_FOUND.into_response();
@@ -420,6 +437,27 @@ async fn start_bench_s3(bucket: &str) -> (String, Arc<BenchS3Store>) {
         let _ = axum::serve(listener, app).await;
     });
     (addr, store)
+}
+
+#[tokio::test]
+async fn bench_s3_get_returns_requested_range() {
+    let (addr, store) = start_bench_s3("bucket").await;
+    store.objects.lock().unwrap().insert(
+        "obj".into(),
+        (b"abcdef".to_vec(), "\"tag\"".into(), String::new()),
+    );
+    let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+    let response = transport
+        .data_client()
+        .get(format!("http://{addr}/bucket/obj"))
+        .header("range", "bytes=1-3")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(response.headers()["content-range"], "bytes 1-3/6");
+    assert_eq!(response.headers()["content-length"], "3");
+    assert_eq!(&response.bytes().await.unwrap()[..], b"bcd");
 }
 
 #[tokio::test]
