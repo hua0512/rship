@@ -41,7 +41,6 @@ gdrive = [
     "dep:rsa",
     "dep:rship-transport",
     "dep:serde_json",
-    "dep:sha1",
     "dep:sha2",
     "dep:unicode-normalization",
     "dep:url",
@@ -55,7 +54,6 @@ s3 = [
     "dep:reqwest",
     "dep:rship-transport",
     "dep:serde_json",
-    "dep:sha1",
     "dep:sha2",
     "dep:tempfile",
     "dep:url",
@@ -101,7 +99,6 @@ gcs = [
     "dep:rsa",
     "dep:rship-transport",
     "dep:serde_json",
-    "dep:sha1",
     "dep:sha2",
     "dep:url",
 ]
@@ -114,7 +111,6 @@ azureblob = [
     "dep:reqwest",
     "dep:rship-transport",
     "dep:serde_json",
-    "dep:sha1",
     "dep:sha2",
     "dep:url",
 ]

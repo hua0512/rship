@@ -108,6 +108,16 @@ jobs:
             exit 1
           fi
 
+      - name: Keep the SHA-1 dependency limited to local and WebDAV
+        shell: bash
+        run: |
+          tree=$(cargo tree -p rship-backends --locked --no-default-features \
+            --features s3,gdrive,gcs,azureblob -e normal --depth 1 --prefix none)
+          if grep -E '^sha1 ' <<<"$tree"; then
+            echo "::error::an MD5-only backend enabled the sha1 dependency"
+            exit 1
+          fi
+
       # Workspace tests run with the CLI's `aws-lc` feature, unified into `rship-backends`.
       # Test the pure-Rust MD5/SHA-1 (`md-5`/`sha1` crates) through its two users here.
       - name: Verify pure-Rust MD5/SHA-1 (local + WebDAV, without aws-lc)

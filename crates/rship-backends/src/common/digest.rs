@@ -1,14 +1,13 @@
-//! Incremental MD5 and SHA-1.
+//! Incremental MD5 for all users of this module and SHA-1 for local and WebDAV.
 //!
 //! With the `aws-lc` feature both run on AWS-LC's assembly (about 1.4× the `md-5` crate for MD5
 //! on x86-64). Without it they use the pure-Rust `md-5` and `sha1` crates, so the build needs no
 //! C compiler. Both give the same API: `new`, `update_bytes`, `finalize_bytes` and
 //! `finalize_hex`.
 
-#[cfg(feature = "aws-lc")]
-pub use evp::{StreamingMd5, StreamingSha1};
-#[cfg(not(feature = "aws-lc"))]
-pub use rust_crypto::{StreamingMd5, StreamingSha1};
+pub use imp::StreamingMd5;
+#[cfg(any(feature = "local", feature = "webdav"))]
+pub use imp::StreamingSha1;
 
 /// MD5 of `data` in one call.
 pub fn md5(data: &[u8]) -> [u8; 16] {
@@ -18,17 +17,17 @@ pub fn md5(data: &[u8]) -> [u8; 16] {
 }
 
 #[cfg(feature = "aws-lc")]
-mod evp {
+mod imp {
     use std::alloc::{Layout, handle_alloc_error};
     use std::ptr::NonNull;
 
     /// Incremental MD5 returning the 16-byte digest.
     pub type StreamingMd5 = EvpHasher<16>;
     /// Incremental SHA-1 returning the 20-byte digest.
+    #[cfg(any(feature = "local", feature = "webdav"))]
     pub type StreamingSha1 = EvpHasher<20>;
 
-    /// Incremental digest over AWS-LC's EVP interface, producing `N` bytes; use it as
-    /// [`StreamingMd5`](super::StreamingMd5) or [`StreamingSha1`](super::StreamingSha1).
+    /// Incremental digest over AWS-LC's EVP interface, producing `N` bytes.
     ///
     /// AWS-LC runs assembly for both on x86, x86-64 and AArch64 (SHA-1 with the CPU's SHA
     /// extensions where present). On x86-64 that is about 1.4× the portable `md-5` crate for MD5
@@ -58,6 +57,7 @@ mod evp {
         }
     }
 
+    #[cfg(any(feature = "local", feature = "webdav"))]
     impl StreamingSha1 {
         /// Start a new SHA-1 digest.
         pub fn new() -> Self {
@@ -66,6 +66,7 @@ mod evp {
         }
     }
 
+    #[cfg(any(feature = "local", feature = "webdav"))]
     impl Default for StreamingSha1 {
         fn default() -> Self {
             Self::new()
@@ -142,12 +143,13 @@ mod evp {
 }
 
 #[cfg(not(feature = "aws-lc"))]
-mod rust_crypto {
+mod imp {
     use ::md5::Digest;
 
     /// Incremental MD5 returning the 16-byte digest.
     pub type StreamingMd5 = RustHasher<::md5::Md5, 16>;
     /// Incremental SHA-1 returning the 20-byte digest.
+    #[cfg(any(feature = "local", feature = "webdav"))]
     pub type StreamingSha1 = RustHasher<::sha1::Sha1, 20>;
 
     /// Incremental digest from a RustCrypto hasher `D` whose output is `N` bytes.
@@ -186,12 +188,15 @@ mod rust_crypto {
 
 #[cfg(test)]
 mod tests {
-    use super::{StreamingMd5, StreamingSha1};
+    use super::StreamingMd5;
+    #[cfg(any(feature = "local", feature = "webdav"))]
+    use super::StreamingSha1;
 
     fn md5_hex(data: &[u8]) -> String {
         hex::encode(super::md5(data))
     }
 
+    #[cfg(any(feature = "local", feature = "webdav"))]
     fn sha1_hex(data: &[u8]) -> String {
         let mut h = StreamingSha1::new();
         h.update_bytes(data);
@@ -234,6 +239,7 @@ mod tests {
         assert_eq!(StreamingMd5::new().finalize_hex(), vectors[0].1);
     }
 
+    #[cfg(any(feature = "local", feature = "webdav"))]
     #[test]
     fn sha1_matches_rfc3174_test_suite() {
         let vectors = [
@@ -274,14 +280,14 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "local", feature = "webdav"))]
     #[test]
-    fn sha1_incremental_splits_match_one_shot() {
+    fn sha1_incremental_splits_match_sha1_crate() {
+        use ::sha1::{Digest as _, Sha1};
         let data = pattern();
         for len in SPLIT_LENS.into_iter().chain([data.len()]) {
             let slice = &data[..len];
-            let mut one_shot = StreamingSha1::new();
-            one_shot.update_bytes(slice);
-            let expected = one_shot.finalize_bytes();
+            let expected: [u8; 20] = Sha1::digest(slice).into();
             for step in STEPS {
                 if len > 4096 && step < 64 {
                     continue;
@@ -300,9 +306,12 @@ mod tests {
         let mut h = StreamingMd5::default();
         h.update_bytes(b"never finalized");
         drop(h);
-        let mut h = StreamingSha1::new();
-        h.update_bytes(b"never finalized");
-        drop(h);
+        #[cfg(any(feature = "local", feature = "webdav"))]
+        {
+            let mut h = StreamingSha1::new();
+            h.update_bytes(b"never finalized");
+            drop(h);
+        }
         assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
     }
 
@@ -310,6 +319,7 @@ mod tests {
     fn is_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<StreamingMd5>();
+        #[cfg(any(feature = "local", feature = "webdav"))]
         assert_send_sync::<StreamingSha1>();
     }
 }

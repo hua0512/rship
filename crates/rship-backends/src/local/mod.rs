@@ -561,9 +561,9 @@ impl StorageBackend for LocalBackend {
     }
 
     async fn compute_hash(&self, path: &BackendPath, kind: HashKind) -> Result<Option<Checksum>> {
-        if HashAcc::new(kind).is_none() {
+        let Some(mut acc) = HashAcc::new(kind) else {
             return Ok(None);
-        }
+        };
         let root = self.root.clone();
         let os_path = self.resolve_existing(path)?;
         let follow = self.follow_symlinks;
@@ -589,7 +589,6 @@ impl StorageBackend for LocalBackend {
                 .map(|m| m.len().clamp(4096, 256 * 1024) as usize)
                 .unwrap_or(256 * 1024);
             let mut buf = vec![0u8; buf_len];
-            let mut acc = HashAcc::new(kind).expect("validated hash kind");
             loop {
                 let n = file
                     .read(&mut buf)
