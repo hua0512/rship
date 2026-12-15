@@ -4,6 +4,11 @@ All notable changes to `rship` are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **Faster MD5 and SHA-1.** The CLI now hashes with AWS-LC's assembly code: `hashsum md5` and `hashsum sha1`, local files compared by MD5 or SHA-1, the MD5 checks on S3, Google Drive, WebDAV, GCS and Azure Blob transfers, and the SHA-1 checks on WebDAV transfers. On x86-64, `hashsum` of a 1 GiB file takes 1.64 s instead of 2.22 s for MD5 and 0.74 s instead of 3.62 s for SHA-1.
+- **SDK:** the new `aws-lc` feature of `rship` and `rship-backends` turns on the AWS-LC hashing. It is off by default, so the default local-only SDK stays pure Rust and needs no C compiler; without it MD5 and SHA-1 come from the RustCrypto `md-5` and `sha1` crates, replacing rship's own implementations.
+
 ## [0.1.3] - 2026-12-15
 
 This release protects files during moves, renames and directory cleanup. It also expands the settings that rship can import from rclone. See the [provider compatibility guide](docs/RCLONE_PARITY.md) for supported settings and limits.

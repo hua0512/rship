@@ -23,6 +23,7 @@ pub use fs_util::to_os_path;
 #[cfg(windows)]
 pub use fs_util::windows_file_path;
 
+use crate::common::digest::{StreamingMd5, StreamingSha1};
 use crate::common::{crc32c_update, crc64_nvme_update};
 use async_trait::async_trait;
 use durability::DurabilityTracker;
@@ -32,7 +33,6 @@ use fs_util::{
     join_segments, local_disk_quota, metadata_to_entry, open_read_sequential_opt,
     open_read_shared_opt, probe_case_sensitivity, strip_root_prefix,
 };
-use md5::Md5;
 use rship_core::backend::{
     BackendPath, ChunkAck, ChunkUpload, CompletedPart, DeleteBatchOutcome, EntryStream,
     ListOptions, ReconcileOutcome, StorageBackend, UploadInit, UploadProgress, UploadSessionInit,
@@ -59,120 +59,10 @@ const DEFAULT_LOCAL_CHUNK: u64 = 32 * 1024 * 1024; // 32 MiB
 const SMALL_SINGLE_SHOT_INLINE_MAX: u64 = 256 * 1024; // 256 KiB
 const SMALL_READ_MAX: usize = 64 * 1024; // 64 KiB
 
-/// Pure-Rust FIPS 180-1 SHA-1 (zero external crate dependencies).
-struct Sha1 {
-    state: [u32; 5],
-    buf: [u8; 64],
-    buf_len: usize,
-    total_bits: u64,
-}
-
-impl Sha1 {
-    fn new() -> Self {
-        Self {
-            state: [
-                0x6745_2301,
-                0xEFCD_AB89,
-                0x98BA_DCFE,
-                0x1032_5476,
-                0xC3D2_E1F0,
-            ],
-            buf: [0u8; 64],
-            buf_len: 0,
-            total_bits: 0,
-        }
-    }
-
-    fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
-        let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[4 * i],
-                block[4 * i + 1],
-                block[4 * i + 2],
-                block[4 * i + 3],
-            ]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e] = *state;
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
-                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32),
-                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-    }
-
-    fn update(&mut self, mut data: &[u8]) {
-        self.total_bits = self
-            .total_bits
-            .wrapping_add((data.len() as u64).wrapping_mul(8));
-        if self.buf_len > 0 {
-            let need = 64 - self.buf_len;
-            let take = need.min(data.len());
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-            self.buf_len += take;
-            data = &data[take..];
-            if self.buf_len == 64 {
-                Self::compress(&mut self.state, &self.buf);
-                self.buf_len = 0;
-            }
-        }
-        while data.len() >= 64 {
-            let block: &[u8; 64] = data[..64].try_into().expect("64-byte block");
-            Self::compress(&mut self.state, block);
-            data = &data[64..];
-        }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
-        }
-    }
-
-    fn finalize_hex(mut self) -> String {
-        let total_bits = self.total_bits;
-        self.buf[self.buf_len] = 0x80;
-        self.buf_len += 1;
-        if self.buf_len > 56 {
-            self.buf[self.buf_len..64].fill(0);
-            Self::compress(&mut self.state, &self.buf);
-            self.buf_len = 0;
-        }
-        self.buf[self.buf_len..56].fill(0);
-        self.buf[56..64].copy_from_slice(&total_bits.to_be_bytes());
-        Self::compress(&mut self.state, &self.buf);
-        let mut out = [0u8; 20];
-        for (i, word) in self.state.iter().enumerate() {
-            out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
-        }
-        hex::encode(out)
-    }
-}
-
 enum HashAcc {
     Sha256(Sha256),
-    Sha1(Sha1),
-    Md5(Md5),
+    Sha1(StreamingSha1),
+    Md5(StreamingMd5),
     Crc32c(u32),
     Crc64Nvme(u64),
 }
@@ -181,8 +71,8 @@ impl HashAcc {
     fn new(kind: HashKind) -> Option<Self> {
         match kind {
             HashKind::Sha256 => Some(Self::Sha256(Sha256::new())),
-            HashKind::Sha1 => Some(Self::Sha1(Sha1::new())),
-            HashKind::Md5 => Some(Self::Md5(Md5::new())),
+            HashKind::Sha1 => Some(Self::Sha1(StreamingSha1::new())),
+            HashKind::Md5 => Some(Self::Md5(StreamingMd5::new())),
             HashKind::Crc32c => Some(Self::Crc32c(0xFFFF_FFFF)),
             HashKind::Crc64Nvme => Some(Self::Crc64Nvme(u64::MAX)),
             _ => None,
@@ -192,8 +82,8 @@ impl HashAcc {
     fn update(&mut self, data: &[u8]) {
         match self {
             Self::Sha256(h) => h.update(data),
-            Self::Sha1(h) => h.update(data),
-            Self::Md5(h) => h.update(data),
+            Self::Sha1(h) => h.update_bytes(data),
+            Self::Md5(h) => h.update_bytes(data),
             Self::Crc32c(crc) => *crc = crc32c_update(*crc, data),
             Self::Crc64Nvme(crc) => *crc = crc64_nvme_update(*crc, data),
         }
@@ -203,7 +93,7 @@ impl HashAcc {
         match self {
             Self::Sha256(h) => hex::encode(h.finalize()),
             Self::Sha1(h) => h.finalize_hex(),
-            Self::Md5(h) => hex::encode(h.finalize()),
+            Self::Md5(h) => h.finalize_hex(),
             Self::Crc32c(crc) => format!("{:08x}", !crc),
             Self::Crc64Nvme(crc) => format!("{:016x}", !crc),
         }
@@ -671,9 +561,9 @@ impl StorageBackend for LocalBackend {
     }
 
     async fn compute_hash(&self, path: &BackendPath, kind: HashKind) -> Result<Option<Checksum>> {
-        if HashAcc::new(kind).is_none() {
+        let Some(mut acc) = HashAcc::new(kind) else {
             return Ok(None);
-        }
+        };
         let root = self.root.clone();
         let os_path = self.resolve_existing(path)?;
         let follow = self.follow_symlinks;
@@ -699,7 +589,6 @@ impl StorageBackend for LocalBackend {
                 .map(|m| m.len().clamp(4096, 256 * 1024) as usize)
                 .unwrap_or(256 * 1024);
             let mut buf = vec![0u8; buf_len];
-            let mut acc = HashAcc::new(kind).expect("validated hash kind");
             loop {
                 let n = file
                     .read(&mut buf)

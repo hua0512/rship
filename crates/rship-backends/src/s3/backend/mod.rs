@@ -26,6 +26,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex as StdMutex};
 use url::Url;
 
+use crate::common::digest;
 use crate::common::http::{
     HttpResponse, Idempotency, PolicyDecision, ReconcileAction, RetryPolicyConfig,
     execute_with_auth_policy, execute_with_policy_full, send_watched_sized_upload_with_capture,
@@ -45,7 +46,6 @@ use crate::s3::xml::{
     parse_s3_server_time_xml,
 };
 use base64::Engine as _;
-use md5::{Digest as _, Md5};
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use streams::{
@@ -350,7 +350,7 @@ impl S3Backend {
                 raw_key.len()
             )));
         }
-        let md5_b64 = base64::engine::general_purpose::STANDARD.encode(Md5::digest(&raw_key));
+        let md5_b64 = base64::engine::general_purpose::STANDARD.encode(digest::md5(&raw_key));
         Ok(Some((trimmed, md5_b64)))
     }
 

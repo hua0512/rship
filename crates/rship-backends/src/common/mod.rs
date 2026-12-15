@@ -16,6 +16,15 @@ pub mod crc;
 #[cfg(any(feature = "s3", feature = "azureblob"))]
 pub mod crypto;
 pub mod delta;
+#[cfg(any(
+    feature = "local",
+    feature = "s3",
+    feature = "gdrive",
+    feature = "webdav",
+    feature = "gcs",
+    feature = "azureblob"
+))]
+pub mod digest;
 #[cfg(any(feature = "gdrive", feature = "gcs"))]
 pub mod google_sa;
 #[cfg(any(
@@ -59,6 +68,26 @@ pub use crc::{
     crc32c, crc32c_update, crc32c_update_slice8, crc64_nvme, crc64_nvme_update,
     crc64_nvme_update_slice8,
 };
+
+/// Lowercase hex encoding of `bytes`.
+#[cfg(any(
+    feature = "local",
+    feature = "s3",
+    feature = "gdrive",
+    feature = "webdav",
+    feature = "onedrive",
+    feature = "gcs",
+    feature = "azureblob"
+))]
+pub(crate) fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
 
 /// Acquire a `std::sync::Mutex`, recovering the inner value if a previous holder panicked.
 #[inline]

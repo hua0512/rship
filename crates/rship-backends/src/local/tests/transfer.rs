@@ -1224,7 +1224,8 @@ async fn compute_hash_supports_sha1_ignores_blake3_and_rejects_fifo_nonblocking(
     let tmp = TempDir::new().unwrap();
     std::fs::write(tmp.path().join("empty.bin"), b"").unwrap();
     std::fs::write(tmp.path().join("hw.bin"), b"hello world").unwrap();
-    let big: Vec<u8> = (0..(200 * 1024)).map(|i| (i % 131) as u8).collect();
+    // Cross the 256 KiB read buffer boundary and finish with a partial block.
+    let big: Vec<u8> = (0..(256 * 1024 + 17)).map(|i| (i % 131) as u8).collect();
     std::fs::write(tmp.path().join("big.bin"), &big).unwrap();
 
     let backend = LocalBackend::new("hash", tmp.path()).unwrap();
@@ -1250,16 +1251,19 @@ async fn compute_hash_supports_sha1_ignores_blake3_and_rejects_fifo_nonblocking(
         .unwrap();
     assert_eq!(h_hw.hex, "2aae6c35c94fcfb415dbe95f408b9ce91ee846ed");
 
-    assert!(
-        backend
-            .compute_hash(
-                &BackendPath::from_rel(RelPath::parse("big.bin").unwrap()),
-                HashKind::Sha1
-            )
+    let big_path = BackendPath::from_rel(RelPath::parse("big.bin").unwrap());
+    for (kind, expected) in [
+        (HashKind::Md5, hex::encode(md5::Md5::digest(&big))),
+        (HashKind::Sha1, hex::encode(sha1::Sha1::digest(&big))),
+    ] {
+        let hash = backend
+            .compute_hash(&big_path, kind)
             .await
             .unwrap()
-            .is_some()
-    );
+            .unwrap();
+        assert_eq!(hash.kind, kind);
+        assert_eq!(hash.hex, expected);
+    }
     assert!(
         backend
             .compute_hash(
