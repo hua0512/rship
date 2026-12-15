@@ -98,6 +98,21 @@ jobs:
       - name: Verify minimal SDK facade build (default local-only, zero HTTP/SQLite/keyring)
         run: cargo test -p rship --locked --no-fail-fast
 
+      # The default SDK must build without a C compiler: no AWS-LC and no `cc` build script.
+      - name: Verify the default SDK has no C build dependencies
+        shell: bash
+        run: |
+          tree=$(cargo tree -p rship --locked -e normal,build --prefix none)
+          if grep -E '^(aws-lc-sys|cc) ' <<<"$tree"; then
+            echo "::error::the default rship SDK now depends on C code (see the crates above)"
+            exit 1
+          fi
+
+      # Workspace tests run with the CLI's `aws-lc` feature, unified into `rship-backends`.
+      # Test the pure-Rust MD5/SHA-1 (`md-5`/`sha1` crates) through its two users here.
+      - name: Verify pure-Rust MD5/SHA-1 (local + WebDAV, without aws-lc)
+        run: cargo test -p rship-backends --no-default-features --features local,webdav --locked --lib --no-fail-fast
+
       - name: Verify all-backends SDK facade build without SQLite or keyring
         run: cargo check -p rship --no-default-features --features all-backends --locked
 
