@@ -1252,60 +1252,64 @@ impl StorageBackend for CryptoBackend {
             std::collections::HashMap::new();
         const DIR_DECRYPT_CACHE_LIMIT: usize = 4096;
 
-        let mapped = inner_stream.filter_map(move |item| {
-            let out = match item {
-                Err(e) => Some(Err(e)),
-                Ok(mut entry) => {
-                    let stripped = match strip_inner_prefix(&entry.nfc_path, &inner_prefix) {
-                        Ok(s) => s,
-                        Err(e) => return std::future::ready(Some(Err(e))),
+        // The plaintext path of an inner one; `None` for the root and pruned directories.
+        let mut plain_path = move |inner: &RelPath, is_dir: bool| -> Result<Option<RelPath>> {
+            let stripped = strip_inner_prefix(inner, &inner_prefix)?;
+            if stripped.is_root() {
+                return Ok(None);
+            }
+            let plain = crate::filename::decrypt_rel_path_cached(
+                &keys,
+                mode,
+                &stripped,
+                is_dir,
+                &mut dir_cache,
+                DIR_DECRYPT_CACHE_LIMIT,
+            )?;
+            if let Some(ref prunes) = post_pruner {
+                if is_dir && prunes(&plain) {
+                    return Ok(None);
+                }
+                let mut anc = plain.parent();
+                while let Some(dir) = anc {
+                    if dir.is_root() {
+                        break;
+                    }
+                    if prunes(&dir) {
+                        return Ok(None);
+                    }
+                    anc = dir.parent();
+                }
+            }
+            Ok(Some(plain))
+        };
+        let mut decrypt_item = move |item: Result<Entry>| -> Result<Option<Entry>> {
+            let mut entry = match item {
+                Ok(entry) => entry,
+                Err(err) => {
+                    let Some(path) = err.item_path().cloned() else {
+                        return Err(err);
                     };
-                    if stripped.is_root() {
-                        return std::future::ready(None);
-                    }
-                    match crate::filename::decrypt_rel_path_cached(
-                        &keys,
-                        mode,
-                        &stripped,
-                        entry.kind == EntryKind::Directory,
-                        &mut dir_cache,
-                        DIR_DECRYPT_CACHE_LIMIT,
-                    ) {
-                        Err(e) => Some(Err(e)),
-                        Ok(dec_nfc) => {
-                            if let Some(ref p) = post_pruner {
-                                if entry.kind == EntryKind::Directory && p(&dec_nfc) {
-                                    return std::future::ready(None);
-                                }
-                                let mut anc = dec_nfc.parent();
-                                while let Some(dir) = anc {
-                                    if dir.is_root() {
-                                        break;
-                                    }
-                                    if p(&dir) {
-                                        return std::future::ready(None);
-                                    }
-                                    anc = dir.parent();
-                                }
-                            }
-                            entry.raw_path = None;
-                            entry.nfc_path = dec_nfc;
-                            if entry.kind == EntryKind::File {
-                                match plaintext_size(entry.size) {
-                                    Ok(sz) => {
-                                        entry.size = sz;
-                                        entry.checksum = None;
-                                    }
-                                    Err(e) => return std::future::ready(Some(Err(e))),
-                                }
-                            }
-                            Some(Ok(entry))
-                        }
-                    }
+                    return match plain_path(&path, false)? {
+                        Some(plain) => Err(err.for_item(plain)),
+                        None => Ok(None),
+                    };
                 }
             };
-            std::future::ready(out)
-        });
+            let Some(plain) = plain_path(&entry.nfc_path, entry.kind == EntryKind::Directory)?
+            else {
+                return Ok(None);
+            };
+            entry.raw_path = None;
+            entry.nfc_path = plain;
+            if entry.kind == EntryKind::File {
+                entry.size = plaintext_size(entry.size)?;
+                entry.checksum = None;
+            }
+            Ok(Some(entry))
+        };
+        let mapped =
+            inner_stream.filter_map(move |item| std::future::ready(decrypt_item(item).transpose()));
         Ok(Box::pin(mapped))
     }
 
@@ -1672,6 +1676,15 @@ impl StorageBackend for CryptoBackend {
         // The ID is for the encrypted inner object; geometry fields are irrelevant here.
         let inner_init = self.inner_upload_init(init, init.planned_chunk_size)?;
         self.inner.prepare_operation_id(&inner_init).await
+    }
+
+    fn stores_directories(&self) -> bool {
+        self.inner.stores_directories()
+    }
+
+    /// Entries keep the inner entry's node id and etag, which the inner backend decides by.
+    fn entry_is_read_only(&self, entry: &Entry) -> bool {
+        self.inner.entry_is_read_only(entry)
     }
 
     fn defers_durable_writes(&self) -> bool {

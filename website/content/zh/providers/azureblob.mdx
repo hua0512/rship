@@ -66,10 +66,15 @@ rship auth azureblob azurite --container test --use-emulator
 | `--access-tier` | 默认值 | 存储访问层：`Hot`、`Cool`、`Cold` 或 `Archive` |
 | `--use-emulator` | `false` | 自动连接位于 `127.0.0.1:10000` 的 `Azurite` 默认账户 `devstoreaccount1` |
 | `--anonymous` | `false` | 不带凭据访问公开容器 |
+| `--chunk-size` | `8388608` | 分块大小的**下限**（字节），256 KiB 到 4000 MiB。上传时分块至少为 `16 MiB`，1 GiB 起的文件至少 `64 MiB`，32 GiB 起至少 `128 MiB`，因此更小的值只影响分块拷贝 |
+| `--copy-cutoff` | `8388608` | 使用 SAS 时，达到该字节数的 Blob 在同一账户内按分块拷贝 |
+| `--copy-concurrency` | `4` | 同时进行的分块拷贝数，`1` 到 `32` |
+
+后三项在 `config.toml` 中保存为 `chunk_size`、`copy_cutoff` 和 `copy_concurrency`。需要精确的上传分块大小时，请在 `copy`、`sync` 或 `move` 命令上传入 `--chunk-size`。
 
 ## 协议细节
 
-- **Block Blob 并发续传**：不超过 `16 MiB` 的对象走单次 `PutBlob`；更大的对象按 `8 MiB` 分块并发上传（单块允许 `256 KiB` 到 `100 MiB`，单 Blob 最多 `50,000` 块）。崩溃恢复时会先通过 `GetBlockList` 查出已上传的未提交块，跳过已完成的块再调用 `PutBlockList` 提交。
+- **Block Blob 并发续传**：不超过 `16 MiB` 的对象走单次 `PutBlob`；更大的对象按至少 `16 MiB` 的分块并发上传（见上文 `--chunk-size`），单 Blob 最多 `50,000` 块。崩溃恢复时会先通过 `GetBlockList` 查出已上传的未提交块，跳过已完成的块再调用 `PutBlockList` 提交。
 - **完整性校验与服务端拷贝**：全程校验 `Content-MD5`，同账户内拷贝通过 `x-ms-copy-source` 直接在服务端完成。
 - **随机区间读取**：完整支持 HTTP `Range` 请求，既可用于 `rship cat` 切片读取，也支持在其上叠加可随机读取的 `crypt` 加密库。每个分段响应都必须带有与请求字节完全一致的 `Content-Range`；固定到某个版本（`If-Match`）的读取若收到 `412` 或 `404`，按“源已变更”失败。
 

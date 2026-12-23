@@ -54,6 +54,10 @@ pub(crate) struct MockDavState {
     pub(crate) extra_propfind_entries: BTreeMap<String, Vec<(String, bool, usize)>>,
     /// Children whose properties `PROPFIND` refuses with this status (403, 423, ...).
     pub(crate) refused_children: BTreeMap<String, u16>,
+    /// Files whose `PROPFIND` properties lack `getcontentlength`.
+    pub(crate) omit_length: BTreeSet<String>,
+    /// Leave the `<status>` out of successful `<propstat>` elements.
+    pub(crate) omit_propstat_status: bool,
     /// Rewrite the leading `from` of every `PROPFIND` href to `to` (a reverse proxy that
     /// maps a different path prefix).
     pub(crate) href_prefix_rewrite: Option<(String, String)>,
@@ -376,6 +380,16 @@ pub(crate) async fn handle_dav(
                                      mtime_s: Option<i64>,
                                      etag: Option<&str>| {
                         let rt = if dir { "<d:collection/>" } else { "" };
+                        let length = if g.omit_length.contains(href) {
+                            String::new()
+                        } else {
+                            format!("<d:getcontentlength>{len}</d:getcontentlength>")
+                        };
+                        let status = if g.omit_propstat_status {
+                            ""
+                        } else {
+                            "<d:status>HTTP/1.1 200 OK</d:status>"
+                        };
                         let lm = mtime_s
                             .map(format_http_date)
                             .unwrap_or_else(|| "Tue, 24 Nov 2026 12:00:00 GMT".to_string());
@@ -383,7 +397,7 @@ pub(crate) async fn handle_dav(
                             .map(|e| format!("<d:getetag>{e}</d:getetag>"))
                             .unwrap_or_default();
                         xml.push_str(&format!(
-                            "<d:response><d:href>{}</d:href><d:propstat><d:prop><d:resourcetype>{rt}</d:resourcetype><d:getcontentlength>{len}</d:getcontentlength><d:getlastmodified>{lm}</d:getlastmodified>{etag_tag}<d:quota-available-bytes>8000000</d:quota-available-bytes><d:quota-used-bytes>2000000</d:quota-used-bytes></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+                            "<d:response><d:href>{}</d:href><d:propstat><d:prop><d:resourcetype>{rt}</d:resourcetype>{length}<d:getlastmodified>{lm}</d:getlastmodified>{etag_tag}<d:quota-available-bytes>8000000</d:quota-available-bytes><d:quota-used-bytes>2000000</d:quota-used-bytes></d:prop>{status}</d:propstat></d:response>",
                             encode_href(&rewrite_href(href))
                         ));
                     };
@@ -491,6 +505,12 @@ pub(crate) async fn handle_dav(
                     StatusCode::CONFLICT.into_response()
                 } else if g.dirs.contains(&path) || g.files.contains_key(&path) {
                     StatusCode::METHOD_NOT_ALLOWED.into_response()
+                } else if let Some((parent, _)) = path.rsplit_once('/')
+                    && !parent.is_empty()
+                    && !g.dirs.contains(parent)
+                {
+                    // RFC 4918 9.3.1: every ancestor must exist.
+                    StatusCode::CONFLICT.into_response()
                 } else {
                     g.dirs.insert(path);
                     StatusCode::CREATED.into_response()

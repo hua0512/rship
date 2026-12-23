@@ -64,6 +64,8 @@ Avoid `--password <VALUE>` and `--key-passphrase <VALUE>` on the command line: t
 | `--password` / `--password-file` | Prompt | Password authentication secret, or a file to read it from. Prompted without echo in a terminal when no key or password is given; also read from `RSHIP_AUTH_SFTP_PASSWORD` |
 | `--host-key-policy` | `accept-new` | `accept-new` (TOFU), `strict` (require match in `known_hosts`), or `insecure` |
 | `--known-hosts` | Default SSH file | Custom `known_hosts` path |
+| `--disable-hashcheck` | `true` | `false` lets rship run checksum commands on the server (see [below](#protocol-internals--crash-resume)); remotes imported from rclone start with `false`, unless `path_override` or a `shell_type` other than `unix` is set |
+| `--copy-is-hardlink` | `false` | `true` turns copies within the remote into hard links, which share their contents with the original |
 
 ## Protocol Internals & Crash Resume
 
@@ -72,7 +74,8 @@ Avoid `--password <VALUE>` and `--key-passphrase <VALUE>` on the command line: t
 - **Bounded lazy session pooling**: Opens SSH/SFTP channels lazily within `rship`'s concurrency bounds and enforces independent `connect_timeout` (`15s`) and `io_timeout` (`30s`) limits. Directories are read in batches as the server sends them, so `io_timeout` applies to each request rather than to a whole directory, and memory does not grow with directory size.
 - **Host keys**: with `--host-key-policy accept-new`, a newly seen host key is appended to `known_hosts` in place under a file lock, so entries other processes (or OpenSSH) add at the same time are kept and a symlinked `known_hosts` stays a symlink.
 - **Storage quota**: Queries remote `statvfs` extension for `rship about <remote>:` without spawning an SSH shell.
-- **No server-side copy**: Like rclone's SFTP backend, `sftp -> sftp` transfers stream through the local `BufferPool` (bounded by `--max-buffer-mem`) without staging on local disk.
+- **Server-side hashes**: SFTP itself has no checksum request. With `--disable-hashcheck false`, rship runs `sha256sum`, `sha1sum` or `md5sum` on the server over SSH, so `--checksum`, `rship check` and `rship hashsum` compare or print hashes without downloading the files. The account needs a shell and these tools; without them, or on an SFTP-only account, the file has no hash. The login shell may be any shell, and what it prints to standard error is ignored. Each file may take `io_timeout` plus one second per MiB before rship gives up on its hash.
+- **Server-side copy only as hard links**: `sftp -> sftp` transfers stream through the local `BufferPool` (bounded by `--max-buffer-mem`) without staging on local disk. With `--copy-is-hardlink true`, a copy to a new path on the same remote becomes a hard link instead. Both names then share one file: a program that edits either in place changes both, and the copy is no backup of the original. When the server refuses the link (another filesystem, a file of another user, no hard-link support), rship copies the contents as usual.
 - **Encrypted vaults**: SFTP servers usually limit a name to 255 bytes, so with filename encryption a `crypt` vault on SFTP accepts names of at most 127 bytes and refuses longer ones up front (see [Client-Side Encryption](/guide/encryption)).
 - **rclone migration**: Imports `host`, `port`, `user`, obscured `pass`, `key_file`, and `key_file_pass` cleanly with `rship config import-rclone`.
 

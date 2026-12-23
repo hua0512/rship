@@ -95,7 +95,9 @@ pub fn parse_rclone_s3_conf(content: &str) -> Result<RcloneS3ImportReport> {
         let access_key_id = sec.get_non_empty("access_key_id");
         let secret_access_key = sec.get_non_empty("secret_access_key");
         let session_token = sec.get_non_empty("session_token");
-        let env_auth = sec.get_bool("env_auth").unwrap_or(false);
+        let env_auth = sec
+            .bool_or_warn("env_auth", &mut report.warnings)
+            .unwrap_or(false);
         let region = sec.get_non_empty("region");
         let endpoint = sec.get_non_empty("endpoint").map(normalize_endpoint_scheme);
         let defaults = sec
@@ -103,14 +105,26 @@ pub fn parse_rclone_s3_conf(content: &str) -> Result<RcloneS3ImportReport> {
             .as_deref()
             .and_then(S3Provider::listing_defaults);
         let force_path_style = sec
-            .get_bool("force_path_style")
+            .bool_or_warn("force_path_style", &mut report.warnings)
             .or_else(|| defaults.map(|(_, path, _)| path));
         let list_version = match sec.get_non_empty("list_version").as_deref() {
             Some("1") => Some(1),
             Some("2") => Some(2),
-            None | Some("0") => defaults.map(|(v, _, _)| v),
-            _ => return Err(rship_core::Error::config("invalid S3 list_version")),
+            other => {
+                if !matches!(other, None | Some("0")) {
+                    report
+                        .warnings
+                        .push(sec.default_used_warning("list_version", "must be 1 or 2"));
+                }
+                defaults.map(|(v, _, _)| v)
+            }
         };
+        // rclone writes an unset three-way flag in any of these forms.
+        let list_url_encode = match sec.get_non_empty("list_url_encode").as_deref() {
+            Some("unset" | "nil" | "null") => None,
+            _ => sec.bool_or_warn("list_url_encode", &mut report.warnings),
+        }
+        .or_else(|| defaults.map(|(_, _, e)| e));
         for option in [
             "acl",
             "bucket_acl",
@@ -135,14 +149,16 @@ pub fn parse_rclone_s3_conf(content: &str) -> Result<RcloneS3ImportReport> {
         }
         let storage_class = sec.get_non_empty("storage_class");
         let profile = sec.get_non_empty("profile");
-        let disable_checksum = sec.get_bool("disable_checksum");
-        if disable_checksum.is_none()
-            && let Some(raw_dc) = sec.get_non_empty("disable_checksum")
-        {
-            report.warnings.push(format!(
-                "S3 remote `{name}` has non-boolean `disable_checksum = {raw_dc}`"
-            ));
-        }
+        let disable_checksum = sec.bool_or_warn("disable_checksum", &mut report.warnings);
+        // `off` means "always upload in parts". rclone has no `off` for the other two sizes.
+        let upload_cutoff = sec.size_or_warn("upload_cutoff", Some(0), &mut report.warnings);
+        let copy_cutoff = sec.size_or_warn("copy_cutoff", None, &mut report.warnings);
+        let chunk_size = sec.size_or_warn("chunk_size", None, &mut report.warnings);
+        let list_chunk = sec.number_or_warn("list_chunk", &mut report.warnings);
+        let directory_markers = sec
+            .bool_or_warn("directory_markers", &mut report.warnings)
+            .or(Some(false));
+        let requester_pays = sec.bool_or_warn("requester_pays", &mut report.warnings);
 
         let kms_key_id = sec
             .get_non_empty("sse_kms_key_id")
@@ -179,16 +195,14 @@ pub fn parse_rclone_s3_conf(content: &str) -> Result<RcloneS3ImportReport> {
         }
 
         report.s3_remotes.push(ImportedRcloneS3 {
-            copy_cutoff: sec.get_size("copy_cutoff")?,
-            upload_cutoff: sec.get_size("upload_cutoff")?,
-            chunk_size: sec.get_size("chunk_size")?,
-            directory_markers: sec.get_bool("directory_markers").or(Some(false)),
-            list_url_encode: sec
-                .get_bool("list_url_encode")
-                .or_else(|| defaults.map(|(_, _, e)| e)),
-            requester_pays: sec.get_bool("requester_pays"),
+            copy_cutoff,
+            upload_cutoff,
+            chunk_size,
+            directory_markers,
+            list_url_encode,
+            requester_pays,
             list_version,
-            list_chunk: sec.get_non_empty("list_chunk").and_then(|v| v.parse().ok()),
+            list_chunk,
             name,
             provider,
             access_key_id,

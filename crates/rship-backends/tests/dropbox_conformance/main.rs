@@ -12,6 +12,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod batch_commit;
 mod conformance;
 mod faults_and_checksums;
 mod lost_response;

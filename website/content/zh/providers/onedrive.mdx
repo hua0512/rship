@@ -53,10 +53,10 @@ rship ls sp-docs:
 
 ## 协议细节
 
-- **严格按 320 KiB 对齐的上传会话**：不超过 `4 MiB` 的文件直接单次上传；更大的文件会创建 Graph 上传会话，默认以 `10 MiB`（`32 × 320 KiB`）对齐分片流式上传（低于 Graph 单请求 `60 MiB` 硬上限）。
+- **严格按 320 KiB 对齐的上传会话**：不超过 `4 MiB` 的文件直接单次上传；更大的文件会创建 Graph 上传会话，默认以 `10 MiB`（`32 × 320 KiB`）对齐分片流式上传（低于 Graph 单请求 `60 MiB` 硬上限）。如需调整，请在该远端的 `config.toml` 条目中设置 `chunk_size`，单位为字节，须为 320 KiB 的整数倍且不超过 60 MiB（没有对应的 CLI 参数）。
 - **基于 `nextExpectedRanges` 的断点续传**：恢复中断的任务时，直接向 Graph 查询上传会话 URL，按照服务端返回的 `nextExpectedRanges` 字节偏移续传。
 - **异步服务端拷贝**：同驱动器内拷贝调用 Microsoft Graph 异步拷贝接口，并轮询 monitor URL 等待服务端提交完成。
-- **从 rclone 迁移**：运行 `rship config import-rclone` 即可导入现有的 OneDrive 配置（`token`、`drive_id`、`drive_type`、`client_id`、`client_secret`）。
+- **从 rclone 迁移**：运行 `rship config import-rclone` 即可导入现有的 OneDrive 配置（`token`、`drive_id`、`drive_type`、`client_id`、`client_secret`、`chunk_size`）。rclone 允许超过 60 MiB 的 `chunk_size`，导入时会改为 60 MiB。
 - **加密库**：OneDrive 的名称上限为 255 个字符，因此开启文件名加密后，OneDrive 上的 `crypt` 加密库只接受不超过 127 字节的名称，更长的名称会被直接拒绝（详见[客户端加密](/guide/encryption)）。
 
 <span id="office-files-in-sharepoint-libraries" className="block scroll-mt-24" aria-hidden="true" />

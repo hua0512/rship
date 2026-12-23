@@ -14,7 +14,7 @@ use crate::common::delta::{
     CATCH_UP_COALESCE_WAIT, MAX_CATCH_UP_CAS_ATTEMPTS, try_acquire_sync_lock_bounded,
 };
 use crate::gdrive::changes::ChangesSyncReport;
-use crate::gdrive::query::{FOLDER_MIME, SHORTCUT_MIME, is_exportable_workspace_doc};
+use crate::gdrive::query::{EXPORT_MIME, FOLDER_MIME, SHORTCUT_MIME, is_exportable_workspace_doc};
 
 use super::super::tree::{ChangesPageOutcome, ProbeFileOutcome};
 use super::super::{DriveChange, DriveFile, GdriveBackend, MAX_ANCESTOR_HOPS, RawDriveChange};
@@ -56,7 +56,9 @@ impl GdriveBackend {
                 .inventory
                 .get_nodes_batch(scope, &page_ids)
                 .await?;
-            for f in page.files {
+            for mut f in page.files {
+                let row = stored.get(&f.id);
+                self.reuse_measurement(&mut f, row);
                 if (self.inner.cfg.trashed_only || !f.trashed)
                     && !is_exportable_workspace_doc(&f.mime_type)
                 {
@@ -280,7 +282,7 @@ impl GdriveBackend {
                 if !raw.removed
                     && let Some(f) = &mut raw.file
                 {
-                    self.project_export(f).await?;
+                    self.project_export(f);
                 }
                 let ch = match self.classify_change(raw) {
                     ChangeKind::File(ch) => ch,
@@ -439,6 +441,7 @@ impl GdriveBackend {
         let mem_cap = self.inner.cfg.sync_changes_mem_cap;
         match self
             .crawl_moved_in_subtrees(
+                scope,
                 std::mem::take(&mut plan.moved_in_dirs),
                 mem_cap,
                 &mut plan.upserts,
@@ -763,7 +766,7 @@ impl ChangePlanner<'_> {
     /// current ancestry leads to `scope.root_id`.
     async fn plan_live_item(
         &mut self,
-        file: DriveFile,
+        mut file: DriveFile,
         was_known: Option<&DeltaNodeRecord>,
     ) -> Result<()> {
         let backend = self.backend;
@@ -806,6 +809,7 @@ impl ChangePlanner<'_> {
         {
             backend.record_shortcut_target(&file.id, &sd.target_id, &sd.target_mime_type);
         }
+        backend.reuse_measurement(&mut file, was_known);
         let rec = backend.drive_file_to_node(&file, fallback_parent);
         let is_dir = rec.kind == EntryKind::Directory;
         if is_dir {
@@ -823,7 +827,7 @@ impl ChangePlanner<'_> {
             if identity_changed {
                 backend.invalidate_dir_cache_for_id(&file.id);
             }
-        } else if file.mime_type != SHORTCUT_MIME && file.mime_type != "rship/export" {
+        } else if file.mime_type != SHORTCUT_MIME && file.mime_type != EXPORT_MIME {
             backend.record_regular_file(&file.id);
         }
         let moved_in = is_dir && was_known.is_none();

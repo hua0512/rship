@@ -113,9 +113,7 @@ pub fn try_parse_rclone_sftp_conf(raw: &str) -> Result<RcloneSftpImportReport> {
             continue;
         };
         let port = sec
-            .fields
-            .get("port")
-            .and_then(|s| s.parse::<u16>().ok())
+            .number_or_warn("port", &mut report.warnings)
             .unwrap_or(22);
         let user = sec.get_non_empty("user").unwrap_or_else(current_os_user);
         let pass = sec
@@ -132,9 +130,29 @@ pub fn try_parse_rclone_sftp_conf(raw: &str) -> Result<RcloneSftpImportReport> {
             .get_non_empty("key_pem")
             .map(|raw| normalize_pem_escapes(&raw));
 
+        let copy_is_hardlink = sec.bool_or_warn("copy_is_hardlink", &mut report.warnings);
+        let mut disable_hashcheck = sec
+            .bool_or_warn("disable_hashcheck", &mut report.warnings)
+            .unwrap_or(false);
+        // Checksums come from commands like `sha256sum` in a Unix shell on the server.
+        if let Some(shell) = sec.get_non_empty("shell_type")
+            && !shell.eq_ignore_ascii_case("unix")
+        {
+            disable_hashcheck = true;
+            report.warnings.push(format!(
+                "sftp remote `{name}` has `shell_type = {shell}`; rship only computes checksums in a Unix shell, so they are turned off"
+            ));
+        }
+        if let Some(path) = sec.get_non_empty("path_override") {
+            disable_hashcheck = true;
+            report.warnings.push(format!(
+                "sftp remote `{name}` has unsupported `path_override = {path}`; checksums are turned off because shell commands would use the wrong paths"
+            ));
+        }
+
         report.remotes.push(ImportedSftpRemote {
-            copy_is_hardlink: sec.get_bool("copy_is_hardlink"),
-            disable_hashcheck: sec.get_bool("disable_hashcheck").or(Some(false)),
+            copy_is_hardlink,
+            disable_hashcheck: Some(disable_hashcheck),
             name,
             host,
             port,

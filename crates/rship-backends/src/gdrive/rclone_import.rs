@@ -1,7 +1,7 @@
 //! Importer for existing `rclone.conf` Google Drive (`type = drive`) remotes.
 
-use rship_core::rclone_ini::parse_rclone_ini;
-use rship_core::{Error, Result};
+use rship_core::Result;
+use rship_core::rclone_ini::{RcloneSection, parse_rclone_ini};
 use std::path::PathBuf;
 
 use crate::common::http::parse_rclone_oauth_token;
@@ -82,6 +82,43 @@ fn expand_tilde_path(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
+/// Extensions rship can export native Google documents to, as listed in
+/// `backend/export.rs`; rclone also supports HTML, images of other kinds and link files.
+pub const GDRIVE_EXPORT_FORMATS: &[&str] = &[
+    "docx", "xlsx", "pptx", "svg", "pdf", "txt", "md", "rtf", "epub", "odt", "ods", "odp", "csv",
+    "tsv", "zip", "png", "jpg", "jpeg", "mp4",
+];
+
+/// Split a comma-separated export format list into the formats rship supports, in order,
+/// and the ones it doesn't.
+pub fn split_gdrive_export_formats(raw: &str) -> (Vec<String>, Vec<String>) {
+    raw.split(',')
+        .map(|ext| ext.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|ext| !ext.is_empty())
+        .partition(|ext| GDRIVE_EXPORT_FORMATS.contains(&ext.as_str()))
+}
+
+/// The supported part of the remote's export formats, with a warning about the rest.
+fn import_export_formats(sec: &RcloneSection, warnings: &mut Vec<String>) -> Option<String> {
+    let raw = sec
+        .get_non_empty("export_formats")
+        .or_else(|| sec.get_non_empty("formats"))?;
+    let (supported, unsupported) = split_gdrive_export_formats(&raw);
+    if !unsupported.is_empty() {
+        warnings.push(format!(
+            "remote `{}`: `export_formats` has formats rship can't export to ({}); {}",
+            sec.name,
+            unsupported.join(", "),
+            if supported.is_empty() {
+                "using the default".to_string()
+            } else {
+                format!("using {}", supported.join(", "))
+            }
+        ));
+    }
+    (!supported.is_empty()).then(|| supported.join(","))
+}
+
 /// Parse an INI-formatted `rclone.conf` string and extract all `type = drive` remotes.
 pub fn parse_rclone_conf(content: &str) -> Result<RcloneImportReport> {
     let sections = parse_rclone_ini(content)?;
@@ -105,25 +142,39 @@ pub fn parse_rclone_conf(content: &str) -> Result<RcloneImportReport> {
         let root_folder_id = sec.get_non_empty("root_folder_id");
         let shared_drive_id = sec.get_non_empty("team_drive");
         let scope = resolve_gdrive_scope(sec.fields.get("scope").map(String::as_str).unwrap_or(""));
-        let use_trash = Some(sec.get_bool("use_trash").unwrap_or(true));
-        let shared_with_me = sec.get_bool("shared_with_me").unwrap_or(false);
-        let trashed_only = sec.get_bool("trashed_only").unwrap_or(false);
-        let stop_on_upload_limit = sec.get_bool("stop_on_upload_limit");
+        let use_trash = Some(
+            sec.bool_or_warn("use_trash", &mut report.warnings)
+                .unwrap_or(true),
+        );
+        let shared_with_me = sec
+            .bool_or_warn("shared_with_me", &mut report.warnings)
+            .unwrap_or(false);
+        let trashed_only = sec
+            .bool_or_warn("trashed_only", &mut report.warnings)
+            .unwrap_or(false);
+        let stop_on_upload_limit = sec.bool_or_warn("stop_on_upload_limit", &mut report.warnings);
+        let skip_gdocs = sec.bool_or_warn("skip_gdocs", &mut report.warnings);
+        let export_formats = import_export_formats(&sec, &mut report.warnings);
+        // `off` means "always upload in chunks".
+        let upload_cutoff = sec.size_or_warn("upload_cutoff", Some(0), &mut report.warnings);
+        let chunk_size = sec.size_or_warn("chunk_size", None, &mut report.warnings);
 
-        let token = match sec.get_non_empty("token") {
-            Some(raw_tok) => {
-                let mut parsed = parse_rclone_oauth_token(&raw_tok).map_err(|e| {
-                    Error::protocol(format!(
-                        "remote `{name}` has invalid rclone token JSON: {e}"
-                    ))
-                })?;
-                if parsed.scope.is_none() {
-                    parsed.scope = Some(scope.clone());
+        let token = sec
+            .get_non_empty("token")
+            .and_then(|raw_tok| match parse_rclone_oauth_token(&raw_tok) {
+                Ok(mut parsed) => {
+                    if parsed.scope.is_none() {
+                        parsed.scope = Some(scope.clone());
+                    }
+                    Some(parsed)
                 }
-                Some(parsed)
-            }
-            None => None,
-        };
+                Err(e) => {
+                    report.warnings.push(format!(
+                        "remote `{name}` has unreadable token JSON: {e}; run `rship auth gdrive {name}` to log in again"
+                    ));
+                    None
+                }
+            });
 
         if service_account_file.is_none()
             && service_account_credentials.is_none()
@@ -135,12 +186,10 @@ pub fn parse_rclone_conf(content: &str) -> Result<RcloneImportReport> {
         }
 
         report.gdrive_remotes.push(ImportedRcloneGdrive {
-            upload_cutoff: sec.get_size("upload_cutoff")?,
-            chunk_size: sec.get_size("chunk_size")?,
-            skip_gdocs: sec.get_bool("skip_gdocs"),
-            export_formats: sec
-                .get_non_empty("export_formats")
-                .or_else(|| sec.get_non_empty("formats")),
+            upload_cutoff,
+            chunk_size,
+            skip_gdocs,
+            export_formats,
             name,
             client_id,
             client_secret,
@@ -165,6 +214,24 @@ pub fn parse_rclone_conf(content: &str) -> Result<RcloneImportReport> {
 mod tests {
     use super::*;
     use rship_core::ErrorKind;
+
+    /// `GDRIVE_EXPORT_FORMATS` repeats the extensions of the backend's private table.
+    #[test]
+    fn export_formats_match_the_backend_table() {
+        let source = include_str!("backend/export.rs");
+        let table = source
+            .split_once("const FORMATS")
+            .and_then(|(_, rest)| rest.split_once("= &["))
+            .and_then(|(_, rest)| rest.split_once("];"))
+            .expect("format table in backend/export.rs")
+            .0;
+        let extensions: Vec<&str> = table
+            .split('(')
+            .skip(1)
+            .map(|entry| entry.split('"').nth(1).unwrap())
+            .collect();
+        assert_eq!(extensions, GDRIVE_EXPORT_FORMATS);
+    }
 
     #[test]
     fn imports_oauth_and_service_account_drive_remotes_and_skips_others() {

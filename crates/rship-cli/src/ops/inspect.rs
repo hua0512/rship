@@ -5,7 +5,7 @@ use futures::StreamExt;
 use rship_core::ErrorCategory;
 use rship_core::backend::{BackendPath, ListOptions};
 use rship_core::clock::SystemClock;
-use rship_core::engine::TransferErrorInfo;
+use rship_core::engine::{ListingError, TransferErrorInfo, item_listing_error};
 use rship_core::filter::FilterSet;
 use rship_core::path::RelPath;
 use rship_core::progress::format_human_bytes;
@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use crate::cli::{DedupeArgs, HashsumArgs};
 use crate::errors::{EXIT_OK, exit_code_for_category};
-use crate::ops::CliRuntime;
+use crate::ops::{CliRuntime, UnlistedItems};
 use crate::ui::Style;
 
 pub async fn execute_about(target: &str, json: bool, rt: &mut CliRuntime<'_>) -> Result<ExitCode> {
@@ -110,13 +110,18 @@ pub async fn execute_hashsum(args: HashsumArgs, rt: &mut CliRuntime<'_>) -> Resu
     let prefix_arc = Arc::new(prefix);
     let checkers = args.checkers.max(1);
     let b = backend.clone();
+    let name = backend.name().to_string();
 
     let mut hashed_stream = stream
         .filter_map(move |item| {
             let prefix = prefix_arc.clone();
             let filter = filter.clone();
             let out = match item {
-                Err(e) => Some(Err(anyhow::Error::from(e))),
+                Err(e) => match item_listing_error(&name, &prefix, &filter, &e) {
+                    ListingError::Listing(_) => Some(Err(anyhow::Error::from(e))),
+                    ListingError::Item(path, _) => Some(Ok((path.as_str().to_string(), Err(e)))),
+                    ListingError::Excluded(_) => None,
+                },
                 Ok(entry) => {
                     if entry.kind != EntryKind::File {
                         None
@@ -131,7 +136,7 @@ pub async fn execute_hashsum(args: HashsumArgs, rt: &mut CliRuntime<'_>) -> Resu
                             filter_entry.nfc_path = rel;
                             filter
                                 .matches_entry(&filter_entry, now_ns)
-                                .then_some(Ok((leaf, entry)))
+                                .then_some(Ok((leaf, Ok(entry))))
                         })
                     } else {
                         let rel = if prefix.is_root() {
@@ -144,7 +149,7 @@ pub async fn execute_hashsum(args: HashsumArgs, rt: &mut CliRuntime<'_>) -> Resu
                             filter_entry.nfc_path = rel.clone();
                             filter
                                 .matches_entry(&filter_entry, now_ns)
-                                .then(|| Ok((rel.as_str().to_string(), entry)))
+                                .then(|| Ok((rel.as_str().to_string(), Ok(entry))))
                         })
                     }
                 }
@@ -154,7 +159,11 @@ pub async fn execute_hashsum(args: HashsumArgs, rt: &mut CliRuntime<'_>) -> Resu
         .map(move |item| {
             let b = b.clone();
             async move {
-                let (display_path, entry) = item?;
+                let (display_path, listed) = item?;
+                let entry = match listed {
+                    Ok(entry) => entry,
+                    Err(e) => return Ok((display_path, Err(e))),
+                };
                 let hash_res = if let Some(ck) = entry.checksum.as_ref()
                     && ck.kind == kind
                 {
@@ -264,8 +273,12 @@ pub async fn execute_dedupe(args: DedupeArgs, rt: &mut CliRuntime<'_>) -> Result
             &ListOptions::recursive().with_prefer_full_sync(true),
         )
         .await?;
+    let filter = FilterSet::default();
+    let mut unlisted = UnlistedItems::default();
     while let Some(item) = stream.next().await {
-        let entry = item?;
+        let Some(entry) = unlisted.admit(item, backend.as_ref(), &prefix, &filter)? else {
+            continue;
+        };
         if entry.kind != EntryKind::File {
             continue;
         }
@@ -316,8 +329,8 @@ pub async fn execute_dedupe(args: DedupeArgs, rt: &mut CliRuntime<'_>) -> Result
     let mut deleted = 0u64;
     let mut renamed = 0u64;
     let mut skipped = 0u64;
-    let mut errors: Vec<String> = Vec::new();
-    let mut error_details: Vec<TransferErrorInfo> = Vec::new();
+    let mut errors: Vec<String> = unlisted.errors.iter().map(|e| e.message.clone()).collect();
+    let mut error_details: Vec<TransferErrorInfo> = unlisted.errors;
 
     for (path, mut entries) in groups {
         if entries.len() <= 1 {

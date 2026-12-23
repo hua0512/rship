@@ -60,6 +60,12 @@ struct ChaosInner {
     /// Paths listed once more and then removed, as if another process deleted them right
     /// after that listing ([`ChaosBackend::remove_after_next_listing`]).
     remove_after_listing: Vec<String>,
+    /// Paths listed as an item error ([`ChaosBackend::fail_listing_of`]).
+    unlistable: Vec<String>,
+    /// Node ids of read-only files ([`ChaosBackend::set_read_only`]).
+    read_only: Vec<NodeId>,
+    /// Sizes listed instead of the real ones ([`ChaosBackend::list_with_size`]).
+    listed_sizes: HashMap<String, u64>,
 }
 
 impl ChaosInner {
@@ -82,6 +88,9 @@ impl ChaosInner {
     }
 }
 
+/// A store's kind and how it writes a file name into its key.
+type StoredNames = (&'static str, fn(&str) -> String);
+
 /// `(gated destination path, semaphore)` for [`ChaosBackend::set_put_gate`].
 type PutGate = (String, Arc<tokio::sync::Semaphore>);
 
@@ -92,6 +101,8 @@ pub struct ChaosBackend {
     inner: Arc<Mutex<ChaosInner>>,
     hide_checksums: bool,
     crc32c_checksums: bool,
+    /// The kind and the stored form of names ([`ChaosBackend::with_stored_names`]).
+    stored_names: Option<StoredNames>,
     delete_gate: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
     put_gate: Arc<Mutex<Option<PutGate>>>,
     #[cfg(test)]
@@ -120,7 +131,11 @@ impl ChaosBackend {
                 delete_log: Vec::new(),
                 hidden_from_listing: Vec::new(),
                 remove_after_listing: Vec::new(),
+                unlistable: Vec::new(),
+                read_only: Vec::new(),
+                listed_sizes: HashMap::new(),
             })),
+            stored_names: None,
             hide_checksums: false,
             crc32c_checksums: false,
             delete_gate: Arc::new(Mutex::new(None)),
@@ -232,6 +247,20 @@ impl ChaosBackend {
         )
     }
 
+    /// The key `list_ordered_page` sorts and pages by.
+    fn page_key(&self, entry: &Entry) -> String {
+        match self.stored_names {
+            Some((_, stored_name)) => {
+                let mut key = stored_name(entry.raw_path());
+                if entry.kind == EntryKind::Directory {
+                    key.push('/');
+                }
+                key
+            }
+            None => entry.nfc_path.as_str().to_string(),
+        }
+    }
+
     pub fn set_faults(&self, faults: FaultSchedule) {
         self.inner.lock().unwrap().faults = faults;
     }
@@ -243,6 +272,61 @@ impl ChaosBackend {
     pub fn with_caps(mut self, f: impl FnOnce(&mut Capabilities)) -> Self {
         f(&mut self.caps);
         self
+    }
+
+    /// List in the order of `stored_name(path)`, like an object store whose keys escape
+    /// some characters of the file name. `kind` names that scheme.
+    pub fn with_stored_names(
+        mut self,
+        kind: &'static str,
+        stored_name: fn(&str) -> String,
+    ) -> Self {
+        self.caps.supports_ordered_utf8_list = true;
+        self.stored_names = Some((kind, stored_name));
+        self
+    }
+
+    /// `list_stream` yields an [`Error::for_item`] for the file at `nfc_path` instead of
+    /// its entry.
+    pub fn fail_listing_of(&self, nfc_path: &str) {
+        let mut g = self.inner.lock().unwrap();
+        g.unlistable.push(nfc_path.to_string());
+    }
+
+    pub fn clear_unlistable(&self) {
+        self.inner.lock().unwrap().unlistable.clear();
+    }
+
+    /// Make the file at `nfc_path` one this backend never replaces or deletes.
+    pub fn set_read_only(&self, nfc_path: &str) {
+        let mut g = self.inner.lock().unwrap();
+        let ids: Vec<NodeId> = g
+            .items
+            .iter()
+            .filter(|i| i.entry.nfc_path.as_str() == nfc_path)
+            .filter_map(|i| i.entry.node_id.clone())
+            .collect();
+        g.read_only.extend(ids);
+    }
+
+    /// List the file at `nfc_path` with the estimated size `size`;
+    /// `refresh_source_entry` reports the real one.
+    pub fn list_with_size(&self, nfc_path: &str, size: u64) {
+        let mut g = self.inner.lock().unwrap();
+        g.listed_sizes.insert(nfc_path.to_string(), size);
+    }
+
+    /// Add `new_path` as another name of the file at `nfc_path` (same node id).
+    pub fn link_file(&self, nfc_path: &str, new_path: &str) {
+        let mut g = self.inner.lock().unwrap();
+        let mut link = g
+            .items
+            .iter()
+            .find(|i| i.entry.nfc_path.as_str() == nfc_path)
+            .cloned()
+            .expect("linked file exists");
+        link.entry.nfc_path = RelPath::parse(new_path).unwrap();
+        g.items.push(link);
     }
 
     pub fn upload_request_count(&self) -> u64 {
@@ -457,7 +541,38 @@ impl StorageBackend for ChaosBackend {
     }
 
     fn kind(&self) -> &'static str {
-        "chaos"
+        self.stored_names.map_or("chaos", |(kind, _)| kind)
+    }
+
+    fn ordered_wire_path<'a>(&self, raw: &'a str) -> std::borrow::Cow<'a, str> {
+        match self.stored_names {
+            Some((_, stored_name)) => stored_name(raw).into(),
+            None => raw.into(),
+        }
+    }
+
+    fn entry_is_read_only(&self, entry: &Entry) -> bool {
+        let g = self.inner.lock().unwrap();
+        entry
+            .node_id
+            .as_ref()
+            .is_some_and(|id| g.read_only.contains(id))
+    }
+
+    async fn refresh_source_entry(
+        &self,
+        _entry: &Entry,
+        path: &BackendPath,
+    ) -> Result<Option<Entry>> {
+        let estimated = {
+            let g = self.inner.lock().unwrap();
+            g.listed_sizes.contains_key(path.nfc_path.as_str())
+        };
+        if estimated {
+            self.stat(path).await
+        } else {
+            Ok(None)
+        }
     }
 
     fn endpoint_identity(&self) -> String {
@@ -508,7 +623,7 @@ impl StorageBackend for ChaosBackend {
                 )));
             }
             let base_depth = prefix.segments().count();
-            let list: Vec<Entry> = g
+            let mut list: Vec<Entry> = g
                 .items
                 .iter()
                 .filter(|i| {
@@ -519,12 +634,29 @@ impl StorageBackend for ChaosBackend {
                 .map(|i| self.present(i.entry.clone()))
                 .collect();
             g.remove_listed(&list);
+            for entry in &mut list {
+                if let Some(size) = g.listed_sizes.get(entry.nfc_path.as_str()) {
+                    entry.size = *size;
+                    entry.checksum = None;
+                }
+            }
             (list, g.faults.inject_list_error, rnd)
         };
         if self.caps.supports_ordered_utf8_list {
             items.sort_by(|a, b| a.nfc_path.as_str().cmp(b.nfc_path.as_str()));
         }
-        let mut results: Vec<Result<Entry>> = items.into_iter().map(Ok).collect();
+        let unlistable = self.inner.lock().unwrap().unlistable.clone();
+        let mut results: Vec<Result<Entry>> = items
+            .into_iter()
+            .map(|entry| {
+                if unlistable.iter().any(|p| p == entry.nfc_path.as_str()) {
+                    return Err(
+                        Error::unsupported("injected item listing error").for_item(entry.nfc_path)
+                    );
+                }
+                Ok(entry)
+            })
+            .collect();
         if let Some(fault) = random_err {
             let keep = results.len() / 2;
             results.truncate(keep);
@@ -555,29 +687,24 @@ impl StorageBackend for ChaosBackend {
             return Err(Error::network("injected ordered listing error"));
         }
         let after = continuation.or(start_after);
-        let pfx = prefix.as_str();
+        // Entries, keys and cursors of an ordered page are relative to `prefix`.
         let mut items: Vec<Entry> = g
             .items
             .iter()
-            .filter(|i| {
-                let s = i.entry.nfc_path.as_str();
-                let under_prefix = pfx.is_empty()
-                    || s == pfx
-                    || s.strip_prefix(pfx).is_some_and(|r| r.starts_with('/'));
-                under_prefix
-                    && after.is_none_or(|a| s > a)
-                    && !is_hidden(&g.hidden_from_listing, &i.entry.nfc_path)
+            .filter(|i| !is_hidden(&g.hidden_from_listing, &i.entry.nfc_path))
+            .filter_map(|i| {
+                crate::engine::relative_to_prefix(self.present(i.entry.clone()), prefix)
             })
-            .map(|i| self.present(i.entry.clone()))
+            .filter(|e| after.is_none_or(|a| self.page_key(e).as_str() > a))
             .collect();
-        items.sort_by(|a, b| a.nfc_path.as_str().cmp(b.nfc_path.as_str()));
+        items.sort_by_cached_key(|e| self.page_key(e));
         let limit = (max_keys as usize).max(1);
         let is_truncated = items.len() > limit;
         if is_truncated {
             items.truncate(limit);
         }
         g.remove_listed(&items);
-        let last_wire_key = items.last().map(|e| e.nfc_path.as_str().to_string());
+        let last_wire_key = items.last().map(|e| self.page_key(e));
         let next_cursor = if is_truncated {
             last_wire_key.clone()
         } else {

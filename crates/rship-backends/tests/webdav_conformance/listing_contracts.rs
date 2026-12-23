@@ -6,13 +6,17 @@ use crate::mock_server::{MockDavState, start_mock_dav};
 use futures::StreamExt;
 use rship_backends::webdav::{WebdavBackend, WebdavConfig, WebdavVendor};
 use rship_core::backend::{BackendPath, StorageBackend};
+use rship_core::buffer::BufferPool;
 use rship_core::clock::SystemClock;
 use rship_core::conformance::{
     assert_dir_delete_is_non_recursive, assert_missing_root_is_not_found,
 };
+use rship_core::engine::{CancelFlag, EngineConfig, TransferEngine};
 use rship_core::path::RelPath;
+use rship_core::state::JobMode;
 use rship_core::types::EntryKind;
 use rship_core::{Error, ErrorKind};
+use rship_state::{SqliteSyncIndex, StateActor};
 use rship_transport::{HttpTransport, TransportConfig};
 use std::sync::{Arc, Mutex};
 
@@ -69,7 +73,9 @@ async fn webdav_refused_self_blocks_listing_and_delete() {
             "<d:propstat><d:prop><d:getcontentlength>0</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>",
             "<d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat>"
         ),
-        "<d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat>",
+        // Without a status, only a value shows that the server returned the property: empty
+        // elements are also how it names the ones it refused.
+        "<d:propstat><d:prop><d:resourcetype/><d:getcontentlength/></d:prop></d:propstat>",
         "",
     ] {
         let reply = |properties: &str| {
@@ -135,6 +141,77 @@ async fn webdav_file_length_must_be_known_even_for_empty_files() {
     let (paths, errors) = collect(&backend, "").await;
     assert!(paths.is_empty());
     assert_eq!(errors[0].kind, ErrorKind::Protocol);
+}
+
+#[tokio::test]
+async fn webdav_file_without_a_length_only_affects_itself() {
+    let (addr, st) = start_mock_dav().await;
+    seed(
+        &st,
+        &["in", "in/sub", "out"],
+        &[
+            "in/a.txt",
+            "in/live.txt",
+            "in/z.txt",
+            "in/sub/deep.txt",
+            "out/live.txt",
+            "out/stale.txt",
+        ],
+    );
+    st.lock()
+        .unwrap()
+        .omit_length
+        .insert(format!("{ROOT}/in/live.txt"));
+    let backend = Arc::new(nc_backend(&addr));
+    let (paths, errors) = collect(&backend, "in").await;
+    assert_eq!(paths, ["in/a.txt", "in/sub", "in/sub/deep.txt", "in/z.txt"]);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].message().contains("in/live.txt"), "{errors:?}");
+
+    // The rest of a sync goes ahead, and the incomplete listing deletes nothing.
+    let engine = TransferEngine::new(
+        backend.clone(),
+        backend.clone(),
+        Arc::new(StateActor::open_in_memory().unwrap()),
+        BufferPool::new(512 * 1024, 256 * 1024).unwrap(),
+        SystemClock::shared(),
+        CancelFlag::new(),
+    );
+    let mut cfg = EngineConfig::new("job-dav-length", JobMode::Sync, "nc:in", "nc:out");
+    cfg.src_prefix = RelPath::parse("in").unwrap();
+    cfg.dst_prefix = RelPath::parse("out").unwrap();
+    let report = engine
+        .run(&cfg, Arc::new(SqliteSyncIndex::open_in_memory().unwrap()))
+        .await
+        .unwrap();
+    assert!(!report.errors.is_empty());
+    let g = st.lock().unwrap();
+    for file in ["a.txt", "z.txt", "sub/deep.txt", "live.txt", "stale.txt"] {
+        assert!(
+            g.files.contains_key(&format!("{ROOT}/out/{file}")),
+            "{file}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn webdav_accepts_properties_without_a_status() {
+    let (addr, st) = start_mock_dav().await;
+    seed(&st, &["d", "d/sub"], &["d/f.txt", "d/sub/g.txt"]);
+    st.lock().unwrap().omit_propstat_status = true;
+    let backend = nc_backend(&addr);
+    let (paths, errors) = collect(&backend, "d").await;
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(paths, ["d/f.txt", "d/sub", "d/sub/g.txt"]);
+    let file = BackendPath::from_rel(RelPath::parse("d/f.txt").unwrap());
+    assert_eq!(backend.stat(&file).await.unwrap().unwrap().size, 7);
+    backend.delete(&file).await.unwrap();
+    assert!(
+        !st.lock()
+            .unwrap()
+            .files
+            .contains_key(&format!("{ROOT}/d/f.txt"))
+    );
 }
 
 #[tokio::test]
@@ -222,14 +299,15 @@ async fn webdav_explicit_mkdir_recreates_removed_ancestors() {
         for dir in ["parent", "parent/a", "parent/b"] {
             let target = format!("{ROOT}/{dir}");
             assert!(g.dirs.contains(&target), "mkdir did not restore {target}");
-            assert_eq!(
-                g.requests_seen
-                    .iter()
-                    .filter(|(method, path, _)| method == "MKCOL"
-                        && path.trim_end_matches('/') == target)
-                    .count(),
-                1
-            );
+            // At most one attempt under the parent that is gone, and one after restoring it.
+            let attempts = g
+                .requests_seen
+                .iter()
+                .filter(|(method, path, _)| {
+                    method == "MKCOL" && path.trim_end_matches('/') == target
+                })
+                .count();
+            assert!((1..=2).contains(&attempts), "{attempts} MKCOL of {target}");
         }
     }
     assert!(st.lock().unwrap().dirs.remove(&format!("{ROOT}/parent/a")));
@@ -251,6 +329,39 @@ async fn webdav_explicit_mkdir_recreates_removed_ancestors() {
         st.lock().unwrap().files[&format!("{ROOT}/parent/a")],
         b"keep"
     );
+}
+
+#[tokio::test]
+async fn webdav_explicit_mkdir_does_not_probe_cached_ancestors() {
+    let (addr, st) = start_mock_dav().await;
+    let backend = nc_backend(&addr);
+    let parent = RelPath::parse("a/b/c/d").unwrap();
+    backend.mkdir(&parent).await.unwrap();
+    let requests = |st: &Arc<Mutex<MockDavState>>| {
+        let mut g = st.lock().unwrap();
+        std::mem::take(&mut g.requests_seen)
+            .into_iter()
+            .map(|(method, path, _)| format!("{method} {}", &path[ROOT.len()..]))
+            .collect::<Vec<_>>()
+    };
+    requests(&st);
+    for i in 0..3 {
+        backend
+            .mkdir(&parent.join(&format!("dir{i}")).unwrap())
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        requests(&st),
+        [
+            "MKCOL /a/b/c/d/dir0/",
+            "MKCOL /a/b/c/d/dir1/",
+            "MKCOL /a/b/c/d/dir2/"
+        ]
+    );
+    // A directory made before is checked itself, not its ancestors.
+    backend.mkdir(&parent).await.unwrap();
+    assert_eq!(requests(&st), ["PROPFIND /a/b/c/d/"]);
 }
 
 #[tokio::test]

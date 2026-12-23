@@ -2,7 +2,7 @@ use crate::mock_http::{
     FaultAction, MockResponse, md5_hex, sha256_hex, start_gdrive_mock, start_onedrive_mock,
     start_s3_mock, start_webdav_mock,
 };
-use crate::{CliHarness, onedrive_toml, s3_toml, webdav_toml};
+use crate::{CliHarness, gdrive_toml, onedrive_toml, s3_toml, webdav_toml};
 
 // ===========================================================================
 // Tier 3: Pairwise Combinatorial CLI Workflows (6 cases)
@@ -167,6 +167,72 @@ token = {"access_token":"gd-tok","token_type":"Bearer","refresh_token":"ref","ex
 
     let about_out = h.run_non_interactive(&["about", "gd:", "--json"]);
     CliHarness::assert_ok(&about_out, "about gd");
+}
+
+/// One document Drive refuses to export must not stop a command on the files around it.
+#[test]
+fn tier3_gdrive_commands_go_on_past_an_unexportable_document() {
+    let h = CliHarness::new();
+    let (srv, st) = start_gdrive_mock();
+    h.write_config(&gdrive_toml("gd", srv.port(), Some(true)));
+    {
+        let mut g = st.lock().unwrap();
+        g.seed_file("dir", "docs", "root", Vec::new(), "2026-11-20T00:00:00Z");
+        g.seed_file("doc", "huge", "dir", Vec::new(), "2026-11-20T00:00:00Z");
+        g.seed_file(
+            "txt",
+            "note.txt",
+            "dir",
+            b"note".to_vec(),
+            "2026-11-20T00:00:00Z",
+        );
+        g.files.get_mut("dir").unwrap().mime_type = "application/vnd.google-apps.folder".into();
+        g.files.get_mut("doc").unwrap().mime_type = "application/vnd.google-apps.document".into();
+    }
+    // The command fails, names the document and still handles the text file.
+    let run = |args: &[&str]| {
+        let out = h.run_non_interactive(args);
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!out.status.success(), "{args:?}:\n{stdout}\n{stderr}");
+        assert!(
+            format!("{stdout}{stderr}").contains("huge.docx"),
+            "{args:?}:\n{stdout}\n{stderr}"
+        );
+        stdout
+    };
+
+    for args in [
+        &["ls", "gd:docs"][..],
+        &["tree", "gd:docs"],
+        &["hashsum", "md5", "gd:docs"],
+    ] {
+        let stdout = run(args);
+        assert!(stdout.contains("note.txt"), "{args:?}: {stdout}");
+    }
+    let stdout = run(&["size", "gd:docs"]);
+    assert!(stdout.contains("(4 B)"), "{stdout}");
+
+    let local = h.path().join("local");
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(local.join("note.txt"), b"note").unwrap();
+    std::fs::write(local.join("huge.docx"), b"earlier export").unwrap();
+    let local = local.to_str().unwrap();
+    run(&["check", "gd:docs", local]);
+    run(&["sync", "gd:docs", local]);
+    assert!(std::path::Path::new(local).join("huge.docx").exists());
+
+    run(&["purge", "gd:docs", "--json"]);
+    let g = st.lock().unwrap();
+    assert!(
+        g.files["txt"].trashed,
+        "purge deletes the files it can list"
+    );
+    assert!(!g.files["doc"].trashed);
+    assert!(
+        !g.files["dir"].trashed,
+        "the folder still holds the document"
+    );
 }
 
 #[test]

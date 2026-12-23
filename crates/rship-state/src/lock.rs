@@ -56,6 +56,15 @@ pub struct ProcessLock {
     path: PathBuf,
 }
 
+impl Drop for ProcessLock {
+    /// Unlocks explicitly: closing the file releases the lock only once every copy of it is
+    /// closed, and a child process that any thread is starting holds one until it runs its own
+    /// program.
+    fn drop(&mut self) {
+        let _ = self._file.unlock();
+    }
+}
+
 impl ProcessLock {
     /// Acquire a non-blocking exclusive lock for `scope_key` under `lock_dir`.
     pub fn try_acquire(lock_dir: &Path, scope_key: &str) -> Result<Self> {
@@ -812,6 +821,19 @@ mod tests {
         assert!(ProcessLock::try_acquire(dir.path(), "dst://bucket/prefix").is_err());
         drop(lock1);
         let _lock2 = ProcessLock::try_acquire(dir.path(), "dst://bucket/prefix").unwrap();
+    }
+
+    /// A child process that is being started holds copies of every open file until it runs its
+    /// own program. Such a copy must not keep a lock its owner has already given up.
+    #[test]
+    fn dropping_a_lock_releases_it_while_a_copy_of_its_file_is_open() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("copied.lock");
+        let lock = ProcessLock::try_acquire_file(&path).unwrap();
+        let copy = lock._file.try_clone().unwrap();
+        drop(lock);
+        let _again = ProcessLock::try_acquire_file(&path).unwrap();
+        drop(copy);
     }
 
     // Unlinking a file that another handle has open is a Unix-only move.

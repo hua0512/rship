@@ -578,7 +578,7 @@ impl WebdavBackend {
         if parent.is_root() {
             return Ok(());
         }
-        self.mkdir_impl(&parent, false).await
+        self.mkdir_impl(&parent).await
     }
 
     async fn propfind(
@@ -1062,7 +1062,7 @@ impl StorageBackend for WebdavBackend {
     }
 
     async fn mkdir(&self, path: &RelPath) -> Result<()> {
-        self.mkdir_impl(path, true).await
+        self.mkdir_verified(path).await
     }
 
     async fn delete(&self, path: &BackendPath) -> Result<()> {

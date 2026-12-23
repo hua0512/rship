@@ -1291,3 +1291,33 @@ fn cli_bisync_unknown_side_state_is_not_absent() {
     assert_eq!(std::fs::read(qb.join("f1.txt")).unwrap(), b"f1");
     assert_eq!(std::fs::read(qa.join("f1.txt")).unwrap(), b"fresh edit");
 }
+
+/// `m:` looks like a Windows drive, so it is never a remote. Elsewhere that is a surprise:
+/// the command used to report success after writing to a local folder named `m:backup`.
+#[cfg(not(windows))]
+#[test]
+fn a_one_letter_remote_name_is_pointed_out() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir(tmp.path().join("src")).unwrap();
+    std::fs::write(tmp.path().join("src/a.txt"), "a").unwrap();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(super::rship_bin())
+            .current_dir(tmp.path())
+            .args(["--config", "config.toml", "--state-dir", "state"])
+            .args(args)
+            .env_remove("RUST_LOG")
+            .env_remove("RSHIP_LOG")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{args:?}: {stderr}");
+        stderr
+            .matches("remote names need at least two characters")
+            .count()
+    };
+    assert_eq!(run(&["sync", "src", "m:backup"]), 1);
+    assert_eq!(run(&["ls", "m:backup"]), 1);
+    assert_eq!(run(&["mkdir", "m:new"]), 1);
+    assert_eq!(run(&["sync", "src", "./m:backup"]), 0);
+    assert!(tmp.path().join("m:backup/a.txt").is_file());
+}

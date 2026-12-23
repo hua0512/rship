@@ -7,7 +7,7 @@ use axum::response::{IntoResponse, Response};
 use rship_backends::dropbox::{DropboxBackend, DropboxConfig, dropbox_content_hash};
 use rship_transport::oauth::StaticBearerAuth;
 use rship_transport::{HttpTransport, TransportConfig};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -24,6 +24,17 @@ pub(crate) struct MockEntry {
 
 pub(crate) struct MockUploadSession {
     pub(crate) data: Vec<u8>,
+    /// Set by an `append_v2` with `close: true`; only closed sessions can be batch-committed.
+    pub(crate) closed: bool,
+}
+
+/// What `append_v2` answers for a session that was closed. The API reference documents both
+/// errors for it without saying which one wins when the offset is wrong as well.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ClosedAppendReply {
+    #[default]
+    Closed,
+    IncorrectOffset,
 }
 
 pub(crate) struct MockDropboxState {
@@ -55,9 +66,55 @@ pub(crate) struct MockDropboxState {
     pub(crate) team_members_by_email: HashMap<String, String>,
     pub(crate) corrupt_upload_content_hash_once: bool,
     pub(crate) corrupt_download_body_once: bool,
+    pub(crate) closed_append_reply: ClosedAppendReply,
+    /// Answer `upload_session/finish` of a closed session with `lookup_failed/closed`.
+    pub(crate) finish_rejects_closed_sessions: bool,
+    /// Sessions already committed answer `closed` instead of `not_found`.
+    pub(crate) committed_sessions_answer_closed: bool,
+    pub(crate) committed_sessions: HashSet<String>,
+    /// `UploadSessionFinishError` values the next batch commits of a path fail with. The
+    /// session keeps its bytes, as the API reference says for `path` errors.
+    pub(crate) batch_item_failures: HashMap<String, VecDeque<serde_json::Value>>,
+    /// Return the results of the next batch in reverse order.
+    pub(crate) reverse_batch_results_once: bool,
+    /// Report the next batch commit under this path and store nothing at the requested one.
+    pub(crate) misdirect_batch_commit_to: Option<String>,
+    /// Bytes received by `append_v2`.
+    pub(crate) appended_bytes: u64,
 }
 
 impl MockDropboxState {
+    /// `path` as Dropbox stores it: folders that already exist keep their own casing.
+    fn stored_path(&self, path: &str) -> String {
+        let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
+        let mut out = String::new();
+        for (i, seg) in segs.iter().enumerate() {
+            let candidate = format!("{out}/{seg}");
+            out = match self.entries.get(&Self::key(&candidate)) {
+                Some(e) if e.is_folder && i + 1 < segs.len() => e.path.clone(),
+                _ => candidate,
+            };
+        }
+        out
+    }
+
+    /// Fail the next `times` batch commits of `path` with `failure`.
+    pub(crate) fn fail_batch_item(&mut self, path: &str, failure: serde_json::Value, times: usize) {
+        self.batch_item_failures
+            .entry(Self::key(path))
+            .or_default()
+            .extend(std::iter::repeat_n(failure, times));
+    }
+
+    /// The `UploadSessionLookupError` tag of a session that no longer exists.
+    fn gone_tag(&self, sid: &str) -> &'static str {
+        if self.committed_sessions_answer_closed && self.committed_sessions.contains(sid) {
+            "closed"
+        } else {
+            "not_found"
+        }
+    }
+
     fn file_metadata(entry: &MockEntry) -> serde_json::Value {
         let mut metadata = Self::entry_json(entry);
         metadata.as_object_mut().unwrap().remove(".tag");
@@ -94,6 +151,14 @@ impl MockDropboxState {
             team_members_by_email: HashMap::new(),
             corrupt_upload_content_hash_once: false,
             corrupt_download_body_once: false,
+            closed_append_reply: ClosedAppendReply::default(),
+            finish_rejects_closed_sessions: false,
+            committed_sessions_answer_closed: false,
+            committed_sessions: HashSet::new(),
+            batch_item_failures: HashMap::new(),
+            reverse_batch_results_once: false,
+            misdirect_batch_commit_to: None,
+            appended_bytes: 0,
         }
     }
 
@@ -714,7 +779,8 @@ fn execute_dropbox_request(
             if let Some(ch) = arg.get("content_hash").and_then(|v| v.as_str()) {
                 g.seen_upload_content_hashes.push(ch.to_string());
             }
-            g.ensure_parents(path);
+            let stored = g.stored_path(path);
+            g.ensure_parents(&stored);
             let id = g.alloc_id("id:file");
             let rev = g.alloc_id("rev");
             let client_modified = arg["client_modified"]
@@ -723,7 +789,7 @@ fn execute_dropbox_request(
                 .to_string();
             let entry = MockEntry {
                 id,
-                path: path.to_string(),
+                path: stored,
                 is_folder: false,
                 data: body.to_vec(),
                 rev,
@@ -803,6 +869,7 @@ fn execute_dropbox_request(
                 sid.clone(),
                 MockUploadSession {
                     data: body.to_vec(),
+                    closed: false,
                 },
             );
             json_resp(StatusCode::OK, serde_json::json!({"session_id": sid}))
@@ -818,13 +885,21 @@ fn execute_dropbox_request(
             if arg["close"] == true {
                 g.seen_upload_args.push(arg.clone());
             }
+            let gone = g.gone_tag(sid);
+            let closed_reply = g.closed_append_reply;
             let Some(sess) = g.sessions.get_mut(sid) else {
                 return json_resp(
                     StatusCode::CONFLICT,
-                    serde_json::json!({"error_summary": "not_found/.", "error": {".tag": "not_found"}}),
+                    serde_json::json!({"error_summary": format!("{gone}/."), "error": {".tag": gone}}),
                 );
             };
-            if sess.data.len() != offset {
+            if sess.closed && closed_reply == ClosedAppendReply::Closed {
+                return json_resp(
+                    StatusCode::CONFLICT,
+                    serde_json::json!({"error_summary": "closed/.", "error": {".tag": "closed"}}),
+                );
+            }
+            if sess.closed || sess.data.len() != offset {
                 return json_resp(
                     StatusCode::CONFLICT,
                     serde_json::json!({
@@ -834,6 +909,8 @@ fn execute_dropbox_request(
                 );
             }
             sess.data.extend_from_slice(&body);
+            sess.closed = arg["close"] == true;
+            g.appended_bytes += body.len() as u64;
             (StatusCode::OK, b"null".to_vec()).into_response()
         }
         "/2/files/upload_session/finish_batch_v2" => {
@@ -844,32 +921,60 @@ fn execute_dropbox_request(
             for arg in req["entries"].as_array().unwrap() {
                 let path = arg["commit"]["path"].as_str().unwrap();
                 let sid = arg["cursor"]["session_id"].as_str().unwrap();
-                let Some(session) = g.sessions.remove(sid) else {
-                    entries.push(
-                        serde_json::json!({".tag":"failure","failure":{".tag":"lookup_failed"}}),
-                    );
+                let offset = arg["cursor"]["offset"].as_u64().unwrap();
+                // Unions nest (`failure`), structs are flattened next to `.tag` (`success`).
+                let failure = |error| serde_json::json!({".tag": "failure", "failure": error});
+                let lookup_failed =
+                    |e| failure(serde_json::json!({".tag": "lookup_failed", "lookup_failed": e}));
+                let Some(session) = g.sessions.get(sid) else {
+                    entries.push(lookup_failed(serde_json::json!({".tag": g.gone_tag(sid)})));
                     continue;
                 };
-                let data = session.data;
-                assert_eq!(data.len() as u64, arg["cursor"]["offset"].as_u64().unwrap());
-                if path == "/bad" {
-                    entries.push(serde_json::json!({".tag":"failure","failure":{".tag":"path"}}));
+                if !session.closed {
+                    entries.push(lookup_failed(serde_json::json!({".tag": "not_closed"})));
                     continue;
                 }
-                let e = MockEntry {
+                if session.data.len() as u64 != offset {
+                    entries.push(lookup_failed(serde_json::json!({
+                        ".tag": "incorrect_offset",
+                        "correct_offset": session.data.len(),
+                    })));
+                    continue;
+                }
+                if let Some(error) = g
+                    .batch_item_failures
+                    .get_mut(&MockDropboxState::key(path))
+                    .and_then(VecDeque::pop_front)
+                {
+                    entries.push(failure(error));
+                    continue;
+                }
+                let data = g.sessions.remove(sid).unwrap().data;
+                g.committed_sessions.insert(sid.to_string());
+                let stored = g.stored_path(path);
+                let mut e = MockEntry {
                     id: g.alloc_id("id:file"),
-                    path: path.into(),
+                    path: stored,
                     is_folder: false,
                     data,
                     rev: g.alloc_id("rev"),
                     client_modified: arg["commit"]["client_modified"].as_str().unwrap().into(),
                 };
-                let mut meta = MockDropboxState::file_metadata(&e);
-                if path == "/corrupt" {
-                    meta["content_hash"] = "0".repeat(64).into();
+                if let Some(other) = g.misdirect_batch_commit_to.take() {
+                    e.path = other;
+                } else {
+                    g.ensure_parents(&e.path.clone());
+                    g.entries.insert(MockDropboxState::key(path), e.clone());
                 }
-                entries.push(serde_json::json!({".tag":"success","success":meta}));
-                g.entries.insert(MockDropboxState::key(path), e);
+                let mut result = MockDropboxState::file_metadata(&e);
+                if path == "/corrupt" {
+                    result["content_hash"] = "0".repeat(64).into();
+                }
+                result[".tag"] = "success".into();
+                entries.push(result);
+            }
+            if std::mem::take(&mut g.reverse_batch_results_once) {
+                entries.reverse();
             }
             json_resp(StatusCode::OK, serde_json::json!({"entries":entries}))
         }
@@ -893,12 +998,22 @@ fn execute_dropbox_request(
                     }),
                 );
             }
+            let rejects_closed = g.finish_rejects_closed_sessions;
             let Some(sess) = g.sessions.get_mut(sid) else {
                 return json_resp(
                     StatusCode::CONFLICT,
                     serde_json::json!({"error_summary": "lookup_failed/not_found/."}),
                 );
             };
+            if sess.closed && (rejects_closed || !body.is_empty()) {
+                return json_resp(
+                    StatusCode::CONFLICT,
+                    serde_json::json!({
+                        "error_summary": "lookup_failed/closed/.",
+                        "error": { ".tag": "lookup_failed", "lookup_failed": { ".tag": "closed" } }
+                    }),
+                );
+            }
             if sess.data.len() != offset {
                 let correct = sess.data.len();
                 return json_resp(
@@ -911,7 +1026,9 @@ fn execute_dropbox_request(
             }
             sess.data.extend_from_slice(&body);
             let final_data = g.sessions.remove(sid).unwrap().data;
-            g.ensure_parents(dst_path);
+            g.committed_sessions.insert(sid.to_string());
+            let stored = g.stored_path(dst_path);
+            g.ensure_parents(&stored);
             let id = g.alloc_id("id:file");
             let rev = g.alloc_id("rev");
             let client_modified = arg["commit"]["client_modified"]
@@ -920,7 +1037,7 @@ fn execute_dropbox_request(
                 .to_string();
             let entry = MockEntry {
                 id,
-                path: dst_path.to_string(),
+                path: stored,
                 is_folder: false,
                 data: final_data,
                 rev,
@@ -950,26 +1067,42 @@ pub(crate) async fn spawn_mock_dropbox() -> (String, Arc<Mutex<MockDropboxState>
     (format!("http://{addr}"), state)
 }
 
-pub(crate) fn make_backend(base_url: &str) -> Arc<DropboxBackend> {
+fn mock_config(base_url: &str) -> DropboxConfig {
     let mut cfg = DropboxConfig::new("dropbox-test");
     cfg.api_base_url = format!("{base_url}/2");
     cfg.content_base_url = format!("{base_url}/2");
     cfg.chunk_align_override = Some(64 * 1024);
     cfg.default_chunk_size = 64 * 1024;
-    let transport = HttpTransport::new(TransportConfig::default()).unwrap();
+    cfg
+}
+
+fn build(cfg: DropboxConfig, transport: TransportConfig) -> Arc<DropboxBackend> {
+    let transport = HttpTransport::new(transport).unwrap();
     let auth = Arc::new(StaticBearerAuth::new("dropbox-test", "dbx-test-token"));
     Arc::new(DropboxBackend::new(cfg, auth, transport).unwrap())
 }
+
+pub(crate) fn make_backend(base_url: &str) -> Arc<DropboxBackend> {
+    build(mock_config(base_url), TransportConfig::default())
+}
+
 pub(crate) fn batch_backend(base_url: &str) -> Arc<DropboxBackend> {
-    let mut cfg = DropboxConfig::new("dropbox-test");
+    batch_backend_with(base_url, |_| {}, TransportConfig::default())
+}
+
+/// A backend with batch commits of two items, short retry delays and a small single-shot
+/// limit, so small test files use upload sessions.
+pub(crate) fn batch_backend_with(
+    base_url: &str,
+    adjust: impl FnOnce(&mut DropboxConfig),
+    transport: TransportConfig,
+) -> Arc<DropboxBackend> {
+    let mut cfg = mock_config(base_url)
+        .with_retry_delays(Duration::from_millis(5), Duration::from_millis(40));
     cfg.batch_mode = "sync".into();
     cfg.batch_size = 2;
     cfg.batch_timeout_ms = 150;
-    cfg.api_base_url = format!("{base_url}/2");
-    cfg.content_base_url = format!("{base_url}/2");
-    cfg.chunk_align_override = Some(64 * 1024);
-    cfg.default_chunk_size = 64 * 1024;
-    let transport = HttpTransport::new(TransportConfig::default()).unwrap();
-    let auth = Arc::new(StaticBearerAuth::new("dropbox-test", "dbx-test-token"));
-    Arc::new(DropboxBackend::new(cfg, auth, transport).unwrap())
+    cfg.single_shot_max_bytes = 1024;
+    adjust(&mut cfg);
+    build(cfg, transport)
 }

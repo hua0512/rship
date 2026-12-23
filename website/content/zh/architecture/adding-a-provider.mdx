@@ -77,7 +77,7 @@ cargo test -p rship-backends --no-default-features --features foo
 2. **`crates/rship/Cargo.toml`**：新增特性 `foo = ["rship-backends/foo", "http"]`（非 HTTP 协议去掉 `"http"`），并把 `"foo"` 加入 `all-backends`。
 3. **`crates/rship/src/config.rs`**：新增 `#[must_use] #[non_exhaustive] pub struct FooRemoteConfig`（提供 `::new(...)`、链式 `with_*` 方法与自动脱敏的 `Debug`）、`RemoteConfig::Foo(Box<FooRemoteConfig>)` 与 `From<FooRemoteConfig> for RemoteConfig`，并接入 `kind()` 和 `visit_secrets` / `visit_secrets_mut`（脱敏、内联密钥检查及系统密钥环迁移都会统一走这里）。
 4. **`crates/rship/src/lib.rs` 与 `prelude.rs`**：重新导出 `FooRemoteConfig`。
-5. **`crates/rship/src/factory.rs`**：在 `build_remote_backend` 和 `target_needs_transport`（若非 HTTP 协议）中处理 `RemoteConfig::Foo`；如支持 `rclone.conf` 导入，同步接入 `import_rclone_conf*`。
+5. **`crates/rship/src/factory/`**：在 `backends.rs` 中添加 `build_foo`，并在 `mod.rs` 的 `build_remote_backend` 和 `target_needs_transport`（若非 HTTP 协议）中处理 `RemoteConfig::Foo`；如支持 `rclone.conf` 导入，同步接入 `import_rclone_conf*`。
 
 ### 第 4 步：在 `rship-cli` 接入认证与生命周期管理
 

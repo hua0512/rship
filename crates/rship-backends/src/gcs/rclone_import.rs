@@ -119,8 +119,15 @@ pub fn parse_rclone_gcs_conf(content: &str) -> Result<RcloneGcsImportReport> {
         let auth_url = sec.get_non_empty("auth_url");
         let token_url = sec.get_non_empty("token_url");
         let scope = sec.get_non_empty("scope").map(|s| resolve_gcs_scope(&s));
-        let env_auth = sec.get_bool("env_auth").unwrap_or(false);
-        let anonymous = sec.get_bool("anonymous").unwrap_or(false);
+        let env_auth = sec
+            .bool_or_warn("env_auth", &mut report.warnings)
+            .unwrap_or(false);
+        let anonymous = sec
+            .bool_or_warn("anonymous", &mut report.warnings)
+            .unwrap_or(false);
+        let directory_markers = sec
+            .bool_or_warn("directory_markers", &mut report.warnings)
+            .or(Some(false));
 
         let token = match sec.get_non_empty("token") {
             Some(raw_tok) => match parse_rclone_oauth_token(&raw_tok) {
@@ -171,7 +178,7 @@ pub fn parse_rclone_gcs_conf(content: &str) -> Result<RcloneGcsImportReport> {
         }
 
         report.remotes.push(ImportedRcloneGcs {
-            directory_markers: sec.get_bool("directory_markers").or(Some(false)),
+            directory_markers,
             name,
             client_id,
             client_secret,

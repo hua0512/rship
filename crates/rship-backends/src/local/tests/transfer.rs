@@ -529,9 +529,10 @@ async fn sync_overwrites_existing_nfd_destination_in_place() {
 
 #[tokio::test]
 async fn windows_safe_bidirectional_and_reserved_names_roundtrip() {
-    use super::super::fs_util::{decode_local_rel_path, encode_local_segment};
+    use super::super::fs_util::{LocalNames, decode_local_rel_path, encode_local_segment};
     use rship_core::encoding::EncodingMode;
 
+    let names = LocalNames::new(EncodingMode::WindowsSafe);
     for reserved in [
         "CON",
         "CON .txt",
@@ -543,8 +544,8 @@ async fn windows_safe_bidirectional_and_reserved_names_roundtrip() {
         "trailing ",
         "literal^5E",
     ] {
-        let enc = encode_local_segment(EncodingMode::WindowsSafe, reserved).unwrap();
-        let dec = decode_local_rel_path(EncodingMode::WindowsSafe, &enc).unwrap();
+        let enc = encode_local_segment(names, reserved).unwrap();
+        let dec = decode_local_rel_path(names, &enc).unwrap();
         assert_eq!(
             dec, reserved,
             "roundtrip failed for {reserved:?} -> {enc:?}"

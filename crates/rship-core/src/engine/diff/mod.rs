@@ -22,7 +22,7 @@ pub use spill::{DELETE_SPILL_RAM_CAP, DeleteSpillLog, DeleteSpillReader, DeleteT
 pub use watermark::SafeWatermarkTracker;
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque, btree_map};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -36,7 +36,7 @@ use super::{CancelFlag, TransferErrorInfo};
 
 const ORDERED_PAGE_MAX_KEYS: u32 = 1000;
 const SHARD_CHANNEL_CAP: usize = 2;
-const MAX_NFD_TRACKED: usize = 65_536;
+const MAX_NFD_TRACKED: usize = if cfg!(test) { 64 } else { 65_536 };
 /// Sentinel sorting strictly after EVERY valid UTF-8 byte sequence (including 4-byte emoji
 /// scalars `U+10000..=U+10FFFF`, lead bytes `0xF0..=0xF4`), used for `start_after` jumps
 /// past excluded directory subtrees.
@@ -111,7 +111,7 @@ pub fn cmp_slash_key(a_path: &str, b_path: &str) -> Ordering {
 }
 
 /// Owned sort key implementing [`cmp_slash_key`] ordering for canonical merge buffering.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct SlashMergeKey(String);
 
 impl Ord for SlashMergeKey {
@@ -838,6 +838,29 @@ fn spawn_shard_worker(
     ShardHandle { bounds, rx, task }
 }
 
+/// The key both sides are merged by.
+///
+/// Two stores of the same kind file every name under the same physical key, so they merge
+/// in that order and no name has to be buffered. Stores of different kinds merge in the
+/// order of the logical path; a name one of them files elsewhere is buffered
+/// ([`CanonicalSideReader::deferred`]) or paired at the end of the listing
+/// ([`CanonicalSideReader::held`]).
+#[derive(Clone)]
+struct MergeOrder(Option<Arc<dyn StorageBackend>>);
+
+impl MergeOrder {
+    fn new(src: &Arc<dyn StorageBackend>, dst: &Arc<dyn StorageBackend>) -> Self {
+        Self((src.kind() == dst.kind()).then(|| src.clone()))
+    }
+
+    fn key(&self, path: &RelPath) -> SlashMergeKey {
+        SlashMergeKey(match &self.0 {
+            Some(backend) => backend.ordered_wire_path(path.as_str()).into_owned(),
+            None => path.as_str().to_string(),
+        })
+    }
+}
+
 /// One merged item yielded by [`StreamingMergeDiffSource`].
 #[derive(Debug)]
 pub enum DiffItem {
@@ -860,6 +883,17 @@ pub enum DiffItem {
     },
 }
 
+impl DiffItem {
+    /// The canonical path the item is about.
+    pub fn path(&self) -> Option<&RelPath> {
+        match self {
+            Self::SrcOnly(e) | Self::DstOnly(e) | Self::Both { src: e, .. } => Some(&e.nfc_path),
+            Self::Conflict(c) => Some(&c.nfc_path),
+            Self::Blocked { src, dst } => src.as_ref().or(dst.as_ref()).map(|e| &e.nfc_path),
+        }
+    }
+}
+
 /// Buffered single-side reader wrapping [`OrderedRangeStream`] with:
 /// - Uniform `cmp_slash_key` buffering so `File("app")` and `Directory("app/")` always
 ///   occupy the exact same merge slot even when `"app-*"` / `"app.*"` siblings exist (P0-3).
@@ -871,6 +905,16 @@ struct CanonicalSideReader {
     raw_peek: Option<Entry>,
     deferred: BTreeMap<SlashMergeKey, Entry>,
     late_contractions: VecDeque<Entry>,
+    /// Entries without a counterpart so far whose name the *other* side files after its
+    /// logical position, so the counterpart may still be listed
+    /// ([`Self::may_list_late`]). Paired or yielded as one-sided once both listings ended.
+    held: BTreeMap<SlashMergeKey, Entry>,
+    /// Smallest wire key in `held`.
+    held_floor: Option<String>,
+    order: MergeOrder,
+    /// Stop at a full buffer ([`Self::overflowed`]) instead of dropping entries as conflicts.
+    stop_on_overflow: bool,
+    overflowed: bool,
     nfd_seen: HashSet<RelPath>,
     last_emitted: Option<SlashMergeKey>,
     complete: bool,
@@ -880,12 +924,17 @@ struct CanonicalSideReader {
 }
 
 impl CanonicalSideReader {
-    fn new(stream: OrderedRangeStream, backend_name: String) -> Self {
+    fn new(stream: OrderedRangeStream, backend_name: String, order: MergeOrder) -> Self {
         Self {
             stream,
             raw_peek: None,
             deferred: BTreeMap::new(),
             late_contractions: VecDeque::new(),
+            held: BTreeMap::new(),
+            held_floor: None,
+            order,
+            stop_on_overflow: false,
+            overflowed: false,
             nfd_seen: HashSet::new(),
             last_emitted: None,
             complete: true,
@@ -911,14 +960,82 @@ impl CanonicalSideReader {
                 min_wk = Some(wk);
             }
         }
-        min_wk
+        match (&self.held_floor, min_wk) {
+            (Some(held), Some(min)) => Some(min.min(held.clone())),
+            (held, min) => min.or_else(|| held.clone()),
+        }
+    }
+
+    /// Whether this side would file the counterpart of `peer` after its place in the merge
+    /// order, so that it may be listed only after the merge has passed it. The counterpart
+    /// has the canonical name or the same raw one.
+    fn may_list_late(&self, peer: &Entry, key: &SlashMergeKey) -> bool {
+        let is_late = |path: &str| {
+            let physical = self.stream.backend.ordered_wire_path(path);
+            cmp_slash_key(&physical, &key.0) == Ordering::Greater
+        };
+        is_late(peer.nfc_path.as_str())
+            || (peer.has_distinct_raw_path() && is_late(peer.raw_path()))
+    }
+
+    /// Pair `entry` once both listings ended ([`Self::late_contractions`]).
+    fn defer_to_end(&mut self, entry: Entry) {
+        if self.late_contractions.len() < MAX_NFD_TRACKED {
+            self.late_contractions.push_back(entry);
+        } else {
+            self.overflow(
+                entry.nfc_path,
+                "names listed after their place in the merge",
+            );
+        }
+    }
+
+    /// Keep `entry` until both listings ended ([`Self::held`]).
+    fn hold(&mut self, key: SlashMergeKey, entry: Entry) {
+        if self.held.len() >= MAX_NFD_TRACKED {
+            self.overflow(
+                entry.nfc_path,
+                "names the other side files in another order",
+            );
+            return;
+        }
+        let wire = provider_key(self.stream.backend.as_ref(), &entry);
+        if self.held_floor.as_ref().is_none_or(|floor| wire < *floor) {
+            self.held_floor = Some(wire);
+        }
+        self.held.insert(key, entry);
+    }
+
+    /// A bounded buffer is full: stop the merge, or report `path` as a conflict.
+    fn overflow(&mut self, path: RelPath, buffer: &str) {
+        if self.stop_on_overflow {
+            self.overflowed = true;
+            return;
+        }
+        self.conflicts.push_back(SyncConflict {
+            nfc_path: path,
+            kind: ConflictKind::UnicodeNfcCollision,
+            detail: format!(
+                "more than {MAX_NFD_TRACKED} {buffer} on `{}`",
+                self.backend_name
+            ),
+        });
+    }
+
+    fn has_buffered_file(&self) -> bool {
+        self.deferred
+            .values()
+            .chain(self.raw_peek.iter())
+            .chain(self.late_contractions.iter())
+            .chain(self.held.values())
+            .any(|e| e.kind == EntryKind::File)
     }
 
     /// Advance until either `self.stream` reaches EOF or `self.raw_peek`'s wire key is
     /// strictly greater than `self.deferred`'s smallest key (`"{nfc}/"`), guaranteeing no
     /// future raw entry (other than rare `raw > nfc` contractions) can sort before the front.
     async fn advance_until_front_ready(&mut self) {
-        loop {
+        while !self.overflowed {
             if let Some(front_key) = self.deferred.keys().next()
                 && let Some(ref peek) = self.raw_peek
                 && cmp_merge_key(
@@ -963,8 +1080,9 @@ impl CanonicalSideReader {
             let e = self.raw_peek.take().expect("raw_peek populated above");
 
             let physical = self.stream.backend.ordered_wire_path(e.raw_path());
-            let is_nfd = e.has_distinct_raw_path() || physical != e.raw_path();
-            let cur_key = SlashMergeKey(e.nfc_path.as_str().to_string());
+            let cur_key = self.order.key(&e.nfc_path);
+            // Filed under a key other than the one it merges at.
+            let is_nfd = *physical != *cur_key.0;
 
             // 1. Bounded NFD duplicate tracking (check `contains` before `insert`).
             if is_nfd {
@@ -1008,18 +1126,7 @@ impl CanonicalSideReader {
                     .as_ref()
                     .is_some_and(|prev| cur_key <= *prev)
             {
-                if self.late_contractions.len() < MAX_NFD_TRACKED {
-                    self.late_contractions.push_back(e);
-                } else {
-                    self.conflicts.push_back(SyncConflict {
-                        nfc_path: e.nfc_path,
-                        kind: ConflictKind::UnicodeNfcCollision,
-                        detail: format!(
-                            "exceeded late Unicode contraction buffer on `{}`",
-                            self.backend_name
-                        ),
-                    });
-                }
+                self.defer_to_end(e);
                 continue;
             }
 
@@ -1066,21 +1173,15 @@ impl CanonicalSideReader {
             if !is_nfd || self.deferred.len() < MAX_NFD_TRACKED {
                 self.deferred.insert(cur_key, e);
             } else {
-                self.conflicts.push_back(SyncConflict {
-                    nfc_path: e.nfc_path,
-                    kind: ConflictKind::UnicodeNfcCollision,
-                    detail: format!(
-                        "exceeded deferred NFD buffer capacity ({MAX_NFD_TRACKED}) on `{}`",
-                        self.backend_name
-                    ),
-                });
+                self.overflow(e.nfc_path, "names listed before their place in the merge");
             }
         }
     }
 
-    async fn peek_next(&mut self) -> Option<&Entry> {
+    /// The merge key of the next entry.
+    async fn peek_next(&mut self) -> Option<SlashMergeKey> {
         self.advance_until_front_ready().await;
-        self.deferred.values().next()
+        self.deferred.keys().next().cloned()
     }
 
     async fn pop_next(&mut self) -> Option<Entry> {
@@ -1112,13 +1213,24 @@ fn strip_entry_prefix(mut entry: Entry, prefix: &RelPath) -> Option<Entry> {
 pub struct StreamingMergeDiffSource {
     src: CanonicalSideReader,
     dst: CanonicalSideReader,
+    order: MergeOrder,
+    /// The key both listings start after, so an entry filed before it is not listed.
+    cursor: Option<String>,
     late_resolved: bool,
     late_items: VecDeque<DiffItem>,
+    /// Smallest source wire key among `late_items` when they were resolved.
+    late_floor: Option<String>,
+    /// The item yielded last came out of merge order.
+    last_was_late: bool,
     /// Set by [`Self::with_conflict_blocking`].
     block_conflicts: bool,
     /// Canonical paths a conflict was yielded for whose entries may still arrive. Merge
     /// items come in ascending key order, so keys behind the merge front are dropped.
     blocked: BTreeSet<SlashMergeKey>,
+    /// Every conflicted path, for the entries yielded at the end of the listings. Past
+    /// [`MAX_NFD_TRACKED`] all of those are blocked (`block_all_late`).
+    conflicted: HashSet<SlashMergeKey>,
+    block_all_late: bool,
     /// The source's first ordered page failed with `NotFound` (missing bucket/root).
     src_root_missing: bool,
     /// The destination's first ordered page failed with `NotFound` (missing bucket/root).
@@ -1138,6 +1250,8 @@ impl StreamingMergeDiffSource {
         dst_pruner: Option<DirPruner>,
         cancel: CancelFlag,
     ) -> Result<Self> {
+        let order = MergeOrder::new(&src_backend, &dst_backend);
+        let cursor = initial_start_after.clone();
         let src_conc = src_backend.ordered_list_concurrency();
         let dst_conc = dst_backend.ordered_list_concurrency();
         let src_name = src_backend.name().to_string();
@@ -1165,11 +1279,12 @@ impl StreamingMergeDiffSource {
         let src_root_missing =
             matches!(&src_res, Err(e) if e.kind == crate::error::ErrorKind::NotFound);
         let src = match src_res {
-            Ok(s) => CanonicalSideReader::new(s, src_name),
+            Ok(s) => CanonicalSideReader::new(s, src_name, order.clone()),
             Err(err) => {
                 let mut r = CanonicalSideReader::new(
                     OrderedRangeStream::failed_eof(src_backend, src_prefix, cancel.clone()),
                     src_name.clone(),
+                    order.clone(),
                 );
                 r.complete = false;
                 r.errors.push(TransferErrorInfo::from_error_with_message(
@@ -1183,11 +1298,12 @@ impl StreamingMergeDiffSource {
         let dst_root_missing =
             matches!(&dst_res, Err(e) if e.kind == crate::error::ErrorKind::NotFound);
         let dst = match dst_res {
-            Ok(s) => CanonicalSideReader::new(s, dst_name),
+            Ok(s) => CanonicalSideReader::new(s, dst_name, order.clone()),
             Err(err) => {
                 let mut r = CanonicalSideReader::new(
                     OrderedRangeStream::failed_eof(dst_backend, dst_prefix, cancel),
                     dst_name.clone(),
+                    order.clone(),
                 );
                 r.complete = false;
                 r.errors.push(TransferErrorInfo::from_error_with_message(
@@ -1202,10 +1318,16 @@ impl StreamingMergeDiffSource {
         Ok(Self {
             src,
             dst,
+            order,
+            cursor,
             late_resolved: false,
             late_items: VecDeque::new(),
+            late_floor: None,
+            last_was_late: false,
             block_conflicts: false,
             blocked: BTreeSet::new(),
+            conflicted: HashSet::new(),
+            block_all_late: false,
             src_root_missing,
             dst_root_missing,
         })
@@ -1223,6 +1345,29 @@ impl StreamingMergeDiffSource {
     pub fn with_conflict_blocking(mut self) -> Self {
         self.block_conflicts = true;
         self
+    }
+
+    /// End the merge early when a name buffer is full ([`Self::overflowed`]) instead of
+    /// reporting every further buffered name as a conflict. The caller then has to compare
+    /// the two sides another way.
+    #[must_use]
+    pub fn with_stop_on_overflow(mut self) -> Self {
+        self.src.stop_on_overflow = true;
+        self.dst.stop_on_overflow = true;
+        self
+    }
+
+    /// The merge ended because a name buffer was full, before either listing did
+    /// ([`Self::with_stop_on_overflow`]).
+    pub fn overflowed(&self) -> bool {
+        self.src.overflowed || self.dst.overflowed
+    }
+
+    /// Whether the item yielded last came out of merge order. An entry at its path may
+    /// already have been yielded as one-sided: a name whose stored form normalizes to an
+    /// earlier path (Kelvin sign `U+212A` to `K`) is only paired at the end.
+    pub fn last_item_was_late(&self) -> bool {
+        self.last_was_late
     }
 
     /// Treat a destination whose bucket or root does not exist (`NotFound` on the first
@@ -1243,21 +1388,29 @@ impl StreamingMergeDiffSource {
         }
         let key = match &item {
             DiffItem::Conflict(c) => {
-                self.blocked
-                    .insert(SlashMergeKey(c.nfc_path.as_str().to_string()));
+                let key = self.order.key(&c.nfc_path);
+                if self.conflicted.len() < MAX_NFD_TRACKED {
+                    self.conflicted.insert(key.clone());
+                } else {
+                    self.block_all_late = true;
+                }
+                self.blocked.insert(key);
                 return item;
             }
             DiffItem::SrcOnly(e) | DiffItem::DstOnly(e) | DiffItem::Both { src: e, .. } => {
-                SlashMergeKey(e.nfc_path.as_str().to_string())
+                self.order.key(&e.nfc_path)
             }
             DiffItem::Blocked { .. } => return item,
         };
-        if in_merge_order {
+        let is_blocked = if in_merge_order {
             // Merge items arrive in ascending key order: nothing behind this key can come
             // again, so drop those blocked keys to keep the set small.
             self.blocked = self.blocked.split_off(&key);
-        }
-        if !self.blocked.contains(&key) {
+            self.blocked.contains(&key)
+        } else {
+            self.block_all_late || self.conflicted.contains(&key)
+        };
+        if !is_blocked {
             return item;
         }
         match item {
@@ -1290,7 +1443,14 @@ impl StreamingMergeDiffSource {
 
     /// Minimum raw wire key still buffered (not yet yielded) on the source side.
     pub fn min_buffered_src_wire_key(&self) -> Option<String> {
-        self.src.min_buffered_wire_key()
+        let buffered = self.src.min_buffered_wire_key();
+        if self.late_items.is_empty() {
+            return buffered;
+        }
+        match (&self.late_floor, buffered) {
+            (Some(late), Some(min)) => Some(min.min(late.clone())),
+            (late, min) => min.or_else(|| late.clone()),
+        }
     }
 
     pub fn src_complete(&self) -> bool {
@@ -1303,42 +1463,12 @@ impl StreamingMergeDiffSource {
 
     /// True when the source stream has finished completely and has zero buffered/pending `File` entries.
     pub fn src_known_zero_files(&self) -> bool {
-        self.src.stream.known_zero_files()
-            && !self
-                .src
-                .deferred
-                .values()
-                .any(|e| e.kind == EntryKind::File)
-            && !self
-                .src
-                .raw_peek
-                .as_ref()
-                .is_some_and(|e| e.kind == EntryKind::File)
-            && !self
-                .src
-                .late_contractions
-                .iter()
-                .any(|e| e.kind == EntryKind::File)
+        self.src.stream.known_zero_files() && !self.src.has_buffered_file()
     }
 
     /// True when the destination stream has finished completely and has zero buffered/pending `File` entries.
     pub fn dst_known_zero_files(&self) -> bool {
-        self.dst.stream.known_zero_files()
-            && !self
-                .dst
-                .deferred
-                .values()
-                .any(|e| e.kind == EntryKind::File)
-            && !self
-                .dst
-                .raw_peek
-                .as_ref()
-                .is_some_and(|e| e.kind == EntryKind::File)
-            && !self
-                .dst
-                .late_contractions
-                .iter()
-                .any(|e| e.kind == EntryKind::File)
+        self.dst.stream.known_zero_files() && !self.dst.has_buffered_file()
     }
 
     pub fn drain_errors(&mut self) -> Vec<TransferErrorInfo> {
@@ -1367,180 +1497,204 @@ impl StreamingMergeDiffSource {
         self.dst_root_missing
     }
 
-    async fn resolve_late_contractions(&mut self) {
+    /// Take one side's late entries by path. Paths several of them share are conflicts:
+    /// none of their entries is kept, and the conflict is queued before any item.
+    fn take_late(&mut self, side: Side) -> BTreeMap<RelPath, Entry> {
+        let reader = match side {
+            Side::Src => &mut self.src,
+            Side::Dst => &mut self.dst,
+        };
+        let mut late: BTreeMap<RelPath, Option<Entry>> = BTreeMap::new();
+        for entry in reader.late_contractions.drain(..) {
+            match late.entry(entry.nfc_path.clone()) {
+                btree_map::Entry::Vacant(slot) => {
+                    slot.insert(Some(entry));
+                }
+                btree_map::Entry::Occupied(mut slot) => {
+                    if slot.insert(None).is_some() {
+                        self.late_items.push_back(DiffItem::Conflict(SyncConflict {
+                            nfc_path: entry.nfc_path,
+                            kind: ConflictKind::UnicodeNfcCollision,
+                            detail: format!(
+                                "duplicate Unicode contraction key on `{}`",
+                                reader.backend_name
+                            ),
+                        }));
+                    }
+                }
+            }
+        }
+        late.into_iter()
+            .filter_map(|(path, entry)| Some((path, entry?)))
+            .collect()
+    }
+
+    /// Both listings ended: pair the entries listed after their place in the merge with
+    /// the ones held for them, look the others up, and yield what is left as one-sided.
+    async fn resolve_late(&mut self) {
         if self.late_resolved {
             return;
         }
         self.late_resolved = true;
-        if self.src.late_contractions.is_empty() && self.dst.late_contractions.is_empty() {
-            return;
-        }
+        let src_late = self.take_late(Side::Src);
+        let mut dst_late = self.take_late(Side::Dst);
 
-        let mut dst_map: HashMap<RelPath, Entry> = HashMap::new();
-        while let Some(d) = self.dst.late_contractions.pop_front() {
-            if dst_map.insert(d.nfc_path.clone(), d.clone()).is_some() {
-                dst_map.remove(&d.nfc_path);
-                self.late_items.push_back(DiffItem::Conflict(SyncConflict {
-                    nfc_path: d.nfc_path,
-                    kind: ConflictKind::UnicodeNfcCollision,
-                    detail: format!(
-                        "duplicate Unicode contraction key on `{}`",
-                        self.dst.backend_name
-                    ),
-                }));
+        for (path, src) in src_late {
+            let held = self.dst.held.remove(&self.order.key(&path));
+            if let Some(dst) = dst_late.remove(&path).or(held) {
+                self.late_items.push_back(DiffItem::Both { src, dst });
+                continue;
+            }
+            match stat_late_peer(&mut self.dst, &path).await {
+                Some(Some(dst)) => self.late_items.push_back(DiffItem::Both { src, dst }),
+                Some(None) => self.late_items.push_back(DiffItem::SrcOnly(src)),
+                None => {}
             }
         }
+        for (path, dst) in dst_late {
+            if let Some(src) = self.src.held.remove(&self.order.key(&path)) {
+                self.late_items.push_back(DiffItem::Both { src, dst });
+                continue;
+            }
+            match stat_late_peer(&mut self.src, &path).await {
+                Some(Some(src)) => self.late_items.push_back(DiffItem::Both { src, dst }),
+                Some(None) => self.late_items.push_back(DiffItem::DstOnly(dst)),
+                None => {}
+            }
+        }
+        let held_src = std::mem::take(&mut self.src.held);
+        let held_dst = std::mem::take(&mut self.dst.held);
+        self.late_items
+            .extend(held_src.into_values().map(DiffItem::SrcOnly));
+        self.late_items
+            .extend(held_dst.into_values().map(DiffItem::DstOnly));
+        self.src.held_floor = None;
+        self.dst.held_floor = None;
 
-        // Count first, so both colliding source entries are dropped and the conflict is
-        // queued before any item at its path (never after the first twin was yielded).
-        let src_late: Vec<Entry> = self.src.late_contractions.drain(..).collect();
-        let mut src_counts: HashMap<RelPath, usize> = HashMap::new();
-        for s in &src_late {
-            *src_counts.entry(s.nfc_path.clone()).or_insert(0) += 1;
-        }
-        let mut reported_src: HashSet<RelPath> = HashSet::new();
-        for s in src_late {
-            if src_counts.get(&s.nfc_path).copied().unwrap_or(0) > 1 {
-                if reported_src.insert(s.nfc_path.clone()) {
-                    self.late_items.push_back(DiffItem::Conflict(SyncConflict {
-                        nfc_path: s.nfc_path,
-                        kind: ConflictKind::UnicodeNfcCollision,
-                        detail: format!(
-                            "duplicate Unicode contraction key on `{}`",
-                            self.src.backend_name
-                        ),
-                    }));
+        let src_backend = self.src.stream.backend.clone();
+        self.late_floor = self
+            .late_items
+            .iter()
+            .filter_map(|item| match item {
+                DiffItem::SrcOnly(src) | DiffItem::Both { src, .. } => {
+                    Some(provider_key(src_backend.as_ref(), src))
                 }
-                continue;
-            }
-            if let Some(d) = dst_map.remove(&s.nfc_path) {
-                self.late_items.push_back(DiffItem::Both { src: s, dst: d });
-                continue;
-            }
-            let Ok(dst_full) = super::join_prefix(&self.dst.stream.prefix, &s.nfc_path) else {
-                self.late_items.push_back(DiffItem::SrcOnly(s));
-                continue;
-            };
-            match self
-                .dst
-                .stream
-                .backend
-                .stat(&BackendPath::from_rel(dst_full))
-                .await
-            {
-                Ok(Some(d)) => {
-                    if let Some(d_rel) = strip_entry_prefix(d, &self.dst.stream.prefix) {
-                        self.late_items
-                            .push_back(DiffItem::Both { src: s, dst: d_rel });
-                    } else {
-                        self.late_items.push_back(DiffItem::SrcOnly(s));
-                    }
-                }
-                Ok(None) => self.late_items.push_back(DiffItem::SrcOnly(s)),
-                Err(err) => {
-                    self.dst.complete = false;
-                    if self.dst.errors.len() < super::MAX_REPORT_ERRORS {
-                        self.dst
-                            .errors
-                            .push(TransferErrorInfo::from_error_with_message(
-                                Some(s.nfc_path.as_str().to_string()),
-                                &err,
-                                format!("stat `{}` failed: {err}", self.dst.backend_name),
-                            ));
-                    }
-                }
-            }
-        }
-
-        for (_, d) in dst_map {
-            let Ok(src_full) = super::join_prefix(&self.src.stream.prefix, &d.nfc_path) else {
-                self.late_items.push_back(DiffItem::DstOnly(d));
-                continue;
-            };
-            match self
-                .src
-                .stream
-                .backend
-                .stat(&BackendPath::from_rel(src_full))
-                .await
-            {
-                Ok(Some(s)) => {
-                    if let Some(s_rel) = strip_entry_prefix(s, &self.src.stream.prefix) {
-                        self.late_items
-                            .push_back(DiffItem::Both { src: s_rel, dst: d });
-                    } else {
-                        self.late_items.push_back(DiffItem::DstOnly(d));
-                    }
-                }
-                Ok(None) => self.late_items.push_back(DiffItem::DstOnly(d)),
-                Err(err) => {
-                    self.src.complete = false;
-                    if self.src.errors.len() < super::MAX_REPORT_ERRORS {
-                        self.src
-                            .errors
-                            .push(TransferErrorInfo::from_error_with_message(
-                                Some(d.nfc_path.as_str().to_string()),
-                                &err,
-                                format!("stat `{}` failed: {err}", self.src.backend_name),
-                            ));
-                    }
-                }
-            }
-        }
+                _ => None,
+            })
+            .min();
     }
 
     /// Pull the next merged [`DiffItem`] (`SrcOnly | Both | DstOnly | Conflict`).
     pub async fn next_item(&mut self) -> Option<DiffItem> {
         let (item, in_merge_order) = self.next_raw_item().await?;
+        self.last_was_late = !in_merge_order;
         Some(self.finish_item(item, in_merge_order))
     }
 
     /// The next item before conflict blocking, and whether it came from the ordered merge
     /// (as opposed to an out-of-band conflict or an end-of-listing late item).
     async fn next_raw_item(&mut self) -> Option<(DiffItem, bool)> {
-        if let Some(c) = self.src.conflicts.pop_front() {
-            return Some((DiffItem::Conflict(c), false));
-        }
-        if let Some(c) = self.dst.conflicts.pop_front() {
-            return Some((DiffItem::Conflict(c), false));
-        }
-
-        let s_nfc = self
-            .src
-            .peek_next()
-            .await
-            .map(|e| e.nfc_path.as_str().to_string());
-        if let Some(c) = self.src.conflicts.pop_front() {
-            return Some((DiffItem::Conflict(c), false));
-        }
-
-        let d_nfc = self
-            .dst
-            .peek_next()
-            .await
-            .map(|e| e.nfc_path.as_str().to_string());
-        if let Some(c) = self.dst.conflicts.pop_front() {
-            return Some((DiffItem::Conflict(c), false));
-        }
-
-        let merged = match (s_nfc, d_nfc) {
-            (Some(sn), Some(dn)) => match cmp_slash_key(&sn, &dn) {
-                Ordering::Less => self.src.pop_next().await.map(DiffItem::SrcOnly),
-                Ordering::Greater => self.dst.pop_next().await.map(DiffItem::DstOnly),
-                Ordering::Equal => {
-                    let s = self.src.pop_next().await?;
-                    let d = self.dst.pop_next().await?;
-                    Some(DiffItem::Both { src: s, dst: d })
-                }
-            },
-            (Some(_), None) => self.src.pop_next().await.map(DiffItem::SrcOnly),
-            (None, Some(_)) => self.dst.pop_next().await.map(DiffItem::DstOnly),
-            (None, None) => {
-                self.resolve_late_contractions().await;
-                return self.late_items.pop_front().map(|item| (item, false));
+        loop {
+            if let Some(c) = self.src.conflicts.pop_front() {
+                return Some((DiffItem::Conflict(c), false));
             }
+            if let Some(c) = self.dst.conflicts.pop_front() {
+                return Some((DiffItem::Conflict(c), false));
+            }
+
+            let src_key = self.src.peek_next().await;
+            if let Some(c) = self.src.conflicts.pop_front() {
+                return Some((DiffItem::Conflict(c), false));
+            }
+            let dst_key = self.dst.peek_next().await;
+            if let Some(c) = self.dst.conflicts.pop_front() {
+                return Some((DiffItem::Conflict(c), false));
+            }
+            if self.overflowed() {
+                return None;
+            }
+
+            let order = match (&src_key, &dst_key) {
+                (Some(s), Some(d)) => s.cmp(d),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => {
+                    self.resolve_late().await;
+                    return self.late_items.pop_front().map(|item| (item, false));
+                }
+            };
+            match order {
+                Ordering::Equal => {
+                    let src = self.src.pop_next().await?;
+                    let dst = self.dst.pop_next().await?;
+                    return Some((DiffItem::Both { src, dst }, true));
+                }
+                Ordering::Less => {
+                    let (key, src) = (src_key?, self.src.pop_next().await?);
+                    if self.is_blocked(&key) {
+                        return Some((DiffItem::SrcOnly(src), true));
+                    }
+                    if self.dst_may_precede_cursor(&src) {
+                        self.src.defer_to_end(src);
+                    } else if self.dst.may_list_late(&src, &key) {
+                        self.src.hold(key, src);
+                    } else {
+                        return Some((DiffItem::SrcOnly(src), true));
+                    }
+                }
+                Ordering::Greater => {
+                    let (key, dst) = (dst_key?, self.dst.pop_next().await?);
+                    if self.is_blocked(&key) || !self.src.may_list_late(&dst, &key) {
+                        return Some((DiffItem::DstOnly(dst), true));
+                    }
+                    self.dst.hold(key, dst);
+                }
+            }
+        }
+    }
+
+    /// Whether the destination may hold the counterpart of `src` under a key before the
+    /// resume cursor, which its listing skipped.
+    fn dst_may_precede_cursor(&self, src: &Entry) -> bool {
+        let Some(cursor) = &self.cursor else {
+            return false;
         };
-        merged.map(|item| (item, true))
+        let backend = &self.dst.stream.backend;
+        [src.nfc_path.as_str(), src.raw_path()]
+            .iter()
+            .any(|path| *backend.ordered_wire_path(path) <= **cursor)
+    }
+
+    fn is_blocked(&self, key: &SlashMergeKey) -> bool {
+        self.block_conflicts && self.blocked.contains(key)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Side {
+    Src,
+    Dst,
+}
+
+/// Look up the counterpart of a late entry that `side` did not hold: `Some(None)` when it
+/// does not exist, `None` when the lookup failed (recorded; the side is then incomplete).
+async fn stat_late_peer(side: &mut CanonicalSideReader, path: &RelPath) -> Option<Option<Entry>> {
+    let Ok(full) = super::join_prefix(&side.stream.prefix, path) else {
+        return Some(None);
+    };
+    match side.stream.backend.stat(&BackendPath::from_rel(full)).await {
+        Ok(found) => Some(found.and_then(|e| strip_entry_prefix(e, &side.stream.prefix))),
+        Err(err) => {
+            side.complete = false;
+            if side.errors.len() < super::MAX_REPORT_ERRORS {
+                side.errors.push(TransferErrorInfo::from_error_with_message(
+                    Some(path.as_str().to_string()),
+                    &err,
+                    format!("stat `{}` failed: {err}", side.backend_name),
+                ));
+            }
+            None
+        }
     }
 }
 

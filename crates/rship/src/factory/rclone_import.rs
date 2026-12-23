@@ -474,7 +474,7 @@ impl RcloneImport<'_> {
     /// remotes the config already has unless `overwrite` is set.
     fn finish(mut self, app_cfg: &mut AppConfig) -> RcloneImportSummary {
         let dry_run = matches!(self.target, CredentialTarget::DryRun);
-        for (name, rcfg, desc) in self.candidates {
+        for (name, mut rcfg, desc) in self.candidates {
             if !is_valid_remote_name(&name) {
                 self.summary.warnings.push(format!(
                     "skipping remote `{name}`: invalid remote name (must be >= 2 chars, [A-Za-z0-9_-])"
@@ -484,6 +484,11 @@ impl RcloneImport<'_> {
             if app_cfg.remotes.contains_key(&name) && !self.overwrite {
                 self.summary.skipped_existing.push(name);
                 continue;
+            }
+            for change in rcfg.fit_to_backend_limits() {
+                self.summary
+                    .warnings
+                    .push(format!("remote `{name}`: {change}"));
             }
             if !dry_run {
                 app_cfg.remotes.insert(name.clone(), rcfg);

@@ -23,7 +23,7 @@ use crate::providers::join_raw_prefix;
 use crate::ui::{Style, format_duration_human};
 use std::time::Instant;
 
-use super::{CliRuntime, observe_into_index};
+use super::{CliRuntime, UnlistedItems, observe_into_index};
 
 /// Maximum per-category items retained in memory for `rship check --json` so checking
 /// 40M+ drifted objects never OOMs while exact counts are always preserved.
@@ -666,15 +666,21 @@ pub async fn execute_check(args: CheckArgs, rt: &mut CliRuntime<'_>) -> Result<E
                 &sync_index
             ),
         );
+        // An item one side could not list is unknown there, not missing.
+        let mut unlisted_paths: Vec<RelPath> = Vec::new();
         for info in src_errs.into_iter().chain(dst_errs) {
+            unlisted_paths.extend(info.path.as_deref().and_then(|p| RelPath::parse(p).ok()));
             report.record_error_info(info);
         }
 
         let idx_conflicts = sync_index
             .finalize_and_detect_conflicts(dst_caps.case_sensitive)
             .await?;
-        let conflict_paths: HashSet<RelPath> =
-            idx_conflicts.iter().map(|c| c.nfc_path.clone()).collect();
+        let conflict_paths: HashSet<RelPath> = idx_conflicts
+            .iter()
+            .map(|c| c.nfc_path.clone())
+            .chain(unlisted_paths)
+            .collect();
         for c in idx_conflicts {
             report.record_conflict(c);
         }
@@ -865,6 +871,7 @@ pub async fn execute_tree(args: TreeArgs, rt: &mut CliRuntime<'_>) -> Result<Exi
     let now_ns = SystemClock::shared().now_unix_nanos();
     let mut dirs = 0u64;
     let mut files = 0u64;
+    let mut unlisted = UnlistedItems::default();
     let mut total_bytes = 0u64;
 
     if let Some(mut entry) = resolved.single_file {
@@ -895,7 +902,9 @@ pub async fn execute_tree(args: TreeArgs, rt: &mut CliRuntime<'_>) -> Result<Exi
         }
         let mut stream = backend.list_with_options(&prefix, &list_opts).await?;
         while let Some(item) = stream.next().await {
-            let mut entry = item?;
+            let Some(mut entry) = unlisted.admit(item, backend.as_ref(), &prefix, &filter)? else {
+                continue;
+            };
             let rel = if prefix.is_root() {
                 entry.nfc_path.clone()
             } else if let Some(r) = entry.nfc_path.strip_prefix(&prefix) {
@@ -958,7 +967,7 @@ pub async fn execute_tree(args: TreeArgs, rt: &mut CliRuntime<'_>) -> Result<Exi
             format_human_bytes(total_bytes)
         ))
     )?;
-    Ok(ExitCode::SUCCESS)
+    Ok(unlisted.report())
 }
 
 fn print_tree_children(node: &TreeNode, indent: &str, show_sizes: bool, st: Style) -> Result<()> {
@@ -993,6 +1002,7 @@ pub async fn execute_size(args: SizeArgs, rt: &mut CliRuntime<'_>) -> Result<Exi
     let now_ns = SystemClock::shared().now_unix_nanos();
 
     let mut count = 0u64;
+    let mut unlisted = UnlistedItems::default();
     let mut bytes = 0u64;
     if let Some(mut entry) = resolved.single_file {
         let leaf = entry
@@ -1011,7 +1021,9 @@ pub async fn execute_size(args: SizeArgs, rt: &mut CliRuntime<'_>) -> Result<Exi
         let list_opts = ListOptions::recursive().with_filter_pruning(&filter, &prefix);
         let mut stream = backend.list_with_options(&prefix, &list_opts).await?;
         while let Some(item) = stream.next().await {
-            let mut entry = item?;
+            let Some(mut entry) = unlisted.admit(item, backend.as_ref(), &prefix, &filter)? else {
+                continue;
+            };
             if entry.kind != EntryKind::File {
                 continue;
             }
@@ -1052,5 +1064,5 @@ pub async fn execute_size(args: SizeArgs, rt: &mut CliRuntime<'_>) -> Result<Exi
             st.dim(&format!("({bytes} B)"))
         )?;
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(unlisted.report())
 }

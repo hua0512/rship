@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use rship_backends::gdrive::config::{DEFAULT_AUTH_URL, DEFAULT_SCOPE, DEFAULT_TOKEN_URL};
+use rship_backends::gdrive::rclone_import::{GDRIVE_EXPORT_FORMATS, split_gdrive_export_formats};
 use rship_backends::gdrive::{
     AuthExportBundle, FileTokenStore, PkceFlow, TokenStore, resolve_gdrive_scope,
 };
@@ -23,7 +24,7 @@ use super::oauth::{
 use super::wizard::PromptWizard;
 use super::{
     AuthContext, AuthOutcome, BuildContext, PortableBundle, ProviderAdapter, abort_gc_for_remotes,
-    cleanup_remote_keyring_secrets, clear_secret_opt,
+    cleanup_remote_keyring_secrets, clear_secret_opt, reject_unusable_flags,
 };
 
 pub struct GdriveAdapter;
@@ -49,24 +50,41 @@ fn select_gdrive_scope(existing_scope: Option<&str>) -> Result<String> {
     }))
 }
 
+/// Whether a flag other than a login flag sets something, so no full wizard is needed.
+fn has_settings_flag(args: &GdriveAuthArgs) -> bool {
+    args.root_folder_id.is_some()
+        || args.shared_drive_id.is_some()
+        || args.impersonate.is_some()
+        || args.scope.is_some()
+        || args.upload_cutoff.is_some()
+        || args.chunk_size.is_some()
+        || args.skip_gdocs.is_some()
+        || args.export_formats.is_some()
+}
+
 pub(super) async fn handle_auth(
     args: GdriveAuthArgs,
     ctx: &mut AuthContext<'_>,
 ) -> Result<AuthOutcome> {
     let explicit_sa = args.service_account_file.is_some();
     let explicit_oauth = args.client_id.is_some() || args.client_secret.is_some();
-    let any_meta_flag = args.root_folder_id.is_some()
-        || args.shared_drive_id.is_some()
-        || args.impersonate.is_some()
-        || args.scope.is_some();
+    let any_flag = explicit_sa || explicit_oauth || has_settings_flag(&args);
 
-    let mut wiz = PromptWizard::begin(
-        args.remote,
-        "gdrive",
-        "gdrive",
-        explicit_sa || explicit_oauth || any_meta_flag,
-        ctx,
-    )?;
+    let mut flags = GdriveRemoteConfig::default();
+    flags.chunk_size = args.chunk_size;
+    reject_unusable_flags(flags.into())?;
+    if let Some(raw) = &args.export_formats {
+        let (_, unsupported) = split_gdrive_export_formats(raw);
+        if !unsupported.is_empty() {
+            return Err(config_err(format!(
+                "`--export-formats` has unsupported formats ({}); choose from {}",
+                unsupported.join(", "),
+                GDRIVE_EXPORT_FORMATS.join(", ")
+            )));
+        }
+    }
+
+    let mut wiz = PromptWizard::begin(args.remote, "gdrive", "gdrive", any_flag, ctx)?;
 
     let mut existing = match wiz.ctx.app_cfg.remotes.get(&wiz.remote) {
         Some(RemoteConfig::Gdrive(g)) => (**g).clone(),
@@ -458,6 +476,22 @@ mod tests {
     use crate::providers::{test_paths, test_transport_overrides};
     use rship::config::AppConfig;
     use tempfile::TempDir;
+
+    #[test]
+    fn every_settings_flag_skips_the_full_wizard() {
+        assert!(!has_settings_flag(&GdriveAuthArgs::default()));
+        let sets: [fn(&mut GdriveAuthArgs); 4] = [
+            |a| a.upload_cutoff = Some(0),
+            |a| a.chunk_size = Some(8 << 20),
+            |a| a.skip_gdocs = Some(true),
+            |a| a.export_formats = Some("pdf".into()),
+        ];
+        for (i, set) in sets.iter().enumerate() {
+            let mut args = GdriveAuthArgs::default();
+            set(&mut args);
+            assert!(has_settings_flag(&args), "flag {i}");
+        }
+    }
 
     const TEST_SA_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
 MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDmCGt+/C78UGk0\n\

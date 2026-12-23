@@ -19,6 +19,7 @@
 mod consumer;
 mod delete;
 mod indexed;
+mod observed;
 mod pipelined;
 mod streaming;
 
@@ -27,6 +28,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use tracing::info;
 
 use crate::backend::BackendPath;
 use crate::error::{Result, RetryClass};
@@ -45,6 +47,9 @@ use super::{
 pub(in crate::engine) use consumer::{ActiveOps, PlanCtx, SourceSkip};
 use consumer::{ObservedSrcDirs, mkdir_concurrency};
 pub(in crate::engine) use indexed::IndexObservation;
+pub(in crate::engine) use observed::ObservedSide;
+pub use observed::{ListingError, item_listing_error};
+use streaming::MergeOutcome;
 
 pub(super) const STREAM_MERGE_BATCH_SIZE: usize = 1000;
 pub(super) const DELETE_FILE_CHUNK: usize = 1000;
@@ -252,7 +257,21 @@ impl TransferEngine {
     ) -> Result<()> {
         let cfg = ctx.cfg;
         if ctx.can_stream_merge() {
-            return self.run_streaming_merge(ctx, job, report).await;
+            match self.run_streaming_merge(ctx, job, report).await? {
+                MergeOutcome::Done => return Ok(()),
+                MergeOutcome::NeedsIndex => {}
+            }
+            info!("too many names sort differently in the two stores; comparing them by index");
+            let merged = report.restart_comparison(cfg.dry_run);
+            let observed = self
+                .observe_both_sides(cfg, ctx.scan_started_ns, &index)
+                .await;
+            self.run_indexed(ctx, &index, observed, job, report).await?;
+            // The second comparison found what the merge had transferred unchanged.
+            if !cfg.delete_source_after_transfer {
+                report.files_skipped = report.files_skipped.saturating_sub(merged);
+            }
+            return Ok(());
         }
 
         // Phase 1: Observation — either pipelined unordered streaming (`!allows_duplicate_names`
@@ -528,10 +547,7 @@ impl TransferEngine {
                     if let (Some(wm), Some(wk)) = (watermark, wk.as_deref()) {
                         wm.mark_completed(wk, true);
                     }
-                    report.dirs_created += 1;
-                    if let Some(p) = &self.progress {
-                        p.inc_dirs_created();
-                    }
+                    self.record_dir_created(report);
                 }
             }
         }

@@ -33,13 +33,13 @@ pub(super) use windows::{
 #[cfg(all(windows, test))]
 pub(super) use windows::{format_disk_free_space_path, is_reparse_tag_name_surrogate};
 
-#[cfg(not(windows))]
 use crate::common::names::NameCodec;
+use crate::common::wire::Wire;
 use async_trait::async_trait;
 use platform::PlatformReadHandle;
 use rship_core::buffer::PooledSlice;
 use rship_core::clock::{system_time_to_unix_nanos, unix_nanos_to_system_time};
-use rship_core::encoding::EncodingMode;
+use rship_core::encoding::{EncodingMode, is_windows_reserved_name};
 use rship_core::path::RelPath;
 use rship_core::source::SeekableSource;
 use rship_core::types::{Entry, EntryKind};
@@ -212,7 +212,7 @@ pub(super) struct StagedCommit<'a> {
     pub final_path: &'a Path,
     /// Backend root, encoding and path of the destination entry, for the returned entry.
     pub root: &'a Path,
-    pub encoding: EncodingMode,
+    pub names: LocalNames,
     pub dst_rel: RelPath,
     /// Modification time set on the file before it is published.
     pub mtime_ns: i64,
@@ -229,7 +229,7 @@ pub(super) fn commit_staging_file(file: File, commit: StagedCommit<'_>) -> Resul
         part_path,
         final_path,
         root,
-        encoding,
+        names,
         dst_rel,
         mtime_ns: src_mtime_ns,
         precondition,
@@ -275,7 +275,7 @@ pub(super) fn commit_staging_file(file: File, commit: StagedCommit<'_>) -> Resul
         atomic_replace(part_path, final_path, durable, replace)?;
     }
 
-    let raw_override = entry_raw_override(root, final_path, &dst_rel, encoding);
+    let raw_override = entry_raw_override(root, final_path, &dst_rel, names);
     metadata_to_entry(&meta, raw_override, dst_rel)
         .ok_or_else(|| Error::protocol("committed file disappeared"))
 }
@@ -483,6 +483,9 @@ pub(super) fn path_to_slash_utf8(rel: &Path) -> Option<String> {
 
 pub(super) fn is_windows_reserved_name_strict(seg: &str) -> bool {
     let stem = seg.split('.').next().unwrap_or(seg).trim_end_matches(' ');
+    if !(3..=5).contains(&stem.len()) {
+        return false;
+    }
     let upper = stem.to_ascii_uppercase();
     matches!(
         upper.as_str(),
@@ -517,6 +520,37 @@ pub(super) fn is_windows_reserved_name_strict(seg: &str) -> bool {
     )
 }
 
+/// How path segments map to names on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct LocalNames {
+    pub(super) encoding: EncodingMode,
+    /// Names follow the Win32 rules: `cfg!(windows)`, except in tests that check them on
+    /// another system.
+    pub(super) windows: bool,
+}
+
+impl LocalNames {
+    pub(super) fn new(encoding: EncodingMode) -> Self {
+        Self {
+            encoding,
+            windows: cfg!(windows),
+        }
+    }
+
+    /// The plain spelling of `name`, the on-disk name of `seg`, if Windows reserves `seg`.
+    ///
+    /// rship writes `aux.c` as `‛aux.c`, which every Windows version can hold. A plain
+    /// `aux.c` can exist too: programs create it through `\\?\` paths, and Windows 11 allows
+    /// most reserved names with an extension. Both read as the segment `aux.c`.
+    fn plain_reserved_name<'a>(self, seg: &str, name: &'a str) -> Option<&'a str> {
+        if !self.windows || self.encoding != EncodingMode::Identity {
+            return None;
+        }
+        name.strip_prefix('‛')
+            .filter(|_| is_windows_reserved_name(seg))
+    }
+}
+
 /// On-disk name of the path segment `seg`, the single conversion from path segments to
 /// local names (every path the backend touches is built segment by segment from it).
 ///
@@ -525,13 +559,13 @@ pub(super) fn is_windows_reserved_name_strict(seg: &str) -> bool {
 /// `common::names`). A segment that is not the encoding of any name is an error.
 /// [`EncodingMode::WindowsSafe`] names never hold `\` (it is escaped as `^5C`), and on
 /// Windows no name can, so neither changes.
-pub(super) fn encode_local_segment(mode: EncodingMode, seg: &str) -> Result<Cow<'_, str>> {
-    match mode {
-        EncodingMode::Identity => identity_segment_to_name(seg),
+pub(super) fn encode_local_segment(names: LocalNames, seg: &str) -> Result<Cow<'_, str>> {
+    match names.encoding {
+        EncodingMode::Identity => identity_segment_to_name(names.windows, seg),
         EncodingMode::WindowsSafe => {
-            let mut out = mode.encode_segment(seg);
+            let mut out = names.encoding.encode_segment(seg);
             if is_windows_reserved_name_strict(seg)
-                && !rship_core::encoding::is_windows_reserved_name(seg)
+                && !is_windows_reserved_name(seg)
                 && let Some(first) = out.chars().next()
                 && first != '^'
             {
@@ -543,20 +577,48 @@ pub(super) fn encode_local_segment(mode: EncodingMode, seg: &str) -> Result<Cow<
     }
 }
 
+/// The name `seg` has in the directory `dir`: [`encode_local_segment`], or the plain
+/// spelling of a reserved Windows name when that is the one that exists there. An error
+/// when both exist: they read as the same name, so using either could be the wrong file.
+pub(super) fn segment_name<'a>(
+    dir: &Path,
+    names: LocalNames,
+    seg: &'a str,
+) -> Result<Cow<'a, str>> {
+    let name = encode_local_segment(names, seg)?;
+    let Some(plain) = names.plain_reserved_name(seg, &name) else {
+        return Ok(name);
+    };
+    let exists = |name: &str| std::fs::symlink_metadata(to_os_path(&dir.join(name))).is_ok();
+    if !exists(plain) {
+        return Ok(name);
+    }
+    if exists(&name) {
+        return Err(Error::invalid_path(format!(
+            "`{}` holds both `{plain}` and `{name}`, which rship reads as the same name; rename or delete one of them",
+            dir.display()
+        )));
+    }
+    Ok(Cow::Owned(plain.to_owned()))
+}
+
 /// `root` joined with the `/`-separated path of segments `rel`, each converted to its
-/// on-disk name by [`encode_local_segment`] (before any Windows `\\?\` conversion).
-pub(super) fn join_segments(root: &Path, encoding: EncodingMode, rel: &str) -> Result<PathBuf> {
+/// on-disk name by [`segment_name`] (before any Windows `\\?\` conversion).
+pub(super) fn join_segments(root: &Path, names: LocalNames, rel: &str) -> Result<PathBuf> {
     let mut p = root.to_path_buf();
     for seg in rel.split('/') {
         if !seg.is_empty() {
-            p.push(&*encode_local_segment(encoding, seg)?);
+            let name = segment_name(&p, names, seg)?;
+            p.push(&*name);
         }
     }
     Ok(to_os_path(&p))
 }
 
-#[cfg(not(windows))]
-fn identity_segment_to_name(seg: &str) -> Result<Cow<'_, str>> {
+fn identity_segment_to_name(windows: bool, seg: &str) -> Result<Cow<'_, str>> {
+    if windows {
+        return Ok(Cow::Owned(Wire::Windows.encode(seg)));
+    }
     NameCodec::Posix.segment_to_name(seg).ok_or_else(|| {
         Error::invalid_path(format!(
             "`{seg}` cannot be a local file name: `‛` before `‛` or `＼` is reserved for encoding `\\` in names"
@@ -565,11 +627,18 @@ fn identity_segment_to_name(seg: &str) -> Result<Cow<'_, str>> {
 }
 
 /// Convert an explicit Win32 leaf to the same logical name as a directory walk.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub fn windows_file_path(name: &str) -> Result<RelPath> {
-    let decoded = decode_local_rel_path(EncodingMode::Identity, name)?;
+    let names = LocalNames {
+        encoding: EncodingMode::Identity,
+        windows: true,
+    };
+    let decoded = decode_local_rel_path(names, name)?;
     let path = RelPath::parse(&decoded)?;
-    if path.is_root() || encode_local_segment(EncodingMode::Identity, path.as_str())? != name {
+    let encoded = encode_local_segment(names, path.as_str())?;
+    if path.is_root()
+        || (encoded != name && names.plain_reserved_name(path.as_str(), &encoded) != Some(name))
+    {
         return Err(Error::invalid_path(format!(
             "cannot address Windows name `{name}` unambiguously"
         )));
@@ -577,18 +646,18 @@ pub fn windows_file_path(name: &str) -> Result<RelPath> {
     Ok(path)
 }
 
-#[cfg(windows)]
-fn identity_segment_to_name(seg: &str) -> Result<Cow<'_, str>> {
-    Ok(Cow::Owned(crate::common::wire::Wire::Windows.encode(seg)))
-}
-
 /// Path segments of the on-disk relative path `disk_rel` (`/`-separated), the single
 /// conversion from local names to path segments: the inverse of
 /// [`encode_local_segment`] for every name. Borrowed when no name needs encoding, which
 /// keeps the directory walk free of an allocation per entry.
-pub(super) fn decode_local_rel_path(mode: EncodingMode, disk_rel: &str) -> Result<Cow<'_, str>> {
+pub(super) fn decode_local_rel_path(names: LocalNames, disk_rel: &str) -> Result<Cow<'_, str>> {
+    let mode = names.encoding;
     if mode == EncodingMode::Identity || disk_rel.is_empty() {
-        return identity_names_to_segments(disk_rel);
+        return if names.windows {
+            windows_names_to_segments(disk_rel)
+        } else {
+            posix_names_to_segments(disk_rel)
+        };
     }
     let mut out = String::with_capacity(disk_rel.len());
     for seg in disk_rel.split('/') {
@@ -613,16 +682,14 @@ pub(super) fn decode_local_rel_path(mode: EncodingMode, disk_rel: &str) -> Resul
     Ok(Cow::Owned(out))
 }
 
-#[cfg(not(windows))]
-fn identity_names_to_segments(disk_rel: &str) -> Result<Cow<'_, str>> {
+fn posix_names_to_segments(disk_rel: &str) -> Result<Cow<'_, str>> {
     NameCodec::Posix
         .names_to_segments(disk_rel)
         .ok_or_else(|| Error::invalid_path(format!("local path `{disk_rel}` has an empty name")))
 }
 
-#[cfg(windows)]
-fn identity_names_to_segments(disk_rel: &str) -> Result<Cow<'_, str>> {
-    let wire = crate::common::wire::Wire::Windows;
+fn windows_names_to_segments(disk_rel: &str) -> Result<Cow<'_, str>> {
+    let wire = Wire::Windows;
     let decoded = wire.decode(disk_rel);
     if (disk_rel.contains(['\u{201b}', '\x7f'])
         || disk_rel.ends_with(['.', ' '])
@@ -641,14 +708,14 @@ pub(super) fn entry_raw_override(
     root: &Path,
     final_path: &Path,
     nfc_path: &RelPath,
-    encoding: EncodingMode,
+    names: LocalNames,
 ) -> Option<Box<str>> {
-    if encoding == EncodingMode::Identity && nfc_path.as_str().is_ascii() {
+    if names.encoding == EncodingMode::Identity && nfc_path.as_str().is_ascii() {
         return None;
     }
     let rel_os = strip_root_prefix(final_path, root)?;
     let disk_rel = path_to_slash_utf8(&rel_os)?;
-    let decoded_raw = decode_local_rel_path(encoding, &disk_rel).ok()?;
+    let decoded_raw = decode_local_rel_path(names, &disk_rel).ok()?;
     rship_core::types::raw_path_override(nfc_path, &decoded_raw)
 }
 
@@ -657,7 +724,7 @@ pub(super) fn entry_raw_override(
 /// whose name normalizes to the same NFC string. See that method for when lookups happen.
 pub(super) fn resolve_existing_spelling(
     root: &Path,
-    encoding: EncodingMode,
+    names: LocalNames,
     rel: &RelPath,
     leaf_may_exist: bool,
 ) -> Result<PathBuf> {
@@ -665,7 +732,7 @@ pub(super) fn resolve_existing_spelling(
     let mut p = root.to_path_buf();
     let mut parent_exists = true;
     for (i, seg) in segs.iter().enumerate() {
-        let enc = encode_local_segment(encoding, seg)?;
+        let enc = segment_name(&p, names, seg)?;
         let enc: &str = &enc;
         let is_leaf = i + 1 == segs.len();
         let lookup = parent_exists && !enc.is_ascii() && (!is_leaf || leaf_may_exist);
@@ -677,7 +744,10 @@ pub(super) fn resolve_existing_spelling(
         match std::fs::symlink_metadata(to_os_path(&cand)) {
             Ok(_) => p = cand,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                match find_normalization_twin(&p, enc) {
+                let plain = names.plain_reserved_name(seg, enc);
+                match find_normalization_twin(&p, enc)
+                    .or_else(|| find_normalization_twin(&p, plain?))
+                {
                     Some(twin) => p.push(twin),
                     None => {
                         p = cand;

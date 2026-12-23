@@ -62,6 +62,18 @@ enum GcsMode {
     StaticToken,
 }
 
+/// Whether a flag other than a login flag sets something, so no full wizard is needed.
+fn has_settings_flag(args: &GcsAuthArgs) -> bool {
+    args.bucket.is_some()
+        || args.prefix.is_some()
+        || args.project_number.is_some()
+        || args.storage_class.is_some()
+        || args.endpoint.is_some()
+        || args.impersonate.is_some()
+        || args.scope.is_some()
+        || args.directory_markers.is_some()
+}
+
 pub(super) async fn handle_auth(
     mut args: GcsAuthArgs,
     ctx: &mut AuthContext<'_>,
@@ -71,21 +83,9 @@ pub(super) async fn handle_auth(
         || args.service_account_file.is_some()
         || args.client_id.is_some()
         || args.client_secret.is_some();
-    let any_meta_flag = args.bucket.is_some()
-        || args.prefix.is_some()
-        || args.project_number.is_some()
-        || args.storage_class.is_some()
-        || args.endpoint.is_some()
-        || args.impersonate.is_some()
-        || args.scope.is_some();
+    let any_flag = explicit_auth || has_settings_flag(&args);
 
-    let mut wiz = PromptWizard::begin(
-        args.remote.take(),
-        "gcs",
-        "gcs",
-        explicit_auth || any_meta_flag,
-        ctx,
-    )?;
+    let mut wiz = PromptWizard::begin(args.remote.take(), "gcs", "gcs", any_flag, ctx)?;
 
     let mut existing = match wiz.ctx.app_cfg.remotes.get(&wiz.remote) {
         Some(RemoteConfig::Gcs(g)) => (**g).clone(),
@@ -658,6 +658,14 @@ mod tests {
     use crate::providers::{test_paths, test_transport_overrides};
     use rship::config::AppConfig;
     use tempfile::TempDir;
+
+    #[test]
+    fn directory_markers_flag_skips_the_full_wizard() {
+        let mut args = GcsAuthArgs::default();
+        assert!(!has_settings_flag(&args));
+        args.directory_markers = Some(true);
+        assert!(has_settings_flag(&args));
+    }
 
     #[tokio::test]
     async fn handle_auth_wires_and_clears_endpoint_and_preserves_user_project_and_env_auth() {

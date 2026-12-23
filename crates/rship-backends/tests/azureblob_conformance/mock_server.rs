@@ -33,6 +33,10 @@ pub(crate) struct MockBlob {
     /// computes; Put Block List stores `x-ms-blob-content-md5` UNVALIDATED (or nothing);
     /// Copy Blob copies the source's property.
     pub(crate) content_md5: Option<String>,
+    /// The other HTTP properties (`content-type`, `content-encoding`, `content-language`,
+    /// `cache-control`, `content-disposition`). Copy Blob copies them; Put Block List
+    /// replaces them with its `x-ms-blob-*` headers and clears the ones it does not carry.
+    pub(crate) http_props: BTreeMap<String, String>,
     pub(crate) encoded_name: bool,
     pub(crate) resource_type: Option<String>,
     pub(crate) blob_type: Option<String>,
@@ -54,10 +58,16 @@ pub(crate) struct MockAzureState {
     pub(crate) omit_copy_id: bool,
     pub(crate) omit_copy_status: bool,
     pub(crate) blobs: BTreeMap<String, MockBlob>,
+    /// Blobs of `/other-container`, readable only as a `HEAD` or a copy source.
+    pub(crate) other_blobs: BTreeMap<String, MockBlob>,
+    /// The credentials may not read `/other-container`.
+    pub(crate) deny_other_container: bool,
     pub(crate) uncommitted: HashMap<String, HashMap<String, Vec<u8>>>, // blob_name -> (block_id_b64 -> bytes)
     /// Committed block list of each block blob (`<Latest>` resolves uncommitted, then these).
     pub(crate) committed: HashMap<String, HashMap<String, Vec<u8>>>,
     pub(crate) put_block_list_calls: usize,
+    /// `Put Block From URL` requests, including refused ones.
+    pub(crate) put_block_from_url_calls: usize,
     pub(crate) copy_calls: usize,
     pub(crate) pending_polls_served: usize,
     pub(crate) fault_injector: FaultInjector,
@@ -90,9 +100,12 @@ impl MockAzureState {
             omit_copy_id: false,
             omit_copy_status: false,
             blobs: BTreeMap::new(),
+            other_blobs: BTreeMap::new(),
+            deny_other_container: false,
             uncommitted: HashMap::new(),
             committed: HashMap::new(),
             put_block_list_calls: 0,
+            put_block_from_url_calls: 0,
             copy_calls: 0,
             pending_polls_served: 0,
             fault_injector: FaultInjector::new(),
@@ -215,6 +228,104 @@ fn extract_metadata(headers: &HeaderMap) -> BTreeMap<String, String> {
         }
     }
     out
+}
+
+const HTTP_PROPS: [&str; 5] = [
+    "content-type",
+    "content-encoding",
+    "content-language",
+    "cache-control",
+    "content-disposition",
+];
+
+/// HTTP properties a write stores: `x-ms-blob-<name>`, for Put Blob also the plain header.
+fn extract_http_props(headers: &HeaderMap, plain_headers: bool) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for name in HTTP_PROPS {
+        let value = headers
+            .get(format!("x-ms-blob-{name}"))
+            .or_else(|| plain_headers.then(|| headers.get(name)).flatten())
+            .and_then(|v| v.to_str().ok());
+        if let Some(v) = value {
+            out.insert(name.to_string(), v.to_string());
+        }
+    }
+    out.entry("content-type".to_string())
+        .or_insert_with(|| "application/octet-stream".to_string());
+    out
+}
+
+fn is_hns_directory(blob: &MockBlob) -> bool {
+    blob.resource_type.as_deref() == Some("directory")
+        || blob.metadata.get("hdi_isfolder").map(String::as_str) == Some("true")
+}
+
+/// Resolve and authorize an `x-ms-copy-source` blob the way the service documents it.
+///
+/// - Put Block From URL: "The source blob must be either public or authorized via a shared
+///   access signature", or `x-ms-copy-source-authorization` with a bearer token. The Shared
+///   Key of the request itself never covers the source.
+///   https://learn.microsoft.com/rest/api/storageservices/put-block-from-url
+/// - Copy Blob: a source in the same account may also use the Shared Key of the request.
+///   https://learn.microsoft.com/rest/api/storageservices/copy-blob
+#[allow(clippy::result_large_err)]
+fn copy_source_blob(
+    g: &MockAzureState,
+    headers: &HeaderMap,
+    shared_key_covers_source: bool,
+) -> Result<MockBlob, Response> {
+    let source = url::Url::parse(headers["x-ms-copy-source"].to_str().unwrap()).unwrap();
+    let has_sas = source
+        .query_pairs()
+        .any(|(k, v)| k == "sig" && v == "valid-mock-sas");
+    let has_bearer = headers
+        .get("x-ms-copy-source-authorization")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("Bearer "));
+    let request_shared_key = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("SharedKey "));
+    if !(has_sas || has_bearer || (shared_key_covers_source && request_shared_key)) {
+        return Err(azure_err(
+            StatusCode::UNAUTHORIZED,
+            "CannotVerifyCopySource",
+            "Server failed to authenticate the request to the copy source.",
+        ));
+    }
+    let decode = |raw: &str| raw.split('/').map(pct_decode).collect::<Vec<_>>().join("/");
+    let blob = if let Some(raw) = source.path().strip_prefix("/test-container/") {
+        g.blobs.get(&decode(raw))
+    } else if let Some(raw) = source.path().strip_prefix("/other-container/")
+        && !g.deny_other_container
+    {
+        g.other_blobs.get(&decode(raw))
+    } else {
+        return Err(azure_err(
+            StatusCode::FORBIDDEN,
+            "CannotVerifyCopySource",
+            "cross-container copy unauthorized",
+        ));
+    };
+    let Some(blob) = blob.cloned() else {
+        return Err(azure_err(
+            StatusCode::NOT_FOUND,
+            "CannotVerifyCopySource",
+            "src missing",
+        ));
+    };
+    if let Some(expected) = headers
+        .get("x-ms-source-if-match")
+        .and_then(|v| v.to_str().ok())
+        && blob.etag != expected
+    {
+        return Err(azure_err(
+            StatusCode::PRECONDITION_FAILED,
+            "SourceConditionNotMet",
+            "The source condition specified using HTTP conditional header(s) is not met.",
+        ));
+    }
+    Ok(blob)
 }
 
 fn parse_put_block_list_ids(body: &[u8]) -> Vec<String> {
@@ -511,6 +622,26 @@ fn execute_azure_request(
         return (StatusCode::OK, [("content-type", "application/xml")], xml).into_response();
     }
 
+    if let Some(raw) = path.strip_prefix("/other-container/")
+        && method == Method::HEAD
+    {
+        let g = st.lock().unwrap();
+        if g.deny_other_container {
+            return azure_err(
+                StatusCode::FORBIDDEN,
+                "AuthorizationPermissionMismatch",
+                "not authorized for this container",
+            );
+        }
+        let name = raw.split('/').map(pct_decode).collect::<Vec<_>>().join("/");
+        return match g.other_blobs.get(&name) {
+            Some(blob) => blob_properties(blob)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+            None => azure_err(StatusCode::NOT_FOUND, "BlobNotFound", "not found"),
+        };
+    }
+
     // 2. Blob endpoints (`/test-container/{blob_path}`)
     let Some(raw_blob_path) = path.strip_prefix("/test-container/") else {
         return azure_err(
@@ -544,17 +675,12 @@ fn execute_azure_request(
                 g.seen_put_block_content_md5
                     .push(req_md5.trim().to_string());
             }
-            let copied = if let Some(source) = headers.get("x-ms-copy-source") {
-                let parsed = url::Url::parse(source.to_str().unwrap()).unwrap();
-                let src =
-                    &g.blobs[&pct_decode(parsed.path().strip_prefix("/test-container/").unwrap())];
-                if headers["x-ms-source-if-match"] != src.etag {
-                    return azure_err(
-                        StatusCode::PRECONDITION_FAILED,
-                        "SourceConditionNotMet",
-                        "source changed",
-                    );
-                }
+            let copied = if headers.contains_key("x-ms-copy-source") {
+                g.put_block_from_url_calls += 1;
+                let src = match copy_source_blob(&g, &headers, false) {
+                    Ok(src) => src,
+                    Err(resp) => return resp,
+                };
                 let (start, end) = headers["x-ms-source-range"]
                     .to_str()
                     .unwrap()
@@ -562,10 +688,7 @@ fn execute_azure_request(
                     .unwrap()
                     .split_once('-')
                     .unwrap();
-                let slice =
-                    &src.data[start.parse::<usize>().unwrap()..=end.parse::<usize>().unwrap()];
-                assert!(slice.len() <= 4);
-                slice.to_vec()
+                src.data[start.parse::<usize>().unwrap()..=end.parse::<usize>().unwrap()].to_vec()
             } else {
                 body.to_vec()
             };
@@ -686,6 +809,7 @@ fn execute_azure_request(
                     etag: etag.clone(),
                     metadata,
                     content_md5,
+                    http_props: extract_http_props(&headers, false),
                     access_tier,
                     blob_type: Some("BlockBlob".to_string()),
                     ..Default::default()
@@ -720,49 +844,24 @@ fn execute_azure_request(
         }
         (Method::PUT, None) => {
             // Check server-side `x-ms-copy-source` first!
-            if let Some(copy_src) = headers
-                .get("x-ms-copy-source")
-                .and_then(|v| v.to_str().ok())
-            {
+            if headers.contains_key("x-ms-copy-source") {
                 g.copy_calls += 1;
-                let parsed = url::Url::parse(copy_src).unwrap();
-                let Some(src_raw) = parsed.path().strip_prefix("/test-container/") else {
-                    return azure_err(
-                        StatusCode::FORBIDDEN,
-                        "CannotVerifyCopySource",
-                        "cross-container copy unauthorized",
-                    );
+                let src_blob = match copy_source_blob(&g, &headers, true) {
+                    Ok(src) => src,
+                    Err(resp) => return resp,
                 };
-                let src_name = src_raw
-                    .split('/')
-                    .map(pct_decode)
-                    .collect::<Vec<_>>()
-                    .join("/");
-                let Some(src_blob) = g.blobs.get(&src_name).cloned() else {
-                    return azure_err(
-                        StatusCode::NOT_FOUND,
-                        "CannotVerifyCopySource",
-                        "src missing",
-                    );
-                };
-                if let Some(src_if_match) = headers
-                    .get("x-ms-source-if-match")
-                    .and_then(|v| v.to_str().ok())
-                    && src_blob.etag != src_if_match
-                {
-                    return azure_err(
-                        StatusCode::PRECONDITION_FAILED,
-                        "SourceConditionNotMet",
-                        "The source condition specified using HTTP conditional header(s) is not met.",
-                    );
-                }
+                let src_name = src_blob.name.clone();
                 if let Some(resp) = check_write_preconditions(&headers, g.blobs.get(&blob_name)) {
                     return resp;
                 }
                 let etag = g.alloc_etag();
                 let copy_id = format!("copy-{}", g.next_copy_id);
                 g.next_copy_id += 1;
-                let metadata = extract_metadata(&headers);
+                // The source metadata is only copied when the request carries none.
+                let metadata = match extract_metadata(&headers) {
+                    sent if sent.is_empty() => src_blob.metadata.clone(),
+                    sent => sent,
+                };
                 let access_tier = headers
                     .get("x-ms-access-tier")
                     .and_then(|v| v.to_str().ok())
@@ -789,6 +888,7 @@ fn execute_azure_request(
                         metadata,
                         pending_copy_polls: pending_polls, // Force async pending->success polling!
                         content_md5: src_blob.content_md5,
+                        http_props: src_blob.http_props,
                         access_tier,
                         blob_type: Some("BlockBlob".to_string()),
                         copy_id: Some(copy_id.clone()),
@@ -845,6 +945,7 @@ fn execute_azure_request(
                     metadata,
                     // Put Blob stores the MD5 the service computed for the body.
                     content_md5: Some(B64.encode(Md5::digest(&body))),
+                    http_props: extract_http_props(&headers, true),
                     access_tier,
                     blob_type: Some("BlockBlob".to_string()),
                     ..Default::default()
@@ -884,11 +985,7 @@ fn execute_azure_request(
             {
                 return resp;
             }
-            let mut resp = Response::builder()
-                .status(StatusCode::OK)
-                .header("content-length", blob.data.len().to_string())
-                .header("etag", &blob.etag)
-                .header("last-modified", "Wed, 25 Nov 2026 02:00:00 GMT");
+            let mut resp = blob_properties(blob);
             if !g.omit_copy_status {
                 resp = resp.header("x-ms-copy-status", copy_status);
             }
@@ -902,21 +999,6 @@ fn execute_azure_request(
             }
             if let Some(desc) = &blob.copy_status_description {
                 resp = resp.header("x-ms-copy-status-description", desc);
-            }
-            if let Some(tier) = &blob.access_tier {
-                resp = resp.header("x-ms-access-tier", tier);
-            }
-            if let Some(arch) = &blob.archive_status {
-                resp = resp.header("x-ms-archive-status", arch);
-            }
-            if let Some(rt) = &blob.resource_type {
-                resp = resp.header("x-ms-resource-type", rt);
-            }
-            if let Some(md5_b64) = &blob.content_md5 {
-                resp = resp.header("content-md5", md5_b64);
-            }
-            for (mk, mv) in &blob.metadata {
-                resp = resp.header(format!("x-ms-meta-{mk}"), mv);
             }
             resp.body(axum::body::Body::empty()).unwrap()
         }
@@ -1008,6 +1090,17 @@ fn execute_azure_request(
             if let Some(resp) = check_write_preconditions(&headers, g.blobs.get(&blob_name)) {
                 return resp;
             }
+            // Hierarchical namespace: Delete Blob never removes a directory recursively.
+            let child_prefix = format!("{blob_name}/");
+            if g.blobs.get(&blob_name).is_some_and(is_hns_directory)
+                && g.blobs.keys().any(|k| k.starts_with(&child_prefix))
+            {
+                return azure_err(
+                    StatusCode::CONFLICT,
+                    "DirectoryIsNotEmpty",
+                    "This operation is not permitted on a non-empty directory.",
+                );
+            }
             let del_snap = headers
                 .get("x-ms-delete-snapshots")
                 .and_then(|v| v.to_str().ok())
@@ -1036,6 +1129,34 @@ fn execute_azure_request(
         }
         _ => azure_err(StatusCode::BAD_REQUEST, "InvalidOperation", "unsupported"),
     }
+}
+
+/// `Get Blob Properties` headers that do not depend on a running copy.
+fn blob_properties(blob: &MockBlob) -> axum::http::response::Builder {
+    let mut resp = Response::builder()
+        .status(StatusCode::OK)
+        .header("content-length", blob.data.len().to_string())
+        .header("etag", &blob.etag)
+        .header("last-modified", "Wed, 25 Nov 2026 02:00:00 GMT");
+    if let Some(tier) = &blob.access_tier {
+        resp = resp.header("x-ms-access-tier", tier);
+    }
+    if let Some(arch) = &blob.archive_status {
+        resp = resp.header("x-ms-archive-status", arch);
+    }
+    if let Some(rt) = &blob.resource_type {
+        resp = resp.header("x-ms-resource-type", rt);
+    }
+    if let Some(md5_b64) = &blob.content_md5 {
+        resp = resp.header("content-md5", md5_b64);
+    }
+    for (name, value) in &blob.http_props {
+        resp = resp.header(name, value);
+    }
+    for (mk, mv) in &blob.metadata {
+        resp = resp.header(format!("x-ms-meta-{mk}"), mv);
+    }
+    resp
 }
 
 pub(crate) async fn spawn_mock_azure() -> (String, String, Arc<Mutex<MockAzureState>>) {

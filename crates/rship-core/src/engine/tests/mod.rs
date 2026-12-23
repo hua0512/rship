@@ -6,5 +6,7 @@ mod dst_listing;
 mod durability_fence;
 mod falcon_and_move;
 mod io_profile;
+mod listing_items;
 mod max_delete;
 mod retry_and_verify;
+mod stored_names;

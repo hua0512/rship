@@ -416,15 +416,17 @@ pub struct LocalAuthArgs {
 #[derive(Debug, Default, Args)]
 #[cfg_attr(not(feature = "backend-gdrive"), allow(dead_code))]
 pub struct GdriveAuthArgs {
-    /// Upload cutoff in bytes.
-    #[arg(long)]
+    /// Largest file to upload in one request, in bytes (0 always uploads in chunks)
+    #[arg(long, value_name = "BYTES")]
     pub upload_cutoff: Option<u64>,
-    /// Chunk size in bytes.
-    #[arg(long)]
+    /// Upload chunk size in bytes, a multiple of 256 KiB
+    #[arg(long, value_name = "BYTES")]
     pub chunk_size: Option<u64>,
+    /// Leave native Google Docs, Sheets, Slides and Drawings out of listings and transfers
     #[arg(long)]
     pub skip_gdocs: Option<bool>,
-    #[arg(long)]
+    /// Formats to export native Google documents to, in order of preference (e.g. `pdf,docx`)
+    #[arg(long, value_name = "EXT,...")]
     pub export_formats: Option<String>,
 
     /// Logical remote name (e.g. `gdrive`, `work-drive`)
@@ -573,8 +575,9 @@ pub struct WebdavAuthArgs {
         hide_short_help = true
     )]
     pub bearer_token_file: Option<PathBuf>,
-    /// Nextcloud chunk size in bytes. Zero disables chunking.
-    #[arg(long)]
+    /// Nextcloud/ownCloud: size in bytes above which files are sent in chunks of that size, at
+    /// most 100 MiB each (0 disables chunked uploads)
+    #[arg(long, value_name = "BYTES")]
     pub nextcloud_chunk_size: Option<u64>,
     /// Optional explicit Nextcloud/OwnCloud chunked v2 upload root URL
     #[arg(long)]
@@ -584,8 +587,12 @@ pub struct WebdavAuthArgs {
 #[derive(Debug, Default, Args)]
 #[cfg_attr(not(feature = "backend-sftp"), allow(dead_code))]
 pub struct SftpAuthArgs {
+    /// Make server-side copies as hard links. The copy shares its data with the source, so
+    /// changing one in place changes the other
     #[arg(long)]
     pub copy_is_hardlink: Option<bool>,
+    /// Don't run checksum commands such as `sha256sum` on the server over SSH. New remotes
+    /// don't run them unless this is `false`
     #[arg(long)]
     pub disable_hashcheck: Option<bool>,
 
@@ -640,26 +647,30 @@ pub struct SftpAuthArgs {
 #[derive(Debug, Default, Args)]
 #[cfg_attr(not(feature = "backend-s3"), allow(dead_code))]
 pub struct S3AuthArgs {
-    /// Copy cutoff in bytes.
-    #[arg(long)]
+    /// Largest object to copy on the server in one request, in bytes, at most 5 GiB
+    #[arg(long, value_name = "BYTES")]
     pub copy_cutoff: Option<u64>,
-    /// Upload cutoff in bytes.
-    #[arg(long)]
+    /// Largest file to upload in one request, in bytes, at most 5 GiB (0 always uses parts)
+    #[arg(long, value_name = "BYTES")]
     pub upload_cutoff: Option<u64>,
-    /// Chunk size in bytes.
-    #[arg(long)]
+    /// Smallest upload part in bytes. Parts are at least 16 MiB, 64 MiB for files from 1 GiB
+    /// and 128 MiB from 32 GiB, so only a larger value has an effect
+    #[arg(long, value_name = "BYTES")]
     pub chunk_size: Option<u64>,
+    /// Create zero-byte objects for directories, so empty directories exist on the server
     #[arg(long)]
     pub directory_markers: Option<bool>,
-    /// Ask S3 for URL-encoded object keys.
+    /// Ask for URL-encoded object keys in listings
     #[arg(long)]
     pub list_url_encode: Option<bool>,
-    /// Accept S3 requester charges for bucket requests.
+    /// Pay for the requests and downloads yourself on a requester-pays bucket
     #[arg(long)]
     pub requester_pays: Option<bool>,
-    #[arg(long)]
+    /// List API to use: 1 (ListObjects) or 2 (ListObjectsV2)
+    #[arg(long, value_name = "1|2")]
     pub list_version: Option<u8>,
-    #[arg(long)]
+    /// Objects per list request, 1 to 1000
+    #[arg(long, value_name = "N")]
     pub list_chunk: Option<u32>,
 
     /// Logical remote name (e.g. `r2`, `aws-backups`, `minio`)
@@ -743,14 +754,19 @@ pub struct S3AuthArgs {
 #[derive(Debug, Default, Args)]
 #[cfg_attr(not(feature = "backend-dropbox"), allow(dead_code))]
 pub struct DropboxAuthArgs {
-    /// Chunk size in bytes.
-    #[arg(long)]
+    /// Upload chunk size in bytes, a multiple of 4 MiB up to 148 MiB
+    #[arg(long, value_name = "BYTES")]
     pub chunk_size: Option<u64>,
-    #[arg(long)]
+    /// Commit uploads in batches: `off` (default), `sync` or `async` (larger batches, longer
+    /// waits). Every mode waits for Dropbox to confirm the file
+    #[arg(long, value_name = "MODE")]
     pub batch_mode: Option<String>,
-    #[arg(long)]
+    /// Files per batch, up to 1000 (0: 4 for `sync`, 100 for `async`)
+    #[arg(long, value_name = "N")]
     pub batch_size: Option<usize>,
-    #[arg(long)]
+    /// Longest wait to fill a batch in milliseconds, up to 60000 (0: 500 for `sync`, 10000 for
+    /// `async`)
+    #[arg(long, value_name = "MS")]
     pub batch_timeout_ms: Option<u64>,
 
     /// Logical remote name (e.g. `dropbox`, `work-dbx`)
@@ -803,6 +819,7 @@ pub struct DropboxAuthArgs {
 #[derive(Debug, Default, Args)]
 #[cfg_attr(not(feature = "backend-gcs"), allow(dead_code))]
 pub struct GcsAuthArgs {
+    /// Create zero-byte objects for directories, so empty directories exist on the server
     #[arg(long)]
     pub directory_markers: Option<bool>,
 
@@ -880,12 +897,16 @@ pub struct GcsAuthArgs {
 #[derive(Debug, Default, Args)]
 #[cfg_attr(not(feature = "backend-azureblob"), allow(dead_code))]
 pub struct AzureblobAuthArgs {
-    /// Chunk size in bytes.
-    #[arg(long)]
+    /// Smallest upload block in bytes, 256 KiB to 4000 MiB. Blocks are at least 16 MiB, 64 MiB
+    /// for files from 1 GiB and 128 MiB from 32 GiB, so only a larger value changes uploads
+    #[arg(long, value_name = "BYTES")]
     pub chunk_size: Option<u64>,
-    #[arg(long)]
+    /// With a SAS, blobs of at least this many bytes are copied block by block within an
+    /// account
+    #[arg(long, value_name = "BYTES")]
     pub copy_cutoff: Option<u64>,
-    #[arg(long)]
+    /// Block copies to run at once, 1 to 32
+    #[arg(long, value_name = "N")]
     pub copy_concurrency: Option<usize>,
 
     /// Logical remote name (e.g. `azure`, `az-backups`)

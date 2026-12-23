@@ -25,14 +25,15 @@ use crate::common::http::{
 use crate::common::{
     StreamingHashStream, StreamingMd5, StrictBodyStream, checksum_mismatch_error, lock_unpoisoned,
 };
-use crate::gdrive::changes::{ShortcutTargetKind, decode_shortcut_ref};
+use crate::gdrive::changes::{ExportTag, ShortcutTargetKind, decode_shortcut_ref};
 use crate::gdrive::config::GDRIVE_CHUNK_ALIGN_BYTES;
 use crate::gdrive::error::{classify_gdrive_error, classify_gdrive_upload_error};
 use crate::gdrive::query::{
-    FILE_FIELDS, FOLDER_MIME, SHORTCUT_MIME, ensure_session_uri_params, format_rfc3339_millis,
-    parse_content_range_308,
+    EXPORT_MIME, FILE_FIELDS, FOLDER_MIME, SHORTCUT_MIME, ensure_session_uri_params,
+    format_rfc3339_millis, is_exportable_workspace_doc, parse_content_range_308,
 };
 
+use super::export::{export_tag, is_export_node};
 use super::streams::GdriveRangeReader;
 use super::tree::{EnsuredDir, ProbeFileOutcome, UploadDestination};
 use super::{DriveFile, ExpectedNode, GdriveBackend, GdriveSessionMeta};
@@ -84,7 +85,7 @@ impl GdriveBackend {
         if shortcut.trashed {
             return Ok(());
         }
-        shortcut.protect_export()?;
+        self.protect_export_shortcut(&shortcut).await?;
         if shortcut.mime_type != SHORTCUT_MIME
             || shortcut.shortcut_details.is_none()
             || !super::tree::drive_name_matches(&shortcut.name, &replacement.name)
@@ -129,7 +130,7 @@ impl GdriveBackend {
     pub(super) async fn open_read_impl(
         &self,
         path: &BackendPath,
-        _range: Option<ByteRange>,
+        range: Option<ByteRange>,
     ) -> Result<DataSource> {
         let Some(entry) = self.stat(path).await? else {
             return Err(Error::not_found(format!(
@@ -137,14 +138,15 @@ impl GdriveBackend {
                 path.nfc_path
             )));
         };
-        self.open_read_entry_impl(&entry, path, None).await
+        let entry = self.refresh_export(&entry).await?.unwrap_or(entry);
+        self.open_read_entry_impl(&entry, path, range).await
     }
 
     pub(super) async fn open_read_entry_impl(
         &self,
         entry: &Entry,
         path: &BackendPath,
-        _range: Option<ByteRange>,
+        range: Option<ByteRange>,
     ) -> Result<DataSource> {
         if entry.kind != EntryKind::File {
             return Err(Error::invalid_path(format!(
@@ -152,26 +154,8 @@ impl GdriveBackend {
                 path.nfc_path
             )));
         }
-        if let Some(tag) = entry
-            .etag
-            .as_deref()
-            .and_then(|v| v.strip_prefix("export:"))
-        {
-            use sha2::{Digest, Sha256};
-            let mut parts = tag.split(':');
-            let (Some(ext), Some(id), Some(hash), None) =
-                (parts.next(), parts.next(), parts.next(), parts.next())
-            else {
-                return Err(Error::protocol("invalid export identity"));
-            };
-            let bytes = self.export_bytes(id, ext).await?;
-            if entry.size != bytes.len() as u64 || hex::encode(Sha256::digest(&bytes)) != hash {
-                return Err(Error::source_mutated("Drive export changed since listing"));
-            }
-            return Ok(DataSource::SequentialStream {
-                total_len: Some(entry.size),
-                stream: Box::pin(futures::stream::once(async move { Ok(bytes) })),
-            });
+        if let Some(tag) = export_tag(entry) {
+            return self.open_export(entry, tag, range).await;
         }
         let mut expected_md5 = entry
             .checksum
@@ -1212,7 +1196,8 @@ impl GdriveBackend {
         if init
             .src_etag
             .as_deref()
-            .is_some_and(|s| s.starts_with("export:"))
+            .and_then(ExportTag::parse)
+            .is_some()
         {
             return Ok(None);
         }
@@ -1225,7 +1210,7 @@ impl GdriveBackend {
 
                 for _ in 0..8 {
                     if let Some((tid, tmime)) = self.lookup_shortcut_target(&cur_id) {
-                        if tmime == FOLDER_MIME {
+                        if tmime == FOLDER_MIME || tmime == EXPORT_MIME {
                             return Ok(None);
                         }
                         if !visited.insert(tid.clone()) {
@@ -1256,6 +1241,7 @@ impl GdriveBackend {
                             {
                                 if (!self.inner.cfg.trashed_only && rec.trashed)
                                     || rec.kind == EntryKind::Directory
+                                    || is_export_node(&rec)
                                 {
                                     return Ok(None);
                                 }
@@ -1295,7 +1281,8 @@ impl GdriveBackend {
                     };
                     let f = *f;
                     if (!self.inner.cfg.trashed_only && f.trashed)
-                        || crate::gdrive::query::is_exportable_workspace_doc(&f.mime_type)
+                        || is_exportable_workspace_doc(&f.mime_type)
+                        || f.mime_type == EXPORT_MIME
                         || f.mime_type == FOLDER_MIME
                     {
                         return Ok(None);
@@ -1304,14 +1291,14 @@ impl GdriveBackend {
                         let Some(target) = self.resolve_shortcut_target(f).await? else {
                             return Ok(None);
                         };
-                        if target.mime_type == FOLDER_MIME || visited.contains(&target.id) {
+                        if matches!(target.mime_type.as_str(), FOLDER_MIME | EXPORT_MIME)
+                            || visited.contains(&target.id)
+                        {
                             return Ok(None);
                         }
                         target.id
                     } else {
-                        if f.mime_type != "rship/export" {
-                            self.record_regular_file(&f.id);
-                        }
+                        self.record_regular_file(&f.id);
                         f.id
                     }
                 }
@@ -1324,7 +1311,9 @@ impl GdriveBackend {
                     return Ok(None);
                 }
                 match self.resolve_backend_path(src_path, true).await? {
-                    Some(resolved) if resolved.effective_mime() != FOLDER_MIME => {
+                    Some(resolved)
+                        if !matches!(resolved.effective_mime(), FOLDER_MIME | EXPORT_MIME) =>
+                    {
                         resolved.content_id().to_string()
                     }
                     _ => return Ok(None),

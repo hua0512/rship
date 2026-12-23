@@ -121,7 +121,7 @@ rship auth gdrive corp \
 
 ## 元数据缓存模式与调优参数
 
-由于 Google Drive 是允许同级重名的纯 ID 图文件系统，`rship` 结合了进程内 **L0 `IndexedDirLru`**（容量 `16,384`，支持级联子树失效）与可选的持久化 **L1 SQLite 目录索引**（`<state_dir>/inventory/*.db`，schema v3 `delta_nodes` + `scope_meta`），并通过 `changes.list` 与租约化 Shadow Generation MVCC 保持同步。
+由于 Google Drive 是允许同级重名的纯 ID 图文件系统，`rship` 结合了进程内 **L0 `IndexedDirLru`**（容量 `16,384`，支持级联子树失效）与可选的持久化 **L1 SQLite 目录索引**（`<state_dir>/inventory/*.db`，schema v4 `delta_nodes` + `scope_meta`），并通过 `changes.list` 与租约化 Shadow Generation MVCC 保持同步。
 
 ### `metadata_cache` 缓存模式
 
@@ -154,6 +154,8 @@ l1_validation_ttl = "60s"         # 点操作信任 L1 游标的 TTL（"0s" 关�
 quota_group = "corp-drive-acct"   # 多别名共享 429 冷却与进程槽位组
 max_concurrent_processes = 2      # 可选跨进程并发槽位上限（>= 1；未设不限）
 stop_on_upload_limit = true
+skip_gdocs = false                # true = 不列出 Google 原生文档
+export_formats = "docx,xlsx,pptx,svg"
 ```
 
 | 配置键 | 默认值 | 说明 |
@@ -165,14 +167,40 @@ stop_on_upload_limit = true
 | `l1_validation_ttl` | `"60s"` | 点操作在无需重查 `changes.list` 前信任 `scope_meta.validated_at` 的时长。 |
 | `quota_group` | 远端别名 | 逻辑配额组名，让指向同一账号的多个别名共享 `<state_dir>/cooldowns/*.json` 与进程槽位（全部 7 个 HTTP 后端均支持）。 |
 | `max_concurrent_processes` | 未设置 | 可选的同 `quota_group` 最大并发 `rship` 进程数，基于 `<state_dir>/locks/slots/` 实现；同一 `quota_group` 内所有远程须取相同值；未设置时零文件系统活动。 |
+| `upload_cutoff` | `5242880` | 单次请求可上传的最大文件，单位为字节。设为 `0` 时始终分块上传。 |
+| `chunk_size` | `268435456` | 上传分块大小，单位为字节，须为 256 KiB（`262144`）的整数倍。 |
+| `skip_gdocs` | `false` | 设为 `true` 时不列出 Google 原生文档；详见 [Google 文档、表格与幻灯片](#google-docs-sheets-and-slides)。 |
+| `export_formats` | `"docx,xlsx,pptx,svg"` | 按优先级排列的导出格式。每个文档使用列表中第一个其类型支持的格式，否则使用该类型的默认格式。 |
 
 <span id="listing--delete-safety" className="block scroll-mt-24" aria-hidden="true" />
 
 ## 列举与删除的安全保障
 
 - **路径不存在会直接报错**：如果你传入的路径不存在、不是文件夹、位于回收站中，或者要经过一个失效的快捷方式，列举会以 `NotFound`（退出码 `3`）失败，而不会被当成空文件夹。所配置的 `root_folder_id` 或 `shared_drive_id` 不存在时同样如此。像 `rship sync gdrive:photso ./backup` 这样的拼写错误会在改动任何内容之前就停下来。
-- **列举不完整时不执行删除**：目标无法打开（首页返回 `403`/`404`）的文件夹快捷方式会作为单个条目跳过。列举过程中的其他任何失败（已打开的快捷方式目标下的子文件夹、后续分页、被列举的文件夹本身，或名称为空的条目）都会作为列举错误上报，因此该次 `sync` 不会删除任何内容。
-- **删除文件夹绝不递归**：Drive 自身的移入回收站和删除操作会连同文件夹内的所有内容一起删除，包括 rship 不会列出的原生 Google 文档和快捷方式。删除文件夹之前，rship 会向 Drive 查询是否存在任何未进回收站的子项（不按类型或名称过滤），只要有就保留该文件夹。由于 Drive API 不提供非递归的文件夹删除，在检查与删除之间的短暂窗口内新建的子项会随文件夹一起被删除。删除所配置的根目录本身会被拒绝。
+- **列举不完整时不执行删除**：目标无法打开（首页返回 `403`/`404`）的文件夹快捷方式会作为单个条目跳过。列举过程中的其他任何失败（已打开的快捷方式目标下的子文件夹、后续分页、被列举的文件夹本身，或名称为空的条目）都会作为列举错误上报，因此该次 `sync` 不会删除任何内容。无法导出的 Google 文档会按名称单独报错，该次运行同样不执行删除，但其余内容照常传输。
+- **删除文件夹绝不递归**：Drive 自身的移入回收站和删除操作会连同文件夹内的所有内容一起删除，包括 rship 不会列出的条目，例如 Google 表单、失效的快捷方式，以及设置了 `skip_gdocs = true` 时的原生文档。删除文件夹之前，rship 会向 Drive 查询是否存在任何未进回收站的子项（不按类型或名称过滤），只要有就保留该文件夹。由于 Drive API 不提供非递归的文件夹删除，在检查与删除之间的短暂窗口内新建的子项会随文件夹一起被删除。删除所配置的根目录本身会被拒绝。
+
+<span id="google-docs-sheets-and-slides" className="block scroll-mt-24" aria-hidden="true" />
+
+## Google 文档、表格与幻灯片
+
+Google 原生文档本身没有文件内容。rship 会把它列为 Google 导出的文件，并在名称后加上扩展名：文档 `Report` 会列出为 `Report.docx`。
+
+| 类型 | 默认格式 | `export_formats` 中还可选用 |
+| :--- | :--- | :--- |
+| 文档 | `docx` | `pdf`、`txt`、`md`、`rtf`、`epub`、`odt`、`zip` |
+| 表格 | `xlsx` | `pdf`、`ods`、`csv`、`tsv`、`zip` |
+| 幻灯片 | `pptx` | `pdf`、`txt`、`odp`、`png`、`jpg` |
+| 绘图 | `svg` | `pdf`、`png`、`jpg` |
+
+表单、协作平台等其他原生类型不会列出。
+
+- **导出文件是只读的。** rship 绝不会覆盖、重命名或删除原生文档及指向它的快捷方式，并且在上传任何内容之前就会拒绝。向 Drive 文件夹执行 `sync` 时，其中的原生文档会保留。从 Drive 执行 `move` 时，会复制导出文件，然后报告文档本身已保留。
+- **同名的普通条目优先。** 如果文件夹中既有文档 `Report`，又有文件 `Report.docx`，则只列出并同步该文件，并用一条警告指出被隐藏的导出文件。重命名其中一个即可同时列出两者。
+- **列出文档时会导出一次。** Drive 不提供原生文档的大小和校验值，因此 rship 需要导出文档才能得知，同时最多导出四个。启用目录索引时（`metadata_cache = "auto"` 或 `"full"`），结果会一直保留到文档的修改时间发生变化。没有索引时，每次运行都会重新导出列出的每个文档，即使该 Drive 文件夹是目标端，或者文档已被过滤规则排除。如果不需要这些导出文件，请设置 `skip_gdocs = true`。
+- **同一文档每次导出的字节可能不同。** rship 传输并校验的正是它测量过的那次导出，否则会在传输前重新测量。启用索引时，未修改的文档只复制一次；没有索引时，只要新导出的大小不同，未修改的文档就会再次复制。
+- **Google 拒绝导出超过 10 MB 的内容。** 这类文档、导出为空的文档，以及只能查看而不能下载的文档，会作为单个条目的错误上报。
+- **更改 `skip_gdocs` 或 `export_formats` 会新建目录索引**，需要完整列举一次。从 0.1.2 或更早版本升级后的首次运行也是如此，因为旧版本没有记录原生文档。旧索引闲置一段时间后，可用 `rship gc --prune-inventory` 清理。
 
 <span id="file-names" className="block scroll-mt-24" aria-hidden="true" />
 

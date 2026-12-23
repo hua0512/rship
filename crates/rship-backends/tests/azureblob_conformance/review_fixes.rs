@@ -456,3 +456,95 @@ async fn rename_trailing_slash_file_preserves_child() {
     assert_eq!(g.blobs["y"].data, b"OLD");
     assert!(!g.blobs.contains_key("x/"));
 }
+
+fn dir_path(name: &str) -> BackendPath {
+    BackendPath::from_rel(RelPath::parse(name).unwrap()).with_kind(Some(EntryKind::Directory))
+}
+
+/// A directory of an account with a hierarchical namespace: a real entry named without the
+/// trailing slash, which a listing of `"<dir>/"` does not return.
+fn seed_hns_dir(state: &Arc<Mutex<MockAzureState>>, name: &str) {
+    seed(state, name, b"");
+    let mut g = state.lock().unwrap();
+    let blob = g.blobs.get_mut(name).unwrap();
+    blob.resource_type = Some("directory".into());
+    blob.metadata.insert("hdi_isfolder".into(), "true".into());
+}
+
+#[tokio::test]
+async fn azureblob_hns_directory_is_deleted_once_empty_and_never_recursively() {
+    let (url, key, state) = spawn_mock_azure().await;
+    let b = backend_for(&url, &key, "test-container", 0);
+    seed_hns_dir(&state, "hns");
+    seed_hns_dir(&state, "hns/sub");
+    seed(&state, "hns/sub/f", b"data");
+
+    for dir in ["hns", "hns/sub"] {
+        assert_eq!(
+            b.delete(&dir_path(dir)).await.unwrap_err().kind,
+            ErrorKind::DirectoryNotEmpty,
+            "{dir}"
+        );
+    }
+    // A child written after the emptiness check: the service refuses the delete.
+    let faults = state.lock().unwrap().fault_injector();
+    faults.push(
+        "ListBlobs",
+        InjectedFault::json_error(
+            StatusCode::OK,
+            "<EnumerationResults><Blobs></Blobs></EnumerationResults>",
+        ),
+    );
+    assert_eq!(
+        b.delete(&dir_path("hns/sub")).await.unwrap_err().kind,
+        ErrorKind::DirectoryNotEmpty
+    );
+    assert_eq!(state.lock().unwrap().blobs.len(), 3);
+
+    b.delete(&BackendPath::from_rel(RelPath::parse("hns/sub/f").unwrap()))
+        .await
+        .unwrap();
+    let outcome = b
+        .delete_batch_detailed(&[dir_path("hns/sub")])
+        .await
+        .unwrap();
+    assert!(outcome.failures.is_empty());
+    assert!(outcome.already_gone.is_empty());
+    b.delete(&dir_path("hns")).await.unwrap();
+    assert!(state.lock().unwrap().blobs.is_empty());
+}
+
+#[tokio::test]
+async fn azureblob_directory_delete_keeps_a_file_or_a_replacement_of_the_same_name() {
+    let (url, key, state) = spawn_mock_azure().await;
+    let b = backend_for(&url, &key, "test-container", 0);
+    // Flat account: `empty` is a zero-byte file, not a directory.
+    seed(&state, "empty", b"");
+    b.delete(&dir_path("empty")).await.unwrap();
+    assert!(state.lock().unwrap().blobs.contains_key("empty"));
+
+    seed_hns_dir(&state, "hns");
+    state.lock().unwrap().replace_before_delete = true;
+    assert_eq!(
+        b.delete(&dir_path("hns")).await.unwrap_err().kind,
+        ErrorKind::PreconditionFailed
+    );
+    assert_eq!(state.lock().unwrap().blobs["hns"].data, b"new");
+}
+
+#[tokio::test]
+async fn azureblob_directory_delete_reports_what_was_already_gone() {
+    let (url, key, state) = spawn_mock_azure().await;
+    let b = backend_for(&url, &key, "test-container", 0);
+    b.mkdir(&RelPath::parse("real").unwrap()).await.unwrap();
+    seed(&state, "full/f", b"x");
+    let outcome = b
+        .delete_batch_detailed(&[dir_path("real"), dir_path("virtual"), dir_path("full")])
+        .await
+        .unwrap();
+    assert_eq!(outcome.already_gone, [dir_path("virtual")]);
+    assert_eq!(outcome.failures.len(), 1);
+    assert_eq!(outcome.failures[0].0, dir_path("full"));
+    assert_eq!(outcome.failures[0].1.kind, ErrorKind::DirectoryNotEmpty);
+    assert!(!state.lock().unwrap().blobs.contains_key("real/"));
+}

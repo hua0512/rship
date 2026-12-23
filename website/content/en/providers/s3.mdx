@@ -73,7 +73,9 @@ Avoid `--secret-access-key <VALUE>` and `--session-token <VALUE>` on the command
 
 ## 12 Built-In Presets
 
-Pass `--provider <preset>` to `rship auth s3`. Any preset profile can still be overridden with explicit flags such as `--region`, `--endpoint`, `--force-path-style`, or `--strict-sigv4`.
+Pass `--provider <preset>` to `rship auth s3`. Any preset profile can still be overridden with explicit flags such as `--region`, `--endpoint`, `--force-path-style`, or `--strict-sigv4`. rclone's other S3 provider names, such as `linode` or `storj`, are accepted too: they use the `generic` profile with that provider's addressing and listing defaults.
+
+Running `rship auth s3 <REMOTE> --provider <preset>` on an existing remote with a different preset resets `--force-path-style`, `--list-version`, `--list-url-encode` and `--list-chunk` to the new preset's defaults, unless you pass them in the same command. The saved endpoint and region are kept, so pass `--endpoint` and `--region` when they change too.
 
 | Preset | Service | Default Region | Addressing | Max Object | Checksums & Quirks |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -110,17 +112,39 @@ Pass `--provider <preset>` to `rship auth s3`. Any preset profile can still be o
 | `--strict-sigv4` | `false` | Force full SHA-256 payload hashing even over HTTPS |
 | `--storage-class` | None | Send `x-amz-storage-class` header on object writes (e.g. `STANDARD_IA`, `GLACIER`) |
 | `--sse` / `--kms-key-id` | None | Server-side encryption: `AES256` (SSE-S3) or `aws:kms` (SSE-KMS, optional key ID or ARN) |
+| `--chunk-size` | `16777216` | **Minimum** part size in bytes, at most 5 GiB. See [Part size](#part-size) |
+| `--upload-cutoff` | `16777216` | Largest file in bytes to send in one `PutObject`, at most 5 GiB. `0` always uploads in parts |
+| `--copy-cutoff` | `536870912` | Largest object in bytes to copy with one `CopyObject`, at most 5 GiB |
+| `--directory-markers` | `false` | Store directories as zero-byte objects, so empty directories exist in the bucket |
+| `--requester-pays` | `false` | Accept the charges for requests to a requester-pays bucket |
+| `--list-version` | Preset default | List API: `1` (`ListObjects`) or `2` (`ListObjectsV2`) |
+| `--list-chunk` | `1000` | Objects per list request, `1` to `1000` |
+| `--list-url-encode` | Preset default | Ask for URL-encoded keys in listings |
+
+The settings from `--chunk-size` down are saved in `config.toml` under the same names with underscores, such as `chunk_size`. R2's upper limit for the three sizes is 5 GiB minus 5 MiB. If a hand-written `config.toml` entry has no `directory_markers` line, markers are on.
+
+### Part size
+
+`--chunk-size` here, and `chunk_size` in `config.toml`, set a minimum. rship picks larger parts for larger files:
+
+| File size | Part size |
+| :--- | :--- |
+| Under 1 GiB | `16 MiB`, or `chunk_size` if larger |
+| 1 GiB to 32 GiB | `64 MiB`, or `chunk_size` if larger |
+| 32 GiB and up | `128 MiB`, or `chunk_size` if larger |
+
+A `chunk_size` below 16 MiB has no effect. For an exact part size, pass `--chunk-size` to `copy`, `sync` or `move`.
 
 ## Protocol Internals & Crash Resume
 
-- **Single-shot vs. parallel multipart**: Objects `<= 16 MiB` (`single_shot_max_bytes`) upload via a single `PutObject`; larger files stream through `CreateMultipartUpload` + parallel `UploadPart` workers (`--part-concurrency 4`, `16 MiB` default part size, `5 MiB` minimum, up to `10,000` parts).
+- **Single-shot vs. parallel multipart**: Objects `<= 16 MiB` (`single_shot_max_bytes`) upload via a single `PutObject`; larger files stream through `CreateMultipartUpload` + parallel `UploadPart` workers (`--part-concurrency 4`, parts of at least `16 MiB`, up to `10,000` parts).
 - **Paginated `ListParts` crash-resume**: Upload IDs and completed part ETag/offsets are journaled in SQLite WAL. After a crash or `SIGKILL`, `rship` paginates `ListParts` and uploads only missing parts before calling `CompleteMultipartUpload`. `rship gc` aborts an upload rship recorded only after it has been abandoned for 30 days (`--older-than` changes that; `--all` aborts every recorded upload of jobs that are not running), and `rship gc --remote-multipart r2:backups` aborts incomplete multipart uploads found in the bucket itself (older than `7d` by default).
 - **Zero `aws-chunked` overhead**: By default (`PayloadSigningMode::Auto`), HTTPS uploads send `x-amz-content-sha256: UNSIGNED-PAYLOAD` to eliminate an extra digest pass; plain `http://` endpoints or `--strict-sigv4` automatically compute streaming SHA-256 payload digests.
 - **Server-side copy & range reads**: Same-remote transfers use a single `CopyObject` for objects up to `512 MiB` (lowered to the preset's maximum part size where that is smaller) and switch automatically to parallel multipart `UploadPartCopy` above that. `rship cat` supports HTTP `Range` byte offsets; every ranged reply must carry a `Content-Range` naming exactly the requested bytes, and a different total length fails the read as "source changed".
 - **Modification times**: listed times are truncated to whole seconds to match what `HeadObject` reports (MinIO, R2 and Ceph list milliseconds). A baseline recorded with milliseconds by rship 0.1.x can cause one re-transfer of the file. AWS stamps a multipart object with the time the upload started, so after `CompleteMultipartUpload` (and after a `PutObject` that took longer than 500 ms) rship sends one `HeadObject` to record the time later listings will show; multipart uploads to AWS are no longer re-uploaded on every sync.
 - **Buckets with SSE-KMS default encryption**: their listed ETags are not MD5 hashes. rship reads the bucket's default encryption once per run (`GetBucketEncryption`) and, for KMS buckets, does not treat listed ETags as MD5. The `s3:GetEncryptionConfiguration` permission is optional: without it, rship checks one listed object with `HeadObject` instead.
 - **AWS credentials**: cached credentials from EC2 IMDS, ECS/EKS or STS stay in use until shortly before they expire when a refresh fails, so a brief metadata-service outage does not fail transfers. Requests to the link-local or loopback metadata endpoints never go through `--proxy`.
-- **rclone migration**: Existing `[remote]` sections with `type = s3` (and `provider` / `endpoint` / `access_key_id` / `secret_access_key`) import cleanly via `rship config import-rclone`.
+- **rclone migration**: Existing `[remote]` sections with `type = s3` (and `provider` / `endpoint` / `access_key_id` / `secret_access_key`) import via `rship config import-rclone`, including the settings above. See [how imported values are read](/guide/migration#how-imported-values-are-read).
 
 ## Listing & Delete Safety
 

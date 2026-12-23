@@ -2,12 +2,12 @@
 //! opt-in healthy RAII connection lease, and SFTP/SSH protocol error classification.
 
 use rship_core::{Error, ErrorKind, Result, RetryClass};
-use russh::ChannelStream;
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
 use russh::keys::{
     HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key,
     load_secret_key,
 };
+use russh::{ChannelMsg, ChannelStream};
 use russh_sftp::client::error::Error as SftpClientError;
 use russh_sftp::client::{Config as SftpClientConfig, RawSftpSession, SftpSession};
 use russh_sftp::protocol::StatusCode as SftpStatus;
@@ -36,8 +36,11 @@ const SSH_CHANNEL_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
 pub(super) const MAX_SFTP_CONNS: usize = 16;
 /// Cap listing concurrency below `MAX_SFTP_CONNS` so active crawls never starve `stat`/`open_read`/`put`/`abort`.
 pub(super) const MAX_LIST_CONCURRENCY: usize = 4;
-/// Bounded SFTP subsystem channels multiplexed per authenticated SSH connection.
+/// Channels of each [`ChannelKind`] multiplexed per authenticated SSH connection. Both
+/// kinds together stay below OpenSSH's default `MaxSessions 10`.
 const MAX_CHANNELS_PER_SSH: usize = 4;
+/// Longest output kept from a remote command (a checksum line is at most 68 bytes).
+const MAX_COMMAND_OUTPUT_BYTES: usize = 256;
 /// Bound concurrent unauthenticated SSH KEX+auth handshakes below OpenSSH `MaxStartups 10:30:100`.
 const MAX_CONCURRENT_HANDSHAKES: usize = 2;
 /// Bound multi-round keyboard-interactive auth exchanges.
@@ -118,9 +121,20 @@ impl client::Handler for SshClientHandler {
     }
 }
 
+/// What a session channel is used for. Each kind has its own budget on a connection: SFTP
+/// sessions keep their channel while they are idle, so a command that had to share their
+/// budget could wait for a channel nobody is about to release.
+#[derive(Clone, Copy)]
+enum ChannelKind {
+    Sftp,
+    Command,
+}
+
 struct SharedSshHandle {
     ssh: client::Handle<SshClientHandler>,
-    active_channels: AtomicUsize,
+    sftp_channels: AtomicUsize,
+    command_channels: AtomicUsize,
+    /// The server refused another channel, or stopped answering: open no more here.
     saturated: AtomicBool,
 }
 
@@ -128,66 +142,93 @@ impl SharedSshHandle {
     fn new(ssh: client::Handle<SshClientHandler>) -> Arc<Self> {
         Arc::new(Self {
             ssh,
-            active_channels: AtomicUsize::new(0),
+            sftp_channels: AtomicUsize::new(0),
+            command_channels: AtomicUsize::new(0),
             saturated: AtomicBool::new(false),
         })
     }
 
-    fn try_reserve_channel(&self) -> bool {
-        if self.ssh.is_closed() || self.saturated.load(Ordering::Acquire) {
-            return false;
+    fn channels(&self, kind: ChannelKind) -> &AtomicUsize {
+        match kind {
+            ChannelKind::Sftp => &self.sftp_channels,
+            ChannelKind::Command => &self.command_channels,
         }
-        let mut cur = self.active_channels.load(Ordering::Acquire);
-        while cur < MAX_CHANNELS_PER_SSH {
-            match self.active_channels.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return true,
-                Err(actual) => cur = actual,
-            }
-        }
-        false
     }
 
-    fn release_channel(&self) {
-        self.active_channels.fetch_sub(1, Ordering::AcqRel);
+    /// Room for one more channel of `kind`, held until the lease is dropped.
+    fn try_lease(self: &Arc<Self>, kind: ChannelKind) -> Option<ChannelLease> {
+        if self.ssh.is_closed() || self.saturated.load(Ordering::Acquire) {
+            return None;
+        }
+        self.channels(kind)
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |open| {
+                (open < MAX_CHANNELS_PER_SSH).then_some(open + 1)
+            })
+            .ok()?;
+        Some(ChannelLease {
+            handle: Arc::clone(self),
+            kind,
+        })
     }
 
     fn is_retirable(&self) -> bool {
         self.ssh.is_closed()
             || (self.saturated.load(Ordering::Acquire)
-                && self.active_channels.load(Ordering::Acquire) == 0)
+                && self.sftp_channels.load(Ordering::Acquire) == 0
+                && self.command_channels.load(Ordering::Acquire) == 0)
     }
 }
 
-struct ChannelLeaseGuard {
+/// One channel's place in the budget of its connection.
+struct ChannelLease {
     handle: Arc<SharedSshHandle>,
-    armed: bool,
+    kind: ChannelKind,
 }
 
-impl ChannelLeaseGuard {
-    fn new(handle: Arc<SharedSshHandle>) -> Self {
-        Self {
-            handle,
-            armed: true,
-        }
-    }
-
-    fn into_handle(mut self) -> Arc<SharedSshHandle> {
-        self.armed = false;
-        Arc::clone(&self.handle)
-    }
-}
-
-impl Drop for ChannelLeaseGuard {
+impl Drop for ChannelLease {
     fn drop(&mut self) {
-        if self.armed {
-            self.handle.release_channel();
-        }
+        self.handle
+            .channels(self.kind)
+            .fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+/// What the pool opens on a session channel: an SFTP session, or a bare channel that runs
+/// one command.
+trait SessionChannel: Send + Sized {
+    const KIND: ChannelKind;
+    fn open(
+        ssh: &client::Handle<SshClientHandler>,
+        cfg: &SftpConfig,
+    ) -> impl Future<Output = std::result::Result<Self, OpenChannelOutcome>> + Send;
+}
+
+impl<S: PooledSession> SessionChannel for Arc<S> {
+    const KIND: ChannelKind = ChannelKind::Sftp;
+
+    async fn open(
+        ssh: &client::Handle<SshClientHandler>,
+        cfg: &SftpConfig,
+    ) -> std::result::Result<Self, OpenChannelOutcome> {
+        open_sftp_channel(ssh, cfg).await
+    }
+}
+
+impl SessionChannel for russh::Channel<client::Msg> {
+    const KIND: ChannelKind = ChannelKind::Command;
+
+    async fn open(
+        ssh: &client::Handle<SshClientHandler>,
+        _cfg: &SftpConfig,
+    ) -> std::result::Result<Self, OpenChannelOutcome> {
+        open_session_channel(ssh).await
+    }
+}
+
+/// An open channel with its place in the connection's budget.
+pub(super) struct Leased<C> {
+    channel: C,
+    lease: ChannelLease,
 }
 
 /// An SFTP client session type the pool can open on an SSH subsystem channel.
@@ -228,16 +269,8 @@ impl PooledSession for RawSftpSession {
     }
 }
 
-pub(super) struct LiveConn<S> {
-    ssh: Arc<SharedSshHandle>,
-    sftp: Arc<S>,
-}
-
-impl<S> Drop for LiveConn<S> {
-    fn drop(&mut self) {
-        self.ssh.release_channel();
-    }
-}
+/// An SFTP session on its own channel.
+pub(super) type LiveConn<S> = Leased<Arc<S>>;
 
 pub(super) struct SftpPool {
     conn_slots: Arc<Semaphore>,
@@ -262,22 +295,17 @@ impl SftpPool {
         let mut pool = lock_unpoisoned(S::idle(self));
         loop {
             match pool.pop() {
-                Some(c) if !c.ssh.ssh.is_closed() => return Some(c),
+                Some(c) if !c.lease.handle.ssh.is_closed() => return Some(c),
                 Some(_) => continue,
                 None => return None,
             }
         }
     }
 
-    fn reserve_existing_handle(&self) -> Option<ChannelLeaseGuard> {
+    fn lease_existing(&self, kind: ChannelKind) -> Option<ChannelLease> {
         let mut handles = lock_unpoisoned(&self.ssh_handles);
         handles.retain(|h| !h.is_retirable());
-        for h in handles.iter() {
-            if h.try_reserve_channel() {
-                return Some(ChannelLeaseGuard::new(Arc::clone(h)));
-            }
-        }
-        None
+        handles.iter().find_map(|h| h.try_lease(kind))
     }
 
     fn register_handle(&self, handle: Arc<SharedSshHandle>) {
@@ -286,43 +314,87 @@ impl SftpPool {
         handles.push(handle);
     }
 
-    async fn try_acquire_from_existing<S: PooledSession>(
+    /// Open a channel on a connection that has room for it, passing over connections whose
+    /// server refuses. `None` when no connection is left to try.
+    async fn open_on_existing<C: SessionChannel>(
         &self,
         cfg: &SftpConfig,
-    ) -> Result<Option<LiveConn<S>>> {
-        while let Some(reserved) = self.reserve_existing_handle() {
-            match tokio::time::timeout(
-                cfg.connect_timeout,
-                open_sftp_channel::<S>(&reserved.handle.ssh, cfg),
-            )
-            .await
-            {
-                Ok(Ok(sftp)) => {
-                    return Ok(Some(LiveConn {
-                        ssh: reserved.into_handle(),
-                        sftp,
-                    }));
-                }
+    ) -> Result<Option<Leased<C>>> {
+        while let Some(lease) = self.lease_existing(C::KIND) {
+            let saturated = &lease.handle.saturated;
+            match tokio::time::timeout(cfg.connect_timeout, C::open(&lease.handle.ssh, cfg)).await {
+                Ok(Ok(channel)) => return Ok(Some(Leased { channel, lease })),
                 Ok(Err(OpenChannelOutcome::HandleSaturatedOrClosed(_))) => {
-                    reserved.handle.saturated.store(true, Ordering::Release);
-                    drop(reserved);
-                    continue;
+                    saturated.store(true, Ordering::Release);
                 }
-                Ok(Err(OpenChannelOutcome::Fatal(e))) => {
-                    drop(reserved);
-                    return Err(e);
-                }
+                Ok(Err(OpenChannelOutcome::Fatal(e))) => return Err(e),
                 Err(_) => {
-                    reserved.handle.saturated.store(true, Ordering::Release);
-                    drop(reserved);
+                    saturated.store(true, Ordering::Release);
                     return Err(Error::timeout(format!(
-                        "SFTP subsystem open to {}:{} timed out",
+                        "SSH channel open to {}:{} timed out",
                         cfg.host, cfg.port
                     )));
                 }
             }
         }
         Ok(None)
+    }
+
+    /// Standard output of `command`, or `None` when the server refuses it, it fails, it
+    /// prints more than a checksum line, or it does not finish within `limit`.
+    ///
+    /// A command takes a pool slot of its own and no SFTP session, and it has its own
+    /// channel budget. It therefore holds nothing while it waits for the slot, and once it
+    /// has the slot it never waits for a channel: it opens another connection instead.
+    pub(super) async fn run_command(
+        &self,
+        cfg: &SftpConfig,
+        command: String,
+        limit: Duration,
+    ) -> Result<Option<Vec<u8>>> {
+        let _slot = self
+            .conn_slots
+            .acquire()
+            .await
+            .map_err(|_| Error::protocol("SFTP connection pool closed"))?;
+        let Leased {
+            mut channel,
+            lease: _lease,
+        } = match self.open_on_existing::<russh::Channel<_>>(cfg).await? {
+            Some(open) => open,
+            None => {
+                let _handshake = self
+                    .handshake_gate
+                    .acquire()
+                    .await
+                    .map_err(|_| Error::protocol("SFTP handshake gate closed"))?;
+                // Another task may have connected while this one waited for the gate.
+                match self.open_on_existing(cfg).await? {
+                    Some(open) => open,
+                    None => connect_fresh(cfg, self).await?,
+                }
+            }
+        };
+
+        let output = tokio::time::timeout(limit, async {
+            channel.exec(true, command).await.ok()?;
+            channel.eof().await.ok()?;
+            let mut output = CommandOutput::default();
+            while let Some(msg) = channel.wait().await {
+                if output.finished_by(msg) {
+                    break;
+                }
+            }
+            output.into_stdout()
+        })
+        .await
+        .unwrap_or_default();
+        if output.is_none() {
+            // The command may still be running; closing its channel frees the server's
+            // session for the next one.
+            let _ = tokio::time::timeout(cfg.io_timeout, channel.close()).await;
+        }
+        Ok(output)
     }
 
     pub(super) async fn acquire<S: PooledSession>(
@@ -347,7 +419,7 @@ impl SftpPool {
         }
 
         // First try multiplexing an SFTP subsystem channel over an existing healthy SSH handle.
-        if let Some(live) = self.try_acquire_from_existing::<S>(cfg).await? {
+        if let Some(live) = self.open_on_existing(cfg).await? {
             return Ok(Pooled {
                 pool: Arc::clone(self),
                 live: Some(live),
@@ -375,7 +447,7 @@ impl SftpPool {
                 healthy: false,
             });
         }
-        if let Some(live) = self.try_acquire_from_existing::<S>(cfg).await? {
+        if let Some(live) = self.open_on_existing(cfg).await? {
             return Ok(Pooled {
                 pool: Arc::clone(self),
                 live: Some(live),
@@ -385,7 +457,7 @@ impl SftpPool {
             });
         }
 
-        let live = connect_fresh::<S>(cfg, self).await?;
+        let live = connect_fresh(cfg, self).await?;
         Ok(Pooled {
             pool: Arc::clone(self),
             live: Some(live),
@@ -415,37 +487,12 @@ pub(super) type PooledSftpConn = Pooled<SftpSession>;
 pub(super) type PooledRawConn = Pooled<RawSftpSession>;
 
 impl<S: PooledSession> Pooled<S> {
-    pub(super) async fn checksum_output(&self, command: String) -> Option<Vec<u8>> {
-        let handle = &self.live.as_ref()?.ssh;
-        if !handle.try_reserve_channel() {
-            return None;
-        }
-        let _lease = ChannelLeaseGuard::new(handle.clone());
-        let mut channel = handle.ssh.channel_open_session().await.ok()?;
-        channel.exec(true, command).await.ok()?;
-        channel.eof().await.ok()?;
-        let mut out = Vec::new();
-        let mut success = false;
-        while let Some(msg) = channel.wait().await {
-            use russh::ChannelMsg;
-            match msg {
-                ChannelMsg::Data { data } if out.len() + data.len() <= 256 => {
-                    out.extend_from_slice(&data)
-                }
-                ChannelMsg::ExitStatus { exit_status: 0 } => success = true,
-                ChannelMsg::Success | ChannelMsg::Eof => {}
-                ChannelMsg::Close => break,
-                _ => return None,
-            }
-        }
-        success.then_some(out)
-    }
     pub(super) fn session(&self) -> &S {
-        &self.live.as_ref().expect("active sftp lease").sftp
+        &self.live.as_ref().expect("active sftp lease").channel
     }
 
     pub(super) fn session_arc(&self) -> Arc<S> {
-        Arc::clone(&self.live.as_ref().expect("active sftp lease").sftp)
+        Arc::clone(&self.live.as_ref().expect("active sftp lease").channel)
     }
 
     pub(super) fn mark_healthy(&mut self) {
@@ -463,13 +510,53 @@ impl<S: PooledSession> Drop for Pooled<S> {
             return;
         }
         if let Some(live) = self.live.take()
-            && !live.ssh.ssh.is_closed()
+            && !live.lease.handle.ssh.is_closed()
         {
             let mut pool = lock_unpoisoned(S::idle(&self.pool));
             if pool.len() < MAX_SFTP_CONNS {
                 pool.push(live);
             }
         }
+    }
+}
+
+/// Result of a remote command, gathered from the messages on its channel.
+///
+/// Everything that says nothing about the result is skipped: the server also sends window
+/// adjustments (OpenSSH sends one as soon as the command starts) and whatever the login
+/// shell writes to standard error.
+#[derive(Default)]
+struct CommandOutput {
+    stdout: Vec<u8>,
+    succeeded: bool,
+}
+
+impl CommandOutput {
+    /// Take in the next message. `true` once no later message can change the result.
+    fn finished_by(&mut self, msg: ChannelMsg) -> bool {
+        match msg {
+            ChannelMsg::Data { data }
+                if self.stdout.len() + data.len() <= MAX_COMMAND_OUTPUT_BYTES =>
+            {
+                self.stdout.extend_from_slice(&data);
+                false
+            }
+            ChannelMsg::ExitStatus { exit_status } => {
+                self.succeeded = exit_status == 0;
+                !self.succeeded
+            }
+            // Too much output, the server refused the command, or a signal ended it.
+            ChannelMsg::Data { .. } | ChannelMsg::Failure | ChannelMsg::ExitSignal { .. } => {
+                self.succeeded = false;
+                true
+            }
+            ChannelMsg::Close => true,
+            _ => false,
+        }
+    }
+
+    fn into_stdout(self) -> Option<Vec<u8>> {
+        self.succeeded.then_some(self.stdout)
     }
 }
 
@@ -679,22 +766,25 @@ fn is_sftp_mux_disconnect(err: &SftpClientError) -> bool {
     }
 }
 
+async fn open_session_channel(
+    handle: &client::Handle<SshClientHandler>,
+) -> std::result::Result<russh::Channel<client::Msg>, OpenChannelOutcome> {
+    handle.channel_open_session().await.map_err(|e| {
+        let retry_mux = is_russh_mux_disconnect_or_saturated(&e);
+        let mapped = map_russh_err("SSH open session channel", e, false);
+        if retry_mux {
+            OpenChannelOutcome::HandleSaturatedOrClosed(mapped)
+        } else {
+            OpenChannelOutcome::Fatal(mapped)
+        }
+    })
+}
+
 async fn open_sftp_channel<S: PooledSession>(
     handle: &client::Handle<SshClientHandler>,
     cfg: &SftpConfig,
 ) -> std::result::Result<Arc<S>, OpenChannelOutcome> {
-    let mut channel = match handle.channel_open_session().await {
-        Ok(ch) => ch,
-        Err(e) => {
-            let retry_mux = is_russh_mux_disconnect_or_saturated(&e);
-            let mapped = map_russh_err("SSH open session channel", e, false);
-            return Err(if retry_mux {
-                OpenChannelOutcome::HandleSaturatedOrClosed(mapped)
-            } else {
-                OpenChannelOutcome::Fatal(mapped)
-            });
-        }
-    };
+    let mut channel = open_session_channel(handle).await?;
     if let Err(e) = channel.request_subsystem(true, "sftp").await {
         let retry_mux = is_russh_mux_disconnect_or_saturated(&e);
         let mapped = map_russh_err("SSH request sftp subsystem", e, false);
@@ -746,23 +836,19 @@ async fn open_sftp_channel<S: PooledSession>(
     Ok(Arc::new(sftp))
 }
 
-async fn connect_fresh<S: PooledSession>(cfg: &SftpConfig, pool: &SftpPool) -> Result<LiveConn<S>> {
+/// Connect, authenticate and open the first channel of a new connection.
+async fn connect_fresh<C: SessionChannel>(cfg: &SftpConfig, pool: &SftpPool) -> Result<Leased<C>> {
     // Decode private key before starting connect timeout (or lazily inside connect_fresh so
     // `SftpBackend::new` never fails on stub/unreadable keys prior to real connection).
     let maybe_key = load_auth_key(&cfg.auth)?;
 
     let fut = async {
-        let ssh_cfg = Arc::new(client::Config {
-            keepalive_interval: Some(Duration::from_secs(30)),
-            keepalive_max: 3,
-            nodelay: true,
-            window_size: SSH_CHANNEL_WINDOW_BYTES,
-            preferred: russh::Preferred {
-                host_key_certificates: russh::Preferred::DEFAULT.key,
-                ..russh::Preferred::default()
-            },
-            ..client::Config::default()
-        });
+        let mut ssh_cfg = client::Config::default();
+        ssh_cfg.keepalive_interval = Some(Duration::from_secs(30));
+        ssh_cfg.keepalive_max = 3;
+        ssh_cfg.nodelay = true;
+        ssh_cfg.window_size = SSH_CHANNEL_WINDOW_BYTES;
+        ssh_cfg.preferred.host_key_certificates = russh::Preferred::DEFAULT.key;
         let handler = SshClientHandler {
             host: cfg.host.clone(),
             port: cfg.port,
@@ -770,9 +856,11 @@ async fn connect_fresh<S: PooledSession>(cfg: &SftpConfig, pool: &SftpPool) -> R
             known_hosts_path: cfg.known_hosts_path.clone(),
         };
         let addr = (cfg.host.as_str(), cfg.port);
-        let mut handle = client::connect(ssh_cfg, addr, handler).await.map_err(|e| {
-            map_ssh_handler_err(&format!("SSH connect to {}:{}", cfg.host, cfg.port), e)
-        })?;
+        let mut handle = client::connect(Arc::new(ssh_cfg), addr, handler)
+            .await
+            .map_err(|e| {
+                map_ssh_handler_err(&format!("SSH connect to {}:{}", cfg.host, cfg.port), e)
+            })?;
 
         let authed = match (&cfg.auth, maybe_key) {
             (SftpAuth::Password(pw), _) => {
@@ -813,20 +901,16 @@ async fn connect_fresh<S: PooledSession>(cfg: &SftpConfig, pool: &SftpPool) -> R
         }
 
         let shared = SharedSshHandle::new(handle);
-        assert!(shared.try_reserve_channel());
-        let guard = ChannelLeaseGuard::new(Arc::clone(&shared));
-        let sftp =
-            open_sftp_channel::<S>(&shared.ssh, cfg)
-                .await
-                .map_err(|outcome| match outcome {
-                    OpenChannelOutcome::HandleSaturatedOrClosed(e)
-                    | OpenChannelOutcome::Fatal(e) => e,
-                })?;
-        pool.register_handle(Arc::clone(&shared));
-        Ok(LiveConn {
-            ssh: guard.into_handle(),
-            sftp,
-        })
+        let lease = shared
+            .try_lease(C::KIND)
+            .ok_or_else(|| Error::network("SSH connection closed after authentication"))?;
+        let channel = C::open(&shared.ssh, cfg)
+            .await
+            .map_err(|outcome| match outcome {
+                OpenChannelOutcome::HandleSaturatedOrClosed(e) | OpenChannelOutcome::Fatal(e) => e,
+            })?;
+        pool.register_handle(shared);
+        Ok(Leased { channel, lease })
     };
 
     tokio::time::timeout(cfg.connect_timeout, fut)
@@ -950,6 +1034,50 @@ pub(super) fn map_sftp_io_err(context: &str, err: io::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_output_skips_everything_but_the_result() {
+        let data = |s: &'static str| ChannelMsg::Data { data: s.into() };
+        let run = |messages: Vec<ChannelMsg>| {
+            let mut output = CommandOutput::default();
+            for msg in messages {
+                if output.finished_by(msg) {
+                    break;
+                }
+            }
+            output.into_stdout()
+        };
+        // The order OpenSSH 10 sends them in: the window grows as the command starts.
+        let openssh = |status| {
+            vec![
+                ChannelMsg::WindowAdjusted { new_size: 2097152 },
+                ChannelMsg::Success,
+                ChannelMsg::ExtendedData {
+                    data: "bash: warning: setlocale".into(),
+                    ext: 1,
+                },
+                data("abc"),
+                data("  -\n"),
+                ChannelMsg::Eof,
+                ChannelMsg::ExitStatus {
+                    exit_status: status,
+                },
+                ChannelMsg::Close,
+            ]
+        };
+        assert_eq!(run(openssh(0)).as_deref(), Some(&b"abc  -\n"[..]));
+        assert_eq!(run(openssh(127)), None);
+        assert_eq!(run(vec![ChannelMsg::Failure]), None);
+        assert_eq!(run(vec![data("abc"), ChannelMsg::Close]), None);
+        let long = "x".repeat(MAX_COMMAND_OUTPUT_BYTES + 1);
+        assert_eq!(
+            run(vec![
+                ChannelMsg::Data { data: long.into() },
+                ChannelMsg::ExitStatus { exit_status: 0 },
+            ]),
+            None
+        );
+    }
 
     #[test]
     fn default_write_packet_ceiling_is_32_kib() {

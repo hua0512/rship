@@ -324,6 +324,23 @@ pub fn high_delete_warning_message(planned: u64, observed: u64, dry_run: bool) -
 }
 
 impl RunReport {
+    /// Drop what a comparison that is about to be repeated from the start recorded, except
+    /// what it changed. Returns the number of files it transferred.
+    pub(super) fn restart_comparison(&mut self, dry_run: bool) -> u64 {
+        if dry_run {
+            *self = Self {
+                job_id: std::mem::take(&mut self.job_id),
+                ..Self::default()
+            };
+            return 0;
+        }
+        self.files_skipped = 0;
+        self.symlinks_skipped = 0;
+        self.conflicts.clear();
+        self.conflicts_truncated = 0;
+        self.files_transferred
+    }
+
     pub fn push_error(&mut self, info: TransferErrorInfo) {
         if self.errors.len() < MAX_REPORT_ERRORS {
             self.errors.push(info.message.clone());

@@ -95,6 +95,7 @@ impl S3Backend {
             full_key,
             total_len: entry.size,
             pinned_etag: entry.etag.clone(),
+            stored_gzip: Default::default(),
         })))
     }
 

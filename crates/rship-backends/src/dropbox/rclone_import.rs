@@ -1,6 +1,7 @@
 //! `rclone.conf` importer for Dropbox (`type = dropbox`) remotes.
 
 use rship_core::rclone_ini::parse_rclone_ini;
+use std::time::Duration;
 
 use crate::common::http::parse_rclone_oauth_token;
 use crate::dropbox::auth::DropboxToken;
@@ -56,7 +57,26 @@ pub fn try_parse_rclone_dropbox_conf(raw: &str) -> rship_core::Result<RcloneDrop
         let client_secret = sec.get_non_empty("client_secret");
         let root_namespace = sec.get_non_empty("root_namespace");
         let impersonate = sec.get_non_empty("impersonate");
-        let shared_folders = sec.get_bool("shared_folders").unwrap_or(false);
+        let shared_folders = sec
+            .bool_or_warn("shared_folders", &mut out.warnings)
+            .unwrap_or(false);
+        let chunk_size = sec.size_or_warn("chunk_size", None, &mut out.warnings);
+        let batch_mode = match sec.get_non_empty("batch_mode") {
+            Some(mode) if matches!(mode.as_str(), "off" | "sync" | "async") => mode,
+            other => {
+                if other.is_some() {
+                    out.warnings
+                        .push(sec.default_used_warning("batch_mode", "must be off, sync or async"));
+                }
+                // rclone's default; rship's own is `off`.
+                "sync".into()
+            }
+        };
+        let batch_size = sec.number_or_warn("batch_size", &mut out.warnings);
+        // `off` waits as long as it takes to fill a batch. Round up, as 0 is the default wait.
+        let batch_timeout_ms = sec
+            .duration_or_warn("batch_timeout", Some(Duration::MAX), &mut out.warnings)
+            .map(|wait| u64::try_from(wait.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX));
         let token = sec.get_non_empty("token").and_then(|raw_tok| {
             match parse_rclone_oauth_token(&raw_tok) {
                 Ok(tok) => Some(tok),
@@ -76,13 +96,10 @@ pub fn try_parse_rclone_dropbox_conf(raw: &str) -> rship_core::Result<RcloneDrop
             ));
         }
         out.remotes.push(ImportedRcloneDropbox {
-            chunk_size: sec.get_size("chunk_size")?,
-            batch_mode: Some(
-                sec.get_non_empty("batch_mode")
-                    .unwrap_or_else(|| "sync".into()),
-            ),
-            batch_size: sec.get_non_empty("batch_size").and_then(|v| v.parse().ok()),
-            batch_timeout_ms: sec.get_millis("batch_timeout")?,
+            chunk_size,
+            batch_mode: Some(batch_mode),
+            batch_size,
+            batch_timeout_ms,
             name: sec.name,
             client_id,
             client_secret,

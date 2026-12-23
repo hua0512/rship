@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::common::objstore::check_range_reply;
@@ -27,6 +28,31 @@ use crate::s3::sigv4::{EMPTY_SHA256_HEX, sign_v4_request};
 
 use super::{IN_MEM_STRICT_HASH_CAP, META_SHA256, S3Backend, STRICT_HASH_MEM_UNIT};
 
+/// What to accept so that a server sends an object as it is stored.
+///
+/// Google Cloud Storage and Cloudflare R2 unpack an object stored with
+/// `Content-Encoding: gzip` unless the request accepts gzip, and R2 compresses other objects,
+/// such as text, if it does. Both leave out `Content-Length` when they convert, so a request
+/// asks for the plain form first and accepts gzip only after a reply without a length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StoredForm {
+    Plain,
+    Gzip,
+}
+
+impl StoredForm {
+    pub(super) fn accept_encoding(self) -> HeaderValue {
+        HeaderValue::from_static(match self {
+            Self::Plain => "identity",
+            Self::Gzip => "gzip",
+        })
+    }
+}
+
+pub(super) fn has_length(headers: &HeaderMap) -> bool {
+    headers.contains_key(http::header::CONTENT_LENGTH)
+}
+
 /// Version-pinned (`If-Match: <etag>`) HTTP `Range` reader for zero-RAM S3 downloads
 /// and cloud-to-cloud relays.
 pub(super) struct S3RangeReader {
@@ -34,6 +60,8 @@ pub(super) struct S3RangeReader {
     pub(super) full_key: String,
     pub(super) total_len: u64,
     pub(super) pinned_etag: Option<String>,
+    /// An earlier range showed that the object is stored gzip-encoded ([`StoredForm`]).
+    pub(super) stored_gzip: AtomicBool,
 }
 
 #[async_trait]
@@ -93,6 +121,12 @@ impl RemoteRangeReadable for S3RangeReader {
 
         let mut refreshed_token = false;
         let mut skew_retries = 0u8;
+        let mut form = if self.stored_gzip.load(Ordering::Relaxed) {
+            StoredForm::Gzip
+        } else {
+            StoredForm::Plain
+        };
+        let mut conversions = 0u8;
         let resp = loop {
             self.backend.inner.data_limiter.acquire_send_permit().await;
 
@@ -110,6 +144,8 @@ impl RemoteRangeReadable for S3RangeReader {
                 self.backend.inner.cfg.signing_region(),
                 self.backend.effective_unix_secs(),
             )?;
+            // Not signed: the front end of Google Cloud Storage rewrites this header.
+            headers.insert(http::header::ACCEPT_ENCODING, form.accept_encoding());
 
             let req = self
                 .backend
@@ -125,6 +161,21 @@ impl RemoteRangeReadable for S3RangeReader {
                 .send_data_request("S3 GetObject(range)", req)
                 .await?;
             let status = resp.status();
+
+            // A converted object, unless the server never sends a length: then neither form
+            // helps, and the third reply is read as it is.
+            if status == StatusCode::OK && !has_length(resp.headers()) && conversions < 2 {
+                conversions += 1;
+                form = match form {
+                    StoredForm::Plain => StoredForm::Gzip,
+                    StoredForm::Gzip => StoredForm::Plain,
+                };
+                continue;
+            }
+            if status.is_success() {
+                self.stored_gzip
+                    .store(form == StoredForm::Gzip, Ordering::Relaxed);
+            }
 
             if status == StatusCode::PARTIAL_CONTENT
                 || (status == StatusCode::OK && range.offset == 0 && range.len == self.total_len)

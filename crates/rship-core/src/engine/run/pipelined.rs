@@ -36,6 +36,7 @@ use super::super::{
 use super::consumer::{FinishedPass, SourceItem, SourcePass};
 use super::delete::DeletePlan;
 use super::indexed::IndexObservation;
+use super::observed::{ListingError, ObservedSide, item_listing_error};
 use super::{RunCtx, deletes_allowed};
 
 /// Upper bound on in-memory destination entries held by the unordered pipelined fast path.
@@ -58,63 +59,7 @@ pub(super) struct DstSnapshot {
     map: HashMap<RelPath, Entry>,
     /// Paths several destination entries share.
     conflicts: Vec<SyncConflict>,
-    side: DstSide,
-}
-
-/// What observing the destination learned besides its entries.
-#[derive(Default)]
-struct DstSide {
-    ok: bool,
-    errs: Vec<TransferErrorInfo>,
-    /// Destination files that pass the filter (`--max-delete-percent`, high-delete notice).
-    observed_files: u64,
-    /// Directories that hold an entry the filter excluded or pruned.
-    keep: ProtectedDirs,
-}
-
-impl DstSide {
-    fn failed(errs: Vec<TransferErrorInfo>, keep: ProtectedDirs) -> Self {
-        Self {
-            ok: false,
-            errs,
-            observed_files: 0,
-            keep,
-        }
-    }
-
-    /// Admit one listed destination entry (already relative to the sync root), counting
-    /// the files that pass the filter.
-    fn admit(&mut self, cfg: &EngineConfig, scan_started_ns: i64, entry: &Entry) -> bool {
-        if !safety::admit_dst_entry(&cfg.filter, entry, &mut self.keep) {
-            return false;
-        }
-        if safety::is_observed_dst_file(&cfg.filter, entry, scan_started_ns) {
-            self.observed_files += 1;
-        }
-        true
-    }
-
-    /// Record a listing error: the destination was not fully observed.
-    fn listing_error(&mut self, dst_name: &str, err: &crate::Error) {
-        self.ok = false;
-        if self.errs.len() < MAX_REPORT_ERRORS {
-            self.errs.push(TransferErrorInfo::from_error_with_message(
-                None,
-                err,
-                format!("observe `{dst_name}` error: {err}"),
-            ));
-        }
-    }
-
-    /// Record a failed write into the run's index: the destination was not fully observed.
-    fn index_error(&mut self, err: &crate::Error, what: &str) {
-        self.ok = false;
-        self.errs.push(TransferErrorInfo::from_error_with_message(
-            None,
-            err,
-            format!("sync index {what} failed: {err}"),
-        ));
-    }
+    side: ObservedSide,
 }
 
 pub(super) enum DstPipelineLoad {
@@ -177,30 +122,22 @@ impl TransferEngine {
         let stream_res = tokio::select! {
             biased;
             () = self.cancel.cancelled() => {
-                return in_memory(HashMap::new(), Vec::new(), DstSide::failed(Vec::new(), ProtectedDirs::default()));
+                let mut side = ObservedSide::default();
+                side.mark_unknown();
+                return in_memory(HashMap::new(), Vec::new(), side);
             }
             res = safety::list_dst_root(&self.dst, &cfg.dst_prefix, &list_opts) => res,
         };
         let mut stream = match stream_res {
             Ok(s) => s,
             Err(e) => {
-                let err = TransferErrorInfo::from_error_with_message(
-                    None,
-                    &e,
-                    format!("list `{}` failed: {e}", self.dst.name()),
-                );
-                return in_memory(
-                    HashMap::new(),
-                    Vec::new(),
-                    DstSide::failed(vec![err], ProtectedDirs::default()),
-                );
+                let mut side = ObservedSide::default();
+                side.list_failed(self.dst.name(), &e);
+                return in_memory(HashMap::new(), Vec::new(), side);
             }
         };
 
-        let mut side = DstSide {
-            ok: true,
-            ..DstSide::default()
-        };
+        let mut side = ObservedSide::default();
         let mut dst_map: HashMap<RelPath, Entry> = HashMap::new();
         let mut dst_dup_counts: HashMap<RelPath, usize> = HashMap::new();
         let mut dst_extra_dups: Vec<Entry> = Vec::new();
@@ -211,7 +148,7 @@ impl TransferEngine {
             let item = tokio::select! {
                 biased;
                 () = &mut cancelled => {
-                    side.ok = false;
+                    side.mark_unknown();
                     break;
                 }
                 next = stream.next() => match next {
@@ -222,7 +159,7 @@ impl TransferEngine {
             let entry = match item {
                 Ok(entry) => entry,
                 Err(e) => {
-                    side.listing_error(self.dst.name(), &e);
+                    side.listing_error(self.dst.name(), &cfg.dst_prefix, &cfg.filter, &e);
                     continue;
                 }
             };
@@ -231,7 +168,7 @@ impl TransferEngine {
             };
             // Path rules here; entry-attribute rules after pairing (see
             // `safety::admit_source_entry` / `safety::plan_dst_only`).
-            if !side.admit(cfg, scan_started_ns, &entry) {
+            if !side.admit_dst(&cfg.filter, scan_started_ns, &entry) {
                 continue;
             }
             if dst_map.len() >= PIPELINE_MAX_DST_ENTRIES {
@@ -243,7 +180,7 @@ impl TransferEngine {
                     .into_values()
                     .chain(dst_extra_dups)
                     .chain(std::iter::once(entry));
-                let ((src_ok, _, src_errs, _), mut side) = tokio::join!(
+                let (src, mut side) = tokio::join!(
                     self.observe_side(
                         &self.src,
                         &cfg.src_prefix,
@@ -262,15 +199,7 @@ impl TransferEngine {
                     ),
                 );
                 side.keep.absorb(pruned_dst_dirs.take());
-                return DstPipelineLoad::SpilledToIndex(IndexObservation {
-                    src_ok,
-                    src_errs,
-                    dst_ok: side.ok,
-                    dst_errs: side.errs,
-                    dst_known: side.ok,
-                    observed_dst_files: side.observed_files,
-                    protected_dst_dirs: side.keep,
-                });
+                return DstPipelineLoad::SpilledToIndex(IndexObservation::new(src, side));
             }
 
             if dst_map.contains_key(&entry.nfc_path) {
@@ -302,8 +231,8 @@ impl TransferEngine {
         index: &Arc<dyn SyncDiffIndex>,
         initial: impl Iterator<Item = Entry>,
         mut stream: EntryStream,
-        mut side: DstSide,
-    ) -> DstSide {
+        mut side: ObservedSide,
+    ) -> ObservedSide {
         let mut batch = Vec::with_capacity(OBSERVE_BATCH_SIZE);
         for e in initial {
             batch.push(e);
@@ -317,20 +246,20 @@ impl TransferEngine {
         }
         while let Some(it) = stream.next().await {
             if self.cancel.is_cancelled() {
-                side.ok = false;
+                side.mark_unknown();
                 break;
             }
             let entry = match it {
                 Ok(entry) => entry,
                 Err(err) => {
-                    side.listing_error(self.dst.name(), &err);
+                    side.listing_error(self.dst.name(), &cfg.dst_prefix, &cfg.filter, &err);
                     continue;
                 }
             };
             let Some(entry) = relative_to_prefix(entry, &cfg.dst_prefix) else {
                 continue;
             };
-            if !side.admit(cfg, scan_started_ns, &entry) {
+            if !side.admit_dst(&cfg.filter, scan_started_ns, &entry) {
                 continue;
             }
             batch.push(entry);
@@ -367,17 +296,15 @@ impl TransferEngine {
             conflicts: dst_conflicts,
             side,
         } = snapshot;
-        report.dst_observation_complete = side.ok;
-        for info in side.errs {
-            self.report_error(ctx.emitter, report, info);
-        }
+        report.dst_observation_complete = side.complete;
+        self.record_observation_errors(ctx, side.errs.into_iter(), report);
 
         if self.cancel.is_cancelled() {
             return self.pause_job(ctx, None, job, report).await;
         }
         // Unknown is not absent: a source entry whose destination counterpart the failed
         // listing missed would be transferred as new, over whatever is there.
-        if !side.ok {
+        if !side.known {
             warn!("skipping transfers because the destination could not be listed completely");
             return self.complete_job(ctx, None, job, report).await;
         }
@@ -403,7 +330,7 @@ impl TransferEngine {
             scan_started_unix_ns: ctx.scan_started_ns,
             // Completeness is strictly checked before Phase 3 deletions below.
             src_observation_complete: true,
-            dst_observation_complete: side.ok,
+            dst_observation_complete: side.complete,
         };
         let mut pass = SourcePass::start(self, ctx, job, plan_opts, bwlimit.clone(), None).await?;
         if let Some(p) = &self.progress {
@@ -454,7 +381,7 @@ impl TransferEngine {
         // on complete observation on BOTH sides + zero transfer errors + `--max-delete`).
         if ctx.will_delete {
             if deletes_allowed(report) {
-                self.delete_unpaired_dst(ctx, state, side.observed_files, bwlimit.as_ref(), report)
+                self.delete_unpaired_dst(ctx, state, side.files, bwlimit.as_ref(), report)
                     .await?;
             } else {
                 warn!("skipping destination deletions because source scan or transfers had errors");
@@ -674,7 +601,7 @@ impl TransferEngine {
             src_observation_complete: report.src_observation_complete,
             dst_observation_complete: report.dst_observation_complete,
         };
-        let mut plan = DeletePlan::new(cfg);
+        let mut plan = DeletePlan::new(cfg, self.dst.clone());
         for (_, dst_entry) in dst_map {
             let conflicted = conflict_paths.contains(&dst_entry.nfc_path);
             plan.plan(cfg, dst_entry, conflicted, &delete_plan_opts, &mut keep)
@@ -737,15 +664,16 @@ impl TransferEngine {
                 }
             }
             Err(e) => {
+                let cfg = ctx.cfg;
+                let info =
+                    match item_listing_error(self.src.name(), &cfg.src_prefix, &cfg.filter, &e) {
+                        ListingError::Excluded(_) => return,
+                        ListingError::Item(_, info) | ListingError::Listing(info) => info,
+                    };
                 src.ok = false;
                 if src.err_count < MAX_REPORT_ERRORS {
                     src.err_count += 1;
-                    let info = TransferErrorInfo::from_error_with_message(
-                        None,
-                        &e,
-                        format!("observe `{}` error: {e}", self.src.name()),
-                    );
-                    self.report_error(ctx.emitter, report, info);
+                    self.record_observation_errors(ctx, std::iter::once(info), report);
                 }
             }
         }

@@ -64,6 +64,8 @@ rship auth keyring-migrate
 | `--password` / `--password-file` | 交互提示 | 密码登录凭据，或从文件读取。未提供私钥或密码时在终端中提示输入且不回显；也可从 `RSHIP_AUTH_SFTP_PASSWORD` 读取 |
 | `--host-key-policy` | `accept-new` | 主机密钥策略：`accept-new`（首次连接信任并记录）、`strict`（严格匹配 `known_hosts`）或 `insecure` |
 | `--known-hosts` | 默认 SSH 路径 | 自定义 `known_hosts` 文件路径 |
+| `--disable-hashcheck` | `true` | 设为 `false` 时允许 rship 在服务器上运行校验和命令（见下文“协议细节与断点续传”）；从 rclone 导入的远端默认为 `false`，但设置了 `path_override` 或非 `unix` 的 `shell_type` 时除外 |
+| `--copy-is-hardlink` | `false` | 设为 `true` 时，同一远端内的拷贝改为创建硬链接，与原文件共用内容 |
 
 ## 协议细节与断点续传
 
@@ -72,7 +74,8 @@ rship auth keyring-migrate
 - **按需建立的有界连接池**：在并发上限内按需复用 SSH/SFTP 会话，建连超时默认 `15s`，单次 I/O 超时默认 `30s`。目录内容按服务器返回的批次逐批读取，因此 `io_timeout` 作用于每个请求而不是整个目录，内存也不会随目录大小增长。
 - **主机密钥**：使用 `--host-key-policy accept-new` 时，新见到的主机密钥会在文件锁保护下原地追加到 `known_hosts`，其他进程（或 OpenSSH）同时添加的条目不会丢失，作为符号链接的 `known_hosts` 也仍是符号链接。
 - **磁盘空间查询**：`rship about <remote>:` 直接调用 SFTP 的 `statvfs` 扩展，不需要在远端启动 Shell。
-- **跨 SFTP 传输说明**：与 `rclone` 类似，SFTP 协议本身没有服务端拷贝接口，`sftp -> sftp` 会经由本地 `BufferPool` 流式中转（受 `--max-buffer-mem` 约束），不会在本地磁盘暂存。
+- **服务端哈希**：SFTP 协议本身没有校验和请求。设置 `--disable-hashcheck false` 后，rship 会通过 SSH 在服务器上运行 `sha256sum`、`sha1sum` 或 `md5sum`，因此 `--checksum`、`rship check` 和 `rship hashsum` 无需下载文件即可比较或输出哈希。该账号需要能使用 Shell 和这些工具；缺少工具或账号仅限 SFTP 时，文件就没有哈希。登录 Shell 可以是任意类型，它写到标准错误的内容会被忽略。每个文件的时限为 `io_timeout` 加上每 MiB 一秒，超时后 rship 放弃计算该文件的哈希。
+- **服务端拷贝仅限硬链接**：`sftp -> sftp` 会经由本地 `BufferPool` 流式中转（受 `--max-buffer-mem` 约束），不会在本地磁盘暂存。设置 `--copy-is-hardlink true` 后，在同一远端内拷贝到新路径时会改为创建硬链接。此时两个名称共用同一个文件：任何程序就地修改其中一个，另一个也会随之改变，因此这样的副本不能当作原文件的备份。服务器拒绝创建链接时（跨文件系统、文件属于其他用户、不支持硬链接），rship 会照常拷贝文件内容。
 - **加密库**：SFTP 服务器通常将名称限制在 255 字节以内，因此开启文件名加密后，SFTP 上的 `crypt` 加密库只接受不超过 127 字节的名称，更长的名称会被直接拒绝（详见[客户端加密](/guide/encryption)）。
 - **从 rclone 迁移**：运行 `rship config import-rclone` 即可导入 `host`、`port`、`user`、混淆后的 `pass`、`key_file` 与 `key_file_pass`。
 

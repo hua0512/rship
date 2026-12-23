@@ -14,7 +14,7 @@ use rship_core::path::RelPath;
 use rship_core::source::{ByteStream, DataSource};
 use rship_core::state::{InProcessScopeLocker, OperationRecord};
 use rship_core::types::{
-    ByteRange, Capabilities, Checksum, ChunkAlignment, Entry, HashKind, StorageQuota,
+    ByteRange, Capabilities, Checksum, ChunkAlignment, Entry, EntryKind, HashKind, StorageQuota,
     UploadTopology,
 };
 use rship_core::{Error, Result};
@@ -29,6 +29,9 @@ use pool::{PooledRawConn, PooledSftpConn, SftpPool};
 
 const PART_PREFIX: &str = ".rship.part.";
 const BAK_PREFIX: &str = ".rship.bak.";
+/// Slowest rate at which a server may hash a file before rship gives up on it. Low enough
+/// for a small NAS that hashes several files at once.
+const MIN_HASH_BYTES_PER_SEC: u64 = 1024 * 1024;
 
 struct SftpInner {
     cfg: SftpConfig,
@@ -54,6 +57,27 @@ fn normalize_root_path(s: &str) -> String {
         return "/".to_string();
     }
     s.trim_end_matches('/').to_string()
+}
+
+/// Shell command that prints the `tool` digest of the file at `remote`.
+///
+/// Only octal digits of the path enter the shell. A sentinel keeps trailing line breaks
+/// through the command substitution, and the redirection keeps `tool` from reading the path
+/// as an option. `sh -c` makes the command independent of the login shell: fish and csh do
+/// not run POSIX syntax themselves.
+fn checksum_command(tool: &str, remote: &str) -> String {
+    use std::fmt::Write as _;
+    let mut octal = String::with_capacity(remote.len() * 4);
+    for byte in remote.bytes() {
+        let _ = write!(octal, "\\{byte:03o}");
+    }
+    format!("sh -c 'p=$(printf \"{octal}x\") && {tool} < \"${{p%x}}\"'")
+}
+
+/// How long the server may take to hash `size` bytes. A server that has stopped responding
+/// altogether is noticed earlier, by the SSH keepalives.
+fn hash_time_limit(io_timeout: Duration, size: u64) -> Duration {
+    io_timeout.saturating_add(Duration::from_secs(size / MIN_HASH_BYTES_PER_SEC))
 }
 
 impl SftpBackend {
@@ -258,25 +282,16 @@ impl StorageBackend for SftpBackend {
             HashKind::Md5 => ("md5sum", 32),
             _ => return Ok(None),
         };
-        let remote = self.remote_path(path.raw_path())?;
-        // Only octal digits enter the shell. A sentinel preserves trailing line breaks
-        // across command substitution. Redirection avoids option and filename parsing.
-        use std::fmt::Write as _;
-        let mut octal = String::new();
-        for byte in remote.bytes() {
-            let _ = write!(octal, "\\{byte:03o}");
-        }
-        let command = format!("p=$(printf '{octal}x') && {tool} < \"${{p%x}}\"");
-        let mut conn = self.acquire_conn().await?;
-        let Ok(Some(out)) = tokio::time::timeout(
-            self.inner.cfg.io_timeout.min(Duration::from_secs(60)),
-            conn.checksum_output(command),
-        )
-        .await
-        else {
+        let size = match self.stat_impl(path).await? {
+            Some(entry) if entry.kind == EntryKind::File => entry.size,
+            _ => return Ok(None),
+        };
+        let command = checksum_command(tool, &self.remote_path(path.raw_path())?);
+        let cfg = &self.inner.cfg;
+        let limit = hash_time_limit(cfg.io_timeout, size);
+        let Some(out) = self.inner.pool.run_command(cfg, command, limit).await? else {
             return Ok(None);
         };
-        conn.mark_healthy();
         let Some(value) = std::str::from_utf8(&out)
             .ok()
             .and_then(|s| s.trim_end().strip_suffix("  -"))
@@ -319,40 +334,46 @@ impl StorageBackend for SftpBackend {
             .stat(src)
             .await?
             .ok_or_else(|| Error::not_found("SFTP link source missing"))?;
-        if source.kind != rship_core::types::EntryKind::File
+        if source.kind != EntryKind::File
             || source.size != init.total_size
             || source.mtime_ns != init.src_mtime_ns
         {
             return Ok(None);
         }
-        self.ensure_parent_dirs(&init.dst_path).await?;
-        let mut conn = self.acquire_conn().await?;
-        let result = conn
-            .session()
-            .hardlink(
-                self.remote_path(src.raw_path())?,
-                self.remote_path(dst.raw_path())?,
-            )
-            .await;
-        match result {
-            Ok(false) => {
+        let (src_remote, dst_remote) = (
+            self.remote_path(src.raw_path())?,
+            self.remote_path(dst.raw_path())?,
+        );
+        let link = || async {
+            self.ensure_parent_dirs(&init.dst_path).await?;
+            let mut conn = self.acquire_conn().await?;
+            let linked = conn
+                .session()
+                .hardlink(src_remote.as_str(), dst_remote.as_str())
+                .await;
+            if !matches!(&linked, Err(e) if pool::is_sftp_connection_error(e)) {
                 conn.mark_healthy();
-                return Ok(None);
             }
-            Err(russh_sftp::client::error::Error::Status(s))
-                if matches!(
-                    s.status_code,
-                    russh_sftp::protocol::StatusCode::OpUnsupported
-                        | russh_sftp::protocol::StatusCode::Failure
-                ) =>
-            {
-                conn.mark_healthy();
-                return Ok(None);
-            }
-            Err(e) => return Err(pool::map_sftp_err("hardlink", e)),
-            Ok(true) => conn.mark_healthy(),
+            Ok::<_, Error>(linked)
+        };
+        let mut linked = link().await?;
+        if matches!(&linked, Err(e) if pool::is_sftp_not_found(e)) {
+            // A cached ancestor may have disappeared, as in `open_staging`.
+            self.forget_dir_chain(&init.dst_path);
+            linked = link().await?;
         }
-        drop(conn);
+        match linked {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(e) if pool::is_sftp_connection_error(&e) => {
+                return Err(pool::map_sftp_err("hardlink", e));
+            }
+            // The server refuses this link: another filesystem, a file of another user under
+            // `fs.protected_hardlinks`, no hard links at all. Copying the bytes still works,
+            // and reports the real problem if it does not.
+            Err(russh_sftp::client::error::Error::Status(_)) => return Ok(None),
+            Err(e) => return Err(pool::map_sftp_err("hardlink", e)),
+        }
         let entry = self
             .stat(&dst)
             .await?
@@ -480,6 +501,45 @@ mod tests {
         assert_eq!(err.kind, rship_core::ErrorKind::InvalidPath);
         // A literal `\` is not a segment any listing produces.
         assert!(b.remote_path("a\\b").is_err());
+    }
+
+    #[test]
+    fn hash_time_limit_grows_with_the_file() {
+        let io_timeout = Duration::from_secs(30);
+        assert_eq!(hash_time_limit(io_timeout, 0), io_timeout);
+        assert_eq!(hash_time_limit(io_timeout, 4096), io_timeout);
+        assert_eq!(
+            hash_time_limit(io_timeout, 100 << 30),
+            Duration::from_secs(30 + 100 * 1024)
+        );
+        assert!(hash_time_limit(Duration::MAX, u64::MAX) >= io_timeout);
+    }
+
+    /// The login shell gets the command as one string, so every name must survive it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn checksum_command_reads_exactly_the_named_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "plain",
+            "-n",
+            "two  spaces ",
+            "new\nline\n",
+            "it's \"$(touch pwned)\" `x` \\ %s \\x41",
+            "* ? [a] {b} !! ; & | > <",
+            "雪",
+        ] {
+            std::fs::write(dir.path().join(name), name).unwrap();
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(checksum_command("cat", name))
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert_eq!(out.stdout, name.as_bytes(), "{name:?}: {out:?}");
+            assert!(out.stderr.is_empty(), "{name:?}: {out:?}");
+        }
+        assert!(!dir.path().join("pwned").exists());
     }
 
     #[test]

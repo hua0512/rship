@@ -170,7 +170,7 @@ Example `rules.txt` (first matching `+`/`-` rule wins; `#` and `;` lines are com
 | `rship gc --prune-inventory` / `--vacuum` | Prune orphaned, empty or idle metadata-cache shards; compact `journal.db` |
 | `rship gc --remote-multipart <REMOTE:BUCKET>` | Abort stale incomplete multipart uploads on an object store (default `--older-than 7d`) |
 | `rship gc --dry-run` | Show what would be cleaned without creating, changing or deleting any file |
-| `rship auth <provider> <remote> ...` | Authorize `gdrive`, `s3`, `dropbox`, `gcs`, `azureblob`, `onedrive`, `webdav`, `sftp`, `crypt` (see [Secrets](#secrets-in-rship-auth) below) |
+| `rship auth <provider> <remote> ...` | Authorize `gdrive`, `s3`, `dropbox`, `gcs`, `azureblob`, `onedrive`, `webdav`, `sftp`, `crypt` (see [Secrets](#secrets-in-rship-auth) below). Each [provider page](/providers) lists its settings. A value the backend can't use is refused with exit code `7` before anything is saved |
 | `rship auth export <remote>` / `import` | Portable `rship-remote-v1:` / `rship-auth-v1:` credential bundles for headless servers (`import` also reads `RSHIP_AUTH_BUNDLE`) |
 | `rship auth keyring-migrate` | Move inline secrets in `config.toml` to OS Keyring (`keyring://rship/...`) |
 | `rship config path|list|show|profiles|test|rm|import-rclone` | Manage remotes & presets (`config profiles` lists `[defaults]` and `[profiles.*]`; `config show` and `config list` mask secrets, including credentials inside URLs, unless `--show-secrets` is passed) |

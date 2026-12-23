@@ -47,33 +47,6 @@ pub struct RcloneOnedriveImportReport {
     pub warnings: Vec<String>,
 }
 
-fn parse_rclone_size_suffix(raw: &str) -> std::result::Result<u64, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("empty size".to_string());
-    }
-    let split = trimmed
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(trimmed.len());
-    let (num_str, suffix) = trimmed.split_at(split);
-    if num_str.is_empty() {
-        return Err(format!("missing numeric prefix in `{trimmed}`"));
-    }
-    let num: u64 = num_str
-        .parse()
-        .map_err(|e| format!("invalid number `{num_str}`: {e}"))?;
-    let mult: u64 = match suffix.trim().to_ascii_lowercase().as_str() {
-        "" | "b" => 1,
-        "k" | "kb" | "ki" | "kib" => 1024,
-        "m" | "mb" | "mi" | "mib" => 1024 * 1024,
-        "g" | "gb" | "gi" | "gib" => 1024 * 1024 * 1024,
-        "t" | "tb" | "ti" | "tib" => 1024 * 1024 * 1024 * 1024,
-        other => return Err(format!("unknown size suffix `{other}`")),
-    };
-    num.checked_mul(mult)
-        .ok_or_else(|| format!("size `{trimmed}` overflows u64"))
-}
-
 /// Parse OneDrive sections from plaintext `rclone.conf`, propagating `RCLONE_ENCRYPT_V0:` and
 /// INI syntax errors.
 pub fn try_parse_rclone_onedrive_conf(text: &str) -> Result<RcloneOnedriveImportReport> {
@@ -122,28 +95,24 @@ pub fn try_parse_rclone_onedrive_conf(text: &str) -> Result<RcloneOnedriveImport
                 None
             }
         });
-        let chunk_size = sec.get_non_empty("chunk_size").and_then(|raw| {
-            match parse_rclone_size_suffix(&raw) {
-                Ok(bytes)
-                    if (ONEDRIVE_CHUNK_ALIGN_BYTES..=MAX_ONEDRIVE_CHUNK_BYTES).contains(&bytes)
-                        && bytes.is_multiple_of(ONEDRIVE_CHUNK_ALIGN_BYTES) =>
-                {
-                    Some(bytes)
-                }
-                Ok(bytes) => {
-                    report.warnings.push(format!(
-                        "onedrive remote `{name}` chunk_size `{raw}` ({bytes} bytes) must be a multiple of 320 KiB between 320 KiB and 60 MiB"
+        let chunk_size = sec
+            .size_or_warn("chunk_size", None, &mut report.warnings)
+            .and_then(|bytes| {
+                if bytes == 0 || !bytes.is_multiple_of(ONEDRIVE_CHUNK_ALIGN_BYTES) {
+                    report.warnings.push(sec.default_used_warning(
+                        "chunk_size",
+                        "must be a multiple of 320 KiB between 320 KiB and 60 MiB",
                     ));
-                    None
+                    return None;
                 }
-                Err(e) => {
+                // rclone allows up to 250 MiB. Both limits are multiples of 320 KiB.
+                if bytes > MAX_ONEDRIVE_CHUNK_BYTES {
                     report.warnings.push(format!(
-                        "onedrive remote `{name}` invalid chunk_size `{raw}`: {e}"
+                        "remote `{name}`: `chunk_size` is above the largest chunk rship can send; using 60 MiB"
                     ));
-                    None
                 }
-            }
-        });
+                Some(bytes.min(MAX_ONEDRIVE_CHUNK_BYTES))
+            });
         report.remotes.push(ImportedOnedriveRemote {
             name,
             client_id,

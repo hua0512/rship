@@ -14,6 +14,7 @@ use rship_core::path::RelPath;
 use rship_core::state::{
     DstPrecondition, OperationRecord, OperationState, SourceVersion, compute_session_key,
 };
+use rship_core::types::HashKind;
 use russh::keys::ssh_key::Certificate;
 use russh::keys::ssh_key::certificate::{Builder as CertBuilder, CertType};
 use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData};
@@ -39,9 +40,27 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
+/// How the test server deviates from answering everything at once, and what it counted.
+#[derive(Default)]
+struct ServerScript {
+    /// Text a command writes to standard error before its output.
+    exec_stderr: Option<&'static str>,
+    /// How long a command runs before it answers.
+    exec_delay: Duration,
+    /// Commands start but never answer or exit.
+    exec_hangs: bool,
+    /// Session channels one connection may hold open (`MaxSessions`); 0 for no limit.
+    max_sessions: usize,
+    /// Status every hard link request fails with.
+    hardlink_error: Option<StatusCode>,
+    /// SFTP subsystems started so far.
+    sftp_sessions: AtomicUsize,
+}
+
 #[derive(Clone)]
 struct TestSshServer {
     root: PathBuf,
+    script: Arc<ServerScript>,
 }
 
 impl russh::server::Server for TestSshServer {
@@ -50,14 +69,40 @@ impl russh::server::Server for TestSshServer {
     fn new_client(&mut self, _: Option<SocketAddr>) -> Self::Handler {
         TestSshConn {
             root: self.root.clone(),
+            script: self.script.clone(),
             channels: Arc::new(Mutex::new(HashMap::new())),
+            open_sessions: 0,
         }
     }
 }
 
 struct TestSshConn {
     root: PathBuf,
+    script: Arc<ServerScript>,
     channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
+    open_sessions: usize,
+}
+
+/// Runs the backend's checksum command against `root`: the output line, or the exit status
+/// of a shell that has no such file (1) or tool (127; this server has no `sha1sum`).
+fn run_checksum_command(root: &Path, command: &str) -> Result<String, u32> {
+    use sha2::Digest;
+    // The path is only ever sent as `\ooo` escapes, so nothing in it can reach the shell.
+    let bytes = command.as_bytes();
+    let path: Vec<u8> = (0..bytes.len())
+        .filter(|&i| bytes[i] == b'\\')
+        .map(|i| u8::from_str_radix(&command[i + 1..i + 4], 8).unwrap())
+        .collect();
+    let path = String::from_utf8(path).unwrap();
+    let data = || fs::read(root.join(path.trim_start_matches('/'))).map_err(|_| 1u32);
+    let digest = if command.contains("sha256sum") {
+        hex::encode(sha2::Sha256::digest(data()?))
+    } else if command.contains("md5sum") {
+        hex::encode(md5::Md5::digest(data()?))
+    } else {
+        return Err(127);
+    };
+    Ok(format!("{digest}  -\n"))
 }
 
 impl russh::server::Handler for TestSshConn {
@@ -80,30 +125,62 @@ impl russh::server::Handler for TestSshConn {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if self.script.max_sessions != 0 && self.open_sessions >= self.script.max_sessions {
+            reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+            return Ok(());
+        }
+        self.open_sessions += 1;
         self.channels.lock().await.insert(channel.id(), channel);
         reply.accept().await;
         Ok(())
     }
 
+    async fn channel_close(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.channels.lock().await.remove(&channel);
+        self.open_sessions = self.open_sessions.saturating_sub(1);
+        Ok(())
+    }
+
+    // OpenSSH also grows the channel window as soon as a command starts. russh's server only
+    // does that after receiving data, so `command_output_skips_everything_but_the_result`
+    // (`backend/pool.rs`) and `openssh_server_hashes_and_hard_links` cover that message.
     async fn exec_request(
         &mut self,
         channel: ChannelId,
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let command = std::str::from_utf8(data).unwrap();
+        let command = std::str::from_utf8(data).unwrap().to_owned();
         assert!(!command.contains("INJECT"));
         session.channel_success(channel)?;
-        if command.contains("sha256sum") {
-            session.data(channel, format!("{}  -\n", "a".repeat(64)))?;
-            session.exit_status_request(channel, 0)?;
-        } else {
-            session.exit_status_request(channel, 127)?;
-        }
-        session.eof(channel)?;
-        session.close(channel)?;
+        let handle = session.handle();
+        let (root, script) = (self.root.clone(), self.script.clone());
+        tokio::spawn(async move {
+            if let Some(text) = script.exec_stderr {
+                let _ = handle.extended_data(channel, 1, text).await;
+            }
+            tokio::time::sleep(script.exec_delay).await;
+            if script.exec_hangs {
+                return;
+            }
+            let status = match run_checksum_command(&root, &command) {
+                Ok(line) => {
+                    let _ = handle.data(channel, line).await;
+                    0
+                }
+                Err(status) => status,
+            };
+            let _ = handle.exit_status_request(channel, status).await;
+            let _ = handle.eof(channel).await;
+            let _ = handle.close(channel).await;
+        });
         Ok(())
     }
+
     async fn subsystem_request(
         &mut self,
         channel_id: ChannelId,
@@ -112,7 +189,8 @@ impl russh::server::Handler for TestSshConn {
     ) -> Result<(), Self::Error> {
         if name == "sftp" {
             let channel = self.channels.lock().await.remove(&channel_id).unwrap();
-            let handler = LocalBackedSftpServer::new(self.root.clone());
+            let handler = LocalBackedSftpServer::new(self.root.clone(), self.script.clone());
+            self.script.sftp_sessions.fetch_add(1, Ordering::SeqCst);
             session.channel_success(channel_id)?;
             tokio::spawn(async move {
                 russh_sftp::server::run(channel.into_stream(), handler).await;
@@ -134,14 +212,16 @@ enum OpenItem {
 
 struct LocalBackedSftpServer {
     root: PathBuf,
+    script: Arc<ServerScript>,
     next_handle: u64,
     handles: HashMap<String, OpenItem>,
 }
 
 impl LocalBackedSftpServer {
-    fn new(root: PathBuf) -> Self {
+    fn new(root: PathBuf, script: Arc<ServerScript>) -> Self {
         Self {
             root,
+            script,
             next_handle: 1,
             handles: HashMap::new(),
         }
@@ -225,6 +305,9 @@ impl russh_sftp::server::Handler for LocalBackedSftpServer {
     ) -> Result<russh_sftp::protocol::Packet, Self::Error> {
         if request != "hardlink@openssh.com" {
             return Err(StatusCode::OpUnsupported);
+        }
+        if let Some(status) = self.script.hardlink_error {
+            return Err(status);
         }
         let mut cur = data.as_slice();
         fn read_str(buf: &mut &[u8]) -> Option<String> {
@@ -441,6 +524,13 @@ impl russh_sftp::server::Handler for LocalBackedSftpServer {
 }
 
 async fn start_test_sftp_server(root: &Path) -> u16 {
+    start_scripted_sftp_server(root, ServerScript::default())
+        .await
+        .0
+}
+
+async fn start_scripted_sftp_server(root: &Path, script: ServerScript) -> (u16, Arc<ServerScript>) {
+    let script = Arc::new(script);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let host_key = PrivateKey::new(
@@ -448,19 +538,19 @@ async fn start_test_sftp_server(root: &Path) -> u16 {
         "rship-test-host",
     )
     .unwrap();
-    let config = Arc::new(russh::server::Config {
-        auth_rejection_time: Duration::from_millis(50),
-        auth_rejection_time_initial: Some(Duration::from_secs(0)),
-        keys: vec![host_key],
-        ..Default::default()
-    });
+    let mut config = russh::server::Config::default();
+    config.auth_rejection_time = Duration::from_millis(50);
+    config.auth_rejection_time_initial = Some(Duration::from_secs(0));
+    config.keys = vec![host_key];
+    let config = Arc::new(config);
     let mut server = TestSshServer {
         root: root.to_path_buf(),
+        script: script.clone(),
     };
     tokio::spawn(async move {
         let _ = server.run_on_socket(config, &listener).await;
     });
-    port
+    (port, script)
 }
 
 fn make_sftp_backend(port: u16) -> SftpBackend {
@@ -1584,13 +1674,11 @@ async fn start_virtual_sftp_server(
 ) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let mut cfg = russh::server::Config {
-        auth_rejection_time: Duration::from_millis(5),
-        auth_rejection_time_initial: Some(Duration::from_secs(0)),
-        keys: host_keys,
-        certificates: opts.certificates.clone(),
-        ..Default::default()
-    };
+    let mut cfg = russh::server::Config::default();
+    cfg.auth_rejection_time = Duration::from_millis(5);
+    cfg.auth_rejection_time_initial = Some(Duration::from_secs(0));
+    cfg.keys = host_keys;
+    cfg.certificates = opts.certificates.clone();
     cfg.methods = MethodSet::from(
         &[
             MethodKind::Password,
@@ -3967,14 +4055,8 @@ async fn parity_sftp_remote_rename() {
     assert_eq!(std::fs::read(tmp.path().join("old")).unwrap(), b"second");
 }
 
-#[tokio::test]
-async fn parity_ssh_hash_and_hardlink_are_capability_gated() {
-    use rship_core::types::HashKind;
-    let tmp = TempDir::new().unwrap();
-    std::fs::write(tmp.path().join("old"), b"keep").unwrap();
-    let port = start_test_sftp_server(tmp.path()).await;
-    let basic = make_sftp_backend(port);
-    assert!(!basic.can_server_side_copy_from(&basic.endpoint_identity()));
+/// A backend with hash checks and hard-link copies on.
+fn make_parity_backend(port: u16, configure: impl FnOnce(&mut SftpConfig)) -> SftpBackend {
     let mut cfg = SftpConfig::new(
         "remote",
         "127.0.0.1",
@@ -3985,31 +4067,55 @@ async fn parity_ssh_hash_and_hardlink_are_capability_gated() {
     .with_disable_hashcheck(false);
     cfg.port = port;
     cfg.host_key_policy = HostKeyPolicy::Insecure;
-    let b = SftpBackend::new(cfg).unwrap();
-    let odd = BackendPath::from_rel(RelPath::parse("name' INJECT").unwrap());
-    assert_eq!(
-        b.compute_hash(&odd, HashKind::Sha256)
-            .await
-            .unwrap()
-            .unwrap()
-            .hex,
-        "a".repeat(64)
-    );
-    assert!(b.compute_hash(&odd, HashKind::Md5).await.unwrap().is_none());
-    let src = BackendPath::from_rel(RelPath::parse("old").unwrap());
-    let e = b.stat(&src).await.unwrap().unwrap();
-    let init = UploadInit {
+    configure(&mut cfg);
+    SftpBackend::new(cfg).unwrap()
+}
+
+fn backend_path(rel: &str) -> BackendPath {
+    BackendPath::from_rel(RelPath::parse(rel).unwrap())
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(data))
+}
+
+/// The copy of `src` to `dst` the engine asks for when nothing is at `dst`.
+async fn link_init(b: &SftpBackend, src: &str, dst: &str) -> UploadInit {
+    let e = b.stat(&backend_path(src)).await.unwrap().unwrap();
+    UploadInit {
         op_id: "link".into(),
-        dst_path: RelPath::parse("linked").unwrap(),
+        dst_path: RelPath::parse(dst).unwrap(),
         existing_node_id: None,
         pregenerated_id: None,
         total_size: e.size,
         src_mtime_ns: e.mtime_ns,
         planned_chunk_size: 65536,
         checksums: vec![],
-        precondition: rship_core::state::DstPrecondition::Absent,
+        precondition: DstPrecondition::Absent,
         src_etag: None,
-    };
+    }
+}
+
+#[tokio::test]
+async fn parity_ssh_hash_and_hardlink_are_capability_gated() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("old"), b"keep").unwrap();
+    let port = start_test_sftp_server(tmp.path()).await;
+    let basic = make_sftp_backend(port);
+    assert!(!basic.can_server_side_copy_from(&basic.endpoint_identity()));
+    assert!(basic.capabilities().hashes.is_empty());
+    let src = backend_path("old");
+    assert!(
+        basic
+            .compute_hash(&src, HashKind::Sha256)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let b = make_parity_backend(port, |_| {});
+    let init = link_init(&b, "old", "linked").await;
     assert!(
         b.server_side_copy("sftp://other", &src, &init)
             .await
@@ -4027,4 +4133,272 @@ async fn parity_ssh_hash_and_hardlink_are_capability_gated() {
         std::fs::read(tmp.path().join("linked")).unwrap(),
         b"changed"
     );
+}
+
+#[tokio::test]
+async fn sftp_hashes_match_the_file_ignore_stderr_and_keep_the_session() {
+    let tmp = TempDir::new().unwrap();
+    let odd = "name' INJECT $(x) `y` 雪";
+    std::fs::write(tmp.path().join(odd), b"hashed on the server").unwrap();
+    let (port, server) = start_scripted_sftp_server(
+        tmp.path(),
+        ServerScript {
+            exec_stderr: Some("bash: warning: setlocale: cannot change locale\n"),
+            ..ServerScript::default()
+        },
+    )
+    .await;
+    let b = make_parity_backend(port, |_| {});
+    let path = backend_path(odd);
+    for _ in 0..3 {
+        let sha256 = b.compute_hash(&path, HashKind::Sha256).await.unwrap();
+        assert_eq!(sha256.unwrap().hex, sha256_hex(b"hashed on the server"));
+        let md5 = b.compute_hash(&path, HashKind::Md5).await.unwrap();
+        assert_eq!(md5.unwrap().hex, "39cfe6d0bc428742916f6a12a5773da7");
+        // No `sha1sum` on this server, and no such file: no hash, and no error either.
+        for (path, kind) in [
+            (&path, HashKind::Sha1),
+            (&backend_path("missing"), HashKind::Sha256),
+        ] {
+            assert!(b.compute_hash(path, kind).await.unwrap().is_none());
+        }
+    }
+    assert_eq!(
+        server.sftp_sessions.load(Ordering::SeqCst),
+        1,
+        "hashing must not throw SFTP sessions away"
+    );
+}
+
+#[tokio::test]
+async fn sftp_concurrent_hashes_all_get_a_channel() {
+    let tmp = TempDir::new().unwrap();
+    for i in 0..48 {
+        std::fs::write(tmp.path().join(format!("f{i}")), format!("body {i}")).unwrap();
+    }
+    // Without a session limit, and on a server where a connection that already holds an
+    // SFTP session has no room for a command.
+    for max_sessions in [0, 1, 3] {
+        let (port, _server) = start_scripted_sftp_server(
+            tmp.path(),
+            ServerScript {
+                exec_delay: Duration::from_millis(20),
+                max_sessions,
+                ..ServerScript::default()
+            },
+        )
+        .await;
+        let b = make_parity_backend(port, |_| {});
+        let paths: Vec<BackendPath> = (0..48).map(|i| backend_path(&format!("f{i}"))).collect();
+        let hashes = tokio::time::timeout(
+            Duration::from_secs(60),
+            futures::future::join_all(paths.iter().map(|p| b.compute_hash(p, HashKind::Sha256))),
+        )
+        .await
+        .expect("hashes wait for each other");
+        for (i, hash) in hashes.into_iter().enumerate() {
+            let hash = hash.unwrap_or_else(|e| panic!("max_sessions {max_sessions}, f{i}: {e}"));
+            assert_eq!(
+                hash.map(|h| h.hex),
+                Some(sha256_hex(format!("body {i}").as_bytes())),
+                "max_sessions {max_sessions}, f{i}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn sftp_hash_time_limit_grows_with_the_file_but_ends_a_stalled_command() {
+    let tmp = TempDir::new().unwrap();
+    let big = vec![7u8; 4 * 1024 * 1024];
+    std::fs::write(tmp.path().join("big"), &big).unwrap();
+    std::fs::write(tmp.path().join("small"), b"small").unwrap();
+    let (port, _server) = start_scripted_sftp_server(
+        tmp.path(),
+        ServerScript {
+            exec_delay: Duration::from_millis(1500),
+            ..ServerScript::default()
+        },
+    )
+    .await;
+    let b = make_parity_backend(port, |cfg| cfg.io_timeout = Duration::from_millis(500));
+    let hash = b
+        .compute_hash(&backend_path("big"), HashKind::Sha256)
+        .await
+        .unwrap();
+    assert_eq!(
+        hash.expect("a large file needs longer").hex,
+        sha256_hex(&big)
+    );
+
+    let (port, server) = start_scripted_sftp_server(
+        tmp.path(),
+        ServerScript {
+            exec_hangs: true,
+            ..ServerScript::default()
+        },
+    )
+    .await;
+    let b = make_parity_backend(port, |cfg| cfg.io_timeout = Duration::from_millis(500));
+    let small = backend_path("small");
+    let hash = tokio::time::timeout(
+        Duration::from_secs(10),
+        b.compute_hash(&small, HashKind::Sha256),
+    )
+    .await
+    .expect("a command that never answers must not block the run")
+    .unwrap();
+    assert!(hash.is_none());
+    assert!(b.stat(&small).await.unwrap().is_some());
+    assert_eq!(server.sftp_sessions.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn sftp_refused_hard_link_falls_back_to_a_copy() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("old"), b"keep").unwrap();
+    for status in [
+        StatusCode::PermissionDenied,
+        StatusCode::OpUnsupported,
+        StatusCode::Failure,
+        StatusCode::BadMessage,
+    ] {
+        let (port, server) = start_scripted_sftp_server(
+            tmp.path(),
+            ServerScript {
+                hardlink_error: Some(status),
+                ..ServerScript::default()
+            },
+        )
+        .await;
+        let b = make_parity_backend(port, |_| {});
+        let init = link_init(&b, "old", "copied").await;
+        let copied = b
+            .server_side_copy(&b.endpoint_identity(), &backend_path("old"), &init)
+            .await;
+        assert!(matches!(copied, Ok(None)), "{status:?}: {copied:?}");
+        assert_eq!(server.sftp_sessions.load(Ordering::SeqCst), 1, "{status:?}");
+    }
+}
+
+#[tokio::test]
+async fn sftp_hard_link_recreates_a_removed_cached_parent() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("old"), b"keep").unwrap();
+    let port = start_test_sftp_server(tmp.path()).await;
+    let b = make_parity_backend(port, |_| {});
+    b.mkdir(&RelPath::parse("a/b").unwrap()).await.unwrap();
+    std::fs::remove_dir_all(tmp.path().join("a")).unwrap();
+    let init = link_init(&b, "old", "a/b/linked").await;
+    let linked = b
+        .server_side_copy(&b.endpoint_identity(), &backend_path("old"), &init)
+        .await
+        .unwrap();
+    assert!(linked.is_some());
+    assert_eq!(
+        std::fs::read(tmp.path().join("a/b/linked")).unwrap(),
+        b"keep"
+    );
+}
+
+/// The same operations against OpenSSH itself: its message order and the real checksum
+/// tools, through whatever login shell the current user has.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "starts the system's OpenSSH server as the current user"]
+async fn openssh_server_hashes_and_hard_links() {
+    use std::process::{Command, Stdio};
+
+    struct Sshd(std::process::Child);
+    impl Drop for Sshd {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let at = |name: &str| tmp.path().join(name);
+    for key in ["host_key", "user_key"] {
+        let made = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(at(key))
+            .status()
+            .unwrap();
+        assert!(made.success());
+    }
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    fs::write(
+        at("sshd_config"),
+        format!(
+            "Port {port}\nListenAddress 127.0.0.1\nHostKey {}\nAuthorizedKeysFile {}\n\
+             StrictModes no\nPidFile none\nUsePAM no\nSubsystem sftp internal-sftp\n",
+            at("host_key").display(),
+            at("user_key.pub").display()
+        ),
+    )
+    .unwrap();
+    let sshd = ["/usr/sbin/sshd", "/usr/bin/sshd"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .expect("sshd is installed");
+    let _sshd = Sshd(
+        Command::new(sshd)
+            .arg("-D")
+            .arg("-f")
+            .arg(at("sshd_config"))
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    while tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .is_err()
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let root = at("root");
+    fs::create_dir(&root).unwrap();
+    let mut cfg = SftpConfig::new(
+        "openssh",
+        "127.0.0.1",
+        std::env::var("USER").unwrap(),
+        SftpAuth::KeyFile {
+            path: at("user_key"),
+            passphrase: None,
+        },
+    )
+    .with_copy_is_hardlink(true)
+    .with_disable_hashcheck(false);
+    cfg.port = port;
+    cfg.host_key_policy = HostKeyPolicy::Insecure;
+    cfg.root_path = root.to_str().unwrap().to_owned();
+    let b = SftpBackend::new(cfg).unwrap();
+
+    let names: Vec<String> = (0..64).map(|i| format!("it's $(f) \"{i}\" 雪")).collect();
+    for name in &names {
+        fs::write(root.join(name), name).unwrap();
+    }
+    let paths: Vec<BackendPath> = names.iter().map(|n| backend_path(n)).collect();
+    let hashes =
+        futures::future::join_all(paths.iter().map(|p| b.compute_hash(p, HashKind::Sha256))).await;
+    for (name, hash) in names.iter().zip(hashes) {
+        let hash = hash.unwrap().map(|h| h.hex);
+        assert_eq!(hash, Some(sha256_hex(name.as_bytes())), "{name}");
+    }
+    for kind in [HashKind::Sha1, HashKind::Md5] {
+        assert!(b.compute_hash(&paths[0], kind).await.unwrap().is_some());
+    }
+
+    let init = link_init(&b, &names[0], "linked").await;
+    let linked = b
+        .server_side_copy(&b.endpoint_identity(), &paths[0], &init)
+        .await
+        .unwrap();
+    assert!(linked.is_some());
 }

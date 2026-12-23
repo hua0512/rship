@@ -73,7 +73,9 @@ rship auth s3 oss --provider oss --bucket prod-data --region oss-cn-hangzhou --p
 
 ## 12 个内置预设
 
-在 `rship auth s3` 中传入 `--provider <preset>` 即可选用预设；如需微调，所有字段都可以用 `--region`、`--endpoint`、`--force-path-style` 或 `--strict-sigv4` 显式覆盖。
+在 `rship auth s3` 中传入 `--provider <preset>` 即可选用预设；如需微调，所有字段都可以用 `--region`、`--endpoint`、`--force-path-style` 或 `--strict-sigv4` 显式覆盖。rclone 的其他 S3 服务商名称（如 `linode`、`storj`）同样可用：它们使用 `generic` 预设，并采用该服务商的寻址与列举默认值。
+
+对已有远端执行 `rship auth s3 <REMOTE> --provider <preset>` 并换成另一个预设时，`--force-path-style`、`--list-version`、`--list-url-encode` 和 `--list-chunk` 会重置为新预设的默认值，除非在同一条命令里显式传入。已保存的 endpoint 和 region 会保留，如果它们也变了，请一并传入 `--endpoint` 和 `--region`。
 
 | 预设 | 服务商 | 默认区域 | 访问风格 | 单对象上限 | 校验和与平台特性 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -110,17 +112,41 @@ rship auth s3 oss --provider oss --bucket prod-data --region oss-cn-hangzhou --p
 | `--strict-sigv4` | `false` | 即使走 HTTPS 也强制计算完整请求体的 SHA-256 签名 |
 | `--storage-class` | 无 | 上传时附加 `x-amz-storage-class` 请求头（如 `STANDARD_IA`、`GLACIER`） |
 | `--sse` / `--kms-key-id` | 无 | 服务端加密：`AES256`（SSE-S3）或 `aws:kms`（SSE-KMS，可指定 KMS Key ID 或 ARN） |
+| `--chunk-size` | `16777216` | 分片大小的**下限**（字节），最大 5 GiB，见[分片大小](#part-size) |
+| `--upload-cutoff` | `16777216` | 用单次 `PutObject` 上传的最大文件（字节），最大 5 GiB；`0` 表示始终分片上传 |
+| `--copy-cutoff` | `536870912` | 用单次 `CopyObject` 拷贝的最大对象（字节），最大 5 GiB |
+| `--directory-markers` | `false` | 用零字节对象表示目录，使空目录也能存在于存储桶中 |
+| `--requester-pays` | `false` | 访问请求者付费的存储桶时，同意承担请求费用 |
+| `--list-version` | 随预设 | 列举接口：`1`（`ListObjects`）或 `2`（`ListObjectsV2`） |
+| `--list-chunk` | `1000` | 每次列举请求返回的对象数，`1` 到 `1000` |
+| `--list-url-encode` | 随预设 | 列举时要求服务端返回 URL 编码的键名 |
+
+从 `--chunk-size` 起的各项会以下划线形式的同名键（如 `chunk_size`）保存在 `config.toml` 中。R2 上三个大小参数的上限是 5 GiB 减 5 MiB。手写的 `config.toml` 条目如果没有 `directory_markers`，目录标记默认开启。
+
+<span id="part-size" className="block scroll-mt-24" aria-hidden="true" />
+
+### 分片大小
+
+这里的 `--chunk-size` 以及 `config.toml` 中的 `chunk_size` 只是下限。文件越大，rship 选用的分片越大：
+
+| 文件大小 | 分片大小 |
+| :--- | :--- |
+| 小于 1 GiB | `16 MiB`，若 `chunk_size` 更大则用 `chunk_size` |
+| 1 GiB 到 32 GiB | `64 MiB`，若 `chunk_size` 更大则用 `chunk_size` |
+| 32 GiB 及以上 | `128 MiB`，若 `chunk_size` 更大则用 `chunk_size` |
+
+低于 16 MiB 的 `chunk_size` 不起作用。需要精确的分片大小时，请在 `copy`、`sync` 或 `move` 命令上传入 `--chunk-size`。
 
 ## 协议细节与断点续传
 
-- **小文件直传与并发分片上传**：不超过 `16 MiB`（`single_shot_max_bytes`）的文件走单次 `PutObject`；更大的文件通过 `CreateMultipartUpload` + 并发 `UploadPart` 流式上传（默认 `--part-concurrency 4`，分片默认 `16 MiB`，最小 `5 MiB`，最多 `10,000` 片）。
+- **小文件直传与并发分片上传**：不超过 `16 MiB`（`single_shot_max_bytes`）的文件走单次 `PutObject`；更大的文件通过 `CreateMultipartUpload` + 并发 `UploadPart` 流式上传（默认 `--part-concurrency 4`，分片至少 `16 MiB`，最多 `10,000` 片）。
 - **基于 `ListParts` 的崩溃续传**：Upload ID 以及已完成分片的 ETag 和偏移量都会写入 SQLite WAL。进程崩溃或被 `SIGKILL` 中断后，`rship` 会分页调用 `ListParts` 核对服务端已有分片，只补传缺失部分再合并提交。`rship gc` 只会在 rship 记录的上传被放弃满 30 天后才将其中止（可用 `--older-than` 调整；`--all` 会中止所有未在运行的任务记录的上传），`rship gc --remote-multipart r2:backups` 则会中止存储桶里实际存在的未完成分片上传（默认只处理 `7d` 以前的）。
 - **免去 `aws-chunked` 额外扫描**：默认模式（`PayloadSigningMode::Auto`）在 HTTPS 上传时使用 `x-amz-content-sha256: UNSIGNED-PAYLOAD`，省去一遍请求体哈希计算；仅在明文 `http://` 或开启 `--strict-sigv4` 时切换为流式 SHA-256 签名。
 - **服务端拷贝与随机区间读取**：同远端拷贝在 `512 MiB` 以内（若预设的单分片上限更小，则以该上限为准）走单次 `CopyObject`，超过后自动切换为并发分片 `UploadPartCopy`；`rship cat` 支持通过 HTTP `Range` 按字节偏移读取，每个分段响应都必须带有与请求字节完全一致的 `Content-Range`，若对象总长度不同，则按“源已变更”使本次读取失败。
 - **修改时间**：列举得到的时间会截断到整秒，与 `HeadObject` 返回值一致（MinIO、R2 和 Ceph 的列举结果精确到毫秒）。rship 0.1.x 以毫秒精度记录的基线可能导致文件被重传一次。AWS 会把分片对象的时间记为上传开始的时刻，因此在 `CompleteMultipartUpload` 之后（以及耗时超过 500 ms 的 `PutObject` 之后），rship 会多发一次 `HeadObject`，记录之后列举会显示的时间；上传到 AWS 的分片对象不会再在每次同步时被重新上传。
 - **默认启用 SSE-KMS 加密的存储桶**：这类存储桶列出的 ETag 不是 MD5。rship 每次运行会读取一次存储桶的默认加密配置（`GetBucketEncryption`），对 KMS 存储桶不再把列出的 ETag 当作 MD5。`s3:GetEncryptionConfiguration` 权限不是必需的：没有该权限时，rship 改为对一个列出的对象发送 `HeadObject` 来判断。
 - **AWS 凭据**：来自 EC2 IMDS、ECS/EKS 或 STS 的缓存凭据在刷新失败时会继续使用到临近过期，元数据服务短暂不可用不会导致传输失败。访问链路本地或回环地址上的元数据端点时永远不经过 `--proxy`。
-- **从 rclone 迁移**：现有的 `type = s3` 远端配置（含 `provider`、`endpoint`、`access_key_id`、`secret_access_key`）可直接用 `rship config import-rclone` 导入。
+- **从 rclone 迁移**：现有的 `type = s3` 远端配置（含 `provider`、`endpoint`、`access_key_id`、`secret_access_key`）可直接用 `rship config import-rclone` 导入，上面的各项设置也会一并导入，参见[导入时如何解析配置值](/guide/migration#how-imported-values-are-read)。
 
 <span id="listing--delete-safety" className="block scroll-mt-24" aria-hidden="true" />
 

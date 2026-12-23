@@ -31,6 +31,13 @@ struct MergeDst {
     listing_failed: bool,
 }
 
+/// How [`TransferEngine::run_streaming_merge`] ended.
+pub(super) enum MergeOutcome {
+    Done,
+    /// The merge stopped before the end of the listings; nothing was deleted.
+    NeedsIndex,
+}
+
 impl TransferEngine {
     /// Zero-disk two-pointer streaming merge-join loop for ordered UTF-8 object stores
     /// (`S3`, `GCS`, `Azure`).
@@ -39,7 +46,7 @@ impl TransferEngine {
         ctx: &RunCtx<'_>,
         job: &mut JobRecord,
         report: &mut RunReport,
-    ) -> Result<()> {
+    ) -> Result<MergeOutcome> {
         let cfg = ctx.cfg;
         self.set_phase(ctx.emitter, TransferPhase::Observing);
 
@@ -68,7 +75,8 @@ impl TransferEngine {
         )
         .await?
         // Never transfer or delete an entry at a path a conflict was reported for.
-        .with_conflict_blocking();
+        .with_conflict_blocking()
+        .with_stop_on_overflow();
         // C1: a destination bucket/root that does not exist is an empty destination.
         diff.treat_missing_dst_root_as_empty();
 
@@ -105,7 +113,7 @@ impl TransferEngine {
 
         let mut dst = MergeDst {
             keep: ProtectedDirs::default(),
-            deletes: DeletePlan::new(cfg),
+            deletes: DeletePlan::new(cfg, self.dst.clone()),
             observed_files: 0,
             listing_failed: false,
         };
@@ -142,6 +150,12 @@ impl TransferEngine {
         for info in diff.drain_errors() {
             self.report_error(ctx.emitter, report, info);
         }
+        if diff.overflowed() && !pass.is_closed() && !self.cancel.is_cancelled() {
+            // Too many names sort differently in the two stores to pair them in memory.
+            // What was dispatched so far is complete; the index strategy compares the rest.
+            pass.finish(job, report).await;
+            return Ok(MergeOutcome::NeedsIndex);
+        }
         // A closed producer (every transfer worker exited) or a failed destination listing
         // stopped the merge early, so the source was not fully observed and planned deletes
         // must not run.
@@ -159,7 +173,7 @@ impl TransferEngine {
             .end_transfers(ctx, observed_src_dirs, watermark.as_ref(), job, report)
             .await?
         {
-            return Ok(());
+            return Ok(MergeOutcome::Done);
         }
 
         // Phase 3: `--delete-after` from the delete plan (STRICTLY gated on complete
@@ -187,7 +201,8 @@ impl TransferEngine {
             }
         }
         self.complete_job(ctx, watermark.as_ref(), job, report)
-            .await
+            .await?;
+        Ok(MergeOutcome::Done)
     }
 
     /// Pull up to [`STREAM_MERGE_BATCH_SIZE`] admitted source items from the merge.
@@ -233,6 +248,13 @@ impl TransferEngine {
             }
             if let Some(wm) = watermark {
                 wm.set_buffered_floor(diff.min_buffered_src_wire_key());
+            }
+            // A late item's destination entry may already be planned for deletion.
+            if diff.last_item_was_late()
+                && !matches!(item, DiffItem::SrcOnly(_) | DiffItem::DstOnly(_))
+                && let Some(path) = item.path()
+            {
+                dst.keep.keep_entry(path);
             }
             match item {
                 DiffItem::Conflict(c) => {

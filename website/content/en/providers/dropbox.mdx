@@ -41,6 +41,12 @@ If your app has an App Secret, let rship prompt for it (run without flags for th
 | `--client-secret` / `--client-secret-file` | None | Optional App Secret (omit for pure public Desktop PKCE apps), or a file to read it from (`-` reads stdin); also read from `RSHIP_AUTH_DROPBOX_CLIENT_SECRET` |
 | `--root-path` | `/` | Root folder path inside Dropbox (e.g. `/backups`) |
 | `--access-token` / `--access-token-file` | None | Direct bearer token for non-interactive CI / testing, or a file to read it from; also read from `RSHIP_AUTH_DROPBOX_ACCESS_TOKEN` |
+| `--chunk-size` | `50331648` | Upload chunk size in bytes: a multiple of 4 MiB, up to 148 MiB |
+| `--batch-mode` | `off` | Commit finished uploads in batches: `off`, `sync` or `async`. `async` collects larger batches and waits longer; every mode waits until Dropbox confirms the file |
+| `--batch-size` | `0` | Files per batch, up to `1000`. `0` means 4 for `sync` and 100 for `async` |
+| `--batch-timeout-ms` | `0` | Longest wait to fill a batch, up to `60000` ms. `0` means 500 ms for `sync` and 10 s for `async` |
+
+The last four are saved in `config.toml` as `chunk_size`, `batch_mode`, `batch_size` and `batch_timeout_ms`. Remotes imported from rclone use `sync` unless `rclone.conf` sets `batch_mode`, because that is rclone's default.
 
 ## Protocol Internals
 

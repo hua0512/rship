@@ -6,7 +6,7 @@ use quick_xml::events::Event;
 use rship_core::{Error, Result};
 
 use crate::common::xml::{escape_xml_text, event_text, local_name};
-use crate::s3::sigv4::{decode_s3_url_encoded_key, decode_s3_url_encoded_key_owned};
+use crate::s3::sigv4::decode_s3_url_encoded_key_owned;
 
 /// Fast-path ASCII parser for canonical S3 UTC ISO-8601 timestamps
 /// (`YYYY-MM-DDTHH:MM:SSZ` or `YYYY-MM-DDTHH:MM:SS.fffffffffZ`), avoiding
@@ -577,15 +577,15 @@ pub fn parse_list_objects_v2(body: &[u8]) -> Result<ListObjectsV2Page> {
     }
 
     page.is_truncated = raw_truncated.trim().eq_ignore_ascii_case("true");
-    if !raw_next_token.trim().is_empty() {
-        page.next_continuation_token = Some(raw_next_token.trim().to_string());
+    // Both name a position in the listing exactly: a key may start or end with spaces.
+    if !raw_next_token.is_empty() {
+        page.next_continuation_token = Some(raw_next_token);
     }
-    if !raw_next_marker.trim().is_empty() {
-        let marker = raw_next_marker.trim();
+    if !raw_next_marker.is_empty() {
         page.next_marker = Some(if encoding_url {
-            decode_s3_url_encoded_key(marker)?
+            decode_s3_url_encoded_key_owned(raw_next_marker)?
         } else {
-            marker.to_string()
+            raw_next_marker
         });
     }
     Ok(page)
@@ -1064,15 +1064,15 @@ pub fn parse_list_multipart_uploads(body: &[u8]) -> Result<ListMultipartUploadsP
     }
 
     page.is_truncated = raw_truncated.trim().eq_ignore_ascii_case("true");
-    if !next_key.trim().is_empty() {
+    if !next_key.is_empty() {
         page.next_key_marker = Some(if encoding_url {
-            decode_s3_url_encoded_key(next_key.trim())?
+            decode_s3_url_encoded_key_owned(next_key)?
         } else {
-            next_key.trim().to_string()
+            next_key
         });
     }
-    if !next_uid.trim().is_empty() {
-        page.next_upload_id_marker = Some(next_uid.trim().to_string());
+    if !next_uid.is_empty() {
+        page.next_upload_id_marker = Some(next_uid);
     }
     Ok(page)
 }
@@ -1368,6 +1368,31 @@ pub fn parse_delete_objects_response(body: &[u8]) -> Result<DeleteObjectsBody> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Markers are object keys or opaque tokens: every byte counts, spaces included.
+    #[test]
+    fn page_markers_keep_leading_and_trailing_spaces() {
+        let page = parse_list_objects_v2(
+            b"<ListBucketResult>\n  <IsTruncated>true</IsTruncated>\n  <NextMarker> dir/a </NextMarker>\n  <NextContinuationToken> tok </NextContinuationToken>\n</ListBucketResult>",
+        )
+        .unwrap();
+        assert_eq!(page.next_marker.as_deref(), Some(" dir/a "));
+        assert_eq!(page.next_continuation_token.as_deref(), Some(" tok "));
+
+        let page = parse_list_multipart_uploads(
+            b"<ListMultipartUploadsResult>\n  <IsTruncated>true</IsTruncated>\n  <NextKeyMarker> dir/a </NextKeyMarker>\n  <NextUploadIdMarker>id</NextUploadIdMarker>\n</ListMultipartUploadsResult>",
+        )
+        .unwrap();
+        assert_eq!(page.next_key_marker.as_deref(), Some(" dir/a "));
+        assert_eq!(page.next_upload_id_marker.as_deref(), Some("id"));
+
+        // An empty element is no marker.
+        let page = parse_list_objects_v2(
+            b"<ListBucketResult><IsTruncated>false</IsTruncated><NextMarker></NextMarker></ListBucketResult>",
+        )
+        .unwrap();
+        assert_eq!(page.next_marker, None);
+    }
 
     #[test]
     fn detects_error_xml_inside_200_ok_complete_multipart_response() {

@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::mock_server::{MockChangeItem, MockChangePage, MockFile, MockGdriveServer};
+use crate::workspace_exports::list_all;
 
 pub(crate) fn mock_file(id: &str, name: &str, mime: &str, parent: &str) -> MockFile {
     MockFile {
@@ -63,11 +64,11 @@ pub(crate) async fn collect_listing(
     Ok(out)
 }
 
-fn paths(listing: &[(String, EntryKind)]) -> Vec<&str> {
+pub(crate) fn paths(listing: &[(String, EntryKind)]) -> Vec<&str> {
     listing.iter().map(|(p, _)| p.as_str()).collect()
 }
 
-const BIN: &str = "application/octet-stream";
+pub(crate) const BIN: &str = "application/octet-stream";
 
 #[tokio::test]
 async fn catch_up_resolves_parents_across_inventory_batches_and_commits_one_token() {
@@ -235,9 +236,15 @@ async fn gdrive_catch_up_keeps_subtree_of_folder_moved_out_of_trashed_parent_in_
 // listing hides (native Google Docs, shortcuts to them, broken shortcuts).
 // =========================================================================
 
-const GDOC: &str = "application/vnd.google-apps.document";
+pub(crate) const GDOC: &str = "application/vnd.google-apps.document";
 
-fn shortcut(id: &str, name: &str, parent: &str, target: &str, target_mime: &str) -> MockFile {
+pub(crate) fn shortcut(
+    id: &str,
+    name: &str,
+    parent: &str,
+    target: &str,
+    target_mime: &str,
+) -> MockFile {
     let mut f = mock_file(id, name, SHORTCUT_MIME, parent);
     f.shortcut_target = Some((target.into(), target_mime.into()));
     f
@@ -247,7 +254,7 @@ fn dir_path(p: &str) -> BackendPath {
     BackendPath::from_rel(RelPath::parse(p).unwrap()).with_kind(Some(EntryKind::Directory))
 }
 
-fn is_live(srv: &MockGdriveServer, id: &str) -> bool {
+pub(crate) fn is_live(srv: &MockGdriveServer, id: &str) -> bool {
     srv.state
         .lock()
         .unwrap()
@@ -362,7 +369,11 @@ async fn gdrive_move_with_delete_empty_src_dirs_keeps_folders_holding_google_doc
 // an exact name.
 // =========================================================================
 
-fn single_shot(path: &str, data: &'static [u8], precondition: DstPrecondition) -> UploadInit {
+pub(crate) fn single_shot(
+    path: &str,
+    data: &'static [u8],
+    precondition: DstPrecondition,
+) -> UploadInit {
     UploadInit {
         op_id: format!("op-{path}"),
         dst_path: RelPath::parse(path).unwrap(),
@@ -377,7 +388,7 @@ fn single_shot(path: &str, data: &'static [u8], precondition: DstPrecondition) -
     }
 }
 
-fn body(data: &'static [u8]) -> rship_core::source::ByteStream {
+pub(crate) fn body(data: &'static [u8]) -> rship_core::source::ByteStream {
     Box::pin(futures::stream::once(async move {
         Ok(bytes::Bytes::from_static(data))
     }))
@@ -530,7 +541,7 @@ async fn gdrive_name_lookups_are_case_sensitive() {
 // change log covers is never served from the cached inventory.
 // =========================================================================
 
-fn cached_backend(
+pub(crate) fn cached_backend(
     srv: &MockGdriveServer,
     name: &str,
     root: &str,
@@ -1341,10 +1352,8 @@ async fn parity_workspace_sqlite_shortcuts_delta_and_safe_move() {
     srv.state.lock().unwrap().start_page_token = "before".into();
     let (b, _actor) = cached_backend(&srv, "export-cache", "root");
     assert!(b.bootstrap_inventory().await.unwrap().bootstrapped);
-    let before = b
-        .project_cached_entries(&RelPath::root(), true)
-        .await
-        .unwrap();
+    let (before, errors) = list_all(&b).await;
+    assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(before.len(), 2);
     for e in before {
         assert_eq!(e.size, 8);
@@ -1417,13 +1426,13 @@ async fn parity_workspace_override_collision_and_empty_response() {
     let path = BackendPath::from_rel(RelPath::parse("Report.pdf").unwrap());
     assert_eq!(b.stat(&path).await.unwrap().unwrap().size, 3);
     insert_files(&srv, [mock_file("pdf", "Report.pdf", BIN, "root")]);
-    assert!(b.stat(&path).await.is_err());
+    let entry = b.stat(&path).await.unwrap().unwrap();
+    assert_eq!(entry.node_id.unwrap().0, "pdf");
     insert_files(&srv, [mock_file("empty-doc", "Empty", GDOC, "root")]);
-    assert!(
-        collect_listing(&b, "", &ListOptions::recursive())
-            .await
-            .is_err()
-    );
+    let (entries, errors) = list_all(&b).await;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].item_path().unwrap().as_str(), "Empty.pdf");
 }
 
 #[tokio::test]

@@ -657,21 +657,53 @@ fn encoded_child_paths(
     ))
 }
 
-pub(crate) fn stored_checksum(s: &str) -> Checksum {
-    if s.starts_with("export:")
-        && let Some((_, hex)) = s.rsplit_once(':')
-    {
-        Checksum {
-            kind: HashKind::Sha256,
-            hex: hex.into(),
-        }
-    } else {
-        Checksum {
-            kind: HashKind::Md5,
-            hex: s.into(),
-        }
+/// What stands for a native Google document in place of a checksum, both in an entry's
+/// etag and in the checksum slot of an inventory row: `export:{ext}:{document id}:{sha256}`
+/// of its export. The digest is empty until the export was measured (its size is then
+/// unknown too).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExportTag<'a> {
+    pub ext: &'a str,
+    pub doc_id: &'a str,
+    pub sha256: &'a str,
+}
+
+impl<'a> ExportTag<'a> {
+    pub(crate) fn parse(tag: &'a str) -> Option<Self> {
+        let (ext, rest) = tag.strip_prefix("export:")?.split_once(':')?;
+        let (doc_id, sha256) = rest.split_once(':')?;
+        Some(Self {
+            ext,
+            doc_id,
+            sha256,
+        })
+    }
+
+    pub(crate) fn is_measured(&self) -> bool {
+        !self.sha256.is_empty()
     }
 }
+
+impl std::fmt::Display for ExportTag<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "export:{}:{}:{}", self.ext, self.doc_id, self.sha256)
+    }
+}
+
+/// The checksum in an inventory row's checksum slot: a file's MD5, or the SHA-256 of a
+/// document's export once that was measured.
+pub(crate) fn stored_checksum(slot: &str) -> Option<Checksum> {
+    let (kind, hex) = match ExportTag::parse(slot) {
+        Some(tag) if !tag.is_measured() => return None,
+        Some(tag) => (HashKind::Sha256, tag.sha256),
+        None => (HashKind::Md5, slot),
+    };
+    Some(Checksum {
+        kind,
+        hex: hex.into(),
+    })
+}
+
 pub(crate) fn delta_node_to_entry(
     node: DeltaNodeRecord,
     raw_path: impl AsRef<str>,
@@ -698,7 +730,7 @@ pub(crate) fn delta_node_to_entry(
     let checksum = if node.kind == EntryKind::Directory {
         None
     } else {
-        node.md5.as_ref().map(|s| stored_checksum(s))
+        node.md5.as_deref().and_then(stored_checksum)
     };
     Entry {
         node_id: Some(NodeId(node.file_id)),
@@ -746,7 +778,7 @@ pub(crate) fn shortcut_target_to_entry(
         };
     }
     let (size, mtime_ns, etag, checksum) = if let Some(t) = target {
-        let ck = t.md5.as_ref().map(|s| stored_checksum(s));
+        let ck = t.md5.as_deref().and_then(stored_checksum);
         (t.size, t.mtime_ns, t.md5.clone(), ck)
     } else {
         (0, shortcut_mtime_ns, None, None)
@@ -1217,5 +1249,26 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn export_tags_round_trip_and_never_match_a_checksum() {
+        for text in ["export:docx:doc-1:abc", "export:pdf:doc-1:"] {
+            let tag = ExportTag::parse(text).unwrap();
+            assert_eq!(tag.doc_id, "doc-1");
+            assert_eq!(tag.to_string(), text);
+            assert_eq!(tag.is_measured(), stored_checksum(text).is_some());
+        }
+        assert_eq!(
+            stored_checksum("export:docx:doc-1:abc").unwrap().kind,
+            HashKind::Sha256
+        );
+        for other in [
+            "900150983cd24fb0d6963f7d28e17f72",
+            "sc:f:doc-1",
+            "export:docx",
+        ] {
+            assert!(ExportTag::parse(other).is_none(), "{other}");
+        }
     }
 }

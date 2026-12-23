@@ -3,7 +3,7 @@
 //! ranged-read validation and listed names that cannot be represented as paths.
 
 use crate::common::InjectedFault;
-use crate::mock_server::{make_backend, make_backend_with_config, spawn_mock_gcs};
+use crate::mock_server::{MockGcsObject, make_backend, make_backend_with_config, spawn_mock_gcs};
 use axum::http::StatusCode;
 use futures::StreamExt;
 use rship_backends::gcs::GcsBackend;
@@ -542,4 +542,153 @@ async fn rename_trailing_slash_file_uses_exact_generation_and_key() {
     assert_eq!(g.objects["x"].data, b"NEIGHBOR");
     assert_eq!(g.objects["y"].data, b"OLD");
     assert!(!g.objects.contains_key("x/"));
+}
+
+/// Mock operation name of a directory-marker write; files use `UploadMultipart`.
+const MARKER_OP: &str = "UploadMedia";
+
+fn dir_path(name: &str) -> BackendPath {
+    BackendPath::from_rel(RelPath::parse(name).unwrap()).with_kind(Some(EntryKind::Directory))
+}
+
+async fn upload(b: &GcsBackend, path: &str) -> rship_core::Result<rship_core::types::Entry> {
+    let init = UploadInit {
+        op_id: format!("up-{path}"),
+        dst_path: RelPath::parse(path).unwrap(),
+        existing_node_id: None,
+        pregenerated_id: None,
+        total_size: 3,
+        src_mtime_ns: 1_700_000_000_000_000_000,
+        planned_chunk_size: 256 * 1024,
+        checksums: vec![],
+        precondition: DstPrecondition::Any,
+        src_etag: None,
+    };
+    let body = futures::stream::once(async { Ok(bytes::Bytes::from_static(b"abc")) });
+    b.put_single_shot(&init, Box::pin(body)).await
+}
+
+#[tokio::test]
+async fn gcs_uploads_write_each_ancestor_marker_once() {
+    let (url, state) = spawn_mock_gcs().await;
+    let faults = state.lock().unwrap().faults.clone();
+    let b = make_backend_with_config(&url, |c| c.directory_markers = true);
+    for i in 0..10 {
+        upload(&b, &format!("a/b/c/d/{i}")).await.unwrap();
+    }
+    assert_eq!(faults.requests_seen(), 10 + 4);
+
+    // A new backend finds the markers in place and does not need to read them.
+    let again = make_backend_with_config(&url, |c| c.directory_markers = true);
+    upload(&again, "a/b/c/d/x").await.unwrap();
+    upload(&again, "a/b/c/d/y").await.unwrap();
+    assert_eq!(faults.requests_seen(), 14 + 4 + 2);
+
+    // Deleting a directory forgets its marker.
+    upload(&b, "gone/f").await.unwrap();
+    let file = BackendPath::from_rel(RelPath::parse("gone/f").unwrap());
+    b.delete(&file.with_kind(Some(EntryKind::File)))
+        .await
+        .unwrap();
+    b.delete(&dir_path("gone")).await.unwrap();
+    assert!(!state.lock().unwrap().objects.contains_key("gone/"));
+    upload(&b, "gone/f").await.unwrap();
+    assert!(state.lock().unwrap().objects.contains_key("gone/"));
+}
+
+#[tokio::test]
+async fn gcs_upload_succeeds_when_ancestor_markers_cannot_be_written() {
+    let (url, state) = spawn_mock_gcs().await;
+    let b = make_backend_with_config(&url, |c| c.directory_markers = true);
+    // A nonempty object at an ancestor key does not block uploads below it.
+    state.lock().unwrap().seed_object("file/", b"keep".to_vec());
+    upload(&b, "file/child").await.unwrap();
+    assert_eq!(state.lock().unwrap().objects["file/"].data, b"keep");
+    assert!(b.mkdir(&RelPath::parse("file").unwrap()).await.is_err());
+
+    // Nor does a refused marker, which is not tried again for the next file.
+    let faults = state.lock().unwrap().faults.clone();
+    let denied = || InjectedFault::json_error(StatusCode::FORBIDDEN, r#"{"error":"no"}"#);
+    faults.push_many(MARKER_OP, [denied(), denied()]);
+    let before = faults.op_requests(MARKER_OP);
+    upload(&b, "one/two/f").await.unwrap();
+    upload(&b, "one/two/g").await.unwrap();
+    assert_eq!(faults.op_requests(MARKER_OP), before + 2);
+    assert!(state.lock().unwrap().objects.contains_key("one/two/g"));
+    assert!(!state.lock().unwrap().objects.contains_key("one/two/"));
+
+    // An explicit mkdir reports the error of its own directory.
+    faults.push(MARKER_OP, denied());
+    let dir = RelPath::parse("one/two").unwrap();
+    assert_eq!(
+        b.mkdir(&dir).await.unwrap_err().kind,
+        ErrorKind::PermissionDenied
+    );
+    b.mkdir(&dir).await.unwrap();
+    assert!(state.lock().unwrap().objects.contains_key("one/two/"));
+}
+
+#[tokio::test]
+async fn gcs_directory_deletes_that_do_nothing_are_not_reported_as_deletes() {
+    let (url, state) = spawn_mock_gcs().await;
+    let on = make_backend_with_config(&url, |c| c.directory_markers = true);
+    on.mkdir(&RelPath::parse("old").unwrap()).await.unwrap();
+    let paths = [dir_path("old"), dir_path("virtual")];
+
+    let off = make_backend(&url);
+    let outcome = off.delete_batch_detailed(&paths).await.unwrap();
+    assert!(outcome.failures.is_empty());
+    let mut gone = outcome.already_gone;
+    gone.sort_by(|a, b| a.nfc_path.cmp(&b.nfc_path));
+    assert_eq!(gone, paths);
+    assert!(state.lock().unwrap().objects.contains_key("old/"));
+
+    let outcome = on.delete_batch_detailed(&paths).await.unwrap();
+    assert!(outcome.failures.is_empty());
+    assert_eq!(outcome.already_gone, [dir_path("virtual")]);
+    assert!(!state.lock().unwrap().objects.contains_key("old/"));
+}
+
+/// Sizes come from the object's JSON metadata, so the stored encoding does not affect them.
+#[tokio::test]
+async fn gcs_metadata_reads_objects_stored_with_gzip_encoding() {
+    let (url, state) = spawn_mock_gcs().await;
+    for (name, data) in [("logs.gz", b"abc".to_vec()), ("dir/", Vec::new())] {
+        let mut g = state.lock().unwrap();
+        let generation = g.alloc_gen();
+        g.objects.insert(
+            name.into(),
+            MockGcsObject {
+                name: name.into(),
+                data,
+                generation,
+                content_encoding: Some("gzip".into()),
+                gzip_uncompressed: Some(b"uncompressed".to_vec()),
+                ..Default::default()
+            },
+        );
+    }
+    let b = make_backend_with_config(&url, |c| c.directory_markers = true);
+    let file = BackendPath::from_rel(RelPath::parse("logs.gz").unwrap());
+    let file = b.stat(&file).await.unwrap().unwrap();
+    assert_eq!((file.kind, file.size), (EntryKind::File, 3));
+    let dir = b.stat(&dir_path("dir")).await.unwrap().unwrap();
+    assert_eq!(dir.kind, EntryKind::Directory);
+    b.mkdir(&RelPath::parse("dir").unwrap()).await.unwrap();
+}
+
+#[tokio::test]
+async fn gcs_stores_directories_only_with_markers() {
+    let (url, state) = spawn_mock_gcs().await;
+    let dir = RelPath::parse("dir").unwrap();
+
+    let off = make_backend(&url);
+    off.mkdir(&dir).await.unwrap();
+    assert!(!off.stores_directories());
+    assert!(state.lock().unwrap().objects.is_empty());
+
+    let on = make_backend_with_config(&url, |c| c.directory_markers = true);
+    on.mkdir(&dir).await.unwrap();
+    assert!(on.stores_directories());
+    assert!(state.lock().unwrap().objects.contains_key("dir/"));
 }

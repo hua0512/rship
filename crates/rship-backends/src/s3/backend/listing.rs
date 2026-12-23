@@ -3,8 +3,8 @@
 
 use base64::Engine as _;
 use bytes::Bytes;
-use http::{HeaderMap, HeaderName, HeaderValue, Method};
-use rship_core::backend::{BackendPath, EntryStream, OrderedListPage};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use rship_core::backend::{BackendPath, DeleteBatchOutcome, EntryStream, OrderedListPage};
 use rship_core::path::RelPath;
 use rship_core::types::{Checksum, Entry, EntryKind, HashKind};
 use rship_core::{Error, ErrorKind, Result};
@@ -19,11 +19,24 @@ use crate::common::objstore::SkippedListingKeys;
 use crate::s3::error::{classify_s3_error, classify_s3_xml_error};
 use crate::s3::xml::{
     DeleteObjectsBody, ListObjectsV2Page, ListedObject, S3ErrorXml, build_delete_objects_xml,
-    is_xml10_safe, parse_delete_objects_response, parse_list_multipart_uploads,
+    is_xml10_safe, parse_delete_objects_response, parse_list_multipart_uploads, parse_s3_error_xml,
 };
 
 use super::streams::{extract_checksum_of_kind_from_headers, parse_single_part_md5_from_etag};
 use super::{MultipartUploadInfo, S3Backend, SignedRequest};
+
+/// Reply to an attempt to store a directory marker.
+enum MarkerPut {
+    Created,
+    /// An object is already stored at the key; its headers if they had to be read.
+    Occupied(Option<HeaderMap>),
+}
+
+fn is_empty_object(headers: &HeaderMap) -> bool {
+    headers
+        .get(http::header::CONTENT_LENGTH)
+        .is_some_and(|value| value == "0")
+}
 
 impl S3Backend {
     pub async fn list_multipart_uploads(&self) -> Result<Vec<MultipartUploadInfo>> {
@@ -352,55 +365,121 @@ impl S3Backend {
         })
     }
 
+    fn dir_marker_key(&self, path: &RelPath) -> String {
+        format!("{}/", self.full_key(path.as_str()))
+    }
+
+    /// Create the marker of `path`. A nonempty object at its key is an error; it is never
+    /// overwritten.
     pub(super) async fn mkdir_impl(&self, path: &RelPath) -> Result<()> {
         if path.is_root() || !self.inner.cfg.directory_markers {
             return Ok(());
         }
-        let dir_key = format!("{}/", self.full_key(path.as_str()));
+        let dir_key = self.dir_marker_key(path);
+        for _ in 0..3 {
+            let stored = match self.put_dir_marker(&dir_key).await? {
+                MarkerPut::Created => {
+                    self.inner.settled_markers.insert(dir_key);
+                    return Ok(());
+                }
+                MarkerPut::Occupied(Some(headers)) => Some(headers),
+                MarkerPut::Occupied(None) => self.head_object_raw(&dir_key).await?,
+            };
+            match stored {
+                Some(headers) if is_empty_object(&headers) => {
+                    self.inner.settled_markers.insert(dir_key);
+                    return Ok(());
+                }
+                Some(_) => {
+                    return Err(Error::precondition_failed(format!(
+                        "S3 object `{dir_key}` contains data and cannot become a directory marker"
+                    )));
+                }
+                // Deleted since the PUT found it: write it again.
+                None => {}
+            }
+        }
+        Err(Error::conflict(format!(
+            "S3 directory marker `{dir_key}` keeps being deleted by another writer"
+        )))
+    }
+
+    /// Create the missing markers above `path` for an upload to it.
+    ///
+    /// An object can be stored without them, so a marker that cannot be written (for example
+    /// because the credentials only cover a deeper prefix) does not fail the upload.
+    pub(super) async fn ensure_parent_markers(&self, path: &RelPath) {
+        if !self.inner.cfg.directory_markers {
+            return;
+        }
+        let mut current = path.parent();
+        while let Some(dir) = current.filter(|p| !p.is_root()) {
+            let dir_key = self.dir_marker_key(&dir);
+            if !self.inner.settled_markers.contains(&dir_key) {
+                let attempt = self.put_dir_marker(&dir_key).await;
+                self.inner.settled_markers.record(dir_key, attempt);
+            }
+            current = dir.parent();
+        }
+    }
+
+    /// Store an empty marker at `dir_key` unless an object is already there.
+    ///
+    /// Without `If-None-Match` support the key is checked first, which leaves a window of one
+    /// request in which another writer's object could be replaced.
+    async fn put_dir_marker(&self, dir_key: &str) -> Result<MarkerPut> {
+        let conditional = self.inner.profile.supports_if_none_match;
+        if !conditional && let Some(stored) = self.head_object_raw(dir_key).await? {
+            return Ok(MarkerPut::Occupied(Some(stored)));
+        }
+        const CONTEXT: &str = "PutObject(dir_marker)";
         let mut headers = HeaderMap::new();
         headers.insert(
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/x-directory"),
         );
         self.apply_sse_headers(&mut headers)?;
-        headers.insert(http::header::IF_NONE_MATCH, HeaderValue::from_static("*"));
-        let result = self
-            .control_signed_request(
-                "PutObject(dir_marker)",
-                SignedRequest {
-                    method: Method::PUT,
-                    full_key: &dir_key,
-                    query_pairs: &[],
-                    extra_headers: headers,
-                    body: Bytes::new(),
-                },
-                false,
-                false,
-            )
-            .await;
-        match result {
-            Err(e) if e.kind == ErrorKind::PreconditionFailed => {
-                if self
-                    .head_object_raw(&dir_key)
-                    .await?
-                    .is_some_and(|headers| {
-                        headers
-                            .get(http::header::CONTENT_LENGTH)
-                            .is_some_and(|value| value == "0")
-                    })
-                {
-                    Ok(())
-                } else {
-                    Err(e)
-                }
-            }
-            other => other.map(|_| ()),
+        if conditional {
+            headers.insert(http::header::IF_NONE_MATCH, HeaderValue::from_static("*"));
         }
+        self.control_signed_request_with_policy(
+            CONTEXT,
+            SignedRequest {
+                method: Method::PUT,
+                full_key: dir_key,
+                query_pairs: &[],
+                extra_headers: headers,
+                body: Bytes::new(),
+            },
+            false,
+            Idempotency::Idempotent,
+            |resp| {
+                if resp.status.is_success() {
+                    return PolicyDecision::Ok(MarkerPut::Created);
+                }
+                if conditional && resp.status == StatusCode::PRECONDITION_FAILED {
+                    return PolicyDecision::Ok(MarkerPut::Occupied(None));
+                }
+                let mut err =
+                    classify_s3_error(CONTEXT, resp.status, &resp.headers, &resp.body, false);
+                // A concurrent request for the same key was in progress. Unlike 412 this does
+                // not say that an object is stored: AWS asks for a retry.
+                if parse_s3_error_xml(&resp.body)
+                    .is_some_and(|xml| xml.code == "ConditionalRequestConflict")
+                {
+                    err = Error::network(err.message);
+                }
+                PolicyDecision::from_error(err)
+            },
+            |err| async move { Ok(ReconcileAction::Fail(err)) },
+        )
+        .await
     }
 
-    pub(super) async fn delete_impl(&self, path: &BackendPath) -> Result<()> {
+    /// Delete one path; `Ok(false)` when it is a directory and nothing had to be deleted.
+    pub(super) async fn delete_impl(&self, path: &BackendPath) -> Result<bool> {
         if path.nfc_path.is_root() {
-            return Ok(());
+            return Ok(true);
         }
         let raw_rel = path.raw_path();
         let key = self.full_key(raw_rel);
@@ -408,9 +487,9 @@ impl S3Backend {
         if path.kind == Some(EntryKind::File)
             || (path.kind.is_none() && self.head_object_raw(&key).await?.is_some())
         {
-            return self
-                .delete_object_key("DeleteObject", &key, HeaderMap::new())
-                .await;
+            self.delete_object_key("DeleteObject", &key, HeaderMap::new())
+                .await?;
+            return Ok(true);
         }
         let dir_key = format!("{}/", key.trim_end_matches('/'));
         self.delete_empty_dir(path, &dir_key).await
@@ -422,7 +501,7 @@ impl S3Backend {
         key: &str,
         extra_headers: HeaderMap,
     ) -> Result<()> {
-        let _ = self
+        let result = self
             .control_signed_request(
                 context,
                 SignedRequest {
@@ -435,55 +514,79 @@ impl S3Backend {
                 true,
                 false,
             )
-            .await?;
-        Ok(())
+            .await;
+        self.forget_marker(key);
+        result.map(|_| ())
     }
 
-    /// Fail with `DirectoryNotEmpty` when any key other than the marker `dir_key`
-    /// (`"<dir>/"`) exists under it. Raw keys count, including ones the listing cannot
+    /// The object at `key` may be gone, so an upload below it must write the marker again.
+    fn forget_marker(&self, key: &str) {
+        if self.inner.cfg.directory_markers && key.ends_with('/') {
+            self.inner.settled_markers.remove(&key.to_string());
+        }
+    }
+
+    /// Delete the marker `dir_key` (`"<dir>/"`), or fail with `DirectoryNotEmpty` when any
+    /// other key exists under it. Raw keys count, including ones the listing cannot
     /// represent as paths, so `delete` is never recursive (contract C2).
-    async fn delete_empty_dir(&self, path: &BackendPath, dir_key: &str) -> Result<()> {
+    ///
+    /// `Ok(false)` when nothing was deleted: there is no marker, or markers are turned off
+    /// and an existing one is left alone.
+    async fn delete_empty_dir(&self, path: &BackendPath, dir_key: &str) -> Result<bool> {
+        let not_empty =
+            || Error::directory_not_empty(format!("S3 directory `{}` is not empty", path.nfc_path));
         // `max-keys=2`: the marker sorts first, so a second key is a child when it exists.
         let page = match self.list_v2_page(dir_key, None, None, None, Some(2)).await {
             Ok(page) => page,
             // No bucket: there is nothing to delete.
-            Err(e) if e.kind == ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind == ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e),
         };
         if page.is_truncated
             || !page.common_prefixes.is_empty()
             || page.objects.iter().any(|o| o.key != dir_key || o.size != 0)
         {
-            return Err(Error::directory_not_empty(format!(
-                "S3 directory `{}` is not empty",
-                path.nfc_path
-            )));
+            return Err(not_empty());
         }
         let Some(marker) = page.objects.first() else {
-            return Ok(());
+            return Ok(false);
         };
         if !self.inner.cfg.directory_markers {
-            return Ok(());
+            return Ok(false);
         }
-        let etag = marker
-            .etag
-            .as_deref()
-            .filter(|e| !e.is_empty() && *e != "*")
-            .ok_or_else(|| Error::protocol("S3 directory marker lacks an ETag"))?;
         let mut headers = HeaderMap::new();
-        headers.insert(
-            http::header::IF_MATCH,
-            HeaderValue::from_str(etag)
-                .map_err(|e| Error::protocol(format!("S3 marker If-Match header: {e}")))?,
-        );
+        if self.inner.profile.supports_if_match_write {
+            let etag = marker
+                .etag
+                .as_deref()
+                .filter(|e| !e.is_empty() && *e != "*")
+                .ok_or_else(|| Error::protocol("S3 directory marker lacks an ETag"))?;
+            headers.insert(
+                http::header::IF_MATCH,
+                HeaderValue::from_str(etag)
+                    .map_err(|e| Error::protocol(format!("S3 marker If-Match header: {e}")))?,
+            );
+        } else {
+            // No conditional delete: read the marker again as late as possible, since the
+            // listing may lag behind an object stored over it.
+            match self.head_object_raw(dir_key).await? {
+                None => {
+                    self.forget_marker(dir_key);
+                    return Ok(false);
+                }
+                Some(stored) if !is_empty_object(&stored) => return Err(not_empty()),
+                Some(_) => {}
+            }
+        }
         self.delete_object_key("DeleteObject(dir_marker)", dir_key, headers)
-            .await
+            .await?;
+        Ok(true)
     }
 
     pub(super) async fn delete_batch_impl(
         &self,
         paths: &[BackendPath],
-    ) -> Result<Vec<(BackendPath, Error)>> {
+    ) -> Result<DeleteBatchOutcome> {
         // Directories go through `delete` (which refuses non-empty ones) after every file
         // in the batch is gone, deepest first, so a batch holding a directory and its
         // contents still removes both.
@@ -497,14 +600,17 @@ impl S3Backend {
             }
         }
 
-        let mut failures = self.delete_file_keys(items).await?;
+        let mut outcome = DeleteBatchOutcome::default();
+        outcome.failures = self.delete_file_keys(items).await?;
         dirs.sort_by_key(|d| std::cmp::Reverse(d.nfc_path.segments().count()));
         for dir in dirs {
-            if let Err(err) = self.delete_impl(dir).await {
-                failures.push((dir.clone(), err));
+            match self.delete_impl(dir).await {
+                Ok(true) => {}
+                Ok(false) => outcome.already_gone.push(dir.clone()),
+                Err(err) => outcome.failures.push((dir.clone(), err)),
             }
         }
-        Ok(failures)
+        Ok(outcome)
     }
 
     /// `DeleteObjects` in chunks of 1,000 keys, retrying per-key transient errors.
@@ -516,6 +622,9 @@ impl S3Backend {
             return Ok(Vec::new());
         }
 
+        for (key, _) in &items {
+            self.forget_marker(key);
+        }
         let mut failures: Vec<(BackendPath, Error)> = Vec::new();
         let (xml_safe_items, unsafe_items): (Vec<_>, Vec<_>) =
             items.into_iter().partition(|(key, _)| is_xml10_safe(key));

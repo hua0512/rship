@@ -570,6 +570,17 @@ async fn transfer_attempt(
     dst_full_rel: &RelPath,
     task: &mut TransferTask,
 ) -> Result<TransferOutcome> {
+    if let Some(fresh) = ctx
+        .src
+        .refresh_source_entry(&task.src, src_full_path)
+        .await?
+    {
+        task.src = Entry {
+            nfc_path: task.src.nfc_path.clone(),
+            raw_path: task.src.raw_path.clone(),
+            ..fresh
+        };
+    }
     let file = AttemptFile::new(ctx, &task.src, src_full_path, dst_full_rel);
     // A destination flagged by an integrity marker holds bytes that failed verification:
     // never accept a reconciled commit for it without a fresh, verified transfer.

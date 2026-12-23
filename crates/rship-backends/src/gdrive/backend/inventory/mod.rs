@@ -23,7 +23,7 @@ pub(super) use crate::common::delta::{
 };
 use crate::gdrive::changes::{ChangesSyncReport, encode_shortcut_ref};
 use crate::gdrive::query::{
-    FOLDER_MIME, SHORTCUT_MIME, is_exportable_workspace_doc, parse_rfc3339_nanos,
+    EXPORT_MIME, FOLDER_MIME, SHORTCUT_MIME, is_exportable_workspace_doc, parse_rfc3339_nanos,
 };
 
 use super::{DriveFile, GdriveBackend};
@@ -235,9 +235,7 @@ impl GdriveBackend {
         {
             return;
         }
-        if f.mime_type != FOLDER_MIME
-            && f.mime_type != SHORTCUT_MIME
-            && f.mime_type != "rship/export"
+        if f.mime_type != FOLDER_MIME && f.mime_type != SHORTCUT_MIME && f.mime_type != EXPORT_MIME
         {
             self.record_regular_file(&f.id);
         }

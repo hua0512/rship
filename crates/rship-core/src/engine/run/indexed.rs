@@ -20,6 +20,7 @@ use super::super::{
 };
 use super::consumer::{FinishedPass, SourceItem, SourcePass};
 use super::delete::{DeletePlan, protect_paired_dst_ancestors};
+use super::observed::ObservedSide;
 use super::{RunCtx, deletes_allowed};
 
 /// Both sides of a run observed into its `SyncDiffIndex`.
@@ -28,9 +29,10 @@ pub(in crate::engine) struct IndexObservation {
     pub(in crate::engine) src_errs: Vec<TransferErrorInfo>,
     pub(in crate::engine) dst_ok: bool,
     pub(in crate::engine) dst_errs: Vec<TransferErrorInfo>,
-    /// Every destination entry a source entry can pair with reached the index. `false`
-    /// when listing the destination, or writing it to the index, failed: a source entry
-    /// would then look new where the destination's state is unknown.
+    /// Every destination entry a source entry can pair with reached the index, or is held
+    /// in `protected_dst_dirs`. `false` when listing the destination, or writing it to the
+    /// index, failed: a source entry would then look new where the destination's state is
+    /// unknown.
     pub(in crate::engine) dst_known: bool,
     /// Destination files that pass the filter (`--max-delete-percent`, high-delete notice).
     pub(in crate::engine) observed_dst_files: u64,
@@ -47,6 +49,20 @@ struct IndexedDeletes<'a> {
     bwlimit: Option<Arc<crate::bandwidth::BandwidthLimiter>>,
 }
 
+impl IndexObservation {
+    pub(super) fn new(src: ObservedSide, dst: ObservedSide) -> Self {
+        Self {
+            src_ok: src.complete,
+            src_errs: src.errs,
+            dst_ok: dst.complete,
+            dst_errs: dst.errs,
+            dst_known: dst.known,
+            observed_dst_files: dst.files,
+            protected_dst_dirs: dst.keep,
+        }
+    }
+}
+
 impl TransferEngine {
     /// Observe both sides concurrently into `index` (the full-tree observation).
     pub(super) async fn observe_both_sides(
@@ -55,7 +71,7 @@ impl TransferEngine {
         scan_started_ns: i64,
         index: &Arc<dyn SyncDiffIndex>,
     ) -> IndexObservation {
-        let ((src_ok, _, src_errs, _), (dst_ok, observed_dst_files, dst_errs, protected_dst_dirs)) = tokio::join!(
+        let (src, dst) = tokio::join!(
             self.observe_side(
                 &self.src,
                 &cfg.src_prefix,
@@ -73,15 +89,7 @@ impl TransferEngine {
                 index
             ),
         );
-        IndexObservation {
-            src_ok,
-            src_errs,
-            dst_ok,
-            dst_errs,
-            dst_known: dst_ok,
-            observed_dst_files,
-            protected_dst_dirs,
-        }
+        IndexObservation::new(src, dst)
     }
 
     /// Run the indexed strategy over an observed `index`: report the observation errors
@@ -284,7 +292,7 @@ impl TransferEngine {
         report: &mut RunReport,
     ) -> Result<()> {
         let cfg = ctx.cfg;
-        let mut plan = DeletePlan::new(cfg);
+        let mut plan = DeletePlan::new(cfg, self.dst.clone());
         let mut dst_after_id = 0i64;
         loop {
             if self.cancel.is_cancelled() {
@@ -319,7 +327,7 @@ impl TransferEngine {
 
     /// Report the errors of the observation. One that names a path becomes that path's
     /// failed file result; the others are run errors.
-    fn record_observation_errors(
+    pub(super) fn record_observation_errors(
         &self,
         ctx: &RunCtx<'_>,
         errors: impl Iterator<Item = TransferErrorInfo>,

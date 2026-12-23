@@ -20,12 +20,14 @@ use crate::gdrive::changes::{
     join_raw_seg, project_graph_to_entries, shortcut_target_to_entry,
 };
 use crate::gdrive::query::{
-    FOLDER_MIME, SHORTCUT_MIME, is_exportable_workspace_doc, parse_rfc3339_nanos,
+    EXPORT_MIME, FOLDER_MIME, SHORTCUT_MIME, is_exportable_workspace_doc, parse_rfc3339_nanos,
 };
 
+use super::super::export::is_export_node;
 use super::super::tree::listing::{
-    AncestorNode, BoundedDirTracker, ChildSlot, Halt, ListBounds, PendingFileShortcut, WalkResult,
-    child_paths, emit_file_shortcuts, missing_prefix_error, send_item,
+    AncestorNode, BoundedDirTracker, ChildSlot, FolderExports, Halt, ListBounds, ListingOut,
+    PendingFileShortcut, TakenNames, WalkResult, child_paths, missing_prefix_error,
+    resolve_and_emit_file_shortcuts,
 };
 use super::super::tree::{ProbeFileOutcome, ResolvedDriveNode};
 use super::super::{DriveFile, GdriveBackend};
@@ -47,11 +49,6 @@ fn node_child_paths(
     let raw_seg = drive_name_to_segment(&node.raw_name).ok_or_else(empty)?;
     let nfc_seg = drive_name_to_segment(&node.nfc_name).ok_or_else(empty)?;
     Ok((join_raw_seg(dir_raw, &raw_seg), dir_nfc.join(&nfc_seg)?))
-}
-
-/// A listing of the single item `entry`.
-fn single_entry(entry: Entry) -> EntryStream {
-    Box::pin(futures::stream::once(async move { Ok(entry) }))
 }
 
 /// The `StateStore` error of a lookup that found the pinned generation replaced or
@@ -129,6 +126,8 @@ impl PinnedGeneration {
             .await?
             .ok_or_else(|| torn_generation("prefix resolution"))?;
         sort_children(&mut kids);
+        // An exported document gives way to any ordinary item with its name.
+        kids.sort_by_key(is_export_node);
         Ok(kids.into_iter().find(|k| {
             let is_dir_or_dir_sc = k.kind == EntryKind::Directory
                 || decode_shortcut_ref(k).is_some_and(|(tk, _)| tk != ShortcutTargetKind::File);
@@ -245,7 +244,9 @@ impl PrefixResolver<'_> {
                     node if is_last && node.kind == EntryKind::File => {
                         let (raw_path, nfc_path) = node_child_paths(&self.raw, &self.nfc, &node)?;
                         let entry = delta_node_to_entry(node, raw_path, nfc_path);
-                        return Ok(CachedPrefix::Listed(single_entry(entry)));
+                        return Ok(CachedPrefix::Listed(
+                            self.backend.single_entry_listing(entry).await?,
+                        ));
                     }
                     node if node.kind == EntryKind::Symlink => {
                         if let Some(listing) = self.follow_shortcut(node, rest).await? {
@@ -345,7 +346,7 @@ impl PrefixResolver<'_> {
                 raw_path,
                 nfc_path,
             );
-            return Ok(Some(single_entry(entry)));
+            return Ok(Some(self.backend.single_entry_listing(entry).await?));
         }
         if !is_folder {
             return Err(self.missing());
@@ -384,7 +385,7 @@ impl PrefixResolver<'_> {
                 let mut entry = backend.drive_file_to_entry(&target, raw_path, nfc_path);
                 entry.node_id = Some(NodeId(shortcut.file_id));
                 entry.parent_id = shortcut.parent_id.map(NodeId);
-                return Ok(Some(single_entry(entry)));
+                return Ok(Some(self.backend.single_entry_listing(entry).await?));
             }
             kind = ShortcutTargetKind::Folder;
             target_id = target.id;
@@ -411,7 +412,7 @@ impl PrefixResolver<'_> {
             let prefix = self.prefix;
             if resolved.effective_mime() != FOLDER_MIME {
                 let entry = resolved.into_entry(backend, prefix.as_str(), prefix.clone());
-                return Ok(Some(single_entry(entry)));
+                return Ok(Some(self.backend.single_entry_listing(entry).await?));
             }
             return Ok(Some(backend.stream_remote_dir_from_id(
                 resolved.content_id().to_string(),
@@ -458,6 +459,8 @@ struct CachedQueueItem {
     /// be treated as a broken shortcut (skipped as one entry); any other failure
     /// makes the listing incomplete.
     shortcut_entry: Option<Entry>,
+    /// Of a remote folder, carried from page to page.
+    exports: FolderExports,
 }
 
 /// A folder shortcut found in an inventory folder, to descend into once the folder's
@@ -482,6 +485,30 @@ struct CachedDir<'a> {
     /// Folder shortcuts to descend into. Each entry is emitted when the target turns
     /// out to be in the inventory, or deferred to the target's first remote page.
     folder_shortcuts: Vec<FolderShortcut>,
+    taken: TakenNames,
+}
+
+impl CachedDir<'_> {
+    /// Whether `child` is an exported document, or a shortcut to one the inventory holds.
+    fn leads_to_export(&self, child: &DeltaNodeRecord) -> bool {
+        is_export_node(child)
+            || matches!(
+                decode_shortcut_ref(child),
+                Some((ShortcutTargetKind::File, target))
+                    if self.shortcut_targets.get(target).is_some_and(is_export_node)
+            )
+    }
+}
+
+/// The MIME type to remember for the inventory item a shortcut leads to.
+fn cached_target_mime(target: &DeltaNodeRecord) -> &'static str {
+    if target.kind == EntryKind::Directory {
+        FOLDER_MIME
+    } else if is_export_node(target) {
+        EXPORT_MIME
+    } else {
+        "application/octet-stream"
+    }
 }
 
 impl GdriveBackend {
@@ -537,6 +564,7 @@ impl GdriveBackend {
                 source: QueueSource::Local { dir_id },
                 dir: at,
                 shortcut_entry: None,
+                exports: FolderExports::default(),
             },
             CachedPrefix::Listed(listing) => return Ok(listing),
         };
@@ -564,7 +592,7 @@ impl GdriveBackend {
             pinned,
             bounds,
             tracker: BoundedDirTracker::new(0),
-            tx,
+            out: ListingOut::new(self, tx),
         };
         tokio::spawn(walk.run(start));
         Ok(crate::common::rx_to_entry_stream(rx))
@@ -582,28 +610,27 @@ struct CachedWalk {
     bounds: ListBounds,
     actual_root_id: Option<String>,
     tracker: BoundedDirTracker,
-    tx: mpsc::Sender<Result<Entry>>,
+    out: ListingOut,
 }
 
 impl CachedWalk {
     async fn run(mut self, start: CachedQueueItem) {
+        let end = self.walk(start).await;
+        self.out.finish(end).await;
+    }
+
+    async fn walk(&mut self, start: CachedQueueItem) -> WalkResult {
         let mut stack: Vec<CachedQueueItem> = vec![start];
         while let Some(item) = stack.pop() {
-            if self.tx.is_closed() {
-                return;
+            if self.out.tx.is_closed() {
+                return Err(Halt::Stopped);
             }
             let mut discovered: Vec<CachedQueueItem> = Vec::new();
-            let continuation = match self.walk_item(item, &mut discovered).await {
-                Ok(continuation) => continuation,
-                Err(Halt::Stopped) => return,
-                Err(Halt::Fatal(e)) => {
-                    let _ = self.tx.send(Err(e)).await;
-                    return;
-                }
-            };
+            let continuation = self.walk_item(item, &mut discovered).await?;
             stack.extend(continuation);
             stack.extend(discovered.into_iter().rev());
         }
+        Ok(())
     }
 
     /// List one pending step, queueing the folders found below it into `discovered`.
@@ -624,6 +651,7 @@ impl CachedWalk {
                     page_token,
                     item.dir,
                     item.shortcut_entry,
+                    item.exports,
                     discovered,
                 )
                 .await
@@ -638,8 +666,8 @@ impl CachedWalk {
     }
 
     /// List one folder of the pinned generation: emit its children in name order and
-    /// queue its subfolders, then resolve its file shortcuts and queue the targets of its
-    /// folder shortcuts.
+    /// queue its subfolders, then resolve its file shortcuts, list its exported documents,
+    /// and queue the targets of its folder shortcuts.
     async fn walk_cached_dir(
         &mut self,
         dir_id: &str,
@@ -653,19 +681,24 @@ impl CachedWalk {
             shortcut_targets: self.batch_shortcut_targets(&children).await?,
             file_shortcuts: Vec::new(),
             folder_shortcuts: Vec::new(),
+            taken: TakenNames::default(),
         };
 
-        for child in children {
-            if self.tx.is_closed() {
+        // Exported documents come last: they give way to ordinary items.
+        let (exports, ordinary): (Vec<_>, Vec<_>) =
+            children.into_iter().partition(|c| dir.leads_to_export(c));
+        for child in ordinary {
+            if self.out.tx.is_closed() {
                 return Err(Halt::Stopped);
             }
             let paths = node_child_paths(&at.raw, &at.nfc, &child);
-            let Some(slot) = ChildSlot::place(paths, &self.bounds, &self.tx).await? else {
+            let Some(slot) = ChildSlot::place(paths, &self.bounds, &mut self.out).await? else {
                 continue;
             };
             let Some((kind, target_id)) =
                 decode_shortcut_ref(&child).map(|(k, t)| (k, t.to_string()))
             else {
+                dir.taken.take(&self.backend, &slot.nfc);
                 self.visit_cached_node(&dir, child, slot, discovered)
                     .await?;
                 continue;
@@ -686,7 +719,33 @@ impl CachedWalk {
             }
         }
 
-        emit_file_shortcuts(&self.backend, dir.file_shortcuts, &self.tx).await?;
+        let file_shortcuts = std::mem::take(&mut dir.file_shortcuts);
+        resolve_and_emit_file_shortcuts(
+            &self.backend,
+            file_shortcuts,
+            &mut dir.taken,
+            &mut self.out,
+        )
+        .await?;
+        for child in exports {
+            let paths = node_child_paths(&at.raw, &at.nfc, &child);
+            let Some(slot) = ChildSlot::place(paths, &self.bounds, &mut self.out).await? else {
+                continue;
+            };
+            if dir.taken.hides_export(&slot.nfc) {
+                continue;
+            }
+            match decode_shortcut_ref(&child).map(|(_, t)| t.to_string()) {
+                Some(target_id) => {
+                    self.visit_file_shortcut(&mut dir, child, target_id, slot)
+                        .await?;
+                }
+                None => {
+                    self.visit_cached_node(&dir, child, slot, discovered)
+                        .await?;
+                }
+            }
+        }
         self.queue_folder_shortcuts(at, dir.folder_shortcuts, discovered)
             .await
     }
@@ -727,14 +786,8 @@ impl CachedWalk {
             if self.bounds.prunes(&slot.nfc) {
                 return Ok(());
             }
-        } else {
-            if child
-                .md5
-                .as_deref()
-                .is_none_or(|s| !s.starts_with("export:"))
-            {
-                self.backend.record_regular_file(&child.file_id);
-            }
+        } else if !is_export_node(&child) {
+            self.backend.record_regular_file(&child.file_id);
         }
         let next_id = if is_dir && slot.can_descend && self.may_enter(dir.at, &child.file_id) {
             Some(child.file_id.clone())
@@ -742,7 +795,7 @@ impl CachedWalk {
             None
         };
         let entry = delta_node_to_entry(child, &slot.raw, slot.nfc.clone());
-        send_item(&self.tx, Ok(entry)).await?;
+        self.out.item(Ok(entry)).await?;
         if let Some(fid) = next_id {
             discovered.push(CachedQueueItem {
                 dir: WalkDir {
@@ -752,6 +805,7 @@ impl CachedWalk {
                 },
                 source: QueueSource::Local { dir_id: fid },
                 shortcut_entry: None,
+                exports: FolderExports::default(),
             });
         }
         Ok(())
@@ -760,14 +814,14 @@ impl CachedWalk {
     /// Defer the directory `entry` of a folder shortcut to `target_id` until the folder's
     /// plain children were listed; past the depth limit, emit it now.
     async fn descend_or_emit(
-        &self,
+        &mut self,
         dir: &mut CachedDir<'_>,
         slot: ChildSlot,
         entry: Entry,
         target_id: String,
     ) -> WalkResult {
         if !slot.can_descend {
-            return send_item(&self.tx, Ok(entry)).await;
+            return self.out.item(Ok(entry)).await;
         }
         dir.folder_shortcuts.push(FolderShortcut {
             entry,
@@ -815,7 +869,7 @@ impl CachedWalk {
     /// List a file shortcut stored in the inventory: from its target's record when the
     /// inventory holds the target, otherwise later, in the folder's remote batch.
     async fn visit_file_shortcut(
-        &self,
+        &mut self,
         dir: &mut CachedDir<'_>,
         child: DeltaNodeRecord,
         target_id: String,
@@ -840,15 +894,8 @@ impl CachedWalk {
             return Ok(());
         }
         let target_is_dir = target.kind == EntryKind::Directory;
-        self.backend.record_shortcut_target(
-            &child.file_id,
-            &target_id,
-            if target_is_dir {
-                FOLDER_MIME
-            } else {
-                "application/octet-stream"
-            },
-        );
+        self.backend
+            .record_shortcut_target(&child.file_id, &target_id, cached_target_mime(target));
         let entry = shortcut_target_to_entry(
             &child.file_id,
             child.parent_id.as_deref(),
@@ -858,7 +905,10 @@ impl CachedWalk {
             slot.raw,
             slot.nfc,
         );
-        send_item(&self.tx, Ok(entry)).await
+        if !is_export_node(target) {
+            dir.taken.take(&self.backend, &entry.nfc_path);
+        }
+        self.out.item(Ok(entry)).await
     }
 
     /// List a shortcut to a shortcut stored in the inventory, by following the chain to
@@ -903,11 +953,7 @@ impl CachedWalk {
                 self.backend.record_shortcut_target(
                     &child.file_id,
                     &target.file_id,
-                    if target_is_dir {
-                        FOLDER_MIME
-                    } else {
-                        "application/octet-stream"
-                    },
+                    cached_target_mime(&target),
                 );
                 if target_is_dir
                     && (self.bounds.prunes(&slot.nfc) || !self.may_enter(dir.at, &target.file_id))
@@ -926,7 +972,7 @@ impl CachedWalk {
                 if target_is_dir {
                     return self.descend_or_emit(dir, slot, entry, target.file_id).await;
                 }
-                send_item(&self.tx, Ok(entry)).await
+                self.out.item(Ok(entry)).await
             }
             ChainEnd::External { id, hops, .. } => {
                 let Some(target) = self.probe_external_target(&id).await? else {
@@ -949,7 +995,7 @@ impl CachedWalk {
                 if target_is_dir {
                     return self.descend_or_emit(dir, slot, entry, target.id).await;
                 }
-                send_item(&self.tx, Ok(entry)).await
+                self.out.item(Ok(entry)).await
             }
         }
     }
@@ -980,7 +1026,7 @@ impl CachedWalk {
     /// the inventory is walked from it (and the shortcut's entry emitted now), any other
     /// from Drive (the entry waits for its first page).
     async fn queue_folder_shortcuts(
-        &self,
+        &mut self,
         at: &WalkDir,
         folder_shortcuts: Vec<FolderShortcut>,
         discovered: &mut Vec<CachedQueueItem>,
@@ -992,7 +1038,7 @@ impl CachedWalk {
                 .await?;
             let ancestors = AncestorNode::push(&at.ancestors, sc.target_id.as_str());
             let (source, shortcut_entry) = if in_corpus {
-                send_item(&self.tx, Ok(sc.entry)).await?;
+                self.out.item(Ok(sc.entry)).await?;
                 (
                     QueueSource::Local {
                         dir_id: sc.target_id,
@@ -1016,6 +1062,7 @@ impl CachedWalk {
                     ancestors,
                 },
                 shortcut_entry,
+                exports: FolderExports::default(),
             });
         }
         Ok(())
@@ -1029,6 +1076,7 @@ impl CachedWalk {
         page_token: Option<String>,
         at: WalkDir,
         shortcut_entry: Option<Entry>,
+        mut exports: FolderExports,
         discovered: &mut Vec<CachedQueueItem>,
     ) -> WalkResult<Option<CachedQueueItem>> {
         let page = match self
@@ -1058,7 +1106,7 @@ impl CachedWalk {
             .into());
         }
         if let Some(entry) = shortcut_entry {
-            send_item(&self.tx, Ok(entry)).await?;
+            self.out.item(Ok(entry)).await?;
         }
 
         let mut file_shortcuts: Vec<PendingFileShortcut> = Vec::new();
@@ -1069,7 +1117,10 @@ impl CachedWalk {
                 continue;
             }
             let paths = child_paths(&at.raw, &at.nfc, &file.name, &file.id);
-            let Some(slot) = ChildSlot::place(paths, &self.bounds, &self.tx).await? else {
+            let Some(slot) = ChildSlot::place(paths, &self.bounds, &mut self.out).await? else {
+                continue;
+            };
+            let Some((file, slot)) = exports.hold(file, slot) else {
                 continue;
             };
             if file.mime_type == SHORTCUT_MIME {
@@ -1083,11 +1134,43 @@ impl CachedWalk {
                 )
                 .await?;
             } else {
+                exports.taken.take(&self.backend, &slot.nfc);
                 self.visit_remote_item(&at, file, slot, discovered).await?;
             }
         }
 
-        emit_file_shortcuts(&self.backend, file_shortcuts, &self.tx).await?;
+        resolve_and_emit_file_shortcuts(
+            &self.backend,
+            file_shortcuts,
+            &mut exports.taken,
+            &mut self.out,
+        )
+        .await?;
+        if page.next_page_token.is_none() {
+            let mut shortcuts = Vec::new();
+            for (file, slot) in exports.release() {
+                if file.mime_type == SHORTCUT_MIME {
+                    self.visit_remote_shortcut(
+                        &dir_id,
+                        &at,
+                        file,
+                        slot,
+                        &mut shortcuts,
+                        discovered,
+                    )
+                    .await?;
+                } else {
+                    self.visit_remote_item(&at, file, slot, discovered).await?;
+                }
+            }
+            resolve_and_emit_file_shortcuts(
+                &self.backend,
+                shortcuts,
+                &mut exports.taken,
+                &mut self.out,
+            )
+            .await?;
+        }
         Ok(page.next_page_token.map(|next_tok| CachedQueueItem {
             source: QueueSource::Remote {
                 dir_id,
@@ -1095,6 +1178,7 @@ impl CachedWalk {
             },
             dir: at,
             shortcut_entry: None,
+            exports,
         }))
     }
 
@@ -1102,7 +1186,7 @@ impl CachedWalk {
     /// directory `entry` is emitted with the folder's first page; past the depth limit,
     /// emit the entry now.
     async fn descend_remote_or_emit(
-        &self,
+        &mut self,
         at: &WalkDir,
         slot: ChildSlot,
         entry: Entry,
@@ -1110,7 +1194,7 @@ impl CachedWalk {
         discovered: &mut Vec<CachedQueueItem>,
     ) -> WalkResult {
         if !slot.can_descend {
-            return send_item(&self.tx, Ok(entry)).await;
+            return self.out.item(Ok(entry)).await;
         }
         discovered.push(CachedQueueItem {
             dir: WalkDir {
@@ -1123,6 +1207,7 @@ impl CachedWalk {
                 page_token: None,
             },
             shortcut_entry: Some(entry),
+            exports: FolderExports::default(),
         });
         Ok(())
     }
@@ -1186,7 +1271,7 @@ impl CachedWalk {
                     .descend_remote_or_emit(at, slot, entry, target_id, discovered)
                     .await;
             }
-            return send_item(&self.tx, Ok(entry)).await;
+            return self.out.item(Ok(entry)).await;
         }
         if !is_exportable_workspace_doc(&sd.target_mime_type) {
             file_shortcuts.push(PendingFileShortcut {
@@ -1218,7 +1303,7 @@ impl CachedWalk {
         let entry = self
             .backend
             .drive_file_to_entry(&file, &slot.raw, slot.nfc.clone());
-        send_item(&self.tx, Ok(entry)).await?;
+        self.out.item(Ok(entry)).await?;
         if descend {
             discovered.push(CachedQueueItem {
                 dir: WalkDir {
@@ -1231,6 +1316,7 @@ impl CachedWalk {
                     page_token: None,
                 },
                 shortcut_entry: None,
+                exports: FolderExports::default(),
             });
         }
         Ok(())

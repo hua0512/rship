@@ -42,10 +42,10 @@ use crate::common::http::{
 use crate::common::{BoundedIdSet, lock_unpoisoned};
 use crate::gdrive::auth::AuthProvider;
 use crate::gdrive::backend::dir_cache::{IndexedDirLru, L0_DIR_CACHE_CAPACITY};
-use crate::gdrive::changes::InMemoryGdriveStore;
+use crate::gdrive::changes::{InMemoryGdriveStore, stored_checksum};
 use crate::gdrive::config::{GDRIVE_CHUNK_ALIGN_BYTES, GdriveConfig};
 use crate::gdrive::error::{classify_gdrive_error, classify_gdrive_upload_error};
-use crate::gdrive::query::{FOLDER_MIME, SHORTCUT_MIME};
+use crate::gdrive::query::{EXPORT_MIME, FOLDER_MIME, SHORTCUT_MIME};
 
 pub(super) const MAX_ANCESTOR_HOPS: usize = 64;
 const MAX_MKDIR_LOCKS_SOFT_CAP: usize = 1024;
@@ -100,13 +100,8 @@ impl<'de> Deserialize<'de> for DriveFile {
 
 impl DriveFile {
     pub(crate) fn checksum_for(&self, kind: HashKind) -> Option<Checksum> {
-        if let Some(tag) = self
-            .md5_checksum
-            .as_deref()
-            .filter(|s| s.starts_with("export:"))
-        {
-            let c = crate::gdrive::changes::stored_checksum(tag);
-            return (c.kind == kind).then_some(c);
+        if self.mime_type == EXPORT_MIME {
+            return stored_checksum(self.md5_checksum.as_deref()?).filter(|c| c.kind == kind);
         }
         let raw = match kind {
             HashKind::Md5 => self.md5_checksum.as_deref(),
@@ -191,8 +186,6 @@ struct RawDriveChange {
     file: Option<DriveFile>,
 }
 
-/// A change to one file, folder or shortcut.
-#[derive(Debug)]
 /// The node a [`GdriveBackend::control_create_with_id`] request creates: a reconcile
 /// accepts an existing node under the pre-generated id only if it matches.
 pub(super) struct ExpectedNode<'a> {
@@ -204,6 +197,8 @@ pub(super) struct ExpectedNode<'a> {
     pub folder: bool,
 }
 
+/// A change to one file, folder or shortcut.
+#[derive(Debug)]
 struct DriveChange {
     file_id: String,
     removed: bool,
@@ -272,6 +267,10 @@ struct GdriveInner {
     /// FIFO-bounded in-memory set of file IDs positively observed as regular non-shortcut
     /// files in this process (avoids extra L1 IPCs and `files.get` RPCs in cold/sparse modes).
     known_regular_files: StdMutex<BoundedIdSet>,
+    /// Exports of native documents made by this process.
+    exports: export::ExportStore,
+    /// The extensions native documents are listed with.
+    export_extensions: Vec<&'static str>,
     /// In-process negative cache recording a persisted change token that already triggered
     /// `NeedsLive(TokenExpired | MemCapExceeded | MaxPagesExceeded)` while `allow_rebuild=false`,
     /// so repeat `ls`/`copy` runs stream live immediately without re-fetching 10-21 wasted pages
@@ -321,6 +320,8 @@ impl GdriveBackend {
 
         Self {
             inner: Arc::new(GdriveInner {
+                export_extensions: export::configured_extensions(&cfg.export_formats),
+                exports: export::ExportStore::default(),
                 cfg,
                 transport,
                 auth,
@@ -405,7 +406,22 @@ impl GdriveBackend {
             .with_write_permit(is_write)
     }
 
+    /// The inventory scope. Native documents listed as exports are part of the view, so the
+    /// export settings are part of its key.
     pub fn scope(&self) -> DeltaScope {
+        let mut scope = self.view_scope();
+        if !self.inner.cfg.skip_gdocs {
+            scope.view_flags = format!(
+                "{}|exports={}",
+                scope.view_flags, self.inner.cfg.export_formats
+            );
+        }
+        scope
+    }
+
+    /// The scope without the export settings, for the folder-creation locks: every process
+    /// that may create the same folder must take the same lock, however it lists documents.
+    fn view_scope(&self) -> DeltaScope {
         let view_flags = match (self.inner.cfg.shared_with_me, self.inner.cfg.trashed_only) {
             (false, false) => String::new(),
             (true, false) => "shared_with_me".to_string(),
@@ -417,11 +433,7 @@ impl GdriveBackend {
             principal: self.inner.auth.principal().to_string(),
             corpus_id: self.inner.cfg.corpus_id().to_string(),
             root_id: self.inner.cfg.effective_root_id().to_string(),
-            view_flags: if self.inner.cfg.skip_gdocs {
-                view_flags
-            } else {
-                format!("{view_flags}|exports={}", self.inner.cfg.export_formats)
-            },
+            view_flags,
         }
     }
 
@@ -468,11 +480,10 @@ impl GdriveBackend {
     /// intra-process workers from serially taking and dropping OS file locks).
     pub(super) async fn acquire_mkdir_cross_lock(
         &self,
-        scope: &DeltaScope,
         prefix: &str,
     ) -> Result<Option<InventoryLockGuard>> {
         let purpose = format!("mkdir:{prefix}");
-        self.acquire_scope_lock_with_notice(scope, &purpose)
+        self.acquire_scope_lock_with_notice(&self.view_scope(), &purpose)
             .await
             .map_err(|e| {
                 if e.is_lock_busy() {
@@ -1095,6 +1106,19 @@ impl StorageBackend for GdriveBackend {
 
     async fn stat(&self, path: &BackendPath) -> Result<Option<Entry>> {
         self.stat_impl(path).await
+    }
+
+    /// Native documents are only listed as exports; nothing can be written back to one.
+    fn entry_is_read_only(&self, entry: &Entry) -> bool {
+        export::export_tag(entry).is_some()
+    }
+
+    async fn refresh_source_entry(
+        &self,
+        entry: &Entry,
+        _path: &BackendPath,
+    ) -> Result<Option<Entry>> {
+        self.refresh_export(entry).await
     }
 
     async fn list_stream(&self, prefix: &RelPath, recursive: bool) -> Result<EntryStream> {

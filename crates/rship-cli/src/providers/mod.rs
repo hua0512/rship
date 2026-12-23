@@ -364,7 +364,31 @@ pub(super) fn resolve_remote_name(
     }
 }
 
+/// Refuse command-line values the backend can't use, before any prompt, login or saved
+/// secret. `flags` is a config of the remote's kind that holds only values from flags.
+pub(super) fn reject_unusable_flags(mut flags: RemoteConfig) -> Result<()> {
+    let refused = flags
+        .fit_to_backend_limits()
+        .iter()
+        .map(|c| {
+            format!(
+                "`--{}` {}, not {}",
+                c.key.replace('_', "-"),
+                c.rule,
+                c.given
+            )
+        })
+        .collect::<Vec<_>>();
+    if refused.is_empty() {
+        Ok(())
+    } else {
+        Err(config_err(refused.join("; ")))
+    }
+}
+
 /// Persist `new_cfg` under `remote`:
+/// 0. Refuses settings the backend can't use. Saved ones were corrected when the wizard
+///    began, so these come from flags.
 /// 1. Cleans up superseded keyring entries & sidecar files if replacing a remote of a *different*
 ///    provider kind (preventing orphaned credentials).
 /// 2. In interactive mode (when prompted), offers OS Keyring migration **in memory BEFORE**
@@ -376,6 +400,7 @@ pub(super) fn persist_remote(
     did_prompt: bool,
     ctx: &mut AuthContext<'_>,
 ) -> Result<()> {
+    reject_unusable_flags(new_cfg.clone())?;
     if let Some(prev) = ctx.app_cfg.remotes.get(remote)
         && prev.kind_str() != new_cfg.kind_str()
     {

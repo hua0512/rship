@@ -66,10 +66,15 @@ Avoid `--key <VALUE>` and `--sas-url <VALUE>` on the command line: the values en
 | `--access-tier` | Default | `Hot`, `Cool`, `Cold`, or `Archive` |
 | `--use-emulator` | `false` | Configure standard Azurite `devstoreaccount1` at `127.0.0.1:10000` |
 | `--anonymous` | `false` | Access public containers without credentials |
+| `--chunk-size` | `8388608` | **Minimum** block size in bytes, 256 KiB to 4000 MiB. Uploads use blocks of at least `16 MiB`, `64 MiB` for files from 1 GiB and `128 MiB` from 32 GiB, so smaller values only affect block copies |
+| `--copy-cutoff` | `8388608` | With a SAS, blobs of at least this many bytes are copied block by block within an account |
+| `--copy-concurrency` | `4` | Block copies to run at once, `1` to `32` |
+
+The last three are saved in `config.toml` as `chunk_size`, `copy_cutoff` and `copy_concurrency`. For an exact upload block size, pass `--chunk-size` to `copy`, `sync` or `move`.
 
 ## Protocol Internals
 
-- **Parallel Block Blob resume**: Objects `<= 16 MiB` upload in a single `PutBlob`; larger blobs upload parallel `8 MiB` blocks (`256 KiB` min to `100 MiB` max per block, up to `50,000` blocks per blob). After interruption, `GetBlockList` inspects uncommitted blocks and skips already-uploaded parts before calling `PutBlockList`.
+- **Parallel Block Blob resume**: Objects `<= 16 MiB` upload in a single `PutBlob`; larger blobs upload in parallel blocks of at least `16 MiB` (see `--chunk-size` above), up to `50,000` blocks per blob. After interruption, `GetBlockList` inspects uncommitted blocks and skips already-uploaded parts before calling `PutBlockList`.
 - **Integrity & server-side copy**: Validates `Content-MD5` end-to-end and uses `x-ms-copy-source` for server-side intra-account copies.
 - **Range reads**: Full HTTP `Range` support for `rship cat` and seekable encrypted vaults (`crypt` over `azureblob`). Every ranged reply must carry a `Content-Range` naming exactly the requested bytes, and a read pinned to a version (`If-Match`) that gets `412` or `404` fails as "source changed".
 

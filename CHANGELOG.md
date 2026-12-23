@@ -2,12 +2,83 @@
 
 All notable changes to `rship` are documented in this file.
 
-## [Unreleased]
+## [0.1.4] - 2026-12-23
+
+This release fixes bugs introduced in 0.1.3. Some of them could make `sync` delete good files, so upgrade from 0.1.3 before your next `sync`. The provider fixes were tested against mock servers that now follow the providers' documentation more closely, not against live accounts.
+
+### Upgrade notes
+
+- If you imported remotes from rclone with 0.1.3 and your `rclone.conf` has sizes without a suffix (`chunk_size = 8192`), import them again with `rship config import-rclone --overwrite`. 0.1.3 saved such sizes 1,024 times too small, which rship cannot detect afterwards.
 
 ### Changed
 
 - **Faster MD5 and SHA-1.** The CLI now hashes with AWS-LC's assembly code: `hashsum md5` and `hashsum sha1`, local files compared by MD5 or SHA-1, the MD5 checks on S3, Google Drive, WebDAV, GCS and Azure Blob transfers, and the SHA-1 checks on WebDAV transfers. On x86-64, `hashsum` of a 1 GiB file takes 1.64 s instead of 2.22 s for MD5 and 0.74 s instead of 3.62 s for SHA-1.
 - **SDK:** the new `aws-lc` feature of `rship` and `rship-backends` turns on the AWS-LC hashing. It is off by default, so the default local-only SDK stays pure Rust and needs no C compiler; without it MD5 and SHA-1 come from the RustCrypto `md-5` and `sha1` crates, replacing rship's own implementations.
+- **SDK:** `StorageBackend` has new methods with defaults: `stores_directories`, `entry_is_read_only` and `refresh_source_entry`. A listing can report one item it cannot list with `Error::for_item`. `rclone_ini::parse_rclone_size` and `parse_rclone_duration` replace `RcloneSection::get_size` and `get_millis`, which were new in 0.1.3 and misread some values.
+- Updated dependencies. `russh` 0.67 fixes two security problems of SSH clients (GHSA-2g9f-8rqf-xc75 and GHSA-m769-ww2m-fh88): how they treat a host key that changes when a connection renews its keys, and channels that the server opens.
+- rship warns when a one-letter name such as `m:backup` is used like a remote. It is a local path, because `m:` could be a Windows drive, so remote names need at least two characters.
+
+### Fixed
+
+#### Sync, copy and move
+
+- `sync` no longer deletes a file that still exists on the source because the two stores write or sort its name differently. This happened from GCS to S3 with names that contain a line break, such as the macOS file `Icon␍` beside `Icon.png`, and with a few Unicode characters such as the Kelvin sign.
+- More than 65,536 names that two stores write differently, such as keys with backslashes, no longer make the remaining files conflicts, also in `bisync`.
+- `move` reports a file that is hard-linked to its destination and goes on, instead of stopping the whole run.
+- An item that cannot be listed, such as a Google document that is too large to export, no longer stops a command. `sync`, `copy`, `move` and `bisync` handle everything else, keep the item's counterpart on the other side and report an error. `ls`, `tree`, `size`, `hashsum`, `check`, `dedupe`, `delete` and `purge` do the same, and `purge` keeps the directories that hold such an item.
+- `sync`, `copy` and `bisync` count and report only directories that were really created or deleted on stores that do not keep directories.
+- A program that uses the SDK and starts other programs could get "another rship process already holds exclusive lock" for a lock that had just been released.
+
+#### Google Drive
+
+- A document that cannot be exported no longer hides its folder, which could make `sync` delete the folder's copies, or stops listings, uploads and the change feed. It is reported by name.
+- `sync` into a folder with native documents keeps them without reporting a conflict on every run.
+- A file such as `Report.docx` syncs again when a document `Report` is beside it. The export is left out with a warning.
+- Uploading over a shortcut to a document is refused before anything is written, instead of leaving a duplicate.
+- Unchanged documents are not exported again while the inventory is in use, at most four are exported at once, and they copy correctly when Google returns different bytes for each export.
+- Exports read in several ranges contain the right bytes, and documents are no longer copied on the server as native documents.
+- Two files with the same name no longer make lookups fail when the name ends in an export extension.
+- Processes with different export settings, or running 0.1.2, share the folder-creation lock again.
+
+#### S3, Google Cloud Storage and Azure Blob
+
+- S3: listings keep leading and trailing spaces in page markers and continuation tokens. With version 1 listings, a page that ended on a name starting with a space skipped the keys after it, which `sync` could then delete.
+- S3: directory markers work on providers without conditional requests, such as Backblaze B2, and marker writes that collide are retried.
+- S3 and GCS: uploads write each parent directory marker once instead of on every upload, and no longer fail when a parent marker cannot be written.
+- Azure: server-side copies and renames of 8 MiB or more work again with account keys. A copy from a container that the SAS does not cover is streamed instead of failing.
+- Azure: large server-side copies keep HTTP properties, Content-MD5 and user metadata.
+- Azure: empty directories on accounts with hierarchical namespace are deleted, never recursively.
+- S3 and Azure: `stat` and other metadata checks work on objects stored with `Content-Encoding: gzip`.
+- S3: files stored with `Content-Encoding: gzip` download as they are stored from the S3 endpoint of Google Cloud Storage, which unpacks them otherwise, and from Cloudflare R2.
+- S3: metadata checks work again on text and other compressible files on Cloudflare R2, which leaves out the size of such a file when the client accepts gzip.
+
+#### Dropbox and OneDrive
+
+- Dropbox batch uploads, the default for remotes imported from rclone, no longer report files as failed after Dropbox stored them. Uploading into a folder whose name differs only in case no longer deletes the uploaded file.
+- When Dropbox is busy or a reply is lost, rship repeats only the batch commit instead of uploading the file again. Errors name the reason, and a full account is reported as such.
+- OneDrive: a folder is no longer deleted when Graph returns an empty first page of a longer listing, and deleting a folder that is not empty reports that again instead of a decoding error.
+- OneDrive: server-side copies accept item and drive IDs that differ only in case, and wait briefly for a late hash before verifying the copy.
+
+#### SFTP, WebDAV and local files
+
+- SFTP: checksum commands work with OpenSSH servers, any login shell and many files at once. Their time limit grows with the file size. This was tested against a real OpenSSH server.
+- SFTP: hard-link copies fall back to a normal copy when the server refuses the link, and recreate a parent directory that was removed.
+- WebDAV: `mkdir` no longer sends a request for every known parent directory, and still recreates parents removed by other programs.
+- WebDAV: property values that a server sends without a status are accepted.
+- Windows: existing files with reserved names such as `aux.c` can be read, updated and deleted in place. Updating one no longer creates a second file. If both spellings exist, rship reports a conflict for that name and leaves both files alone. This was tested with the Windows name rules on Linux, not on Windows.
+
+#### Configuration and rclone import
+
+- `rship config import-rclone` reads sizes and durations as rclone does: a bare number is KiB, and decimals, `off` and `1m30s` work.
+- One bad value no longer stops an import. rship names the remote and the setting, then uses the default.
+- Values rship cannot use, such as `list_chunk = 5000` or a 1 MiB Dropbox `chunk_size`, are adjusted with a warning, also in remotes that 0.1.3 already saved. `rship auth` refuses such values before saving anything.
+- The import warns about `sharepoint-ntlm`, unsupported Drive export formats, and SFTP `path_override` or `shell_type`. SFTP checksums stay off for those SFTP remotes.
+- Changing the provider of an S3 remote with `rship auth s3` applies the new provider's addressing and listing defaults.
+- The new Drive, Dropbox and GCS setting flags no longer start the full setup wizard.
+
+### Security
+
+- Debug output hides SSE-C keys and other secrets from `rclone.conf`.
 
 ## [0.1.3] - 2026-12-15
 
@@ -15,7 +86,7 @@ This release protects files during moves, renames and directory cleanup. It also
 
 ### Upgrade notes
 
-- Google Drive inventory caches upgrade to schema v4 on first use. Older versions cannot open upgraded shards. If the current snapshot lists any zero-byte regular file, rship rebuilds the snapshot once because older versions also recorded unknown sizes as zero. The upgrade leaves remote files, the journal and sync baselines untouched.
+- Google Drive inventory caches upgrade to schema v4 on first use. Older versions cannot open upgraded shards. If the current snapshot lists any zero-byte regular file, rship rebuilds the snapshot once because older versions also recorded unknown sizes as zero. Unless `skip_gdocs = true`, the first run also builds a new inventory with one full listing, because native documents are now part of it. The upgrade leaves remote files, the journal and sync baselines untouched.
 - Google Drive can now list native documents as read-only exports. Set `skip_gdocs = true` to keep them out of transfers. Preview syncs with `--dry-run` before applying changes.
 - New S3 and GCS configurations and rclone imports use virtual directories by default. Set `directory_markers = true` to persist empty directories. Existing native configurations without this setting keep marker support.
 - Check a dry run if you have names containing trailing spaces or dots, fullwidth punctuation, or the escape characters U+201B and U+2400. SFTP preserves whitespace at both ends of a configured root. Check the root before syncing if you previously relied on trimming.
@@ -23,7 +94,7 @@ This release protects files during moves, renames and directory cleanup. It also
 ### Added
 
 - S3 listing profiles, requester-pays support, Azure Blob block copies and Dropbox upload batching.
-- Configurable Google Drive export formats, WebDAV chunk sizes and optional SFTP checksum commands and hard links. Hard links share file contents with the source.
+- Configurable Google Drive export formats, WebDAV chunk sizes and optional SFTP checksum commands and hard links. Checksum commands are off for new remotes and on for remotes imported from rclone. Hard links share file contents with the source.
 
 ### Fixed
 

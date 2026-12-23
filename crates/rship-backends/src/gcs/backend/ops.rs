@@ -372,19 +372,70 @@ impl GcsBackend {
         })
     }
 
+    fn dir_marker_key(&self, path: &RelPath) -> String {
+        format!(
+            "{}/",
+            self.inner.cfg.full_key(path.as_str()).trim_end_matches('/')
+        )
+    }
+
+    /// Create the marker of `path`. A nonempty object at its key is an error; it is never
+    /// overwritten.
     pub(super) async fn mkdir_impl(&self, path: &RelPath) -> Result<()> {
         if path.is_root() || !self.inner.cfg.directory_markers {
             return Ok(());
         }
-        let marker_key = format!(
-            "{}/",
-            self.inner.cfg.full_key(path.as_str()).trim_end_matches('/')
-        );
+        let marker_key = self.dir_marker_key(path);
+        for _ in 0..3 {
+            if self.put_dir_marker(&marker_key).await? {
+                self.inner.settled_markers.insert(marker_key);
+                return Ok(());
+            }
+            match self.get_object_meta(&marker_key).await? {
+                Some(obj) if obj.size.as_deref() == Some("0") => {
+                    self.inner.settled_markers.insert(marker_key);
+                    return Ok(());
+                }
+                Some(_) => {
+                    return Err(Error::precondition_failed(format!(
+                        "GCS object `{marker_key}` contains data and cannot become a directory marker"
+                    )));
+                }
+                // Deleted since the write found it: write it again.
+                None => {}
+            }
+        }
+        Err(Error::conflict(format!(
+            "GCS directory marker `{marker_key}` keeps being deleted by another writer"
+        )))
+    }
+
+    /// Create the missing markers above `path` for an upload to it.
+    ///
+    /// An object can be stored without them, so a marker that cannot be written (for example
+    /// because the credentials only cover a deeper prefix) does not fail the upload.
+    pub(super) async fn ensure_parent_markers(&self, path: &RelPath) {
+        if !self.inner.cfg.directory_markers {
+            return;
+        }
+        let mut current = path.parent();
+        while let Some(dir) = current.filter(|p| !p.is_root()) {
+            let marker_key = self.dir_marker_key(&dir);
+            if !self.inner.settled_markers.contains(&marker_key) {
+                let attempt = self.put_dir_marker(&marker_key).await;
+                self.inner.settled_markers.record(marker_key, attempt);
+            }
+            current = dir.parent();
+        }
+    }
+
+    /// Store an empty marker at `marker_key`; `Ok(false)` when an object is already there.
+    async fn put_dir_marker(&self, marker_key: &str) -> Result<bool> {
         let mut url = self.bucket_upload_url()?;
         {
             let mut qp = url.query_pairs_mut();
             qp.append_pair("uploadType", "media");
-            qp.append_pair("name", &marker_key);
+            qp.append_pair("name", marker_key);
             qp.append_pair("ifGenerationMatch", "0");
             self.append_user_project_pair(&mut qp);
         }
@@ -404,37 +455,29 @@ impl GcsBackend {
             )
             .await;
         match result {
-            Err(e) if e.kind == ErrorKind::PreconditionFailed => {
-                if self
-                    .get_object_meta(&marker_key)
-                    .await?
-                    .is_some_and(|obj| obj.size.as_deref() == Some("0"))
-                {
-                    Ok(())
-                } else {
-                    Err(e)
-                }
-            }
-            other => other.map(|_| ()),
+            Ok(_) => Ok(true),
+            Err(e) if e.kind == ErrorKind::PreconditionFailed => Ok(false),
+            Err(e) => Err(e),
         }
     }
 
-    pub(super) async fn delete_impl(&self, path: &BackendPath) -> Result<()> {
+    /// Delete one path; `Ok(false)` when it is a directory and nothing had to be deleted.
+    pub(super) async fn delete_impl(&self, path: &BackendPath) -> Result<bool> {
         if path.nfc_path.is_root() {
-            return Ok(());
+            return Ok(true);
         }
         let full_key = self.inner.cfg.full_key(path.raw_path());
         let marker = format!("{}/", full_key.trim_end_matches('/'));
         match path.kind {
             Some(EntryKind::Directory) => self.delete_empty_dir(path, &marker).await,
-            Some(EntryKind::File) => self
-                .delete_object("GCS delete", &full_key, None)
-                .await
-                .map(|_| ()),
+            Some(EntryKind::File) => {
+                self.delete_object("GCS delete", &full_key, None).await?;
+                Ok(true)
+            }
             _ => {
                 // Unknown kind: the object `full_key` if it exists, else the directory.
                 if self.delete_object("GCS delete", &full_key, None).await? {
-                    return Ok(());
+                    return Ok(true);
                 }
                 self.delete_empty_dir(path, &marker).await
             }
@@ -453,7 +496,7 @@ impl GcsBackend {
             url.query_pairs_mut()
                 .append_pair("ifGenerationMatch", generation);
         }
-        let (status, _, _) = self
+        let result = self
             .control_request(
                 context,
                 Method::DELETE,
@@ -462,18 +505,26 @@ impl GcsBackend {
                 None,
                 true,
             )
-            .await?;
+            .await;
+        // The object may be gone: an upload below it must write the marker again.
+        if self.inner.cfg.directory_markers && full_key.ends_with('/') {
+            self.inner.settled_markers.remove(&full_key.to_string());
+        }
+        let (status, _, _) = result?;
         Ok(status != StatusCode::NOT_FOUND)
     }
 
     /// Delete the directory marker `marker` (`"<dir>/"`) only when no other object lives
     /// under it: `delete` is never recursive (contract C2). Raw object names count,
     /// including ones the listing cannot represent as paths.
-    async fn delete_empty_dir(&self, path: &BackendPath, marker: &str) -> Result<()> {
+    ///
+    /// `Ok(false)` when nothing was deleted: there is no marker, or markers are turned off
+    /// and an existing one is left alone.
+    async fn delete_empty_dir(&self, path: &BackendPath, marker: &str) -> Result<bool> {
         let page = match self.list_objects_page(marker, None, 2, None, None).await {
             Ok(page) => page,
             // No bucket: there is nothing to delete.
-            Err(e) if e.kind == ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind == ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e),
         };
         if !page.prefixes.is_empty()
@@ -486,7 +537,7 @@ impl GcsBackend {
             )));
         }
         let Some(obj) = page.items.first() else {
-            return Ok(());
+            return Ok(false);
         };
         if obj.parsed_size()? != 0 {
             return Err(Error::directory_not_empty(format!(
@@ -494,7 +545,7 @@ impl GcsBackend {
             )));
         }
         if !self.inner.cfg.directory_markers {
-            return Ok(());
+            return Ok(false);
         }
         let generation = obj
             .generation
@@ -502,8 +553,8 @@ impl GcsBackend {
             .filter(|g| !g.is_empty())
             .ok_or_else(|| Error::protocol("GCS directory marker lacks a generation"))?;
         self.delete_object("GCS delete dir marker", marker, Some(generation))
-            .await
-            .map(|_| ())
+            .await?;
+        Ok(true)
     }
 
     pub(super) async fn compute_hash_impl(

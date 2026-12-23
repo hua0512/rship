@@ -11,8 +11,8 @@ use bytes::Bytes;
 use futures::StreamExt;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use rship_core::backend::{
-    BackendPath, ChunkAck, ChunkUpload, CompletedPart, EntryStream, ReconcileOutcome,
-    StorageBackend, UploadInit, UploadProgress, UploadSessionInit,
+    BackendPath, ChunkAck, ChunkUpload, CompletedPart, DeleteBatchOutcome, EntryStream,
+    ReconcileOutcome, StorageBackend, UploadInit, UploadProgress, UploadSessionInit,
 };
 use rship_core::clock::{Clock, SystemClock};
 use rship_core::path::RelPath;
@@ -32,6 +32,7 @@ use crate::common::http::{
     execute_with_auth_policy, execute_with_policy_full, send_watched_sized_upload_with_capture,
     sensitive_header_value,
 };
+use crate::common::objstore::SettledMarkers;
 use crate::common::{StreamingHashStream, StrictBodyStream, lock_unpoisoned};
 use crate::s3::config::{S3Config, S3ServerSideEncryption, infer_content_type};
 use crate::s3::credentials::{S3CredentialProvider, S3CredentialSource};
@@ -49,8 +50,8 @@ use base64::Engine as _;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use streams::{
-    PreparedUpload, S3StreamUploadDigests, S3StreamUploadHasher,
-    extract_verified_checksum_from_headers, insert_upload_checksum_header,
+    PreparedUpload, S3StreamUploadDigests, S3StreamUploadHasher, StoredForm,
+    extract_verified_checksum_from_headers, has_length, insert_upload_checksum_header,
     is_kms_or_customer_encrypted, parse_http_date_nanos, prepare_hashed_upload,
     prepare_in_memory_checksum_upload, prepare_required_checksum_upload,
     verify_s3_upload_response_checksums,
@@ -125,6 +126,7 @@ struct S3Inner {
     /// Set once any response showed an SSE-KMS / SSE-C object: from then on listed ETags
     /// are never reported as MD5s by this instance.
     saw_encrypted_object: std::sync::atomic::AtomicBool,
+    settled_markers: SettledMarkers,
 }
 
 impl S3Backend {
@@ -184,6 +186,7 @@ impl S3Backend {
                 )),
                 listing_etag_md5: tokio::sync::OnceCell::new(),
                 saw_encrypted_object: std::sync::atomic::AtomicBool::new(false),
+                settled_markers: SettledMarkers::new(),
             }),
         })
     }
@@ -662,6 +665,9 @@ impl S3Backend {
             .with_skip_response_body(*method == Method::HEAD);
         if long_timeout {
             cfg = cfg.with_request_timeout(self.inner.transport.config().long_control_timeout);
+        } else if *method == Method::HEAD {
+            // `HEAD` runs on the data client, which has no time limit of its own.
+            cfg = cfg.with_request_timeout(self.inner.transport.config().control_timeout);
         }
         cfg
     }
@@ -720,6 +726,8 @@ impl S3Backend {
                 async move {
                     let creds = self.inner.creds.credentials().await?;
                     let mut headers = extra_headers;
+                    // Not signed: the front end of Google Cloud Storage rewrites this header.
+                    let accept_encoding = headers.remove(http::header::ACCEPT_ENCODING);
                     let needs_empty_body =
                         body.is_empty() && matches!(method, Method::PUT | Method::POST);
                     if needs_empty_body {
@@ -740,12 +748,18 @@ impl S3Backend {
                         self.effective_unix_secs(),
                     )?;
 
-                    let mut req = self
-                        .inner
-                        .transport
-                        .control_client()
-                        .request(method, &url)
-                        .headers(headers);
+                    if let Some(value) = accept_encoding {
+                        headers.insert(http::header::ACCEPT_ENCODING, value);
+                    }
+
+                    // The control client decompresses replies, which removes `Content-Length`
+                    // and `Content-Encoding` from the `HEAD` of an object stored gzip-encoded.
+                    let client = if method == Method::HEAD {
+                        self.inner.transport.data_client()
+                    } else {
+                        self.inner.transport.control_client()
+                    };
+                    let mut req = client.request(method, &url).headers(headers);
                     if !body.is_empty() || needs_empty_body {
                         req = req.body(body);
                     }
@@ -806,8 +820,23 @@ impl S3Backend {
         .await
     }
 
+    /// The headers of the object as it is stored ([`StoredForm`]).
     async fn head_object_raw(&self, full_key: &str) -> Result<Option<HeaderMap>> {
+        let plain = self.head_object_as(full_key, StoredForm::Plain).await?;
+        if plain.as_ref().is_none_or(has_length) {
+            return Ok(plain);
+        }
+        let gzip = self.head_object_as(full_key, StoredForm::Gzip).await?;
+        Ok(if gzip.as_ref().is_none_or(has_length) {
+            gzip
+        } else {
+            plain
+        })
+    }
+
+    async fn head_object_as(&self, full_key: &str, form: StoredForm) -> Result<Option<HeaderMap>> {
         let mut headers = HeaderMap::new();
+        headers.insert(http::header::ACCEPT_ENCODING, form.accept_encoding());
         if self.inner.profile.supports_crc64nvme || self.inner.profile.supports_crc32c {
             headers.insert(
                 HeaderName::from_static("x-amz-checksum-mode"),
@@ -1455,22 +1484,25 @@ impl StorageBackend for S3Backend {
         }
     }
 
+    fn stores_directories(&self) -> bool {
+        self.inner.cfg.directory_markers
+    }
+
     async fn mkdir(&self, path: &RelPath) -> Result<()> {
-        if self.inner.cfg.directory_markers {
-            let mut current = Some(path.clone());
-            while let Some(dir) = current.filter(|p| !p.is_root()) {
-                self.mkdir_impl(&dir).await?;
-                current = dir.parent();
-            }
-        }
+        self.mkdir_impl(path).await?;
+        self.ensure_parent_markers(path).await;
         Ok(())
     }
 
     async fn delete(&self, path: &BackendPath) -> Result<()> {
-        self.delete_impl(path).await
+        self.delete_impl(path).await.map(|_| ())
     }
 
     async fn delete_batch(&self, paths: &[BackendPath]) -> Result<Vec<(BackendPath, Error)>> {
+        Ok(self.delete_batch_impl(paths).await?.failures)
+    }
+
+    async fn delete_batch_detailed(&self, paths: &[BackendPath]) -> Result<DeleteBatchOutcome> {
         self.delete_batch_impl(paths).await
     }
 
@@ -1492,20 +1524,12 @@ impl StorageBackend for S3Backend {
     }
 
     async fn put_single_shot(&self, init: &UploadInit, body: ByteStream) -> Result<Entry> {
-        if self.inner.cfg.directory_markers
-            && let Some(parent) = init.dst_path.parent()
-        {
-            self.mkdir(&parent).await?;
-        }
+        self.ensure_parent_markers(&init.dst_path).await;
         self.put_single_shot_impl(init, body).await
     }
 
     async fn begin_upload(&self, init: &UploadInit) -> Result<UploadSessionInit> {
-        if self.inner.cfg.directory_markers
-            && let Some(parent) = init.dst_path.parent()
-        {
-            self.mkdir(&parent).await?;
-        }
+        self.ensure_parent_markers(&init.dst_path).await;
         self.begin_upload_impl(init).await
     }
 
@@ -1539,11 +1563,7 @@ impl StorageBackend for S3Backend {
         src_path: &BackendPath,
         init: &UploadInit,
     ) -> Result<Option<Entry>> {
-        if self.inner.cfg.directory_markers
-            && let Some(parent) = init.dst_path.parent()
-        {
-            self.mkdir(&parent).await?;
-        }
+        self.ensure_parent_markers(&init.dst_path).await;
         self.server_side_copy_impl(src_endpoint, src_path, init)
             .await
     }

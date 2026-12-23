@@ -987,9 +987,12 @@ pub(in crate::local) fn detect_mtime_granularity(path: &Path) -> Duration {
     super::fs_name_mtime_granularity(&name)
 }
 
-/// Apply Windows extended-length verbatim syntax (`\\?\` or `\\?\UNC\`) for long
-/// absolute paths, normalizing `/` -> `\` and `.` / `..` components purely in UTF-16
+/// Apply Windows extended-length verbatim syntax (`\\?\` or `\\?\UNC\`) for absolute paths
+/// that need it, normalizing `/` -> `\` and `.` / `..` components purely in UTF-16
 /// (preserving unpaired UTF-16 surrogates without `to_string_lossy()`).
+///
+/// Long paths need it, and so do reserved names: without it, `C:\dir\aux.c` opens the AUX
+/// device instead of the file on Windows versions before 11.
 pub fn to_os_path(path: &Path) -> PathBuf {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
@@ -1007,6 +1010,7 @@ pub fn to_os_path(path: &Path) -> PathBuf {
 
     let mut root_kind: Option<RootKind> = None;
     let mut segs: Vec<Vec<u16>> = Vec::new();
+    let mut has_reserved_name = false;
     for comp in path.components() {
         match comp {
             Component::Prefix(pre) => match pre.kind() {
@@ -1029,6 +1033,9 @@ pub fn to_os_path(path: &Path) -> PathBuf {
                 segs.pop();
             }
             Component::Normal(s) => {
+                has_reserved_name |= s
+                    .to_str()
+                    .is_some_and(super::is_windows_reserved_name_strict);
                 segs.push(s.encode_wide().collect());
             }
         }
@@ -1066,7 +1073,7 @@ pub fn to_os_path(path: &Path) -> PathBuf {
         }
     };
 
-    if norm_w.len() < 240 {
+    if norm_w.len() < 240 && !has_reserved_name {
         return PathBuf::from(std::ffi::OsString::from_wide(&norm_w));
     }
 

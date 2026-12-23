@@ -2,12 +2,11 @@
 //! directory pruning, depth limiting, and batched `EntryStream` delivery.
 
 use super::fs_util::{
-    decode_local_rel_path, ensure_no_symlink_escape, metadata_to_entry, path_to_slash_utf8,
-    strip_root_prefix, to_os_path,
+    LocalNames, decode_local_rel_path, ensure_no_symlink_escape, metadata_to_entry,
+    path_to_slash_utf8, strip_root_prefix, to_os_path,
 };
 use super::{LocalBackend, PART_FILE_PREFIX};
 use rship_core::backend::{DirPruner, EntryStream, ListOptions};
-use rship_core::encoding::EncodingMode;
 use rship_core::path::RelPath;
 use rship_core::types::Entry;
 use rship_core::{Error, Result};
@@ -36,7 +35,7 @@ impl LocalBackend {
         };
         let root = self.root.clone();
         let root_os = to_os_path(&root);
-        let encoding = self.encoding;
+        let names = self.names;
         let effective_max_depth = options.effective_max_depth();
         let pruner = options.dir_pruner().cloned();
         let follow_symlinks = self.follow_symlinks;
@@ -64,7 +63,7 @@ impl LocalBackend {
                 root_canon: std::fs::canonicalize(&root_os).ok(),
                 start_canon: std::fs::canonicalize(&start).ok(),
                 root,
-                encoding,
+                names,
                 effective_max_depth,
                 pruner,
                 follow_symlinks,
@@ -168,7 +167,7 @@ struct Walker {
     /// Canonical backend root and walk start, both checked for symlink cycles.
     root_canon: Option<PathBuf>,
     start_canon: Option<PathBuf>,
-    encoding: EncodingMode,
+    names: LocalNames,
     effective_max_depth: Option<usize>,
     pruner: Option<DirPruner>,
     follow_symlinks: bool,
@@ -414,7 +413,7 @@ impl Walker {
                 .map_err(|e| Error::io(format!("metadata `{}`", p.display()), e))?;
             return Ok(Some((m, ft.is_dir(), None)));
         }
-        let m = std::fs::metadata(p)
+        let m = std::fs::metadata(to_os_path(p))
             .map_err(|e| Error::io(format!("follow symlink `{}`", p.display()), e))?;
         if !m.is_file() && !m.is_dir() {
             return Ok(None);
@@ -422,7 +421,7 @@ impl Walker {
         if !m.is_dir() {
             return Ok(Some((m, false, None)));
         }
-        let canon = std::fs::canonicalize(p)
+        let canon = std::fs::canonicalize(to_os_path(p))
             .map_err(|e| Error::io(format!("canonicalize symlink `{}`", p.display()), e))?;
         if self.is_ancestor_cycle(job, &canon) {
             return Err(Error::invalid_path(format!(
@@ -450,7 +449,7 @@ impl Walker {
                 p.display()
             )));
         };
-        let decoded_raw = decode_local_rel_path(self.encoding, &disk_rel)?;
+        let decoded_raw = decode_local_rel_path(self.names, &disk_rel)?;
         let nfc_path = RelPath::parse(&decoded_raw)?;
         let raw_override = rship_core::types::raw_path_override(&nfc_path, &decoded_raw);
         Ok((nfc_path, raw_override))

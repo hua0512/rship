@@ -2,11 +2,13 @@
 //! cross-platform application directory resolution shared between the `rship` SDK
 //! and `rship-cli`.
 
+mod limits;
 mod paths;
 mod profiles;
 mod remotes;
 mod values;
 
+pub use limits::AdjustedSetting;
 pub use paths::{AppPaths, default_rclone_conf_path, load_config, save_config, write_private_file};
 pub use profiles::{DefaultsConfig, TransferOptions, TransferProfile};
 pub use remotes::{

@@ -130,12 +130,33 @@ impl PropStatBuilder {
         }
     }
 
-    /// Apply only properties with a successful HTTP status.
+    /// Whether the server returned the properties of this propstat.
+    ///
+    /// RFC 4918 requires a `<status>`, but some servers leave it out. The properties then
+    /// count when at least one has a value. Empty elements alone prove nothing: a server
+    /// also uses them to name the properties it refused, and reading a refused
+    /// `<resourcetype/>` as "not a collection" could make a delete remove a whole tree.
+    fn is_ok(&self) -> bool {
+        match self.status.trim() {
+            "" => {
+                self.is_collection
+                    || [
+                        &self.len,
+                        &self.lm,
+                        &self.etag,
+                        &self.quota_avail,
+                        &self.quota_used,
+                    ]
+                    .iter()
+                    .any(|value| !value.trim().is_empty())
+            }
+            status => parse_http_status_code(status).is_some_and(|code| (200..300).contains(&code)),
+        }
+    }
+
+    /// Apply the properties if the server returned them (see [`Self::is_ok`]).
     fn apply_if_ok(&self, cur: &mut DavPropItem) -> bool {
-        let trimmed = self.status.trim();
-        let status_ok =
-            parse_http_status_code(trimmed).is_some_and(|code| (200..300).contains(&code));
-        if !status_ok {
+        if !self.is_ok() {
             return false;
         }
         cur.has_resource_type |= self.has_resource_type;
@@ -331,9 +352,11 @@ pub fn parse_multistatus_responses(body: &[u8]) -> Result<Vec<DavResponse>> {
 /// properties.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DavResponse {
-    /// Properties from the `2xx` `<propstat>` blocks; `item.href` is the trimmed `<href>`.
+    /// Properties from the `<propstat>` blocks the server returned successfully; `item.href`
+    /// is the trimmed `<href>`.
     pub item: DavPropItem,
-    /// Whether at least one `<propstat>` had a `2xx` status.
+    /// Whether at least one `<propstat>` had a `2xx` status, or property values and no
+    /// status.
     pub has_ok_propstat: bool,
     /// `Some(is_2xx)` when the response carried a response-level `<status>`.
     pub response_status_ok: Option<bool>,
@@ -682,6 +705,40 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].href, "/dav/docs/valid.txt");
         assert_eq!(items[0].content_length, 17);
+    }
+
+    #[test]
+    fn a_propstat_without_a_status_counts_only_when_it_has_values() {
+        let parse = |propstats: &str| {
+            let xml = format!(
+                r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/x</d:href>{propstats}</d:response></d:multistatus>"#
+            );
+            parse_multistatus_responses(xml.as_bytes())
+                .unwrap()
+                .remove(0)
+        };
+        let collection = parse(
+            "<d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat>",
+        );
+        assert!(collection.is_ok() && collection.item.is_collection);
+
+        // The second propstat names what the server does not have.
+        let file = parse(
+            "<d:propstat><d:prop><d:resourcetype/><d:getcontentlength>5</d:getcontentlength></d:prop></d:propstat>\
+             <d:propstat><d:prop><d:getetag/></d:prop></d:propstat>",
+        );
+        assert!(file.is_ok() && file.item.has_resource_type && !file.item.is_collection);
+        assert_eq!(file.item.content_length, 5);
+
+        let refused = parse(
+            "<d:propstat><d:prop><d:resourcetype/><d:getcontentlength> </d:getcontentlength></d:prop><d:status> </d:status></d:propstat>",
+        );
+        assert!(!refused.is_ok() && !refused.item.has_resource_type);
+        // A status that cannot be read is not a missing one.
+        let garbled = parse(
+            "<d:propstat><d:prop><d:getcontentlength>5</d:getcontentlength></d:prop><d:status>OK</d:status></d:propstat>",
+        );
+        assert!(!garbled.is_ok() && !garbled.item.has_content_length);
     }
 
     #[test]

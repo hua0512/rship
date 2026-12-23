@@ -1909,8 +1909,7 @@ impl MockDriveFile {
             "modifiedTime": self.modified_time,
             "trashed": self.trashed,
         });
-        if self.mime_type != "application/vnd.google-apps.folder" && self.shortcut_target.is_none()
-        {
+        if !self.mime_type.starts_with("application/vnd.google-apps.") {
             obj["size"] = serde_json::Value::String(self.data.len().to_string());
             obj["md5Checksum"] = serde_json::Value::String(md5_hex(&self.data));
         }
@@ -2308,6 +2307,27 @@ fn handle_gdrive(st: &Arc<Mutex<MockGdriveState>>, req: &RecordedRequest) -> Moc
             );
             return MockResponse::empty(200).with_header("location", loc);
         }
+    }
+
+    // A document without data stands for one that is too large to export.
+    if let Some(id) = req
+        .path
+        .strip_prefix("/drive/v3/files/")
+        .and_then(|rest| rest.strip_suffix("/export"))
+    {
+        return match g.files.get(id) {
+            Some(f) if !f.data.is_empty() => MockResponse::new(200, f.data.clone()),
+            _ => MockResponse::json(
+                403,
+                &serde_json::json!({
+                    "error": {
+                        "code": 403,
+                        "message": "This file is too large to be exported.",
+                        "errors": [{ "reason": "exportSizeLimitExceeded" }]
+                    }
+                }),
+            ),
+        };
     }
 
     if let Some(rest) = req.path.strip_prefix("/drive/v3/files/") {

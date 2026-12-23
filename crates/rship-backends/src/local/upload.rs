@@ -323,7 +323,7 @@ impl LocalBackend {
         mut body: ByteStream,
     ) -> Result<Entry> {
         let root = self.root.clone();
-        let encoding = self.encoding;
+        let names = self.names;
         let final_path = self
             .resolve_write_path(&init.dst_path, init.precondition.may_exist())
             .await?;
@@ -380,7 +380,7 @@ impl LocalBackend {
                         part_path: &part_path,
                         final_path: &final_path,
                         root: &root,
-                        encoding,
+                        names,
                         dst_rel,
                         mtime_ns: src_mtime_ns,
                         precondition: &precondition,
@@ -428,7 +428,7 @@ impl LocalBackend {
                     part_path: &part_path,
                     final_path: &final_path,
                     root: &root,
-                    encoding,
+                    names,
                     dst_rel,
                     mtime_ns: src_mtime_ns,
                     precondition: &precondition,
@@ -746,7 +746,7 @@ impl LocalBackend {
         validate_completed_parts(parts, expected_size)?;
 
         let root = self.root.clone();
-        let encoding = self.encoding;
+        let names = self.names;
         let part_path = staging_path_from_token(tok);
         let manifest_path = staging_manifest_path(&part_path);
         let final_path = self
@@ -826,7 +826,7 @@ impl LocalBackend {
                     part_path: &part_path,
                     final_path: &final_path,
                     root: &root,
-                    encoding,
+                    names,
                     dst_rel: nfc_path,
                     mtime_ns,
                     precondition: &precondition,
@@ -878,7 +878,7 @@ impl LocalBackend {
         op: &OperationRecord,
     ) -> Result<ReconcileOutcome> {
         let root = self.root.clone();
-        let encoding = self.encoding;
+        let names = self.names;
         let final_path = self.resolve_write_path(&op.dst_nfc_path, true).await?;
         let part_path = op
             .session_token
@@ -901,7 +901,7 @@ impl LocalBackend {
             if !meta.is_file() {
                 return Ok(ReconcileOutcome::NotCommitted);
             }
-            let raw_override = entry_raw_override(&root, &final_path, &nfc_path, encoding);
+            let raw_override = entry_raw_override(&root, &final_path, &nfc_path, names);
             let Some(entry) = metadata_to_entry(&meta, raw_override, nfc_path) else {
                 return Ok(ReconcileOutcome::NotCommitted);
             };

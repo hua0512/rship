@@ -11,23 +11,28 @@ pub mod transfer;
 use anyhow::{Context, Result};
 use futures::StreamExt;
 pub use rship::ResolvedTarget;
+use rship_core::ErrorCategory;
 use rship_core::backend::{ListOptions, StorageBackend};
 use rship_core::buffer::BufferPool;
-use rship_core::engine::{CancelFlag, TransferErrorInfo};
+use rship_core::engine::{CancelFlag, ListingError, TransferErrorInfo, item_listing_error};
 use rship_core::filter::{FilterSet, parse_duration_nanos};
 use rship_core::path::{RelPath, TargetPath};
 use rship_core::state::SyncDiffIndex;
 use rship_core::types::{Entry, FsyncMode};
 use rship_state::{SqliteSyncIndex, StateActor};
 use rship_transport::{HttpDumpMode, HttpTransport, TransportConfig};
+use std::collections::BTreeSet;
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::cli::{Cli, Command, FilterArgs};
+use crate::errors::exit_code_for_category;
 use crate::providers::{build_filter_options_with_profile, strip_prefix_raw};
 use crate::tui::LiveDisplayMode;
+use crate::ui::Style;
 use rship::config::{AppConfig, AppPaths, TransferProfile};
 use rship_core::filter::FilterOptions;
 
@@ -188,6 +193,22 @@ impl TransportOverrides {
     }
 }
 
+/// `m:backup` is a local path everywhere, because `m:` is a drive on Windows. Where there are
+/// no drives it was more likely meant as a remote, so say so, once per target.
+pub(crate) fn warn_if_drive_like(spec: &str) {
+    static WARNED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let drive_like = matches!(spec.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
+    if cfg!(windows) || !drive_like {
+        return;
+    }
+    let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+    if warned.insert(spec.to_string()) {
+        eprintln!(
+            "warning: `{spec}` is a local path: remote names need at least two characters (write `./{spec}` to use the local path without this warning)"
+        );
+    }
+}
+
 /// Lazily initialized per-invocation CLI runtime backed by [`rship::RshipClient`].
 ///
 /// Pure local and SFTP commands skip TLS root-cert loading and HTTP pool allocation;
@@ -255,6 +276,7 @@ impl<'a> CliRuntime<'a> {
     }
 
     fn ensure_remote_configured(&self, spec: &str) -> Result<()> {
+        warn_if_drive_like(spec);
         if let Ok(TargetPath::Remote { remote, .. }) = TargetPath::parse(spec)
             && !self.app_cfg.remotes.contains_key(&remote)
         {
@@ -550,6 +572,50 @@ pub fn resolve_display_mode(
     }
 }
 
+/// The items a command's listing could not report ([`rship_core::Error::for_item`]). The
+/// command goes on without them, then prints them and fails with their error.
+#[derive(Default)]
+pub(super) struct UnlistedItems {
+    pub(super) errors: Vec<TransferErrorInfo>,
+}
+
+impl UnlistedItems {
+    /// The entry of one listed item, or `None` for an item that could not be listed (kept
+    /// here unless `filter` excludes it). Any other listing error ends the command.
+    pub(super) fn admit(
+        &mut self,
+        item: rship_core::Result<Entry>,
+        backend: &dyn StorageBackend,
+        prefix: &RelPath,
+        filter: &FilterSet,
+    ) -> Result<Option<Entry>> {
+        let err = match item {
+            Ok(entry) => return Ok(Some(entry)),
+            Err(err) => err,
+        };
+        match item_listing_error(backend.name(), prefix, filter, &err) {
+            ListingError::Listing(_) => Err(err.into()),
+            ListingError::Item(_, info) => {
+                self.errors.push(info);
+                Ok(None)
+            }
+            ListingError::Excluded(_) => Ok(None),
+        }
+    }
+
+    /// Print the items to stderr and return the command's exit code.
+    pub(super) fn report(&self) -> ExitCode {
+        let st = Style::stderr();
+        for info in &self.errors {
+            eprintln!("{} {}", st.sym_err(), info.message);
+        }
+        ErrorCategory::primary(self.errors.iter().map(|e| e.category))
+            .map_or(ExitCode::SUCCESS, |category| {
+                ExitCode::from(exit_code_for_category(category))
+            })
+    }
+}
+
 pub(super) async fn observe_into_index(
     backend: &Arc<dyn StorageBackend>,
     prefix: &RelPath,
@@ -616,12 +682,12 @@ pub(super) async fn observe_into_index(
                 }
             }
             Err(e) => {
-                complete = false;
-                errors.push(TransferErrorInfo::from_error_with_message(
-                    None,
-                    &e,
-                    format!("list `{}` error: {e}", backend.name()),
-                ));
+                if let ListingError::Listing(info) | ListingError::Item(_, info) =
+                    item_listing_error(backend.name(), prefix, filter, &e)
+                {
+                    complete = false;
+                    errors.push(info);
+                }
             }
         }
     }
@@ -720,5 +786,54 @@ mod transport_override_tests {
             .to_transport_config()
             .unwrap_err();
         assert!(err.to_string().contains("--finalize-timeout"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod unlisted_items_tests {
+    use super::*;
+    use rship_backends::local::LocalBackend;
+    use rship_core::Error;
+
+    fn admit(
+        unlisted: &mut UnlistedItems,
+        filter: &FilterSet,
+        err: Error,
+    ) -> Result<Option<Entry>> {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalBackend::new("remote", dir.path()).unwrap();
+        let prefix = RelPath::parse("base").unwrap();
+        unlisted.admit(Err(err), &backend, &prefix, filter)
+    }
+
+    #[test]
+    fn one_unlistable_item_is_reported_and_the_rest_goes_on() {
+        let item = |path: &str| {
+            Error::unsupported("cannot be listed").for_item(RelPath::parse(path).unwrap())
+        };
+        let filter = FilterSet::new(&[], &["*.tmp".to_string()]).unwrap();
+
+        let mut unlisted = UnlistedItems::default();
+        assert!(
+            admit(&mut unlisted, &filter, item("base/skip.tmp"))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(unlisted.report(), ExitCode::SUCCESS);
+
+        assert!(
+            admit(&mut unlisted, &filter, item("base/dir/a.txt"))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(unlisted.errors.len(), 1);
+        assert_eq!(unlisted.errors[0].path.as_deref(), Some("dir/a.txt"));
+        assert_eq!(
+            unlisted.report(),
+            ExitCode::from(exit_code_for_category(ErrorCategory::Config))
+        );
+
+        // Any other listing error still ends the command.
+        assert!(admit(&mut unlisted, &filter, Error::network("connection reset")).is_err());
     }
 }

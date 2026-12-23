@@ -555,7 +555,7 @@ impl BisyncEngine {
                 .await;
         }
         let deleted_files = self
-            .delete_planned_files(ctx, side, logs.files, report)
+            .delete_planned_files(ctx, side, logs.files, protected_dirs, report)
             .await?;
         let deleted_dirs = self
             .delete_planned_dirs(ctx, side, logs.dirs, protected_dirs, report)
@@ -572,12 +572,15 @@ impl BisyncEngine {
         protected_dirs: &ProtectedDirs,
         report: &mut BisyncReport,
     ) -> Result<(u64, u64)> {
-        let file_items = logs.files.len();
+        let mut file_items = 0u64;
         let mut reader = logs.files.into_reader_async().await?;
         let mut chunk = Vec::with_capacity(DELETE_CHUNK);
         while reader.next_chunk_async(DELETE_CHUNK, &mut chunk).await? > 0 {
             for item in chunk.drain(..) {
-                record_delete(ctx, side, report, &item.nfc_path, item.kind);
+                if !protected_dirs.is_kept(&item.nfc_path) {
+                    record_delete(ctx, side, report, &item.nfc_path, item.kind);
+                    file_items += 1;
+                }
             }
         }
         // Deepest first, like the real run.
@@ -587,7 +590,9 @@ impl BisyncEngine {
             let mut chunk = Vec::with_capacity(DELETE_CHUNK);
             while reader.next_chunk_async(DELETE_CHUNK, &mut chunk).await? > 0 {
                 for item in chunk.drain(..) {
-                    if protected_dirs.dir_delete_decision(&item.nfc_path) != DirDeleteDecision::Keep
+                    if !protected_dirs.is_kept(&item.nfc_path)
+                        && protected_dirs.dir_delete_decision(&item.nfc_path)
+                            != DirDeleteDecision::Keep
                     {
                         record_delete(ctx, side, report, &item.nfc_path, EntryKind::Directory);
                         dir_items += 1;
@@ -604,6 +609,7 @@ impl BisyncEngine {
         ctx: &RunCtx<'_>,
         side: Side,
         files_log: DeleteSpillLog,
+        protected: &ProtectedDirs,
         report: &mut BisyncReport,
     ) -> Result<u64> {
         if files_log.is_empty() {
@@ -617,6 +623,7 @@ impl BisyncEngine {
                 report.cancelled = true;
                 break;
             }
+            chunk.retain(|item| !protected.is_kept(&item.nfc_path));
             let verified = self
                 .verify_file_deletes(ctx, side, &mut chunk, report)
                 .await?;
@@ -865,7 +872,7 @@ impl BisyncEngine {
         let mut targets = Vec::with_capacity(chunk.len());
         for item in chunk.drain(..) {
             let decision = protected_dirs.dir_delete_decision(&item.nfc_path);
-            if decision == DirDeleteDecision::Keep {
+            if decision == DirDeleteDecision::Keep || protected_dirs.is_kept(&item.nfc_path) {
                 continue;
             }
             let node_id = item.backend_path.node_id.clone();
@@ -892,12 +899,10 @@ impl BisyncEngine {
                         return None;
                     }
                     match delete_dst_dir(&b, &bp, decision).await {
-                        // Bisync counts a side's delete as done once the entry is
-                        // gone, as it does for files (`VerifyDeleteOutcome`).
-                        DirDeleteOutcome::Deleted | DirDeleteOutcome::AlreadyGone => {
-                            Some(Ok(Some(nfc)))
-                        }
-                        DirDeleteOutcome::Kept => Some(Ok(None)),
+                        DirDeleteOutcome::Deleted => Some(Ok(Some(nfc))),
+                        // Gone since the listing, or a directory the backend does not
+                        // store: nothing was deleted.
+                        DirDeleteOutcome::AlreadyGone | DirDeleteOutcome::Kept => Some(Ok(None)),
                         DirDeleteOutcome::Failed(err)
                             if err.is_cancelled() || cancel.is_cancelled() =>
                         {

@@ -16,12 +16,13 @@ use crate::azureblob::auth::{AzureAuth, sas_is_resource_scoped};
 use crate::azureblob::config::{
     append_rfc3986_query, azure_encode_blob_path, azure_encode_segment,
 };
-use crate::azureblob::xml::ListedBlob;
+use crate::azureblob::xml::{ListedBlob, normalize_azure_etag};
 use crate::common::objstore::SkippedListingKeys;
 
 use super::{
-    AzureBlobBackend, HDR_META_MTIME, HDR_META_OP_ID, META_KEY_MTIME, META_KEY_MTIME_LEGACY,
-    decode_md5_b64, format_azure_mtime, insert_write_precondition_header, parse_azure_mtime_ns,
+    AzureBlobBackend, HDR_META_MTIME, HDR_META_MTIME_LEGACY, HDR_META_OP_ID, META_KEY_MTIME,
+    META_KEY_MTIME_LEGACY, decode_md5_b64, format_azure_mtime, insert_write_precondition_header,
+    is_hns_directory, parse_azure_mtime_ns,
 };
 
 fn copy_header<'a>(headers: &'a HeaderMap, name: &'static str) -> Result<&'a str> {
@@ -31,6 +32,31 @@ fn copy_header<'a>(headers: &'a HeaderMap, name: &'static str) -> Result<&'a str
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| Error::protocol(format!("Azure CopyBlob missing {name}")))
+}
+
+/// Put Block List header that stores each HTTP property of a blob. Properties the commit does
+/// not carry are cleared, so a block copy sends all of them.
+/// <https://learn.microsoft.com/rest/api/storageservices/put-block-list>
+const BLOB_PROPERTY_HEADERS: [(&str, &str); 6] = [
+    ("content-type", "x-ms-blob-content-type"),
+    ("content-encoding", "x-ms-blob-content-encoding"),
+    ("content-language", "x-ms-blob-content-language"),
+    ("cache-control", "x-ms-blob-cache-control"),
+    ("content-disposition", "x-ms-blob-content-disposition"),
+    ("content-md5", "x-ms-blob-content-md5"),
+];
+
+/// Add the user metadata of a copy source to `headers`, which already hold the metadata rship
+/// writes itself. A request that carries any metadata replaces all of the source's.
+fn keep_user_metadata(source: &HeaderMap, headers: &mut HeaderMap) {
+    for (name, value) in source {
+        if name.as_str().starts_with("x-ms-meta-")
+            && name != HDR_META_MTIME_LEGACY
+            && !headers.contains_key(name)
+        {
+            headers.insert(name.clone(), value.clone());
+        }
+    }
 }
 
 fn copy_pending(headers: &HeaderMap) -> Result<bool> {
@@ -445,16 +471,19 @@ impl AzureBlobBackend {
         Ok(status != StatusCode::NOT_FOUND)
     }
 
-    /// Remove the directory marker of `raw_rel`, refusing with `DirectoryNotEmpty` while any
-    /// blob other than the marker remains under the directory prefix. Directory delete is
-    /// never recursive; blobs whose names cannot be listed as paths still count as children.
-    async fn delete_empty_dir(&self, raw_rel: &str) -> Result<()> {
+    /// Remove the directory `raw_rel`, refusing with `DirectoryNotEmpty` while any blob other
+    /// than its marker remains under the directory prefix. Directory delete is never
+    /// recursive; blobs whose names cannot be listed as paths still count as children.
+    ///
+    /// `Ok(false)` when there was nothing to delete: a directory that only existed as the
+    /// prefix of its blobs is gone with the last of them.
+    async fn delete_empty_dir(&self, raw_rel: &str) -> Result<bool> {
         let marker = self.inner.cfg.dir_marker_key(raw_rel);
         let url = self.list_blobs_url(&marker, None, None, Some(2));
         let page = match self.list_blobs_page(&url).await {
             Ok(page) => page,
             // No container: there is nothing to delete.
-            Err(e) if e.kind == ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind == ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e),
         };
         if !page.prefixes.is_empty()
@@ -469,7 +498,7 @@ impl AzureBlobBackend {
             )));
         }
         let Some(blob) = page.blobs.first() else {
-            return Ok(());
+            return self.delete_hns_dir(marker.trim_end_matches('/')).await;
         };
         let etag = blob
             .etag
@@ -477,12 +506,37 @@ impl AzureBlobBackend {
             .ok_or_else(|| Error::protocol("Azure directory marker lacks an ETag"))?;
         self.delete_blob_key("Azure delete dir marker", &marker, Some(etag))
             .await?;
-        Ok(())
+        Ok(true)
     }
 
-    pub(super) async fn delete_impl(&self, path: &BackendPath) -> Result<()> {
+    /// Delete `key` when it is a directory of an account with a hierarchical namespace. Such
+    /// a directory is an entry of its own, named without the trailing slash, so listing
+    /// `"<key>/"` does not return it.
+    ///
+    /// Delete Blob is not recursive: the service answers `409 DirectoryIsNotEmpty` if a child
+    /// was added since the caller found the directory empty.
+    /// <https://learn.microsoft.com/azure/storage/blobs/data-lake-storage-known-issues>
+    async fn delete_hns_dir(&self, key: &str) -> Result<bool> {
+        let Some(headers) = self.head_blob(key).await? else {
+            return Ok(false);
+        };
+        let empty = headers
+            .get(http::header::CONTENT_LENGTH)
+            .is_none_or(|len| len == "0");
+        // A file of the same name is not this directory.
+        if !is_hns_directory(&headers) || !empty {
+            return Ok(false);
+        }
+        let etag = copy_header(&headers, "etag")?;
+        self.delete_blob_key("Azure delete directory", key, Some(etag))
+            .await?;
+        Ok(true)
+    }
+
+    /// Delete one path; `Ok(false)` when it is a directory and nothing had to be deleted.
+    pub(super) async fn delete_impl(&self, path: &BackendPath) -> Result<bool> {
         if path.nfc_path.is_root() {
-            return Ok(());
+            return Ok(true);
         }
         let raw_rel = path.raw_path();
         let full_key = self.inner.cfg.full_key(raw_rel);
@@ -491,14 +545,14 @@ impl AzureBlobBackend {
             Some(EntryKind::File) => {
                 self.delete_blob_key("Azure delete blob", &full_key, None)
                     .await?;
-                Ok(())
+                Ok(true)
             }
             _ => {
                 if self
                     .delete_blob_key("Azure delete blob", &full_key, None)
                     .await?
                 {
-                    return Ok(());
+                    return Ok(true);
                 }
                 self.delete_empty_dir(raw_rel).await
             }
@@ -605,11 +659,51 @@ impl AzureBlobBackend {
             );
         }
 
+        let is_sas = matches!(self.inner.auth, AzureAuth::SasToken(_));
+        // The SAS may not cover another container: the engine then streams the blob.
+        let source_refused = |e: &Error| {
+            is_sas
+                && src_container != self.inner.cfg.container
+                && e.kind == ErrorKind::PermissionDenied
+        };
         if init.total_size > 0 && init.total_size >= self.inner.cfg.copy_cutoff {
-            if !headers.contains_key("x-ms-source-if-match") {
+            // Put Block From URL reads the source with the credentials in its URL only: a SAS
+            // works, the account key that signs the request does not. Copy Blob accepts both.
+            // https://learn.microsoft.com/rest/api/storageservices/put-block-from-url
+            let by_blocks = is_sas;
+            if by_blocks && !headers.contains_key("x-ms-source-if-match") {
                 return Ok(None);
             }
-            return self.copy_blocks(init, dst_raw_rel, headers).await.map(Some);
+            let source = match self.head_blob_url(&raw_src_url).await {
+                Ok(Some(source)) => source,
+                Ok(None) => return Ok(None),
+                Err(e) if source_refused(&e) => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let current = copy_header(&source, "etag")?;
+            match init.src_etag.as_deref().and_then(normalize_azure_etag) {
+                Some(want) if want != current => {
+                    return Err(Error::source_mutated(format!(
+                        "Azure copy source `{src_full_key}` changed: expected ETag {want}, found {current}"
+                    )));
+                }
+                Some(_) => {}
+                // Copy the version whose metadata was just read.
+                None => {
+                    headers.insert("x-ms-source-if-match", source[http::header::ETAG].clone());
+                }
+            }
+            keep_user_metadata(&source, &mut headers);
+            if by_blocks {
+                for (property, header) in BLOB_PROPERTY_HEADERS {
+                    if let Some(value) = source.get(property) {
+                        headers.insert(header, value.clone());
+                    }
+                }
+                return self
+                    .copy_blocks(init, dst_raw_rel, headers, source_refused)
+                    .await;
+            }
         }
         let op_id = init.op_id.clone();
         let commit_res = self
@@ -637,13 +731,7 @@ impl AzureBlobBackend {
             .await;
         let (status, resp_headers, _) = match commit_res {
             Ok(ok) => ok,
-            Err(e)
-                if src_container != self.inner.cfg.container
-                    && matches!(self.inner.auth, AzureAuth::SasToken(_))
-                    && e.kind == ErrorKind::PermissionDenied =>
-            {
-                return Ok(None);
-            }
+            Err(e) if source_refused(&e) => return Ok(None),
             Err(e) => return Err(e),
         };
         if status == StatusCode::NOT_FOUND {
@@ -758,12 +846,15 @@ impl AzureBlobBackend {
 }
 
 impl AzureBlobBackend {
+    /// Copy a blob with Put Block From URL and commit it with the `commit` headers. `Ok(None)`
+    /// when the source is gone or `source_refused` says the credentials cannot read it.
     async fn copy_blocks(
         &self,
         init: &UploadInit,
         raw: &str,
         mut commit: HeaderMap,
-    ) -> Result<Entry> {
+        source_refused: impl Fn(&Error) -> bool,
+    ) -> Result<Option<Entry>> {
         use crate::azureblob::config::{AZURE_MAX_BLOCK_BYTES, AZURE_MAX_BLOCKS};
         use futures::{StreamExt, TryStreamExt};
         let size = init.total_size;
@@ -797,7 +888,7 @@ impl AzureBlobBackend {
             .collect();
         // Re-stage the same versioned block IDs on retry. Only a complete ordered
         // list makes them visible. Never delete uncommitted blocks of another writer.
-        futures::stream::iter(0..count)
+        let staged = futures::stream::iter(0..count)
             .map(|i| {
                 let start = u64::from(i) * width;
                 let end = (start + width).min(size) - 1;
@@ -828,7 +919,12 @@ impl AzureBlobBackend {
             })
             .buffer_unordered(self.inner.cfg.copy_concurrency.clamp(1, 32))
             .try_collect::<Vec<_>>()
-            .await?;
+            .await;
+        match staged {
+            Ok(_) => {}
+            Err(e) if e.kind == ErrorKind::NotFound || source_refused(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        }
         let body = crate::azureblob::xml::build_block_list_xml(
             &ids.iter().map(String::as_str).collect::<Vec<_>>(),
         );
@@ -860,6 +956,6 @@ impl AzureBlobBackend {
         if entry.kind != EntryKind::File || entry.size != size {
             return Err(Error::integrity("Azure block copy size mismatch"));
         }
-        Ok(entry)
+        Ok(Some(entry))
     }
 }

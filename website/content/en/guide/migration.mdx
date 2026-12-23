@@ -30,6 +30,21 @@ rship config show
 rship auth keyring-migrate
 ```
 
+### How imported values are read
+
+Settings in `rclone.conf` keep the meaning they have in rclone. In `config.toml` and in `rship auth` flags, sizes are plain bytes.
+
+- **Sizes**: a bare number is KiB, so `chunk_size = 8192` is 8 MiB. `B` means bytes, and `K`, `M`, `G`, `T`, `P` and `E` take decimals, as in `1.5G`. `off` works where rclone allows it.
+- **Durations**: `75ms`, `0.5s`, `1m30s`, or a bare number of seconds.
+- **Values that can't be read** don't stop the import. rship prints a warning with the remote and the setting, uses the default for that setting, and imports everything else.
+- **Values only rclone can use**, such as `list_chunk = 5000` on S3 or `chunk_size = 1M` on Dropbox, are changed to the nearest usable value with a warning.
+- **Google Drive export formats** that rship can't produce, such as `html`, are dropped with a warning.
+- **SFTP remotes** run checksum commands such as `sha256sum` on the server over SSH, as in rclone, unless `disable_hashcheck = true`. Checksums are turned off with a warning if the remote sets `path_override`, or a `shell_type` other than `unix`.
+
+<Callout type="warning" title="Imported with rship 0.1.3?">
+rship 0.1.3 read bare sizes as bytes, so `chunk_size = 8192` was saved as 8 KiB instead of 8 MiB. If your `rclone.conf` has sizes without a unit, import it again with `rship config import-rclone --overwrite`. This replaces the settings of remotes with the same name, including any you changed since.
+</Callout>
+
 <Callout type="tip" title="Zero-Conversion Direct Execution">
 If you are embedding the [Rust SDK](/sdk/embedding) or migrating an existing container that already mounts `rclone.conf`, `RshipClient::builder().rclone_conf("/app/config/rclone.conf")` can also read `rclone.conf` directly without running `import-rclone` first.
 </Callout>

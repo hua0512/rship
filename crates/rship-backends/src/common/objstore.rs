@@ -1,11 +1,67 @@
-//! Ranged-read validation for HTTP backends and reporting of unrepresentable object keys.
+//! Ranged-read validation for HTTP backends, directory-marker bookkeeping and reporting of
+//! unrepresentable object keys.
 
 use http::{HeaderMap, StatusCode};
+#[cfg(any(feature = "gcs", feature = "azureblob"))]
+use rship_core::backend::{BackendPath, DeleteBatchOutcome};
 use rship_core::{Error, Result};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(any(feature = "s3", feature = "gcs"))]
+use std::time::Duration;
 
+#[cfg(any(feature = "s3", feature = "gcs"))]
+use super::BoundedSessionMap;
 use super::lock_unpoisoned;
+
+/// Directory-marker keys (`"<dir>/"`) that uploads need not write again: the marker is
+/// stored, another object occupies the key, or the credentials may not write there.
+///
+/// Only uploads trust it. An explicit `mkdir` always asks the server, and an entry expires
+/// so that a marker removed by someone else comes back.
+#[cfg(any(feature = "s3", feature = "gcs"))]
+#[derive(Debug)]
+pub(crate) struct SettledMarkers(Mutex<BoundedSessionMap<String, ()>>);
+
+#[cfg(any(feature = "s3", feature = "gcs"))]
+impl SettledMarkers {
+    const MAX_ENTRIES: usize = 16 * 1024;
+    const TTL: Duration = Duration::from_secs(10 * 60);
+
+    pub(crate) fn new() -> Self {
+        Self(Mutex::new(BoundedSessionMap::new(
+            Self::MAX_ENTRIES,
+            Self::TTL,
+        )))
+    }
+
+    pub(crate) fn contains(&self, marker_key: &String) -> bool {
+        let mut map = lock_unpoisoned(&self.0);
+        map.prune_expired();
+        // `peek` does not extend the entry's life.
+        map.peek(marker_key).is_some()
+    }
+
+    pub(crate) fn insert(&self, marker_key: String) {
+        lock_unpoisoned(&self.0).insert(marker_key, ());
+    }
+
+    /// Record an upload's attempt to write a marker. The upload does not depend on it, so a
+    /// failure is only logged. A permanent one would repeat for every file and is settled.
+    pub(crate) fn record<T>(&self, marker_key: String, attempt: Result<T>) {
+        if let Err(e) = attempt {
+            tracing::warn!(key = %marker_key, error = %e, "could not write directory marker");
+            if e.retry != rship_core::RetryClass::Permanent {
+                return;
+            }
+        }
+        self.insert(marker_key);
+    }
+
+    pub(crate) fn remove(&self, marker_key: &String) {
+        lock_unpoisoned(&self.0).remove(marker_key);
+    }
+}
 
 /// Compute a sibling key without changing the source key used for copy and delete.
 /// Trailing separators belong to the file, interior separators to its raw parent.
@@ -24,6 +80,35 @@ pub(crate) fn rename_target(raw: &str, new_name: &str) -> Result<String> {
         Some((parent, _)) => format!("{parent}/{new_name}"),
         None => new_name.to_owned(),
     })
+}
+
+/// `StorageBackend::delete_batch_detailed` for a backend without a bulk delete: `delete`
+/// answers `Ok(false)` for a path where nothing had to be deleted.
+#[cfg(any(feature = "gcs", feature = "azureblob"))]
+pub(crate) async fn delete_batch_detailed<F, Fut>(
+    paths: &[BackendPath],
+    delete: F,
+) -> DeleteBatchOutcome
+where
+    F: Fn(BackendPath) -> Fut,
+    Fut: Future<Output = Result<bool>>,
+{
+    use futures::StreamExt;
+    let mut outcome = DeleteBatchOutcome::default();
+    let mut results = futures::stream::iter(paths.to_vec())
+        .map(|bp| {
+            let deleted = delete(bp.clone());
+            async move { (bp, deleted.await) }
+        })
+        .buffer_unordered(16);
+    while let Some((bp, deleted)) = results.next().await {
+        match deleted {
+            Ok(true) => {}
+            Ok(false) => outcome.already_gone.push(bp),
+            Err(e) => outcome.failures.push((bp, e)),
+        }
+    }
+    outcome
 }
 
 /// Check that a ranged `GET` reply carries exactly the bytes that were asked for.

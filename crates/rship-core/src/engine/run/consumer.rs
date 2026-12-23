@@ -24,7 +24,9 @@ use crate::error::{Error, Result};
 use crate::path::RelPath;
 use crate::planner::{PlanOptions, PlannedAction, PlannedTransfer, plan_source_item};
 use crate::progress::{JobEventEmitter, TransferPhase};
-use crate::state::{BaselineRecord, JobRecord, OperationRecord, SourceVersion};
+use crate::state::{
+    BaselineRecord, ConflictKind, JobRecord, OperationRecord, SourceVersion, SyncConflict,
+};
 use crate::types::{Capabilities, Entry, EntryKind};
 
 use super::super::diff::SafeWatermarkTracker;
@@ -33,7 +35,8 @@ use super::super::pool::TransferWorkerPool;
 use super::super::task::TransferTask;
 use super::super::{
     EngineConfig, FileTransferResult, MAX_OBSERVED_SRC_DIRS, PlannedMoveSkip, ProtectedDirs,
-    RunReport, TransferEngine, join_prefix, needs_baseline_lookup, push_file_result,
+    RunReport, TransferEngine, TransferErrorInfo, join_prefix, needs_baseline_lookup,
+    push_file_result,
 };
 use super::{AbortOnDrop, PageMkdirItem, RunCtx};
 
@@ -267,17 +270,21 @@ impl<'a> SourcePass<'a> {
         for item in items {
             self.observed_src_dirs.track(self.plan.cfg, &item.src)?;
             let baseline = baselines.remove(&item.src.nfc_path);
-            let action = self
+            let Some(action) = self
                 .engine
-                .decide_source_item(
+                .decide_listed_item(
                     &self.plan,
                     &mut self.active_ops,
                     &item.src,
-                    &item.src.nfc_path,
                     item.dst.as_ref(),
                     baseline.as_ref(),
+                    report,
                 )
-                .await?;
+                .await?
+            else {
+                self.mark_completed(item.wire_key.as_deref(), false);
+                continue;
+            };
             self.apply(action, item, keep, job, report, &mut work)
                 .await?;
         }
@@ -510,6 +517,53 @@ pub(super) fn mkdir_concurrency(cfg: &EngineConfig) -> usize {
 }
 
 impl TransferEngine {
+    /// [`Self::decide_source_item`] for one of many entries: a `move` whose source and
+    /// destination are the same file is a conflict for that path, and a file whose identity
+    /// cannot be read is a failed file (`None`, already reported). Neither ends the run.
+    pub(in crate::engine) async fn decide_listed_item(
+        &self,
+        plan: &PlanCtx<'_>,
+        active_ops: &mut ActiveOps,
+        src: &Entry,
+        dst: Option<&Entry>,
+        baseline: Option<&BaselineRecord>,
+        report: &mut RunReport,
+    ) -> Result<Option<PlannedAction>> {
+        let rel = &src.nfc_path;
+        match self.moves_onto_itself(plan, src, dst).await {
+            Ok(false) => {}
+            Ok(true) => {
+                return Ok(Some(PlannedAction::Conflict(SyncConflict {
+                    nfc_path: rel.clone(),
+                    kind: ConflictKind::SameFile,
+                    detail: format!(
+                        "source and destination `{rel}` refer to the same file; both names were kept"
+                    ),
+                })));
+            }
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(e) => {
+                if let Some(p) = &self.progress {
+                    p.add_planned_error();
+                }
+                report.push_error(TransferErrorInfo::from_error(
+                    Some(rel.as_str().to_string()),
+                    &e,
+                ));
+                push_file_result(
+                    &mut report.file_results,
+                    &mut report.file_results_truncated,
+                    Some(plan.emitter),
+                    FileTransferResult::failed(rel.as_str(), &e),
+                );
+                return Ok(None);
+            }
+        }
+        self.decide_distinct_item(plan, active_ops, src, rel, dst, baseline)
+            .await
+            .map(Some)
+    }
+
     /// Decide one source entry: the planner's action, turned into a transfer when an
     /// integrity marker flags the destination or when a crash left it unverifiable
     /// ([`Self::force_transfer_if_integrity_marked`], [`Self::distrust_unflushed_skip`]).
@@ -522,16 +576,24 @@ impl TransferEngine {
         dst: Option<&Entry>,
         baseline: Option<&BaselineRecord>,
     ) -> Result<PlannedAction> {
-        if plan.cfg.delete_source_after_transfer
-            && src.kind == EntryKind::File
-            && let Some(dst) = dst
-            && dst.kind == EntryKind::File
-            && self.same_move_file(plan, src, dst).await?
-        {
+        if self.moves_onto_itself(plan, src, dst).await? {
             return Err(Error::conflict(format!(
                 "move source and destination `{dst_rel}` refer to the same object"
             )));
         }
+        self.decide_distinct_item(plan, active_ops, src, dst_rel, dst, baseline)
+            .await
+    }
+
+    async fn decide_distinct_item(
+        &self,
+        plan: &PlanCtx<'_>,
+        active_ops: &mut ActiveOps,
+        src: &Entry,
+        dst_rel: &RelPath,
+        dst: Option<&Entry>,
+        baseline: Option<&BaselineRecord>,
+    ) -> Result<PlannedAction> {
         let action = plan_source_item(src, dst, baseline, plan.src_caps, plan.dst_caps, &plan.opts);
         let action = self
             .force_transfer_if_integrity_marked(plan.cfg, active_ops, src, dst, dst_rel, action)?;
@@ -548,7 +610,21 @@ impl TransferEngine {
         .await
     }
 
-    async fn same_move_file(&self, plan: &PlanCtx<'_>, src: &Entry, dst: &Entry) -> Result<bool> {
+    /// Whether a `move` would delete the file it is moving to: source and destination are
+    /// two names of one file, or one file reached twice.
+    async fn moves_onto_itself(
+        &self,
+        plan: &PlanCtx<'_>,
+        src: &Entry,
+        dst: Option<&Entry>,
+    ) -> Result<bool> {
+        let Some(dst) = dst else { return Ok(false) };
+        if !plan.cfg.delete_source_after_transfer
+            || src.kind != EntryKind::File
+            || dst.kind != EntryKind::File
+        {
+            return Ok(false);
+        }
         let local =
             plan.src_caps.io_profile.local_filesystem && plan.dst_caps.io_profile.local_filesystem;
         if let (Some(a), Some(b)) = (&src.node_id, &dst.node_id) {
@@ -706,8 +782,12 @@ impl TransferEngine {
         Ok(())
     }
 
-    /// Count one directory a dry run would create.
-    fn record_dir_created(&self, report: &mut RunReport) {
+    /// Count one directory created (or that a dry run would create), if the destination
+    /// stores directories at all.
+    pub(super) fn record_dir_created(&self, report: &mut RunReport) {
+        if !self.dst.stores_directories() {
+            return;
+        }
         report.dirs_created += 1;
         if let Some(p) = &self.progress {
             p.inc_dirs_created();

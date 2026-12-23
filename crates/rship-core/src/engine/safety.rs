@@ -65,9 +65,64 @@ pub(crate) struct ProtectedDirs {
     /// path per replaced directory, not bounded by [`MAX_PROTECTED_DIRS`]: dropping one
     /// would let the delete phase act on a subtree the replacement already removed).
     replaced: HashSet<Box<str>>,
+    /// Destination entries found to have a source counterpart (or a conflict) after a
+    /// delete was planned for them. Past [`MAX_PROTECTED_DIRS`] every entry is kept.
+    kept: HashSet<Box<str>>,
+    keep_all: bool,
+    /// Destination items that exist but could not be listed as an entry
+    /// ([`Error::for_item`]).
+    unlisted: HashSet<Box<str>>,
 }
 
 impl ProtectedDirs {
+    /// Cancel a delete that may already be planned for `path`, and protect the directories
+    /// above it.
+    pub(crate) fn keep_entry(&mut self, path: &RelPath) {
+        self.protect_ancestors(path);
+        if self.keep_all {
+            return;
+        }
+        if self.kept.len() >= MAX_PROTECTED_DIRS {
+            self.kept = HashSet::new();
+            self.keep_all = true;
+            return;
+        }
+        self.kept.insert(path.as_str().into());
+    }
+
+    /// Whether a planned delete of `path` was cancelled ([`Self::keep_entry`]).
+    pub(crate) fn is_kept(&self, path: &RelPath) -> bool {
+        self.keep_all || self.kept.contains(path.as_str())
+    }
+
+    /// Leave `path` alone: the destination holds an item there that could not be listed.
+    /// Returns `false` when too many are held already; the destination is then unknown.
+    pub(crate) fn hold_unlisted(&mut self, path: &RelPath) -> bool {
+        self.protect_ancestors(path);
+        if self.unlisted.len() >= MAX_PROTECTED_DIRS {
+            return false;
+        }
+        self.unlisted.insert(path.as_str().into());
+        true
+    }
+
+    /// Whether the destination holds an item that could not be listed at `path` or above it.
+    pub(crate) fn is_unlisted(&self, path: &RelPath) -> bool {
+        if self.unlisted.is_empty() {
+            return false;
+        }
+        let mut cur = path.as_str();
+        loop {
+            if self.unlisted.contains(cur) {
+                return true;
+            }
+            match cur.rsplit_once('/') {
+                Some((parent, _)) => cur = parent,
+                None => return false,
+            }
+        }
+    }
+
     /// Record that a transfer replaces the destination directory `dir` with a file. The
     /// replacement removes (and, with `--backup-dir`, archives) everything under it and
     /// reports it, so the delete phase leaves the whole subtree alone
@@ -137,6 +192,9 @@ impl ProtectedDirs {
     /// Merge `other` into `self`.
     pub(crate) fn absorb(&mut self, other: ProtectedDirs) {
         self.replaced.extend(other.replaced);
+        self.kept.extend(other.kept);
+        self.keep_all |= other.keep_all;
+        self.unlisted.extend(other.unlisted);
         if other.overflowed {
             self.dirs = HashSet::new();
             self.overflowed = true;
@@ -261,8 +319,9 @@ pub(crate) fn is_observed_dst_file(
 ///
 /// A destination entry that has a source counterpart is never deleted, so its ancestors
 /// are protected. Returns `false` when the source entry fails an entry-attribute filter
-/// (`--min-size`, `--max-size`, `--min-age`, `--max-age`): it is then neither transferred
-/// nor does its destination counterpart become deletable.
+/// (`--min-size`, `--max-size`, `--min-age`, `--max-age`) or the destination holds an item
+/// at its path that could not be listed: it is then neither transferred nor does its
+/// destination counterpart become deletable.
 pub(crate) fn admit_source_entry(
     filter: &FilterSet,
     src: &Entry,
@@ -273,7 +332,7 @@ pub(crate) fn admit_source_entry(
     if let Some(d) = dst {
         keep.protect_ancestors(&d.nfc_path);
     }
-    filter.matches_entry_attributes(src, scan_started_ns)
+    !keep.is_unlisted(&src.nfc_path) && filter.matches_entry_attributes(src, scan_started_ns)
 }
 
 /// Decide what happens to one destination-only entry. Returns the delete target, or

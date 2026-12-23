@@ -16,6 +16,7 @@ use rship_core::types::{ByteRange, Entry, EntryKind, HashKind};
 use rship_core::{Error, ErrorKind, Result, RetryClass};
 use serde::Deserialize;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::common::http::{Idempotency, ReconcileAction, send_watched_sized_upload_with_capture};
 use crate::common::{
@@ -26,18 +27,26 @@ use crate::dropbox::hash::{
     DropboxContentHasher, dropbox_content_hash_from_single_block_sha256, encode_dropbox_api_arg,
 };
 
+use super::batch::ExpectedFile;
 use super::{
     DbxOutcome, DropboxApiError, DropboxBackend, DropboxCall, DropboxMeta,
     build_content_upload_headers, build_download_headers, classify_dropbox_error,
 };
 
 // Upload routes return concrete FileMetadata. Only polymorphic metadata requires .tag.
-pub(super) fn uploaded_file_metadata(body: &[u8]) -> Result<DropboxMeta> {
-    let parse_error = |e| Error::protocol(format!("parse Dropbox upload metadata: {e}"));
-    let mut fields: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_slice(body).map_err(parse_error)?;
+fn uploaded_file_metadata(body: &[u8]) -> Result<DropboxMeta> {
+    uploaded_file_from_fields(serde_json::from_slice(body).map_err(upload_metadata_error)?)
+}
+
+fn upload_metadata_error(e: serde_json::Error) -> Error {
+    Error::protocol(format!("parse Dropbox upload metadata: {e}"))
+}
+
+pub(super) fn uploaded_file_from_fields(
+    mut fields: serde_json::Map<String, serde_json::Value>,
+) -> Result<DropboxMeta> {
     fields.entry(".tag").or_insert_with(|| "file".into());
-    let meta: DropboxMeta = serde_json::from_value(fields.into()).map_err(parse_error)?;
+    let meta: DropboxMeta = serde_json::from_value(fields.into()).map_err(upload_metadata_error)?;
     if meta.tag != "file" || meta.size.is_none() {
         return Err(Error::protocol(
             "Dropbox upload returned invalid file metadata",
@@ -203,7 +212,7 @@ fn format_dropbox_client_modified(mtime_ns: i64) -> Option<String> {
     Some(rship_core::time::format_rfc3339_secs(secs))
 }
 
-fn build_commit_info(
+pub(super) fn build_commit_info(
     api_path: String,
     mtime_ns: i64,
     content_hash: Option<&str>,
@@ -495,7 +504,9 @@ impl DropboxBackend {
     /// Recover live upload offset via Dropbox's 0-byte `append_v2` probe:
     /// - HTTP 200 at offset 0 -> server offset is `0`.
     /// - HTTP 409 `incorrect_offset` -> `error.correct_offset` gives exact committed bytes!
-    /// - HTTP 409 `not_found` / `closed` -> `UploadProgress::Expired`.
+    /// - HTTP 409 `not_found` -> `UploadProgress::Expired`.
+    /// - HTTP 409 `closed` -> all bytes are there when the session still waits for its commit,
+    ///   otherwise `UploadProgress::Expired`.
     pub(super) async fn query_upload_impl(&self, op: &OperationRecord) -> Result<UploadProgress> {
         let Some(session_id) = op.session_token.as_deref() else {
             return Ok(UploadProgress::Expired);
@@ -520,6 +531,13 @@ impl DropboxBackend {
             if let Some(correct_off) = parsed.incorrect_offset() {
                 return Ok(UploadProgress::SequentialOffset(correct_off));
             }
+            if parsed.is_session_closed()
+                && self
+                    .closed_session_is_complete(op, session_id, &self.upload_api_path(op))
+                    .await?
+            {
+                return Ok(UploadProgress::SequentialOffset(op.src_version.size));
+            }
             if parsed.is_session_expired() {
                 return Ok(UploadProgress::Expired);
             }
@@ -532,6 +550,52 @@ impl DropboxBackend {
         ))
     }
 
+    fn upload_api_path(&self, op: &OperationRecord) -> String {
+        if op.backend_meta.is_empty() {
+            self.inner.cfg.api_path(op.dst_nfc_path.as_str())
+        } else {
+            op.backend_meta.clone()
+        }
+    }
+
+    /// Answer a chunk that Dropbox refused with a 409 from an upload session route.
+    async fn refused_chunk(
+        &self,
+        context: &str,
+        op: &OperationRecord,
+        session_id: &str,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Result<ChunkAck> {
+        let parsed = DropboxApiError::parse(body);
+        let total_size = op.src_version.size;
+        let held = if let Some(correct_off) = parsed.incorrect_offset() {
+            correct_off
+        } else if parsed.is_session_closed()
+            && self
+                .closed_session_is_complete(op, session_id, &self.upload_api_path(op))
+                .await?
+        {
+            // An earlier reply to the final chunk was lost. Only the commit is missing.
+            total_size
+        } else if parsed.is_session_expired() {
+            return Err(Error::session_expired("Dropbox upload session expired"));
+        } else {
+            return Err(classify_dropbox_error(
+                context,
+                StatusCode::CONFLICT,
+                headers,
+                body,
+            ));
+        };
+        Ok(ChunkAck {
+            next_offset: Some(held),
+            etag: None,
+            completed: None,
+            checksum: None,
+        })
+    }
+
     pub(super) async fn upload_chunk_impl(
         &self,
         op: &OperationRecord,
@@ -542,11 +606,7 @@ impl DropboxBackend {
             .as_deref()
             .ok_or_else(|| Error::session_expired("missing Dropbox upload session_id"))?;
         let is_final = chunk.offset + chunk.len == chunk.total_size;
-        let api_path = if op.backend_meta.is_empty() {
-            self.inner.cfg.api_path(op.dst_nfc_path.as_str())
-        } else {
-            op.backend_meta.clone()
-        };
+        let api_path = self.upload_api_path(op);
 
         // An interrupted process lacks the prefix hash. Resume it via the
         // normal individual finish path without pretending to verify the whole file.
@@ -576,24 +636,15 @@ impl DropboxBackend {
                 )
                 .await?;
             if status == StatusCode::CONFLICT {
-                let parsed = DropboxApiError::parse(&body);
-                if let Some(correct_off) = parsed.incorrect_offset() {
-                    return Ok(ChunkAck {
-                        next_offset: Some(correct_off),
-                        etag: None,
-                        completed: None,
-                        checksum: None,
-                    });
-                }
-                if parsed.is_session_expired() {
-                    return Err(Error::session_expired("Dropbox upload session expired"));
-                }
-                return Err(classify_dropbox_error(
-                    "Dropbox upload_session/finish",
-                    status,
-                    &headers,
-                    &body,
-                ));
+                return self
+                    .refused_chunk(
+                        "Dropbox upload_session/finish",
+                        op,
+                        session_id,
+                        &headers,
+                        &body,
+                    )
+                    .await;
             }
             let meta = uploaded_file_metadata(&body)?;
             let entry = self
@@ -633,24 +684,15 @@ impl DropboxBackend {
             )
             .await?;
         if status == StatusCode::CONFLICT {
-            let parsed = DropboxApiError::parse(&body);
-            if let Some(correct_off) = parsed.incorrect_offset() {
-                return Ok(ChunkAck {
-                    next_offset: Some(correct_off),
-                    etag: None,
-                    completed: None,
-                    checksum: None,
-                });
-            }
-            if parsed.is_session_expired() {
-                return Err(Error::session_expired("Dropbox upload session expired"));
-            }
-            return Err(classify_dropbox_error(
-                "Dropbox upload_session/append_v2",
-                status,
-                &headers,
-                &body,
-            ));
+            return self
+                .refused_chunk(
+                    "Dropbox upload_session/append_v2",
+                    op,
+                    session_id,
+                    &headers,
+                    &body,
+                )
+                .await;
         }
 
         if let Some(state) = tracker {
@@ -658,41 +700,15 @@ impl DropboxBackend {
                 .take()
                 .ok_or_else(|| Error::protocol("missing Dropbox hash state"))?;
             if is_final {
-                let hash = digest.finalize_hex();
-                let arg = serde_json::json!({"cursor":{"session_id":session_id,"offset":chunk.total_size},"commit":build_commit_info(api_path.clone(),op.src_version.mtime_ns,None)});
-                let meta = match self.enqueue(arg).await {
-                    Ok(meta) => meta,
-                    Err(error) if error.is_session_expired() || error.is_retryable() => {
-                        // A response may be lost after the commit. Only adopt the exact bytes.
-                        match self.get_meta(&api_path).await? {
-                            Some(m)
-                                if m.content_hash.as_deref() == Some(&hash)
-                                    && m.size == Some(chunk.total_size)
-                                    && m.rev.is_some()
-                                    && format_dropbox_client_modified(op.src_version.mtime_ns)
-                                        .is_none_or(|v| m.client_modified.as_ref() == Some(&v)) =>
-                            {
-                                m
-                            }
-                            _ => return Err(error),
-                        }
-                    }
-                    Err(e) => return Err(e),
+                let expected = ExpectedFile {
+                    size: chunk.total_size,
+                    content_hash: Some(digest.finalize_hex()),
+                    client_modified: format_dropbox_client_modified(op.src_version.mtime_ns),
+                    rev_before: None,
                 };
-                if meta.size != Some(chunk.total_size)
-                    || meta.content_hash.as_deref() != Some(&hash)
-                    || meta.rev.is_none()
-                {
-                    return Err(Error::integrity(
-                        "Dropbox batch size, revision or content hash mismatch",
-                    ));
-                }
                 let entry = self
-                    .entry_from_meta_checked(meta)?
-                    .ok_or_else(|| Error::protocol("Dropbox batch returned non-file"))?;
-                if entry.kind != EntryKind::File || entry.nfc_path != op.dst_nfc_path {
-                    return Err(Error::integrity("Dropbox batch destination mismatch"));
-                }
+                    .commit_closed_session(op, session_id, &api_path, &expected)
+                    .await?;
                 return Ok(ChunkAck {
                     next_offset: Some(chunk.total_size),
                     etag: entry.etag.clone(),
@@ -722,12 +738,7 @@ impl DropboxBackend {
             .session_token
             .as_deref()
             .ok_or_else(|| Error::session_expired("missing Dropbox upload session_id"))?;
-        let api_path = if op.backend_meta.is_empty() {
-            self.inner.cfg.api_path(op.dst_nfc_path.as_str())
-        } else {
-            op.backend_meta.clone()
-        };
-        let client_modified = format_dropbox_client_modified(op.src_version.mtime_ns);
+        let api_path = self.upload_api_path(op);
         let arg = serde_json::json!({
             "cursor": { "session_id": session_id, "offset": op.src_version.size },
             "commit": build_commit_info(api_path.clone(), op.src_version.mtime_ns, None),
@@ -736,8 +747,13 @@ impl DropboxBackend {
         // `lookup_failed/...`. Dropbox has no custom metadata for an op id, and the multi-chunk
         // content_hash is not known here, so reconcile requires a NEW revision (vs. the
         // pre-commit snapshot) with our size and client_modified (when set).
-        let rev_before = self.get_meta(&api_path).await?.and_then(|m| m.rev);
-        let expected_size = op.src_version.size;
+        let expected = ExpectedFile {
+            size: op.src_version.size,
+            content_hash: None,
+            client_modified: format_dropbox_client_modified(op.src_version.mtime_ns),
+            rev_before: self.get_meta(&api_path).await?.and_then(|m| m.rev),
+        };
+        let session_closed = AtomicBool::new(false);
         let outcome = self
             .dropbox_request(
                 "Dropbox upload_session/finish",
@@ -745,44 +761,44 @@ impl DropboxBackend {
                 Some(self.inner.transport.config().long_control_timeout),
                 Idempotency::NonIdempotent,
                 |resp| {
-                    super::ops::reconcile_on_409(
-                        resp,
-                        "Dropbox upload_session/finish",
-                        DropboxApiError::is_session_expired,
-                    )
+                    super::ops::reconcile_on_409(resp, "Dropbox upload_session/finish", |e| {
+                        session_closed.store(e.is_session_closed(), Ordering::Relaxed);
+                        e.is_session_expired()
+                    })
                 },
                 |err| {
-                    let api_path = api_path.clone();
-                    let rev_before = rev_before.clone();
-                    let client_modified = client_modified.clone();
+                    let (api_path, expected) = (&api_path, &expected);
                     async move {
-                        if let Some(meta) = self.get_meta(&api_path).await?
-                            && meta.tag == "file"
-                            && meta.size == Some(expected_size)
-                            && client_modified
-                                .as_deref()
-                                .is_none_or(|cm| meta.client_modified.as_deref() == Some(cm))
-                            && meta.rev.is_some()
-                            && meta.rev != rev_before
+                        if let Some(meta) = self.get_meta(api_path).await?
+                            && expected.is_proven_by(&meta)
                         {
                             return Ok(ReconcileAction::Resolved(DbxOutcome::Reconciled(meta)));
                         }
                         if err.kind == ErrorKind::Conflict {
-                            // The session is gone and the file is not ours.
-                            return Ok(ReconcileAction::Fail(err));
+                            // The session takes no commit and the file is not ours.
+                            return Ok(ReconcileAction::Fail(Error::session_expired(
+                                err.message(),
+                            )));
                         }
                         Ok(ReconcileAction::Retry(err))
                     }
                 },
             )
-            .await?;
+            .await;
         let (status, headers, body) = match outcome {
-            DbxOutcome::Reconciled(meta) => {
+            // Closed for a batch commit that did not go through: only a batch can commit it.
+            Err(e) if e.is_session_expired() && session_closed.load(Ordering::Relaxed) => {
+                return self
+                    .commit_closed_session(op, session_id, &api_path, &expected)
+                    .await;
+            }
+            Err(e) => return Err(e),
+            Ok(DbxOutcome::Reconciled(meta)) => {
                 return self
                     .entry_from_meta(meta)
                     .ok_or_else(|| Error::protocol("Dropbox finish returned non-file metadata"));
             }
-            DbxOutcome::Response(r) => r,
+            Ok(DbxOutcome::Response(r)) => r,
         };
         if status == StatusCode::CONFLICT {
             return Err(classify_dropbox_error(

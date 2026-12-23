@@ -1,3 +1,5 @@
+mod stored_names;
+
 use super::*;
 use crate::backend::{BackendPath, StorageBackend};
 use crate::buffer::BufferPool;
@@ -2721,5 +2723,121 @@ async fn r12_dry_run_counts_conflict_resolution_copies_like_the_real_run() {
                 "{what}: the dry run reports what the real run does"
             );
         }
+    }
+}
+
+/// Runs a bisync of two stores and returns its report.
+async fn bisync_pair(
+    side_a: &Arc<ChaosBackend>,
+    side_b: &Arc<ChaosBackend>,
+    journal: &Arc<InMemoryJournal>,
+) -> BisyncReport {
+    let mut cfg = BisyncConfig::new("pair", "a", "b");
+    cfg.max_delete_percent = None;
+    BisyncEngine::new(
+        side_a.clone(),
+        side_b.clone(),
+        journal.clone(),
+        BufferPool::new(1024 * 1024, 64 * 1024).unwrap(),
+        Arc::new(VirtualClock::new(1_700_000_000)),
+        CancelFlag::new(),
+    )
+    .run(&cfg, Arc::new(InMemorySyncIndex::default()))
+    .await
+    .unwrap()
+}
+
+const PAIR_MTIME: i64 = 1_700_000_000_000_000_000;
+
+async fn delete_file(store: &ChaosBackend, name: &str) {
+    let path = BackendPath::from_rel(RelPath::parse(name).unwrap());
+    store.delete(&path).await.unwrap();
+}
+
+/// Two stores that escape `Icon\r` differently list it in different places. Both still
+/// converge, and deleting it on one side deletes it, and only it, on the other.
+#[tokio::test]
+async fn bisync_pairs_names_the_two_stores_file_differently() {
+    let store = |name: &str| ChaosBackend::parallel_s3_like(name, 64 * 1024);
+    let side_a = Arc::new(store("a").with_stored_names("plain-names", str::to_string));
+    let side_b =
+        Arc::new(store("b").with_stored_names("escaped-names", |raw| raw.replace('\r', "␍")));
+    let journal = Arc::new(InMemoryJournal::default());
+    for name in ["Icon\r", "Icon.png", "Zed.txt"] {
+        side_a.insert_file(name, b"same".to_vec(), PAIR_MTIME);
+        side_b.insert_file(name, b"same".to_vec(), PAIR_MTIME);
+    }
+
+    for _ in 0..2 {
+        let report = bisync_pair(&side_a, &side_b, &journal).await;
+        assert!(report.is_success(), "{:?}", report.errors);
+        assert_eq!(report.converged_skipped, 3);
+        assert_eq!((side_a.file_count(), side_b.file_count()), (3, 3));
+    }
+
+    delete_file(&side_a, "Icon\r").await;
+    let report = bisync_pair(&side_a, &side_b, &journal).await;
+    assert!(report.is_success(), "{:?}", report.errors);
+    assert!(side_b.get_file_bytes("Icon\r").is_none());
+    assert_eq!((side_a.file_count(), side_b.file_count()), (2, 2));
+}
+
+/// An item one side cannot list is left alone on both sides, and the run deletes nothing;
+/// everything else is still copied.
+#[tokio::test]
+async fn bisync_holds_an_item_one_side_cannot_list() {
+    let side_a = Arc::new(ChaosBackend::parallel_s3_like("a", 64 * 1024));
+    let side_b = Arc::new(ChaosBackend::parallel_s3_like("b", 64 * 1024));
+    let journal = Arc::new(InMemoryJournal::default());
+    for name in ["doc", "gone", "kept"] {
+        side_a.insert_file(name, b"same".to_vec(), PAIR_MTIME);
+        side_b.insert_file(name, b"same".to_vec(), PAIR_MTIME);
+    }
+    let report = bisync_pair(&side_a, &side_b, &journal).await;
+    assert!(report.is_success(), "{:?}", report.errors);
+
+    side_b.fail_listing_of("doc");
+    delete_file(&side_b, "gone").await;
+    side_a.insert_file("new", b"new".to_vec(), PAIR_MTIME);
+    let report = bisync_pair(&side_a, &side_b, &journal).await;
+    assert!(!report.is_success());
+    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    assert!(side_a.get_file_bytes("doc").is_some(), "not deleted");
+    assert!(
+        side_a.get_file_bytes("gone").is_some(),
+        "no delete in this run"
+    );
+    assert!(side_b.get_file_bytes("new").is_some(), "still copied");
+
+    side_b.clear_unlistable();
+    let report = bisync_pair(&side_a, &side_b, &journal).await;
+    assert!(report.is_success(), "{:?}", report.errors);
+    assert!(side_a.get_file_bytes("gone").is_none());
+    assert!(side_a.get_file_bytes("doc").is_some());
+    assert!(side_b.get_file_bytes("doc").is_some());
+}
+
+/// Deleting the local copy of an entry the other side can never delete keeps that entry.
+#[tokio::test]
+async fn bisync_keeps_an_entry_the_other_side_cannot_delete() {
+    let side_a = Arc::new(ChaosBackend::parallel_s3_like("a", 64 * 1024));
+    let side_b = Arc::new(ChaosBackend::parallel_s3_like("b", 64 * 1024));
+    let journal = Arc::new(InMemoryJournal::default());
+    for name in ["native", "plain", "kept"] {
+        side_b.insert_file(name, b"doc".to_vec(), PAIR_MTIME);
+    }
+    side_b.set_read_only("native");
+    let report = bisync_pair(&side_a, &side_b, &journal).await;
+    assert!(report.is_success(), "{:?}", report.errors);
+    assert_eq!(side_a.file_count(), 3);
+
+    for name in ["native", "plain"] {
+        delete_file(&side_a, name).await;
+    }
+    for _ in 0..2 {
+        let report = bisync_pair(&side_a, &side_b, &journal).await;
+        assert!(report.is_success(), "{:?}", report.errors);
+        assert!(side_b.get_file_bytes("native").is_some());
+        assert!(side_b.get_file_bytes("plain").is_none());
     }
 }

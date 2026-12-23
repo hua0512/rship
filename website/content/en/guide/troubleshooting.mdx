@@ -74,7 +74,7 @@ By default, `rship` resolves OS-standard application directories (`ProjectDirs::
 | :--- | :--- |
 | `journal.db` (`-wal`, `-shm`) | `WAL + FULL` SQLite journal storing job history, `Intent` records, active resumable upload URIs/ETags, and `bisync_state`. |
 | `baselines/<pair_key>.db` | Lazily sharded `WAL + NORMAL` `WITHOUT ROWID` SQLite databases storing dual-side `sync_baseline` rows. |
-| `inventory/<scope>.db` | Lazily sharded `WAL + NORMAL` schema v3 SQLite inventory (`scope_meta` + `delta_nodes`) for delta-capable remotes such as Google Drive, managed on a dedicated `rship-inventory-actor` thread (prune idle/legacy shards with `rship gc --prune-inventory`). |
+| `inventory/<scope>.db` | Lazily sharded `WAL + NORMAL` schema v4 SQLite inventory (`scope_meta` + `delta_nodes`) for delta-capable remotes such as Google Drive, managed on a dedicated `rship-inventory-actor` thread (prune idle/legacy shards with `rship gc --prune-inventory`). |
 | `cooldowns/<hash>.json` | Cross-process 429/throttle cooldown markers keyed by `(quota_group, plane)` (capped at `30s`, `1s` floor; created only when `state_dir` already exists on disk). |
 | `locks/` & `locks/slots/` | Exclusive advisory `ProcessLock` / `FileScopeLocker` files (`<sha256>.lock`) for destinations and Google Drive `mkdir` slow paths, plus opt-in `max_concurrent_processes` slot locks under `locks/slots/`. |
 | `locks/jobs/` & `locks/baselines/` | A liveness lock held by the process running each job (so `rship gc` and `rship status` can tell a running job from a dead one), and shared leases on the baseline shards a process is using. |
@@ -118,9 +118,9 @@ Listing a path that does not exist is an error, not an empty listing, so a typo 
 
 **Symptom**: a warning that destination deletions were skipped because the source scan or transfers had errors.
 
-When any listing fails or reports itself incomplete (a page that failed, a folder that vanished during the walk, an entry the backend cannot represent, a WebDAV entry with refused properties, a leftover SFTP `.rship.bak.*` file), the run transfers what it can and deletes nothing. Look at the errors printed above the warning, fix their cause, and run again. With `bisync`, the run stops before changing either side.
+When any listing fails or reports itself incomplete (a page that failed, a folder that vanished during the walk, an entry the backend cannot represent, a Google document that Google cannot export, a WebDAV entry with refused properties, a leftover SFTP `.rship.bak.*` file), the run transfers what it can and deletes nothing. Look at the errors printed above the warning, fix their cause, and run again. With `bisync`, the run stops before changing either side.
 
-A destination directory can also survive a `sync` on purpose: directories are never deleted recursively, so one that still holds an excluded subtree, a file the listing hides (native Google Docs, OneNote notebooks, Dropbox Paper files) or a file whose delete failed is kept.
+A destination directory can also survive a `sync` on purpose: directories are never deleted recursively, so one that still holds an excluded subtree, a file the listing hides (Google Forms, native Google documents under `skip_gdocs = true`, OneNote notebooks, Dropbox Paper files), a native Google document (listed as a read-only export) or a file whose delete failed is kept.
 
 ### 3. `sync` Deleted Everything Because the Source Was Empty
 

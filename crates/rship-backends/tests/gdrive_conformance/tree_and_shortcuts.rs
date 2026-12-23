@@ -6075,8 +6075,15 @@ async fn phase1_mkdir_lock_timeout_names_gdrive_folder_creation_resource() {
         Some(vclock),
     );
 
+    // The holder lists no documents, so its inventory scope differs, but not its folder lock.
+    let other = srv.configured(srv.config("gd-mkdir-lock").with_skip_gdocs(true));
+    let scope = rship_core::state::DeltaScope {
+        principal: backend.scope().principal,
+        ..other.scope()
+    };
+    assert_ne!(scope, backend.scope());
     let _held = holder
-        .acquire_scope_lock(&backend.scope(), "mkdir:records/2026")
+        .acquire_scope_lock(&scope, "mkdir:records/2026")
         .await
         .unwrap()
         .expect("holder must acquire cross-process mkdir prefix lock");

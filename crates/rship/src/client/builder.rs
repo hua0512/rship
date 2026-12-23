@@ -315,6 +315,17 @@ impl ClientBuilder {
         };
 
         let mut memory_creds = InMemoryCredentials::default();
+        let mut import_rclone = |raw: &str| -> Result<()> {
+            let summary = if self.ephemeral {
+                import_rclone_conf_in_memory(&mut app_cfg, raw, true, &mut memory_creds)?
+            } else {
+                import_rclone_conf(&mut app_cfg, raw, &paths, true, false)?
+            };
+            for warning in &summary.warnings {
+                tracing::warn!("rclone.conf: {warning}");
+            }
+            Ok(())
+        };
         if let Some(rclone_path) = &self.rclone_conf_path {
             let raw = std::fs::read_to_string(rclone_path).map_err(|e| {
                 Error::io(
@@ -322,18 +333,10 @@ impl ClientBuilder {
                     e,
                 )
             })?;
-            if self.ephemeral {
-                import_rclone_conf_in_memory(&mut app_cfg, &raw, true, &mut memory_creds)?;
-            } else {
-                import_rclone_conf(&mut app_cfg, &raw, &paths, true, false)?;
-            }
+            import_rclone(&raw)?;
         }
         if let Some(raw) = &self.rclone_conf_raw {
-            if self.ephemeral {
-                import_rclone_conf_in_memory(&mut app_cfg, raw, true, &mut memory_creds)?;
-            } else {
-                import_rclone_conf(&mut app_cfg, raw, &paths, true, false)?;
-            }
+            import_rclone(raw)?;
         }
 
         for (name, rcfg) in self.extra_remotes {

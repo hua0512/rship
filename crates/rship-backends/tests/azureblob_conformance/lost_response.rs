@@ -4,7 +4,7 @@
 //! Conflict. Also: block-list uploads report the real whole-blob MD5 (or none).
 
 use crate::common::InjectedFault;
-use crate::mock_server::{TEST_ACCOUNT, spawn_mock_azure};
+use crate::mock_server::{TEST_ACCOUNT, TEST_SAS_TOKEN, spawn_mock_azure};
 use axum::body::Bytes;
 use axum::http::StatusCode;
 use md5::{Digest as _, Md5};
@@ -256,14 +256,14 @@ async fn in_order_block_upload_rejects_a_source_md5_mismatch_before_commit() {
 
 #[tokio::test]
 async fn parity_azure_block_copy() {
-    let (url, key, state) = spawn_mock_azure().await;
+    let (url, _key, state) = spawn_mock_azure().await;
     let mut cfg =
         AzureBlobConfig::new("blocks", TEST_ACCOUNT, "test-container").with_copy_cutoff(1);
     cfg.endpoint = Some(url);
     cfg.block_size = 4;
     let b = AzureBlobBackend::new(
         cfg,
-        AzureAuth::shared_key(TEST_ACCOUNT, &key).unwrap(),
+        AzureAuth::sas_token(TEST_SAS_TOKEN).unwrap(),
         HttpTransport::new(TransportConfig::default()).unwrap(),
         None,
     )

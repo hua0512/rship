@@ -89,6 +89,8 @@ pub(crate) struct MockChangeItem {
 #[derive(Debug, Default)]
 pub(crate) struct MockCounters {
     pub(crate) export_calls: usize,
+    pub(crate) exports_in_flight: usize,
+    pub(crate) max_exports_in_flight: usize,
     pub(crate) generate_ids: usize,
     pub(crate) resumable_begin_post: usize,
     pub(crate) resumable_begin_patch: usize,
@@ -233,6 +235,14 @@ pub(crate) struct MockFaults {
     pub(crate) list_gate: Option<Arc<MockListGate>>,
     /// Optional async gate pausing matching `changes.list` requests until released.
     pub(crate) changes_gate: Option<Arc<MockListGate>>,
+    /// Document IDs whose `files.export` always fails with this status and body.
+    pub(crate) export_errors: HashMap<String, (StatusCode, String)>,
+    /// Every `files.export` returns other bytes, of another length, than the one before.
+    pub(crate) varying_exports: bool,
+    /// How long every `files.export` takes.
+    pub(crate) export_delay: Option<Duration>,
+    /// Split `files.list` responses into pages of this many items.
+    pub(crate) list_page_size: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -764,11 +774,18 @@ async fn handle_list_files(
             .collect();
         matched.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
 
-        Json(json!({
-            "incompleteSearch": incomplete,
-            "files": matched,
-        }))
-        .into_response()
+        let mut out = json!({ "incompleteSearch": incomplete });
+        if let Some(size) = g.faults.list_page_size {
+            let start = params
+                .get("pageToken")
+                .map_or(0, |t| t.parse::<usize>().unwrap());
+            if matched.len() > start + size {
+                out["nextPageToken"] = json!((start + size).to_string());
+            }
+            matched = matched.into_iter().skip(start).take(size).collect();
+        }
+        out["files"] = json!(matched);
+        Json(out).into_response()
     };
     if let Some(f) = post
         && let Some(r) = f.into_post_commit_response()
@@ -1836,8 +1853,28 @@ async fn handle_export(
     State(st): State<Arc<Mutex<MockDriveState>>>,
     Path(id): Path<String>,
     axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
-) -> &'static str {
-    st.lock().unwrap().counters.export_calls += 1;
+) -> Response {
+    let (call, delay) = {
+        let mut g = st.lock().unwrap();
+        g.counters.export_calls += 1;
+        g.counters.exports_in_flight += 1;
+        g.counters.max_exports_in_flight = g
+            .counters
+            .max_exports_in_flight
+            .max(g.counters.exports_in_flight);
+        (g.counters.export_calls, g.faults.export_delay)
+    };
+    if let Some(delay) = delay {
+        tokio::time::sleep(delay).await;
+    }
+    let mut g = st.lock().unwrap();
+    g.counters.exports_in_flight -= 1;
+    if let Some((status, body)) = g.faults.export_errors.get(&id) {
+        return (*status, body.clone()).into_response();
+    }
+    if g.faults.varying_exports {
+        return format!("export {call} of {id}{}", ".".repeat(call)).into_response();
+    }
     let mime = &q["mimeType"];
     match id.as_str() {
         "empty-doc" => "",
@@ -1859,4 +1896,5 @@ async fn handle_export(
         }
         _ => "exported",
     }
+    .into_response()
 }

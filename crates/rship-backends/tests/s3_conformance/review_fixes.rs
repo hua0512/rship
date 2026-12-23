@@ -6,9 +6,9 @@ use axum::http::StatusCode;
 use futures::StreamExt;
 use md5::{Digest as _, Md5};
 use rship_backends::local::LocalBackend;
-use rship_backends::s3::{PayloadSigningMode, S3Backend, S3Config, S3Provider};
+use rship_backends::s3::{PayloadSigningMode, S3Backend, S3Config, S3Credentials, S3Provider};
 use rship_core::ErrorKind;
-use rship_core::backend::{BackendPath, StorageBackend};
+use rship_core::backend::{BackendPath, ReconcileOutcome, StorageBackend};
 use rship_core::buffer::BufferPool;
 use rship_core::clock::{Clock, SystemClock};
 use rship_core::conformance::{
@@ -17,7 +17,7 @@ use rship_core::conformance::{
 use rship_core::engine::{CancelFlag, EngineConfig, RunReport, TransferEngine};
 use rship_core::path::RelPath;
 use rship_core::source::DataSource;
-use rship_core::state::JobMode;
+use rship_core::state::{DstPrecondition, JobMode, OperationRecord, OperationState, SourceVersion};
 use rship_core::types::{ByteRange, EntryKind, HashKind};
 use rship_state::{SqliteSyncIndex, StateActor};
 use rship_transport::{HttpTransport, TransportConfig};
@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use crate::common::InjectedFault;
-use crate::mock_server::{MockS3Object, MockS3Server, mock_last_modified, mock_now_ns};
+use crate::mock_server::{Conversion, MockS3Object, MockS3Server, mock_last_modified, mock_now_ns};
 
 fn transport() -> HttpTransport {
     HttpTransport::new(TransportConfig::default()).unwrap()
@@ -792,4 +792,436 @@ async fn stat_finds_child_behind_nonempty_marker_with_tiny_pages() {
             .unwrap();
         assert_eq!(page.is_truncated, limit == 1);
     }
+}
+
+// -------------------------------------------------------------------------------------
+// Directory markers
+// -------------------------------------------------------------------------------------
+
+fn dir_path(name: &str) -> BackendPath {
+    BackendPath::from_rel(RelPath::parse(name).unwrap()).with_kind(Some(EntryKind::Directory))
+}
+
+async fn upload(b: &S3Backend, path: &str) -> rship_core::Result<rship_core::types::Entry> {
+    let init = rship_core::backend::UploadInit {
+        op_id: format!("up-{path}"),
+        dst_path: RelPath::parse(path).unwrap(),
+        existing_node_id: None,
+        pregenerated_id: None,
+        total_size: 3,
+        src_mtime_ns: 1_700_000_000_000_000_000,
+        planned_chunk_size: 4096,
+        checksums: vec![],
+        precondition: rship_core::state::DstPrecondition::Any,
+        src_etag: None,
+    };
+    let body = futures::stream::once(async { Ok(bytes::Bytes::from_static(b"abc")) });
+    b.put_single_shot(&init, Box::pin(body)).await
+}
+
+/// Markers enabled, no HTTP retries.
+fn marker_backend(srv: &MockS3Server, provider: S3Provider) -> Arc<S3Backend> {
+    let mut cfg = srv
+        .config(provider, "dirs", "us-east-1")
+        .with_directory_markers(true);
+    cfg.max_retries = 0;
+    backend(cfg)
+}
+
+#[tokio::test]
+async fn s3_markers_work_on_providers_without_conditional_requests() {
+    let srv = MockS3Server::start("dirs", "us-east-1").await;
+    {
+        let mut g = srv.state.lock().unwrap();
+        g.faults.forbid_if_none_match = true;
+        g.faults.forbid_delete_if_match = true;
+    }
+    let b = marker_backend(&srv, S3Provider::Wasabi);
+    let dir = RelPath::parse("a/b").unwrap();
+    b.mkdir(&dir).await.unwrap();
+    b.mkdir(&dir).await.unwrap();
+    upload(&b, "c/d/file").await.unwrap();
+    for key in ["a/", "a/b/", "c/", "c/d/", "c/d/file"] {
+        assert!(srv.state.lock().unwrap().objects.contains_key(key), "{key}");
+    }
+    b.delete(&dir_path("a/b")).await.unwrap();
+    assert!(!srv.state.lock().unwrap().objects.contains_key("a/b/"));
+
+    // Without `If-None-Match` a stored object is found by asking first, never overwritten.
+    seed(&srv, "file/", b"keep");
+    assert_eq!(
+        b.mkdir(&RelPath::parse("file").unwrap())
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::PreconditionFailed
+    );
+    upload(&b, "file/child").await.unwrap();
+    assert_eq!(srv.state.lock().unwrap().objects["file/"].data, b"keep");
+    assert_eq!(
+        srv.state.lock().unwrap().counters.seen_if_none_match_count,
+        0
+    );
+
+    // Without `If-Match` the marker is read again before it is deleted: here the listing
+    // still shows the empty marker that `late/` replaced.
+    seed(&srv, "late/", b"keep");
+    srv.fault_injector().push(
+        "ListObjectsV2",
+        InjectedFault::json_error(
+            StatusCode::OK,
+            "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>late/</Key><LastModified>2026-11-24T00:00:00.000Z</LastModified><ETag>&quot;d41d8cd98f00b204e9800998ecf8427e&quot;</ETag><Size>0</Size></Contents></ListBucketResult>",
+        ),
+    );
+    assert_eq!(
+        b.delete(&dir_path("late")).await.unwrap_err().kind,
+        ErrorKind::DirectoryNotEmpty
+    );
+    assert_eq!(srv.state.lock().unwrap().objects["late/"].data, b"keep");
+}
+
+#[tokio::test]
+async fn s3_uploads_write_each_ancestor_marker_once() {
+    let srv = MockS3Server::start("dirs", "us-east-1").await;
+    let b = marker_backend(&srv, S3Provider::Aws);
+    for i in 0..10 {
+        upload(&b, &format!("a/b/c/d/{i}")).await.unwrap();
+    }
+    {
+        let g = srv.state.lock().unwrap();
+        assert_eq!(g.counters.put_object_calls, 10 + 4);
+        assert_eq!(g.counters.head_object_calls, 0);
+    }
+
+    // A new backend finds the markers in place and does not need to read them.
+    let again = marker_backend(&srv, S3Provider::Aws);
+    upload(&again, "a/b/c/d/x").await.unwrap();
+    upload(&again, "a/b/c/d/y").await.unwrap();
+    {
+        let g = srv.state.lock().unwrap();
+        assert_eq!(g.counters.put_object_calls, 14 + 4 + 2);
+        assert_eq!(g.counters.head_object_calls, 0);
+    }
+
+    // Deleting a directory forgets its marker.
+    upload(&b, "gone/f").await.unwrap();
+    b.delete(
+        &BackendPath::from_rel(RelPath::parse("gone/f").unwrap()).with_kind(Some(EntryKind::File)),
+    )
+    .await
+    .unwrap();
+    b.delete(&dir_path("gone")).await.unwrap();
+    assert!(!srv.state.lock().unwrap().objects.contains_key("gone/"));
+    upload(&b, "gone/f").await.unwrap();
+    assert!(srv.state.lock().unwrap().objects.contains_key("gone/"));
+}
+
+#[tokio::test]
+async fn s3_upload_succeeds_when_ancestor_markers_cannot_be_written() {
+    let srv = MockS3Server::start("dirs", "us-east-1").await;
+    let b = marker_backend(&srv, S3Provider::Aws);
+    let denied = || InjectedFault::xml_error(StatusCode::FORBIDDEN, "AccessDenied", "no");
+    let faults = srv.fault_injector();
+    faults.push_many("PutObject", [denied(), denied()]);
+    upload(&b, "one/two/f").await.unwrap();
+    // The refused markers are not tried again for the next file.
+    upload(&b, "one/two/g").await.unwrap();
+    {
+        let g = srv.state.lock().unwrap();
+        assert_eq!(g.counters.put_object_calls, 2 + 2);
+        assert!(g.objects.contains_key("one/two/g"));
+        assert!(!g.objects.contains_key("one/two/"));
+    }
+
+    // A transient failure does not fail the upload either, and the next file tries again.
+    faults.push(
+        "PutObject",
+        InjectedFault::xml_error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", "busy"),
+    );
+    upload(&b, "later/f").await.unwrap();
+    assert!(!srv.state.lock().unwrap().objects.contains_key("later/"));
+    upload(&b, "later/g").await.unwrap();
+    assert!(srv.state.lock().unwrap().objects.contains_key("later/"));
+
+    // An explicit mkdir reports the error of its own directory ...
+    faults.push("PutObject", denied());
+    let dir = RelPath::parse("one/two").unwrap();
+    assert_eq!(
+        b.mkdir(&dir).await.unwrap_err().kind,
+        ErrorKind::PermissionDenied
+    );
+    // ... and creates it when that is possible, whatever its ancestors allow.
+    b.mkdir(&dir).await.unwrap();
+    assert!(srv.state.lock().unwrap().objects.contains_key("one/two/"));
+
+    // A nonempty object at an ancestor key does not block uploads below it.
+    seed(&srv, "file/", b"keep");
+    upload(&b, "file/child").await.unwrap();
+    assert_eq!(srv.state.lock().unwrap().objects["file/"].data, b"keep");
+}
+
+#[tokio::test]
+async fn s3_concurrent_marker_writes_are_retried_not_reported() {
+    let srv = MockS3Server::start("dirs", "us-east-1").await;
+    let mut cfg = srv
+        .config(S3Provider::Aws, "dirs", "us-east-1")
+        .with_directory_markers(true);
+    cfg.max_retries = 2;
+    cfg.base_retry_delay = Duration::from_millis(1);
+    cfg.max_retry_delay = Duration::from_millis(2);
+    let b = backend(cfg);
+    let dir = RelPath::parse("raced").unwrap();
+    // 409: another request for the key is in progress, and nothing may be stored yet.
+    srv.fault_injector().push(
+        "PutObject",
+        InjectedFault::xml_error(
+            StatusCode::CONFLICT,
+            "ConditionalRequestConflict",
+            "The conditional request cannot succeed due to a conflicting operation.",
+        ),
+    );
+    b.mkdir(&dir).await.unwrap();
+    assert!(srv.state.lock().unwrap().objects.contains_key("raced/"));
+    assert_eq!(srv.state.lock().unwrap().counters.head_object_calls, 0);
+
+    // 412, but the marker is deleted before it is read back.
+    let dir = RelPath::parse("removed").unwrap();
+    srv.fault_injector().push(
+        "PutObject",
+        InjectedFault::xml_error(
+            StatusCode::PRECONDITION_FAILED,
+            "PreconditionFailed",
+            "exists",
+        ),
+    );
+    b.mkdir(&dir).await.unwrap();
+    assert!(srv.state.lock().unwrap().objects.contains_key("removed/"));
+}
+
+#[tokio::test]
+async fn s3_directory_deletes_that_do_nothing_are_not_reported_as_deletes() {
+    let srv = MockS3Server::start("dirs", "us-east-1").await;
+    seed(&srv, "old/", b"");
+    let off = backend(srv.config(S3Provider::Aws, "dirs", "us-east-1"));
+    let paths = [dir_path("old"), dir_path("virtual")];
+    let outcome = off.delete_batch_detailed(&paths).await.unwrap();
+    assert!(outcome.failures.is_empty());
+    assert_eq!(outcome.already_gone, paths);
+    assert!(srv.state.lock().unwrap().objects.contains_key("old/"));
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    write_old_file(&tmp.path().join("f"), b"x");
+    let src = Arc::new(LocalBackend::new("local", tmp.path()).unwrap());
+    let state_dir = tempfile::TempDir::new().unwrap();
+    let journal = Arc::new(StateActor::open(state_dir.path()).unwrap());
+    let report = sync_once(src, off, &journal, "markers-off").await;
+    assert_eq!(report.dirs_deleted, 0);
+    assert_eq!(report.deletes_already_gone, 1);
+
+    let on = marker_backend(&srv, S3Provider::Aws);
+    let outcome = on.delete_batch_detailed(&paths).await.unwrap();
+    assert!(outcome.failures.is_empty());
+    assert_eq!(outcome.already_gone, [dir_path("virtual")]);
+    assert!(!srv.state.lock().unwrap().objects.contains_key("old/"));
+}
+
+#[tokio::test]
+async fn s3_v1_listing_keeps_spaces_in_the_next_marker() {
+    let srv = MockS3Server::start("legacy", "us-east-1").await;
+    let keys = [" a", "!b", "0", "c", "d ", "e"];
+    for key in keys {
+        seed(&srv, key, b"abc");
+    }
+    for chunk in [1, 5] {
+        let b = backend(
+            srv.config(S3Provider::Generic, "legacy", "us-east-1")
+                .with_list_url_encode(false)
+                .with_list_version(1)
+                .with_list_chunk(chunk),
+        );
+        let listed: Vec<String> = collect(&b, "")
+            .await
+            .unwrap()
+            .iter()
+            .map(|e| b.ordered_wire_path(e.raw_path()).into_owned())
+            .collect();
+        assert_eq!(listed, keys, "list_chunk {chunk}");
+    }
+}
+
+/// `HEAD` replies of objects stored with `Content-Encoding: gzip` keep their length, for
+/// `stat`, directory markers and the check after an interrupted commit.
+#[tokio::test]
+async fn s3_head_reads_objects_stored_with_gzip_encoding() {
+    for conversion in [Conversion::Never, Conversion::Google, Conversion::R2] {
+        let srv = MockS3Server::start("dirs", "us-east-1").await;
+        seed(&srv, "logs.gz", b"abc");
+        seed(&srv, "dir/", b"");
+        let etag = {
+            let mut g = srv.state.lock().unwrap();
+            g.faults.conversion = conversion;
+            for object in g.objects.values_mut() {
+                object
+                    .metadata
+                    .insert("content-encoding".into(), "gzip".into());
+            }
+            g.objects["logs.gz"].etag.clone()
+        };
+        let b = marker_backend(&srv, S3Provider::Generic);
+
+        let file = b.stat(&dir_path("logs.gz")).await.unwrap().unwrap();
+        assert_eq!((file.kind, file.size), (EntryKind::File, 3));
+        let dir = b.stat(&dir_path("dir")).await.unwrap().unwrap();
+        assert_eq!(dir.kind, EntryKind::Directory);
+        b.mkdir(&RelPath::parse("dir").unwrap()).await.unwrap();
+
+        // The old destination is still there, so the interrupted upload did not commit.
+        let path = RelPath::parse("logs.gz").unwrap();
+        let outcome = b
+            .reconcile_operation(&OperationRecord {
+                op_id: "op-new".into(),
+                session_key: "session".into(),
+                job_id: "job".into(),
+                src_endpoint: "src://".into(),
+                dst_endpoint: b.endpoint_identity(),
+                src_raw_path: path.as_str().into(),
+                dst_raw_path: path.as_str().into(),
+                dst_nfc_path: path,
+                src_version: SourceVersion {
+                    size: 9,
+                    mtime_ns: 0,
+                    ctime_ns: None,
+                    etag: None,
+                    node_id: None,
+                },
+                dst_precondition: DstPrecondition::Existing {
+                    node_id: None,
+                    etag: Some(etag),
+                    mtime_ns: 0,
+                    size: 3,
+                },
+                existing_dst_node_id: None,
+                remote_op_id: None,
+                backend_kind: "s3".into(),
+                session_token: None,
+                backend_meta: String::new(),
+                planned_chunk_size: 9,
+                confirmed_offset: 0,
+                state: OperationState::Active,
+                created_at: 0,
+                updated_at: 0,
+                expires_at: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, ReconcileOutcome::NotCommitted),
+            "{outcome:?}"
+        );
+    }
+}
+
+/// Google Cloud Storage and Cloudflare R2 convert some objects unless they are asked for in the
+/// form they are stored in, which differs from object to object.
+#[tokio::test]
+async fn s3_reads_objects_as_stored_from_servers_that_convert_them() {
+    for conversion in [
+        Conversion::Never,
+        Conversion::Google,
+        Conversion::R2,
+        Conversion::NoLengths,
+    ] {
+        let srv = MockS3Server::start("dirs", "us-east-1").await;
+        let objects: [(&str, &[u8]); 2] =
+            [("notes.md", b"plain text"), ("logs.gz", b"stored gzip")];
+        for (key, data) in objects {
+            seed(&srv, key, data);
+        }
+        {
+            let mut g = srv.state.lock().unwrap();
+            g.faults.conversion = conversion;
+            g.objects
+                .get_mut("logs.gz")
+                .unwrap()
+                .metadata
+                .insert("content-encoding".into(), "gzip".into());
+        }
+        let b = marker_backend(&srv, S3Provider::Generic);
+        for entry in collect(&b, "").await.unwrap() {
+            let name = entry.nfc_path.as_str();
+            let (_, stored) = objects.iter().find(|(key, _)| *key == name).unwrap();
+            let len = stored.len() as u64;
+            let DataSource::RemoteRangeReadable(source) = b
+                .open_read_entry(&entry, &BackendPath::from_entry(&entry), None)
+                .await
+                .unwrap()
+            else {
+                panic!("S3 sources are read by range");
+            };
+            let ranges: &[(u64, u64)] = if conversion == Conversion::NoLengths {
+                &[(0, len)]
+            } else {
+                let stat = b.stat(&dir_path(name)).await.unwrap().unwrap();
+                assert_eq!((stat.size, stat.etag), (len, entry.etag.clone()));
+                &[(0, len), (2, 3), (5, len - 5)]
+            };
+            for &(offset, len) in ranges {
+                let mut stream = source.open_range(ByteRange { offset, len }).await.unwrap();
+                let mut got = Vec::new();
+                while let Some(chunk) = stream.next().await {
+                    got.extend_from_slice(&chunk.unwrap());
+                }
+                let want = &stored[offset as usize..(offset + len) as usize];
+                assert_eq!(got, want, "{name} {offset}+{len} {conversion:?}");
+            }
+        }
+    }
+}
+
+/// A server that accepts the `HEAD` and never answers costs one control timeout.
+#[tokio::test]
+async fn s3_head_has_a_deadline() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            open.push(socket);
+        }
+    });
+    let transport = HttpTransport::new(
+        TransportConfig::default().with_control_timeout(Duration::from_millis(200)),
+    )
+    .unwrap();
+    let mut cfg = S3Config::new(
+        "silent",
+        S3Provider::Generic,
+        "bucket",
+        S3Credentials::new("key", "secret"),
+    );
+    cfg.endpoint = Some(url);
+    cfg.force_path_style = Some(true);
+    cfg.max_retries = 0;
+    let b = S3Backend::new(cfg, transport, None).unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(10), b.stat(&dir_path("file")))
+        .await
+        .expect("the HEAD must time out");
+    assert_eq!(reply.unwrap_err().kind, ErrorKind::Timeout);
+    server.abort();
+}
+
+#[tokio::test]
+async fn s3_stores_directories_only_with_markers() {
+    let srv = MockS3Server::start("dirs", "us-east-1").await;
+    let dir = RelPath::parse("dir").unwrap();
+
+    let off = backend(srv.config(S3Provider::Generic, "dirs", "us-east-1"));
+    off.mkdir(&dir).await.unwrap();
+    assert!(!off.stores_directories());
+    assert!(srv.state.lock().unwrap().objects.is_empty());
+
+    let on = marker_backend(&srv, S3Provider::Generic);
+    on.mkdir(&dir).await.unwrap();
+    assert!(on.stores_directories());
+    assert!(srv.state.lock().unwrap().objects.contains_key("dir/"));
 }

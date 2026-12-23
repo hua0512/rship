@@ -14,6 +14,7 @@ use rship::secrets::{is_keyring_ref, resolve_opt_secret};
 use super::wizard::PromptWizard;
 use super::{
     AuthContext, AuthOutcome, PortableBundle, ProviderAdapter, clear_secret_opt, merge_flag_secret,
+    reject_unusable_flags,
 };
 
 pub struct AzureblobAdapter;
@@ -138,6 +139,11 @@ pub(super) fn handle_auth(
         || args.access_tier.is_some()
         || args.use_emulator
         || args.anonymous;
+
+    let mut flags = AzureblobRemoteConfig::new();
+    flags.chunk_size = args.chunk_size;
+    flags.copy_concurrency = args.copy_concurrency;
+    reject_unusable_flags(flags.into())?;
 
     let mut wiz = PromptWizard::begin(
         args.remote.take(),

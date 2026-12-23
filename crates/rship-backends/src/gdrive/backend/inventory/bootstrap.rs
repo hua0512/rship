@@ -173,7 +173,7 @@ impl BootstrapCrawl<'_> {
     async fn stage_page(
         &mut self,
         dir_id: String,
-        page: RemoteChildrenPage,
+        mut page: RemoteChildrenPage,
     ) -> Result<Option<BootstrapCrawlStop>> {
         self.report.pages_processed += 1;
         if page.incomplete_search {
@@ -182,6 +182,10 @@ impl BootstrapCrawl<'_> {
         if let Some(next_tok) = page.next_page_token {
             self.stack.push((dir_id.clone(), Some(next_tok)));
         }
+        // From the generation this crawl replaces, which stays active until it commits.
+        self.backend
+            .reuse_measurements(self.scope, &mut page.files)
+            .await?;
 
         for f in page.files {
             if !self.backend.admit_listed_item(&f) {
@@ -246,6 +250,7 @@ impl GdriveBackend {
     /// `max_nodes_cap`.
     pub(super) async fn crawl_moved_in_subtrees(
         &self,
+        scope: &DeltaScope,
         seed_dirs: Vec<String>,
         max_nodes_cap: usize,
         upserts: &mut HashMap<String, DeltaNodeRecord>,
@@ -285,7 +290,7 @@ impl GdriveBackend {
             };
             let (dir_id, is_first_page, res) = joined
                 .map_err(|e| Error::protocol(format!("gdrive inventory crawl task failed: {e}")))?;
-            let page = match res {
+            let mut page = match res {
                 Ok(v) => v,
                 Err(e) => {
                     in_flight.abort_all();
@@ -301,6 +306,7 @@ impl GdriveBackend {
             if let Some(next_tok) = page.next_page_token {
                 queue.push_front((dir_id.clone(), Some(next_tok)));
             }
+            self.reuse_measurements(scope, &mut page.files).await?;
             for f in page.files {
                 if !self.admit_listed_item(&f) {
                     continue;

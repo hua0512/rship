@@ -484,6 +484,8 @@ pub enum ConflictKind {
     TypeFlipDirOverFile,
     ConcurrentBisyncEdit,
     ModifyDeleteConflict,
+    /// A `move` whose source and destination are the same file.
+    SameFile,
 }
 
 impl ConflictKind {
@@ -497,6 +499,7 @@ impl ConflictKind {
             Self::TypeFlipDirOverFile => "type_flip_dir_over_file",
             Self::ConcurrentBisyncEdit => "concurrent_bisync_edit",
             Self::ModifyDeleteConflict => "modify_delete_conflict",
+            Self::SameFile => "same_file",
         }
     }
 }

@@ -701,6 +701,18 @@ fn windows_to_os_path_handles_unc_dotdot_short_slashes_and_surrogates() {
         to_os_path(short_mixed),
         PathBuf::from(r"C:\work\dst\file.txt")
     );
+    assert_eq!(
+        to_os_path(Path::new(r"C:/dir/aux.c")),
+        PathBuf::from(r"\\?\C:\dir\aux.c")
+    );
+    assert_eq!(
+        to_os_path(Path::new(r"\\server\share\con\x")),
+        PathBuf::from(r"\\?\UNC\server\share\con\x")
+    );
+    assert_eq!(
+        to_os_path(Path::new(r"C:\dir\auxiliary.c")),
+        PathBuf::from(r"C:\dir\auxiliary.c")
+    );
     assert_eq!(to_os_path(Path::new("rel/path")), PathBuf::from("rel/path"));
     assert_eq!(
         to_os_path(Path::new(r"\\?\C:\verbatim")),

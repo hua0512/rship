@@ -82,10 +82,10 @@ pub(crate) fn validate_quota_coordination(
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct GdriveRemoteConfig {
-    /// Upload cutoff in bytes.
+    /// Largest file to upload in one request, in bytes (0 always uploads in chunks).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upload_cutoff: Option<u64>,
-    /// Chunk size in bytes.
+    /// Upload chunk size in bytes, a multiple of 256 KiB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunk_size: Option<u64>,
     /// Hide native Google Workspace files.
@@ -476,13 +476,16 @@ impl std::fmt::Debug for GdriveRemoteConfig {
 #[derive(Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct S3RemoteConfig {
-    /// Copy cutoff in bytes.
+    /// Largest object to copy on the server in one request, in bytes, at most 5 GiB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_cutoff: Option<u64>,
-    /// Upload cutoff in bytes.
+    /// Largest file to upload in one request, in bytes, at most 5 GiB (0 always uses parts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upload_cutoff: Option<u64>,
-    /// Chunk size in bytes.
+    /// Smallest upload part in bytes, at most 5 GiB.
+    ///
+    /// Files up to 1 GiB use parts of at least 16 MiB, files up to 32 GiB at least 64 MiB and
+    /// larger files at least 128 MiB, so only a larger value has an effect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunk_size: Option<u64>,
     /// Manage zero-byte directory markers.
@@ -497,7 +500,7 @@ pub struct S3RemoteConfig {
     /// S3 list API generation (1 or 2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_version: Option<u8>,
-    /// Maximum S3 keys per list page.
+    /// Maximum S3 keys per list page (1 to 1000).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_chunk: Option<u32>,
 
@@ -1021,7 +1024,8 @@ pub struct WebdavRemoteConfig {
     /// (values may use `keyring://rship/...` pointers and are redacted in `Debug`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub headers: Vec<(String, String)>,
-    /// Nextcloud chunk size in bytes. Zero disables chunking.
+    /// Nextcloud/ownCloud: size in bytes above which files are sent in chunks of that size, at
+    /// most 100 MiB each. Zero disables chunked uploads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nextcloud_chunk_size: Option<u64>,
     /// Custom Nextcloud/OwnCloud chunked upload staging URL.
@@ -1152,10 +1156,10 @@ impl std::fmt::Debug for WebdavRemoteConfig {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SftpRemoteConfig {
-    /// Allow shared-inode server copies.
+    /// Make server-side copies as hard links, which share their data with the source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_is_hardlink: Option<bool>,
-    /// Disable SSH checksum commands.
+    /// Don't run checksum commands on the server over SSH. Unset means `true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disable_hashcheck: Option<bool>,
 
@@ -1281,16 +1285,17 @@ impl std::fmt::Debug for SftpRemoteConfig {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct DropboxRemoteConfig {
-    /// Chunk size in bytes.
+    /// Upload chunk size in bytes, a multiple of 4 MiB up to 148 MiB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunk_size: Option<u64>,
-    /// Dropbox session commit mode (off or sync).
+    /// Dropbox session commit mode: `off` (default), `sync` or `async`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_mode: Option<String>,
-    /// Maximum commits per Dropbox batch.
+    /// Maximum commits per Dropbox batch, up to 1000 (0 uses the default of the mode).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_size: Option<usize>,
-    /// Dropbox batch collection window in milliseconds.
+    /// Dropbox batch collection window in milliseconds, up to 60000 (0 uses the default of the
+    /// mode).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_timeout_ms: Option<u64>,
 
@@ -1704,13 +1709,16 @@ impl std::fmt::Debug for GcsRemoteConfig {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct AzureblobRemoteConfig {
-    /// Chunk size in bytes.
+    /// Smallest upload block in bytes, 256 KiB to 4000 MiB; also the block size of block copies.
+    ///
+    /// Files up to 1 GiB use blocks of at least 16 MiB, files up to 32 GiB at least 64 MiB and
+    /// larger files at least 128 MiB, so only a larger value changes uploads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunk_size: Option<u64>,
-    /// Threshold for block copies in bytes.
+    /// Blobs of at least this many bytes are copied block by block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_cutoff: Option<u64>,
-    /// Concurrent Azure block copy requests.
+    /// Concurrent Azure block copy requests (1 to 32).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_concurrency: Option<usize>,
 

@@ -752,6 +752,8 @@ pub fn build_mid_body_reset_response_with_status(status: StatusCode, prefix: Byt
         Done,
     }
 
+    // Servers announce the length of the whole body, which this one then does not send.
+    let announced = prefix.len() + 1;
     let initial = if prefix.is_empty() {
         Stage::Reset
     } else {
@@ -779,6 +781,7 @@ pub fn build_mid_body_reset_response_with_status(status: StatusCode, prefix: Byt
 
     Response::builder()
         .status(status)
+        .header(axum::http::header::CONTENT_LENGTH, announced)
         .header(CONTENT_TYPE, "application/octet-stream")
         .body(Body::from_stream(stream))
         .expect("valid mid-body reset response")

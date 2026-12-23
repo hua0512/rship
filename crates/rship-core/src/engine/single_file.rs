@@ -291,16 +291,19 @@ impl FileListPass<'_> {
                 continue;
             }
             let baseline = baselines.remove(&src.nfc_path);
-            let action = engine
-                .decide_source_item(
+            let Some(action) = engine
+                .decide_listed_item(
                     &self.plan,
                     &mut self.active_ops,
                     &src,
-                    &src.nfc_path,
                     listed.dst.as_ref(),
                     baseline.as_ref(),
+                    report,
                 )
-                .await?;
+                .await?
+            else {
+                continue;
+            };
             match action {
                 PlannedAction::Skip => {
                     if let SourceSkip::MoveSource(skip) = engine

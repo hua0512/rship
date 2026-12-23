@@ -17,15 +17,26 @@ use crate::common::http::{Idempotency, PolicyDecision, ReconcileAction, execute_
 
 use super::transfer::format_rfc3339_secs;
 use super::{
-    GraphItem, GraphOutcome, OnedriveBackend, decode_node_id, encode_node_id, graph_error_decision,
+    GraphItem, GraphOutcome, OnedriveBackend, decode_graph_name, decode_node_id, encode_node_id,
+    graph_error_decision, same_drive,
 };
 
 #[derive(Debug, Deserialize)]
-pub(super) struct GraphChildrenPage {
-    #[serde(default)]
-    pub(super) value: Vec<GraphItem>,
+pub(super) struct GraphChildrenPage<T = GraphItem> {
+    #[serde(default = "Vec::new")]
+    pub(super) value: Vec<T>,
     #[serde(rename = "@odata.nextLink")]
     pub(super) next_link: Option<String>,
+}
+
+/// A child requested with `$select=id,name`. Graph then leaves out the size and the facets
+/// that a [`GraphItem`] needs.
+#[derive(Debug, Deserialize)]
+struct ChildName {
+    #[serde(default)]
+    id: String,
+    #[serde(default, deserialize_with = "decode_graph_name")]
+    name: String,
 }
 
 impl OnedriveBackend {
@@ -368,7 +379,10 @@ impl OnedriveBackend {
     }
 
     /// One `children` page, or `None` when the folder does not exist (404).
-    async fn fetch_children_page(&self, url: &str) -> Result<Option<GraphChildrenPage>> {
+    async fn fetch_children_page<T: serde::de::DeserializeOwned>(
+        &self,
+        url: &str,
+    ) -> Result<Option<GraphChildrenPage<T>>> {
         let (status, _, body) = self
             .graph_request("list(children)", Method::GET, url, None, true)
             .await?;
@@ -511,18 +525,24 @@ impl OnedriveBackend {
                 "{}?$top=1&$select=id,name",
                 self.drive_item_url(target_drive_id.as_deref(), target_id, "children")
             );
-            if let Some(page) = self.fetch_children_page(&probe).await?
-                && let Some(child) = page.value.first()
-            {
-                return Err(Error::directory_not_empty(format!(
-                    "OneDrive folder `{}` is not empty (contains `{}`); refusing a recursive delete",
-                    path.nfc_path,
-                    if child.name.is_empty() {
-                        child.id.as_str()
-                    } else {
-                        child.name.as_str()
-                    }
-                )));
+            // A page without children does not end the listing; only a missing link does.
+            let mut next = Some(probe);
+            while let Some(url) = next {
+                let Some(page) = self.fetch_children_page::<ChildName>(&url).await? else {
+                    break;
+                };
+                if let Some(child) = page.value.first() {
+                    return Err(Error::directory_not_empty(format!(
+                        "OneDrive folder `{}` is not empty (contains `{}`); refusing a recursive delete",
+                        path.nfc_path,
+                        if child.name.is_empty() {
+                            child.id.as_str()
+                        } else {
+                            child.name.as_str()
+                        }
+                    )));
+                }
+                next = page.next_link;
             }
         }
         let _ = self
@@ -766,11 +786,13 @@ impl OnedriveBackend {
                         let Some(dst) = self.stat_graph_item(&dst_bp).await? else {
                             return Ok(ReconcileAction::Retry(err));
                         };
-                        let fresh = dst_before.as_deref() != Some(dst.id.as_str());
+                        let fresh = !dst_before
+                            .as_deref()
+                            .is_some_and(|id| same_item(id, &dst.id));
                         let src = self.stat_graph_item(&src_bp).await?;
-                        let same = src
-                            .as_ref()
-                            .is_some_and(|src| fresh && graph_items_match(src, &dst));
+                        let same = src.as_ref().is_some_and(|src| {
+                            fresh && compare_graph_items(src, &dst) == ItemMatch::Same
+                        });
                         if same {
                             return Ok(ReconcileAction::Resolved(GraphOutcome::Item(Box::new(
                                 dst,
@@ -815,22 +837,26 @@ impl OnedriveBackend {
 
         // A monitor's ID follows a renamed file. Check the requested path before
         // modifying the copy, and again before the caller can delete the source.
-        let source = if expected_id.is_none() {
-            self.stat_graph_item(&src_bp).await?
-        } else {
-            None
+        let (item, item_drive) = match expected_id {
+            Some(id) => {
+                let found = self
+                    .copy_destination(&dst_bp, parent_drive_id.as_deref())
+                    .await?;
+                if !same_item(&found.0.id, &id) {
+                    return Err(unverified_copy());
+                }
+                found
+            }
+            None => {
+                self.copied_item_without_id(&src_bp, &dst_bp, parent_drive_id.as_deref())
+                    .await?
+            }
         };
-        let (item, item_drive) = self
-            .copy_destination(&dst_bp, parent_drive_id.as_deref())
-            .await?;
-        let matches_copy = match expected_id {
-            Some(id) => item.id == id,
-            None => source.is_some_and(|src| graph_items_match(&src, &item)),
-        };
-        if !matches_copy || dst_before.as_deref() == Some(item.id.as_str()) {
-            return Err(Error::conflict(
-                "OneDrive copy result could not be verified",
-            ));
+        if dst_before
+            .as_deref()
+            .is_some_and(|id| same_item(id, &item.id))
+        {
+            return Err(unverified_copy());
         }
         let copied_id = item.id.clone();
         self.patch_item_mtime(
@@ -843,7 +869,7 @@ impl OnedriveBackend {
         let (confirmed, drive_id) = self
             .copy_destination(&dst_bp, parent_drive_id.as_deref())
             .await?;
-        if confirmed.id != copied_id || drive_id != item_drive {
+        if !same_item(&confirmed.id, &copied_id) || !same_opt_drive(&drive_id, &item_drive) {
             return Err(Error::conflict("OneDrive copy destination was replaced"));
         }
         Ok(Some(self.item_to_entry(
@@ -852,6 +878,46 @@ impl OnedriveBackend {
             init.dst_path.clone(),
             drive_id.as_deref(),
         )))
+    }
+
+    /// The item at `dst` after a finished copy whose ID Graph did not report.
+    ///
+    /// Its hash must be the source's. Graph can report the hash of a new file late, so wait
+    /// for it briefly. When none arrives, the same size has to do; the caller also requires
+    /// an item that was not there before the copy.
+    async fn copied_item_without_id(
+        &self,
+        src: &BackendPath,
+        dst: &BackendPath,
+        parent_drive: Option<&str>,
+    ) -> Result<(GraphItem, Option<String>)> {
+        const HASH_POLLS: u32 = 5;
+        let Some(source) = self.stat_graph_item(src).await? else {
+            return Err(unverified_copy());
+        };
+        let cfg = &self.inner.cfg;
+        let mut delay = cfg.base_retry_delay;
+        let mut polls = 0;
+        loop {
+            let found = self.copy_destination(dst, parent_drive).await?;
+            match compare_graph_items(&source, &found.0) {
+                ItemMatch::Same => return Ok(found),
+                ItemMatch::Different => return Err(unverified_copy()),
+                ItemMatch::Unknown if polls < HASH_POLLS && has_hash(&source) => {
+                    polls += 1;
+                    let wait = delay.min(cfg.max_retry_delay);
+                    self.inner.control_limiter.sleep(wait).await;
+                    delay *= 2;
+                }
+                ItemMatch::Unknown => {
+                    tracing::warn!(
+                        path = %dst.nfc_path,
+                        "OneDrive reports no hash to compare for this server-side copy; verified by size only"
+                    );
+                    return Ok(found);
+                }
+            }
+        }
     }
 
     async fn copy_destination(
@@ -870,7 +936,7 @@ impl OnedriveBackend {
             || item.remote_item.is_some()
             || drive_id
                 .as_deref()
-                .is_some_and(|id| Some(id) != parent_drive)
+                .is_some_and(|id| !parent_drive.is_some_and(|parent| same_drive(id, parent)))
         {
             return Err(Error::conflict("OneDrive copy destination changed"));
         }
@@ -1092,36 +1158,66 @@ fn missing_prefix_error(prefix: &RelPath) -> Error {
     }
 }
 
-/// `dst` is a plain file with `src`'s size, and at least one comparable hash matches
-/// without any contradictory hash.
-fn graph_items_match(src: &GraphItem, dst: &GraphItem) -> bool {
+fn unverified_copy() -> Error {
+    Error::conflict("OneDrive copy result could not be verified")
+}
+
+/// What Graph reports about the bytes of two items.
+#[derive(Debug, PartialEq, Eq)]
+enum ItemMatch {
+    /// Files of the same size with a common hash, and no hash that differs.
+    Same,
+    Different,
+    /// Files of the same size without a common hash.
+    Unknown,
+}
+
+fn compare_graph_items(src: &GraphItem, dst: &GraphItem) -> ItemMatch {
     if src.is_folder() || dst.is_folder() || src.is_package() || dst.is_package() {
-        return false;
+        return ItemMatch::Different;
     }
-    let se = src.effective();
-    let de = dst.effective();
-    if se.size != de.size {
-        return false;
+    if src.effective().size != dst.effective().size {
+        return ItemMatch::Different;
     }
-    let sh_opt = se.file.as_ref().and_then(|f| f.hashes.as_ref());
-    let dh_opt = de.file.as_ref().and_then(|f| f.hashes.as_ref());
-    let (Some(sh), Some(dh)) = (sh_opt, dh_opt) else {
-        return false;
-    };
-    let mut matched = false;
-    for (a, b) in [
-        (sh.sha256_hex(), dh.sha256_hex()),
-        (sh.sha1_hex(), dh.sha1_hex()),
-        (sh.quickxor_hex(), dh.quickxor_hex()),
-    ] {
+    let mut result = ItemMatch::Unknown;
+    for (a, b) in item_hashes(src).into_iter().zip(item_hashes(dst)) {
         if let (Some(a), Some(b)) = (a, b) {
             if a != b {
-                return false;
+                return ItemMatch::Different;
             }
-            matched = true;
+            result = ItemMatch::Same;
         }
     }
-    matched
+    result
+}
+
+/// SHA-256, SHA-1 and QuickXorHash of an item, as far as Graph reports them.
+fn item_hashes(item: &GraphItem) -> [Option<String>; 3] {
+    match item
+        .effective()
+        .file
+        .as_ref()
+        .and_then(|f| f.hashes.as_ref())
+    {
+        Some(h) => [h.sha256_hex(), h.sha1_hex(), h.quickxor_hex()],
+        None => [None, None, None],
+    }
+}
+
+fn has_hash(item: &GraphItem) -> bool {
+    item_hashes(item).iter().any(Option::is_some)
+}
+
+/// Graph does not keep the case of an item ID stable between endpoints.
+fn same_item(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+fn same_opt_drive(a: &Option<String>, b: &Option<String>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => same_drive(a, b),
+        (a, b) => a == b,
+    }
 }
 
 /// How monitoring an accepted OneDrive `items.copy` ended.
@@ -1168,23 +1264,30 @@ mod tests {
     }
 
     #[test]
-    fn graph_items_match_compares_quickxor_and_rejects_mismatch() {
+    fn compare_graph_items_needs_a_common_hash_and_the_same_size() {
         let q1 = "AAAAAAAAAAAAAAAAAAAAAAAAAAA=";
         let q2 = "SgAAAAAAAAAAAAAAAQAAAAAAAAA=";
         let src = make_file_item(10, None, None, Some(q1));
         let dst_same = make_file_item(10, None, None, Some(q1));
         let dst_diff = make_file_item(10, None, None, Some(q2));
         let dst_diff_size = make_file_item(11, None, None, Some(q1));
-        assert!(graph_items_match(&src, &dst_same));
-        assert!(!graph_items_match(
-            &src,
-            &make_file_item(10, None, None, None)
-        ));
-        assert!(!graph_items_match(&src, &dst_diff));
-        assert!(!graph_items_match(&src, &dst_diff_size));
+        assert_eq!(compare_graph_items(&src, &dst_same), ItemMatch::Same);
+        assert_eq!(compare_graph_items(&src, &dst_diff), ItemMatch::Different);
+        assert_eq!(
+            compare_graph_items(&src, &dst_diff_size),
+            ItemMatch::Different
+        );
+        let no_hash = make_file_item(10, None, None, None);
+        assert_eq!(compare_graph_items(&src, &no_hash), ItemMatch::Unknown);
+        // One hash in common decides, whatever else only one side reports.
+        let sha = "ab".repeat(32);
+        let both = make_file_item(10, Some(&sha), None, Some(q1));
+        assert_eq!(compare_graph_items(&src, &both), ItemMatch::Same);
+        let only_sha = make_file_item(10, Some(&sha), None, None);
+        assert_eq!(compare_graph_items(&src, &only_sha), ItemMatch::Unknown);
 
         let mut folder = make_file_item(10, None, None, Some(q1));
         folder.folder = Some(serde_json::json!({}));
-        assert!(!graph_items_match(&src, &folder));
+        assert_eq!(compare_graph_items(&src, &folder), ItemMatch::Different);
     }
 }

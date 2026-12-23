@@ -9,8 +9,9 @@ use base64::engine::general_purpose::STANDARD as B64;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use rship_core::backend::{
-    BackendPath, ChunkAck, ChunkUpload, CompletedPart, EntryStream, OrderedListPage,
-    ReconcileOutcome, StorageBackend, UploadInit, UploadProgress, UploadSessionInit,
+    BackendPath, ChunkAck, ChunkUpload, CompletedPart, DeleteBatchOutcome, EntryStream,
+    OrderedListPage, ReconcileOutcome, StorageBackend, UploadInit, UploadProgress,
+    UploadSessionInit,
 };
 use rship_core::path::RelPath;
 use rship_core::source::{ByteStream, DataSource};
@@ -29,6 +30,7 @@ use crate::common::http::{
     HttpResponse, Idempotency, PolicyDecision, ReconcileAction, RetryPolicyConfig,
     bearer_header_value, execute_with_policy_full, policy_decision_from_http,
 };
+use crate::common::objstore::SettledMarkers;
 use crate::gcs::auth::GcsAuthProvider;
 use crate::gcs::config::{GCS_CHUNK_ALIGN_BYTES, GcsConfig, gcs_encode_object_name};
 
@@ -57,6 +59,7 @@ struct GcsInner {
     /// Per-operation guard tracking a newly refreshed bearer token that has not yet succeeded,
     /// preventing unbounded 401 refresh loops across outer retries when IAM/scope denies access.
     refreshed_401_tokens: std::sync::Mutex<crate::common::BoundedSessionMap<String, String>>,
+    settled_markers: SettledMarkers,
 }
 
 impl GcsInner {
@@ -106,6 +109,7 @@ impl GcsBackend {
                 refreshed_401_tokens: std::sync::Mutex::new(
                     crate::common::BoundedSessionMap::with_defaults(),
                 ),
+                settled_markers: SettledMarkers::new(),
             }),
         })
     }
@@ -911,19 +915,27 @@ impl StorageBackend for GcsBackend {
         16
     }
 
+    fn stores_directories(&self) -> bool {
+        self.inner.cfg.directory_markers
+    }
+
     async fn mkdir(&self, path: &RelPath) -> Result<()> {
-        if self.inner.cfg.directory_markers {
-            let mut current = Some(path.clone());
-            while let Some(dir) = current.filter(|p| !p.is_root()) {
-                self.mkdir_impl(&dir).await?;
-                current = dir.parent();
-            }
-        }
+        self.mkdir_impl(path).await?;
+        self.ensure_parent_markers(path).await;
         Ok(())
     }
 
     async fn delete(&self, path: &BackendPath) -> Result<()> {
-        self.delete_impl(path).await
+        self.delete_impl(path).await.map(|_| ())
+    }
+
+    async fn delete_batch_detailed(&self, paths: &[BackendPath]) -> Result<DeleteBatchOutcome> {
+        Ok(
+            crate::common::objstore::delete_batch_detailed(paths, |bp| async move {
+                self.delete_impl(&bp).await
+            })
+            .await,
+        )
     }
 
     async fn compute_hash(&self, path: &BackendPath, kind: HashKind) -> Result<Option<Checksum>> {
@@ -944,20 +956,12 @@ impl StorageBackend for GcsBackend {
     }
 
     async fn put_single_shot(&self, init: &UploadInit, body: ByteStream) -> Result<Entry> {
-        if self.inner.cfg.directory_markers
-            && let Some(parent) = init.dst_path.parent()
-        {
-            self.mkdir(&parent).await?;
-        }
+        self.ensure_parent_markers(&init.dst_path).await;
         self.put_single_shot_impl(init, body).await
     }
 
     async fn begin_upload(&self, init: &UploadInit) -> Result<UploadSessionInit> {
-        if self.inner.cfg.directory_markers
-            && let Some(parent) = init.dst_path.parent()
-        {
-            self.mkdir(&parent).await?;
-        }
+        self.ensure_parent_markers(&init.dst_path).await;
         self.begin_upload_impl(init).await
     }
 
@@ -991,11 +995,7 @@ impl StorageBackend for GcsBackend {
         src_path: &BackendPath,
         init: &UploadInit,
     ) -> Result<Option<Entry>> {
-        if self.inner.cfg.directory_markers
-            && let Some(parent) = init.dst_path.parent()
-        {
-            self.mkdir(&parent).await?;
-        }
+        self.ensure_parent_markers(&init.dst_path).await;
         self.server_side_copy_impl(src_endpoint, src_path, init)
             .await
     }

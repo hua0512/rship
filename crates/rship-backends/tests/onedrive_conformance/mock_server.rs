@@ -8,6 +8,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use rship_backends::onedrive::ONEDRIVE_CHUNK_ALIGN_BYTES;
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,8 +17,16 @@ use tokio::net::TcpListener;
 #[derive(Clone, Debug)]
 pub(crate) enum MockMonitorMode {
     Completed,
-    InProgressThenCompleted { remaining_in_progress: usize },
-    InProgressThenSeeOther { remaining_in_progress: usize },
+    /// Completed, but the reply names no `resourceId`.
+    CompletedWithoutId,
+    /// Like `CompletedWithoutId`, but the item already at the destination was left alone.
+    CompletedWithoutCopying,
+    InProgressThenCompleted {
+        remaining_in_progress: usize,
+    },
+    InProgressThenSeeOther {
+        remaining_in_progress: usize,
+    },
     DeleteFailed,
     AlwaysInProgress,
     ConcurrentWriter,
@@ -101,6 +110,18 @@ pub(crate) struct MockGraphState {
     /// Write library metadata into uploaded `.docx`/`.xlsx`/`.pptx` files as they are
     /// stored, like a SharePoint document library.
     pub(crate) rewrite_office_uploads: bool,
+    /// Report `resourceId` in upper case. Graph does not keep the case of IDs stable.
+    pub(crate) uppercase_resource_ids: bool,
+    /// `parentReference.driveId` reported for items of the default drive.
+    pub(crate) reported_drive_id: Option<String>,
+    /// Report no hashes the first N times a server-side copy is read.
+    pub(crate) copies_hide_hashes_for_reads: usize,
+    pub(crate) hidden_hash_reads: RefCell<HashMap<String, usize>>,
+    /// Store this instead of the source's bytes in the next server-side copy.
+    pub(crate) next_copy_data: Option<Vec<u8>>,
+    /// Answer the first request of the next `children` listing with an empty page that has
+    /// an `@odata.nextLink`.
+    pub(crate) empty_first_list_page_once: bool,
 }
 
 impl MockGraphState {
@@ -148,6 +169,12 @@ impl MockGraphState {
             vanished_list_paths: HashSet::new(),
             drive_type: None,
             rewrite_office_uploads: false,
+            uppercase_resource_ids: false,
+            reported_drive_id: None,
+            copies_hide_hashes_for_reads: 0,
+            hidden_hash_reads: RefCell::default(),
+            next_copy_data: None,
+            empty_first_list_page_once: false,
         };
         s.items_by_path.insert(
             String::new(),
@@ -230,6 +257,8 @@ impl MockGraphState {
             obj["parentReference"] = serde_json::json!({ "driveId": did });
         } else if let Some(dt) = &self.drive_type {
             obj["parentReference"] = serde_json::json!({ "driveType": dt });
+        } else if let Some(did) = &self.reported_drive_id {
+            obj["parentReference"] = serde_json::json!({ "driveId": did });
         }
         if drive_id.is_none() && self.package_paths.contains(&item.path) {
             obj["package"] = serde_json::json!({ "type": "oneNote" });
@@ -275,6 +304,12 @@ impl MockGraphState {
                     "hashes": { "sha256Hash": sha256, "quickXorHash": quickxor }
                 })
             };
+            if let Some(reads) = self.hidden_hash_reads.borrow_mut().get_mut(&item.id)
+                && *reads > 0
+            {
+                *reads -= 1;
+                obj["file"] = serde_json::json!({ "mimeType": "application/octet-stream" });
+            }
             if !self.omit_download_url {
                 obj["@microsoft.graph.downloadUrl"] = serde_json::json!(format!(
                     "{}/download/{}?v={}",
@@ -675,15 +710,29 @@ fn list_children_response(
     let skiptoken = query_param(raw_query, "$skiptoken")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
-    let page_limit = g.list_page_size.or(top).unwrap_or(usize::MAX).max(1);
+    let page_limit = if std::mem::take(&mut g.empty_first_list_page_once) {
+        0
+    } else {
+        g.list_page_size.or(top).unwrap_or(usize::MAX).max(1)
+    };
     let start = skiptoken.min(children.len());
     let end = start.saturating_add(page_limit).min(children.len());
-    let page_items = children[start..end].to_vec();
+    let mut page_items = children[start..end].to_vec();
+    // `$select` leaves out every property it does not name.
+    let select = query_param(raw_query, "$select");
+    if let Some(select) = &select {
+        for item in &mut page_items {
+            item.as_object_mut()
+                .unwrap()
+                .retain(|key, _| select.split(',').any(|s| s == key));
+        }
+    }
     let mut resp = serde_json::json!({ "value": page_items });
     if end < children.len() {
         let next_top = top.unwrap_or(999);
+        let select = select.map(|s| format!("&$select={s}")).unwrap_or_default();
         resp["@odata.nextLink"] = serde_json::json!(format!(
-            "{}{raw_path}?$top={next_top}&$skiptoken={end}",
+            "{}{raw_path}?$top={next_top}{select}&$skiptoken={end}",
             g.base_url
         ));
     }
@@ -869,7 +918,19 @@ fn handle_graph_inner(
             .get_mut(mon_id)
             .cloned()
             .unwrap_or(MockMonitorMode::Completed);
+        let reported_id = if g.uppercase_resource_ids {
+            res_id.to_ascii_uppercase()
+        } else {
+            res_id.clone()
+        };
         match mode {
+            MockMonitorMode::CompletedWithoutId | MockMonitorMode::CompletedWithoutCopying => {
+                return (
+                    StatusCode::OK,
+                    axum::Json(serde_json::json!({ "status": "completed" })),
+                )
+                    .into_response();
+            }
             MockMonitorMode::Completed
             | MockMonitorMode::MovedBeforeCompletion
             | MockMonitorMode::MovedDuringPatch => {
@@ -880,7 +941,7 @@ fn handle_graph_inner(
                     StatusCode::OK,
                     axum::Json(serde_json::json!({
                         "status": "completed",
-                        "resourceId": res_id
+                        "resourceId": reported_id
                     })),
                 )
                     .into_response();
@@ -912,7 +973,7 @@ fn handle_graph_inner(
                     StatusCode::OK,
                     axum::Json(serde_json::json!({
                         "status": "completed",
-                        "resourceId": res_id
+                        "resourceId": reported_id
                     })),
                 )
                     .into_response();
@@ -1023,7 +1084,11 @@ fn handle_graph_inner(
                 };
                 // `POST /items/{id}/copy` defaults to `@microsoft.graph.conflictBehavior=fail`:
                 // an existing target name is a 409 nameAlreadyExists, never an overwrite.
-                if g.items_by_path.contains_key(&dst_path) {
+                let keep_existing = matches!(
+                    g.next_monitor_mode,
+                    Some(MockMonitorMode::CompletedWithoutCopying)
+                );
+                if !keep_existing && g.items_by_path.contains_key(&dst_path) {
                     return name_already_exists();
                 }
                 let new_id = g.alloc_id();
@@ -1045,18 +1110,25 @@ fn handle_graph_inner(
                     );
                 } else if !matches!(
                     mode,
-                    MockMonitorMode::DeleteFailed | MockMonitorMode::AlwaysInProgress
+                    MockMonitorMode::DeleteFailed
+                        | MockMonitorMode::AlwaysInProgress
+                        | MockMonitorMode::CompletedWithoutCopying
                 ) {
+                    let data = g.next_copy_data.take().unwrap_or(src.data);
                     g.items_by_path.insert(
                         dst_path.clone(),
                         MockItem {
                             id: new_id.clone(),
                             path: dst_path,
                             is_folder: false,
-                            data: src.data,
+                            data,
                             last_modified: src.last_modified,
                         },
                     );
+                    let reads = g.copies_hide_hashes_for_reads;
+                    g.hidden_hash_reads
+                        .borrow_mut()
+                        .insert(new_id.clone(), reads);
                 }
                 let mon_id = format!("mon-{new_id}");
                 g.monitors.insert(mon_id.clone(), new_id);

@@ -72,6 +72,7 @@ rship auth gcs gcs-dev \
 | `--scope` | `full` | 权限别名（`full`、`read_write`、`read_only`、`cloud-platform`）或完整 scope URL |
 | `--anonymous` | `false` | 不带凭据访问公开存储桶 |
 | `--endpoint` | GCS 默认值 | 自定义基础 URL（会自动拼接 `/storage/v1` 和 `/upload/storage/v1`） |
+| `--directory-markers` | `false` | 用零字节对象表示目录，使空目录也能存在于存储桶中。保存为 `directory_markers`；手写的 `config.toml` 条目如果没有该项，则默认开启 |
 
 ## 协议细节
 

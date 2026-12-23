@@ -109,7 +109,7 @@ Because `rship-cli`'s `CliRuntime` wraps `RshipClient` directly, wiring your pro
 2. **`crates/rship/Cargo.toml`**: Add feature `foo = ["rship-backends/foo", "http"]` (omit `"http"` for non-HTTP protocols like SFTP) and include `"foo"` in `all-backends`.
 3. **`crates/rship/src/config.rs`**: Add `#[must_use] #[non_exhaustive] pub struct FooRemoteConfig` with `::new(...)` / fluent `with_*` builders, redacted `Debug`, `RemoteConfig::Foo(Box<FooRemoteConfig>)`, `RemoteConfig::foo(...)`, `From<FooRemoteConfig> for RemoteConfig`, and wire `kind()`, `retains_buffer_pool()` (compile-time exhaustive match governing `RshipClient` `backend_cache` sharing), and `visit_secrets` / `visit_secrets_mut` (the single source of truth powering redaction, inline-secret counting, keyring migration, and cleanup).
 4. **`crates/rship/src/lib.rs` & `prelude.rs`**: Re-export `FooRemoteConfig`.
-5. **`crates/rship/src/factory.rs`**: Wire `RemoteConfig::Foo` in `build_remote_backend`, `target_needs_transport` (if non-HTTP), and `import_rclone_conf` / `import_rclone_conf_in_memory` if supporting `rclone.conf`.
+5. **`crates/rship/src/factory/`**: Add `build_foo` to `backends.rs`, and in `mod.rs` wire `RemoteConfig::Foo` in `build_remote_backend`, `target_needs_transport` (if non-HTTP), and `import_rclone_conf` / `import_rclone_conf_in_memory` if supporting `rclone.conf`.
 
 ### Step 4: Register CLI Auth & Secret Lifecycle in `rship-cli`
 1. **`crates/rship-cli/Cargo.toml`**: Add feature `backend-foo = ["rship/foo", "rship-backends/foo"]` and include it in `all-backends`.

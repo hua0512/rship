@@ -25,7 +25,8 @@ pub type EntryStream = Pin<Box<dyn Stream<Item = Result<Entry>> + Send>>;
 pub struct DeleteBatchOutcome {
     /// Paths that failed to delete, with why (as [`StorageBackend::delete_batch`]).
     pub failures: Vec<(BackendPath, Error)>,
-    /// Paths that did not exist when the delete ran, so nothing was deleted there. Only
+    /// Paths where nothing was deleted: they did not exist when the delete ran, or name a
+    /// directory the backend does not store ([`StorageBackend::stores_directories`]). Only
     /// backends that can tell report these; the others report none.
     pub already_gone: Vec<BackendPath>,
 }
@@ -473,6 +474,13 @@ pub trait StorageBackend: Send + Sync {
         Ok(path.node_id.clone())
     }
 
+    /// Whether a listed entry can never be replaced or deleted through this backend, such as
+    /// a native Google document listed as an export. A one-way sync keeps such a destination
+    /// entry instead of planning a delete that the backend would refuse.
+    fn entry_is_read_only(&self, _entry: &Entry) -> bool {
+        false
+    }
+
     /// Stream entries under `prefix`. Implementations must respect `filter`
     /// directory pruning where applicable and never collect full trees in RAM.
     ///
@@ -573,6 +581,13 @@ pub trait StorageBackend: Send + Sync {
         1
     }
 
+    /// Whether [`Self::mkdir`] stores a directory. `false` for an object store without
+    /// directory markers, where a directory exists only as a key prefix: `mkdir` then does
+    /// nothing, and callers do not count or report it.
+    fn stores_directories(&self) -> bool {
+        true
+    }
+
     async fn mkdir(&self, path: &RelPath) -> Result<()>;
 
     /// Delete one file, symlink or directory.
@@ -648,6 +663,20 @@ pub trait StorageBackend: Send + Sync {
         range: Option<ByteRange>,
     ) -> Result<DataSource> {
         self.open_read(path, range).await
+    }
+
+    /// Bring an observed source entry up to date right before it is transferred, for entries
+    /// whose size or hash the listing could only estimate or had cached (an exported
+    /// document). `path` is the entry's full backend path.
+    ///
+    /// Return `None` when `entry` is still accurate. The engine then plans, transfers and
+    /// verifies with the returned entry, which must have the same path.
+    async fn refresh_source_entry(
+        &self,
+        _entry: &Entry,
+        _path: &BackendPath,
+    ) -> Result<Option<Entry>> {
+        Ok(None)
     }
 
     /// Single-shot fast-path write for small files (`<= single_shot_max_bytes`).

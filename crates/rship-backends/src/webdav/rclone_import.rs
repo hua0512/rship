@@ -188,6 +188,15 @@ pub fn try_parse_rclone_webdav_conf(raw: &str) -> Result<RcloneWebdavImportRepor
             },
             None => WebdavVendor::Generic,
         };
+        if vendor == WebdavVendor::SharepointNtlm {
+            report.warnings.push(format!(
+                "webdav remote `{name}` uses vendor `sharepoint-ntlm`, but rship has no NTLM login; \
+                 it signs in with basic auth, which the server may refuse"
+            ));
+        }
+        // `off` and 0 both upload every file in one request.
+        let nextcloud_chunk_size =
+            sec.size_or_warn("nextcloud_chunk_size", Some(0), &mut report.warnings);
         let user = sec.get_non_empty("user");
         let pass = sec
             .get_non_empty("pass")
@@ -211,7 +220,7 @@ pub fn try_parse_rclone_webdav_conf(raw: &str) -> Result<RcloneWebdavImportRepor
             None => Vec::new(),
         };
         report.remotes.push(ImportedWebdavRemote {
-            nextcloud_chunk_size: sec.get_size("nextcloud_chunk_size")?,
+            nextcloud_chunk_size,
             name,
             url,
             vendor,

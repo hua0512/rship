@@ -95,6 +95,26 @@ async fn onedrive_folder_delete_refuses_folder_holding_only_a_onenote_package() 
     assert_eq!(err.kind, ErrorKind::NotFound);
 }
 
+/// Graph may answer an empty page with an `@odata.nextLink`. The folder is not empty then.
+#[tokio::test]
+async fn onedrive_folder_delete_looks_past_an_empty_first_page() {
+    let (base_url, st) = start_mock_graph().await;
+    {
+        let mut g = st.lock().unwrap();
+        insert(&mut g, "d", "data", true);
+        insert(&mut g, "x", "data/keep.txt", false);
+        g.empty_first_list_page_once = true;
+    }
+    let err = backend(&base_url)
+        .await
+        .delete(&dir("data"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::DirectoryNotEmpty, "{err}");
+    assert!(err.message().contains("keep.txt"), "{err}");
+    assert!(exists(&st, "data/keep.txt"));
+}
+
 #[tokio::test]
 async fn onedrive_listing_reports_subfolder_that_cannot_be_listed() {
     let (base_url, st) = start_mock_graph().await;
@@ -179,6 +199,7 @@ async fn onedrive_rewritten_office_upload_is_never_accepted_on_a_personal_or_unk
 #[cfg(feature = "local")]
 mod with_local {
     use super::*;
+    use rship_core::bisync::{BisyncConfig, BisyncEngine};
     use rship_core::buffer::BufferPool;
     use rship_core::clock::SystemClock;
     use rship_core::engine::{CancelFlag, EngineConfig, TransferEngine};
@@ -230,6 +251,88 @@ mod with_local {
         );
     }
 
+    #[tokio::test]
+    async fn onedrive_sync_keeps_an_extra_folder_holding_onenote_package_without_an_error() {
+        let (base_url, st) = start_mock_graph().await;
+        {
+            let mut g = st.lock().unwrap();
+            insert(&mut g, "old", "Old", true);
+            insert(&mut g, "pkg", "Old/Notebook", true);
+            g.package_paths.insert("Old/Notebook".into());
+            insert(&mut g, "extra", "Extra", true);
+            insert(&mut g, "b", "Extra/b.txt", false);
+        }
+        let (_tmp, local) = local_tree(&[("a.txt", b"alpha".to_vec())]);
+        let rep = run_up(local, backend(&base_url).await, JobMode::Sync).await;
+        assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+        assert!(exists(&st, "a.txt"));
+        assert!(!exists(&st, "Extra/b.txt"));
+        assert!(exists(&st, "Old/Notebook"), "OneNote package kept");
+    }
+
+    /// Names that OneDrive cannot store are encoded since v0.1.3, so a file that an older
+    /// version uploaded as `a：b.txt` is listed as `a:b.txt` afterwards. The first bisync
+    /// after the upgrade sees a rename and must keep the content on both sides.
+    #[tokio::test]
+    async fn onedrive_bisync_keeps_files_whose_listed_name_changes_with_the_encoding() {
+        for edited_locally in [false, true] {
+            let (base_url, st) = start_mock_graph().await;
+            {
+                let mut g = st.lock().unwrap();
+                // Listed as `a：b.txt`, the name v0.1.2 showed for the plain `a：b.txt`.
+                insert(&mut g, "od-a", "a‛：b.txt", false);
+                for name in ["c.txt", "d.txt", "e.txt"] {
+                    insert(&mut g, name, name, false);
+                }
+            }
+            let (tmp, local) = local_tree(&[]);
+            let state = Arc::new(StateActor::open_in_memory().unwrap());
+            let od = backend(&base_url).await;
+            let bisync = async |resync| {
+                let engine = BisyncEngine::new(
+                    local.clone(),
+                    od.clone(),
+                    state.clone(),
+                    BufferPool::new(1024 * 1024, 256 * 1024).unwrap(),
+                    SystemClock::shared(),
+                    CancelFlag::new(),
+                );
+                let mut cfg = BisyncConfig::new("job-od-bisync", "local", "od");
+                cfg.resync = resync;
+                let index = Arc::new(SqliteSyncIndex::open_in_memory().unwrap());
+                let rep = engine.run(&cfg, index).await.unwrap();
+                assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+                assert!(!rep.implicit_resync, "the baseline is recorded");
+            };
+            bisync(true).await;
+            assert!(tmp.path().join("a：b.txt").exists());
+
+            {
+                let mut g = st.lock().unwrap();
+                let mut item = g.items_by_path.remove("a‛：b.txt").unwrap();
+                item.path = "a：b.txt".into();
+                g.items_by_path.insert(item.path.clone(), item);
+            }
+            let mut contents = vec![b"data-od-a".to_vec()];
+            if edited_locally {
+                contents.push(b"edited after the last run".to_vec());
+                std::fs::write(tmp.path().join("a：b.txt"), &contents[1]).unwrap();
+            }
+            bisync(false).await;
+
+            let on_disk: Vec<Vec<u8>> = std::fs::read_dir(tmp.path())
+                .unwrap()
+                .map(|e| std::fs::read(e.unwrap().path()).unwrap())
+                .collect();
+            let g = st.lock().unwrap();
+            let on_drive: Vec<&[u8]> = g.items_by_path.values().map(|i| &i.data[..]).collect();
+            for content in &contents {
+                assert!(on_disk.contains(content), "lost locally");
+                assert!(on_drive.contains(&&content[..]), "lost on OneDrive");
+            }
+        }
+    }
+
     const SP_METADATA: &[u8] = b"<sp:library-metadata/>";
 
     fn local_tree(files: &[(&str, Vec<u8>)]) -> (tempfile::TempDir, Arc<dyn StorageBackend>) {
@@ -246,6 +349,14 @@ mod with_local {
         local: Arc<dyn StorageBackend>,
         od: Arc<OnedriveBackend>,
     ) -> rship_core::engine::RunReport {
+        run_up(local, od, JobMode::Copy).await
+    }
+
+    async fn run_up(
+        local: Arc<dyn StorageBackend>,
+        od: Arc<OnedriveBackend>,
+        mode: JobMode,
+    ) -> rship_core::engine::RunReport {
         let engine = TransferEngine::new(
             local,
             od,
@@ -254,7 +365,7 @@ mod with_local {
             SystemClock::shared(),
             CancelFlag::new(),
         );
-        let cfg = EngineConfig::new("job-od-sp", JobMode::Copy, "local", "od")
+        let cfg = EngineConfig::new("job-od-sp", mode, "local", "od")
             .with_prefixes(RelPath::root(), RelPath::root());
         engine
             .run(&cfg, Arc::new(SqliteSyncIndex::open_in_memory().unwrap()))

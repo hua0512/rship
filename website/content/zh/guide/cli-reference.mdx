@@ -176,7 +176,7 @@ rship sync ./project r2:project \
 | `rship gc --prune-inventory` / `--vacuum` | 清理孤立、为空或闲置的元数据缓存分片；压缩 `journal.db` |
 | `rship gc --remote-multipart <REMOTE:BUCKET>` | 中止对象存储上过期的未完成分片上传（默认 `--older-than 7d`） |
 | `rship gc --dry-run` | 只显示将要清理的内容，不创建、修改或删除任何文件 |
-| `rship auth <provider> <remote> ...` | 配置或授权 `gdrive`、`s3`、`dropbox`、`gcs`、`azureblob`、`onedrive`、`webdav`、`sftp`、`crypt`（密钥的传入方式见下文[密钥](#secrets-in-rship-auth)） |
+| `rship auth <provider> <remote> ...` | 配置或授权 `gdrive`、`s3`、`dropbox`、`gcs`、`azureblob`、`onedrive`、`webdav`、`sftp`、`crypt`（密钥的传入方式见下文[密钥](#secrets-in-rship-auth)）。各项设置见对应的[存储服务页面](/providers)。后端无法使用的值会在保存任何内容之前被拒绝，退出码为 `7` |
 | `rship auth export <remote>` / `import` | 导出或导入用于跨主机迁移的 `rship-remote-v1:` / `rship-auth-v1:` 凭据包（`import` 也会读取 `RSHIP_AUTH_BUNDLE`） |
 | `rship auth keyring-migrate` | 将 `config.toml` 中的明文密钥迁入系统密钥环（`keyring://rship/...`） |
 | `rship config path|list|show|profiles|test|rm|import-rclone` | 管理配置与预设（`config profiles` 查看 `[defaults]` 与 `[profiles.*]`；`config show` 和 `config list` 默认隐藏密钥，包括 URL 中内嵌的账号密码，传入 `--show-secrets` 才显示） |

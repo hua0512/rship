@@ -7,17 +7,19 @@ use rship_core::path::RelPath;
 use rship_core::state::MetadataCacheMode;
 use rship_core::types::{Entry, EntryKind, NodeId};
 use rship_core::{Error, ErrorKind, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tracing::warn;
 
 use crate::gdrive::changes::{join_raw_seg, shortcut_target_to_entry};
 use crate::gdrive::names::drive_name_to_segment;
 use crate::gdrive::query::{
-    FOLDER_MIME, SHORTCUT_MIME, is_exportable_workspace_doc, parse_rfc3339_nanos,
+    EXPORT_MIME, FOLDER_MIME, SHORTCUT_MIME, is_exportable_workspace_doc, parse_rfc3339_nanos,
 };
 
+use super::super::export::{export_tag, is_export_node};
 use super::super::inventory::{CatchUpOutcome, CatchUpPolicy, MAX_POINT_OP_CHANGE_PAGES};
 use super::super::{DriveFile, GdriveBackend};
 use super::{ProbeFileOutcome, RemoteChildrenPage, ResolvedDriveNode};
@@ -39,6 +41,9 @@ pub(in crate::gdrive::backend) const MAX_SHORTCUT_RESOLVE_CONCURRENCY: usize = 8
 
 /// Bounded output channel capacity for `list_with_options_impl`.
 const LIST_CHANNEL_CAPACITY: usize = 128;
+
+/// Exports of documents one listing may have waiting or running (see `EXPORT_LANES`).
+const MAX_PENDING_MEASUREMENTS: usize = 64;
 
 /// Soft cap on the DFS pending-page stack. When exceeded on extremely wide
 /// trees, listing concurrency temporarily throttles to 1 (strict DFS) so the
@@ -172,12 +177,144 @@ impl From<Error> for Halt {
 
 pub(in crate::gdrive::backend) type WalkResult<T = ()> = std::result::Result<T, Halt>;
 
-/// Send one item of a listing stream; a dropped consumer stops the walk.
-pub(in crate::gdrive::backend) async fn send_item(
-    tx: &mpsc::Sender<Result<Entry>>,
-    item: Result<Entry>,
-) -> WalkResult {
-    tx.send(item).await.map_err(|_| Halt::Stopped)
+/// Where a listing walk sends its items.
+///
+/// An exported document whose size is not known yet is measured on a task of its own, so
+/// the walk goes on meanwhile. One that cannot be exported becomes an error about that item
+/// alone ([`Error::for_item`]).
+pub(in crate::gdrive::backend) struct ListingOut {
+    pub tx: mpsc::Sender<Result<Entry>>,
+    backend: GdriveBackend,
+    measuring: JoinSet<()>,
+}
+
+impl ListingOut {
+    pub(in crate::gdrive::backend) fn new(
+        backend: &GdriveBackend,
+        tx: mpsc::Sender<Result<Entry>>,
+    ) -> Self {
+        Self {
+            tx,
+            backend: backend.clone(),
+            measuring: JoinSet::new(),
+        }
+    }
+
+    /// Send one item; a dropped consumer stops the walk.
+    pub(in crate::gdrive::backend) async fn item(&mut self, item: Result<Entry>) -> WalkResult {
+        let entry = match item {
+            Ok(entry) if export_tag(&entry).is_some_and(|tag| !tag.is_measured()) => entry,
+            item => return self.tx.send(item).await.map_err(|_| Halt::Stopped),
+        };
+        while self.measuring.len() >= MAX_PENDING_MEASUREMENTS {
+            self.join_measurement().await?;
+        }
+        let (backend, tx) = (self.backend.clone(), self.tx.clone());
+        self.measuring.spawn(async move {
+            let path = entry.nfc_path.clone();
+            let item = backend.measure_entry(entry).await.map_err(|e| {
+                if e.kind == ErrorKind::Cancelled {
+                    e
+                } else {
+                    e.for_item(path)
+                }
+            });
+            let _ = tx.send(item).await;
+        });
+        Ok(())
+    }
+
+    /// Wait for one measurement; `false` when none is left.
+    async fn join_measurement(&mut self) -> WalkResult<bool> {
+        let joined = tokio::select! {
+            biased;
+            _ = self.tx.closed() => return Err(Halt::Stopped),
+            joined = self.measuring.join_next() => joined,
+        };
+        match joined {
+            None => Ok(false),
+            Some(Ok(())) => Ok(true),
+            // Its item was never sent: the listing must not look complete.
+            Some(Err(e)) => {
+                Err(Error::protocol(format!("gdrive export measuring task failed: {e}")).into())
+            }
+        }
+    }
+
+    /// End the listing once every pending measurement was sent. A fatal error of the walk is
+    /// sent as the last item instead.
+    pub(in crate::gdrive::backend) async fn finish(mut self, mut end: WalkResult) {
+        while end.is_ok() {
+            match self.join_measurement().await {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(halt) => end = Err(halt),
+            }
+        }
+        self.measuring.shutdown().await;
+        if let Err(Halt::Fatal(e)) = end {
+            let _ = self.tx.send(Err(e)).await;
+        }
+    }
+}
+
+/// The names in one folder that ordinary items have, among those an exported document could
+/// get. Such a document gives way: `Report.docx` is the ordinary file of that name, not the
+/// export of the document `Report` beside it.
+#[derive(Default)]
+pub(in crate::gdrive::backend) struct TakenNames(HashSet<RelPath>);
+
+impl TakenNames {
+    pub(in crate::gdrive::backend) fn take(&mut self, backend: &GdriveBackend, path: &RelPath) {
+        if path
+            .file_name()
+            .is_some_and(|name| backend.export_base(name).is_some())
+        {
+            self.0.insert(path.clone());
+        }
+    }
+
+    /// Whether the exported document at `path` is left out for an ordinary item.
+    pub(in crate::gdrive::backend) fn hides_export(&self, path: &RelPath) -> bool {
+        let hidden = self.0.contains(path);
+        if hidden {
+            warn!(
+                path = %path,
+                "a Google document is not listed because another item already has the name of its export; rename one of them to list both"
+            );
+        }
+        hidden
+    }
+}
+
+/// What a remote folder's pages must remember until its last page: only then is it known
+/// which exported documents give way to ordinary items.
+#[derive(Default)]
+pub(in crate::gdrive::backend) struct FolderExports {
+    pub taken: TakenNames,
+    held: Vec<(DriveFile, ChildSlot)>,
+}
+
+impl FolderExports {
+    /// Keep an exported document (or a shortcut to one) for later; hand back anything else.
+    pub(in crate::gdrive::backend) fn hold(
+        &mut self,
+        file: DriveFile,
+        slot: ChildSlot,
+    ) -> Option<(DriveFile, ChildSlot)> {
+        if file.is_export() {
+            self.held.push((file, slot));
+            return None;
+        }
+        Some((file, slot))
+    }
+
+    /// The documents to list, after the folder's last page.
+    pub(in crate::gdrive::backend) fn release(&mut self) -> Vec<(DriveFile, ChildSlot)> {
+        let mut held = std::mem::take(&mut self.held);
+        held.retain(|(_, slot)| !self.taken.hides_export(&slot.nfc));
+        held
+    }
 }
 
 /// A child a listing walk is about to list: its paths, and whether the walk may descend
@@ -195,12 +332,12 @@ impl ChildSlot {
     pub(in crate::gdrive::backend) async fn place(
         paths: Result<(String, RelPath)>,
         bounds: &ListBounds,
-        tx: &mpsc::Sender<Result<Entry>>,
+        out: &mut ListingOut,
     ) -> WalkResult<Option<Self>> {
         let (raw, nfc) = match paths {
             Ok(p) => p,
             Err(e) => {
-                send_item(tx, Err(e)).await?;
+                out.item(Err(e)).await?;
                 return Ok(None);
             }
         };
@@ -209,20 +346,6 @@ impl ChildSlot {
             nfc,
             can_descend,
         }))
-    }
-}
-
-/// Resolve and emit the file shortcuts one listing page deferred (see
-/// [`resolve_and_emit_file_shortcuts`]); a page without any costs nothing.
-pub(in crate::gdrive::backend) async fn emit_file_shortcuts(
-    backend: &GdriveBackend,
-    shortcuts: Vec<PendingFileShortcut>,
-    tx: &mpsc::Sender<Result<Entry>>,
-) -> WalkResult {
-    if shortcuts.is_empty() || resolve_and_emit_file_shortcuts(backend, shortcuts, tx).await {
-        Ok(())
-    } else {
-        Err(Halt::Stopped)
     }
 }
 
@@ -238,6 +361,7 @@ struct PendingDirPage {
     /// single entry. Every other listing failure, including any folder below a
     /// successfully opened shortcut target, makes the listing incomplete.
     shortcut_entry: Option<Entry>,
+    exports: FolderExports,
 }
 
 /// Raw and NFC paths of the child named `drive_name` (a Drive item name) of the directory
@@ -363,7 +487,7 @@ impl GdriveBackend {
         };
         if start_resolved.effective_mime() != FOLDER_MIME {
             let entry = start_resolved.into_entry(self, prefix.as_str(), prefix.clone());
-            return Ok(Box::pin(futures::stream::once(async move { Ok(entry) })));
+            return self.single_entry_listing(entry).await;
         }
         if effective_max_depth == Some(0) {
             return Ok(Box::pin(futures::stream::empty()));
@@ -380,6 +504,15 @@ impl GdriveBackend {
                 pruner: options.dir_pruner().cloned(),
             },
         ))
+    }
+
+    /// A listing of the single item `entry`.
+    pub(in crate::gdrive::backend) async fn single_entry_listing(
+        &self,
+        entry: Entry,
+    ) -> Result<EntryStream> {
+        let entry = self.measure_entry(entry).await?;
+        Ok(Box::pin(futures::stream::once(async move { Ok(entry) })))
     }
 
     /// Stream the folder `start_id`, listed at `start_raw`/`start_nfc`, live from Drive.
@@ -401,7 +534,7 @@ impl GdriveBackend {
             bounds,
             tracker: BoundedDirTracker::new(0),
             actual_root_id: None,
-            tx,
+            out: ListingOut::new(self, tx),
         };
 
         tokio::spawn(async move {
@@ -419,6 +552,7 @@ impl GdriveBackend {
                 page_token: None,
                 // The listed prefix itself is never skipped, even when it is a shortcut.
                 shortcut_entry: None,
+                exports: FolderExports::default(),
             })
             .await;
         });
@@ -438,34 +572,33 @@ struct LiveWalk {
     /// The real id behind the `"root"` alias, read before each page until known (it never
     /// changes after that).
     actual_root_id: Option<String>,
-    tx: mpsc::Sender<Result<Entry>>,
+    out: ListingOut,
 }
 
 impl LiveWalk {
     async fn run(mut self, start: PendingDirPage) {
         let mut pending_stack = vec![start];
-        let mut in_flight: tokio::task::JoinSet<TreePageItem> = tokio::task::JoinSet::new();
-        if let Err(Halt::Fatal(e)) = self.walk(&mut pending_stack, &mut in_flight).await {
-            let _ = self.tx.send(Err(e)).await;
-        }
+        let mut in_flight: JoinSet<TreePageItem> = JoinSet::new();
+        let end = self.walk(&mut pending_stack, &mut in_flight).await;
         in_flight.abort_all();
+        self.out.finish(end).await;
     }
 
     /// Fetch and list pages until the stack and the in-flight fetches run out.
     async fn walk(
         &mut self,
         pending_stack: &mut Vec<PendingDirPage>,
-        in_flight: &mut tokio::task::JoinSet<TreePageItem>,
+        in_flight: &mut JoinSet<TreePageItem>,
     ) -> WalkResult {
         loop {
-            if self.tx.is_closed() {
+            if self.out.tx.is_closed() {
                 return Err(Halt::Stopped);
             }
 
             if in_flight.is_empty()
                 && !pending_stack.is_empty()
-                && self.tx.capacity() == 0
-                && self.tx.reserve().await.is_err()
+                && self.out.tx.capacity() == 0
+                && self.out.tx.reserve().await.is_err()
             {
                 return Err(Halt::Stopped);
             }
@@ -490,7 +623,7 @@ impl LiveWalk {
 
             let joined = tokio::select! {
                 biased;
-                _ = self.tx.closed() => return Err(Halt::Stopped),
+                _ = self.out.tx.closed() => return Err(Halt::Stopped),
                 next = in_flight.join_next() => match next {
                     Some(j) => j,
                     None => return Ok(()),
@@ -506,10 +639,10 @@ impl LiveWalk {
     /// time while it is half full or the stack is very deep (so it drains depth-first
     /// instead of expanding wide frontiers in parallel).
     fn target_concurrency(&self, pending_pages: usize) -> usize {
-        if self.tx.capacity() == 0 {
+        if self.out.tx.capacity() == 0 {
             0
         } else if pending_pages >= PENDING_STACK_SOFT_CAP
-            || self.tx.capacity() < LIST_CHANNEL_CAPACITY / 2
+            || self.out.tx.capacity() < LIST_CHANNEL_CAPACITY / 2
         {
             1
         } else {
@@ -554,14 +687,14 @@ impl LiveWalk {
             .into());
         }
         if let Some(entry) = work.shortcut_entry.take() {
-            send_item(&self.tx, Ok(entry)).await?;
+            self.out.item(Ok(entry)).await?;
         }
         self.learn_root_alias(&work.dir_id, &page.files);
 
         let mut file_shortcuts: Vec<PendingFileShortcut> = Vec::new();
         let mut discovered_subdirs: Vec<PendingDirPage> = Vec::new();
         for file in page.files {
-            if self.tx.is_closed() {
+            if self.out.tx.is_closed() {
                 return Err(Halt::Stopped);
             }
             if (!self.backend.inner.cfg.trashed_only && file.trashed)
@@ -570,7 +703,10 @@ impl LiveWalk {
                 continue;
             }
             let paths = child_paths(&work.dir_raw, &work.dir_nfc, &file.name, &file.id);
-            let Some(slot) = ChildSlot::place(paths, &self.bounds, &self.tx).await? else {
+            let Some(slot) = ChildSlot::place(paths, &self.bounds, &mut self.out).await? else {
+                continue;
+            };
+            let Some((file, slot)) = work.exports.hold(file, slot) else {
                 continue;
             };
             if file.mime_type == SHORTCUT_MIME {
@@ -583,15 +719,25 @@ impl LiveWalk {
                 )
                 .await?;
             } else {
+                work.exports.taken.take(&self.backend, &slot.nfc);
                 self.visit_item(&work, file, slot, &mut discovered_subdirs)
                     .await?;
             }
         }
 
-        if self.tx.is_closed() {
+        if self.out.tx.is_closed() {
             return Err(Halt::Stopped);
         }
-        emit_file_shortcuts(&self.backend, file_shortcuts, &self.tx).await?;
+        resolve_and_emit_file_shortcuts(
+            &self.backend,
+            file_shortcuts,
+            &mut work.exports.taken,
+            &mut self.out,
+        )
+        .await?;
+        if page.next_page_token.is_none() {
+            self.list_exports(&mut work).await?;
+        }
 
         // Push the continuation page of the current directory BEFORE newly
         // discovered subdirectories so DFS finishes this page's subtrees
@@ -604,10 +750,31 @@ impl LiveWalk {
                 ancestors: work.ancestors,
                 page_token: Some(next_tok),
                 shortcut_entry: None,
+                exports: work.exports,
             });
         }
         pending_stack.extend(discovered_subdirs.into_iter().rev());
         Ok(())
+    }
+
+    /// List the exported documents of the folder `work`, whose other items are all listed.
+    async fn list_exports(&mut self, work: &mut PendingDirPage) -> WalkResult {
+        let mut shortcuts = Vec::new();
+        for (file, slot) in work.exports.release() {
+            if file.mime_type == SHORTCUT_MIME {
+                self.visit_shortcut(work, file, slot, &mut shortcuts, &mut Vec::new())
+                    .await?;
+            } else {
+                self.visit_item(work, file, slot, &mut Vec::new()).await?;
+            }
+        }
+        resolve_and_emit_file_shortcuts(
+            &self.backend,
+            shortcuts,
+            &mut work.exports.taken,
+            &mut self.out,
+        )
+        .await
     }
 
     /// While the real id behind the `"root"` alias is unknown, learn it from the parent
@@ -709,7 +876,7 @@ impl LiveWalk {
                     .descend_or_emit(work, slot, target_id, entry, discovered_subdirs)
                     .await;
             }
-            return send_item(&self.tx, Ok(entry)).await;
+            return self.out.item(Ok(entry)).await;
         }
         if !is_exportable_workspace_doc(&sd.target_mime_type) {
             file_shortcuts.push(PendingFileShortcut {
@@ -728,7 +895,7 @@ impl LiveWalk {
     /// `entry` is emitted with the folder's first page; past the depth limit, just emit
     /// the entry.
     async fn descend_or_emit(
-        &self,
+        &mut self,
         work: &PendingDirPage,
         slot: ChildSlot,
         target_id: String,
@@ -736,7 +903,7 @@ impl LiveWalk {
         discovered_subdirs: &mut Vec<PendingDirPage>,
     ) -> WalkResult {
         if !slot.can_descend {
-            return send_item(&self.tx, Ok(entry)).await;
+            return self.out.item(Ok(entry)).await;
         }
         discovered_subdirs.push(PendingDirPage {
             ancestors: AncestorNode::push(&work.ancestors, target_id.as_str()),
@@ -745,6 +912,7 @@ impl LiveWalk {
             dir_nfc: slot.nfc,
             page_token: None,
             shortcut_entry: Some(entry),
+            exports: FolderExports::default(),
         });
         Ok(())
     }
@@ -765,7 +933,7 @@ impl LiveWalk {
             if self.bounds.prunes(&slot.nfc) {
                 return Ok(());
             }
-        } else if file.mime_type != "rship/export" {
+        } else if file.mime_type != EXPORT_MIME {
             self.backend.record_regular_file(&file.id);
         }
         let entry = self
@@ -779,11 +947,12 @@ impl LiveWalk {
                 dir_nfc: slot.nfc,
                 page_token: None,
                 shortcut_entry: None,
+                exports: FolderExports::default(),
             })
         } else {
             None
         };
-        send_item(&self.tx, Ok(entry)).await?;
+        self.out.item(Ok(entry)).await?;
         discovered_subdirs.extend(next_subdir);
         Ok(())
     }
@@ -797,17 +966,18 @@ impl LiveWalk {
 ///    `buffer_unordered(MAX_SHORTCUT_RESOLVE_CONCURRENCY)`, tolerating 403/404 on
 ///    broken or inaccessible targets and following shortcut chains up to 8 hops.
 ///
-/// Returns `false` if the downstream stream closed or an unrecoverable error
-/// was emitted, signaling the caller to abort remaining traversal tasks.
+/// A shortcut to an ordinary file takes its name from any exported document; one that turns
+/// out to lead to such a document gives way itself, so it is emitted last.
 pub(in crate::gdrive::backend) async fn resolve_and_emit_file_shortcuts(
     backend: &GdriveBackend,
     shortcuts: Vec<PendingFileShortcut>,
-    tx: &mpsc::Sender<Result<Entry>>,
-) -> bool {
-    if shortcuts.is_empty() || tx.is_closed() {
-        return !tx.is_closed();
+    taken: &mut TakenNames,
+    out: &mut ListingOut,
+) -> WalkResult {
+    if shortcuts.is_empty() {
+        return Ok(());
     }
-
+    let mut exports: Vec<Entry> = Vec::new();
     let mut unique_ids: Vec<String> = Vec::new();
     let mut by_target: HashMap<String, Vec<PendingFileShortcut>> = HashMap::new();
     for sc in shortcuts {
@@ -873,18 +1043,17 @@ pub(in crate::gdrive::backend) async fn resolve_and_emit_file_shortcuts(
                         occ.child_raw,
                         occ.child_nfc,
                     );
-                    if tx.send(Ok(entry)).await.is_err() {
-                        return false;
+                    if is_export_node(node) {
+                        exports.push(entry);
+                        continue;
                     }
+                    taken.take(backend, &entry.nfc_path);
+                    out.item(Ok(entry)).await?;
                 }
             }
         } else {
             missing_ids.push(target_id);
         }
-    }
-
-    if missing_ids.is_empty() {
-        return true;
     }
 
     let mut fetches = futures::stream::iter(missing_ids.into_iter().map(|target_id| {
@@ -920,14 +1089,14 @@ pub(in crate::gdrive::backend) async fn resolve_and_emit_file_shortcuts(
     loop {
         let next = tokio::select! {
             biased;
-            _ = tx.closed() => return false,
+            _ = out.tx.closed() => return Err(Halt::Stopped),
             item = fetches.next() => item,
         };
         let Some((target_id, res)) = next else {
             break;
         };
-        match res {
-            Ok(Some(target)) => {
+        match res? {
+            Some(target) => {
                 if let Some(occurrences) = by_target.remove(&target_id) {
                     let target_is_dir = target.mime_type == FOLDER_MIME;
                     let target_mtime = target
@@ -972,21 +1141,25 @@ pub(in crate::gdrive::backend) async fn resolve_and_emit_file_shortcuts(
                             },
                             checksum: target_checksum.clone(),
                         };
-                        if tx.send(Ok(entry)).await.is_err() {
-                            return false;
+                        if target.mime_type == EXPORT_MIME {
+                            exports.push(entry);
+                            continue;
                         }
+                        taken.take(backend, &entry.nfc_path);
+                        out.item(Ok(entry)).await?;
                     }
                 }
             }
-            Ok(None) => {
+            None => {
                 by_target.remove(&target_id);
-            }
-            Err(e) => {
-                let _ = tx.send(Err(e)).await;
-                return false;
             }
         }
     }
 
-    true
+    for entry in exports {
+        if !taken.hides_export(&entry.nfc_path) {
+            out.item(Ok(entry)).await?;
+        }
+    }
+    Ok(())
 }

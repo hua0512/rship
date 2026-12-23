@@ -53,10 +53,10 @@ When registering your Azure app under **Authentication → Mobile and desktop ap
 
 ## Protocol Internals
 
-- **Strict 320 KiB upload-session geometry**: Files `<= 4 MiB` upload directly; larger files create Graph upload sessions streaming `10 MiB` (`32 × 320 KiB`) aligned fragments (Graph hard ceiling `60 MiB` per request).
+- **Strict 320 KiB upload-session geometry**: Files `<= 4 MiB` upload directly; larger files create Graph upload sessions streaming `10 MiB` (`32 × 320 KiB`) aligned fragments (Graph hard ceiling `60 MiB` per request). To change the size, set `chunk_size` in the remote's `config.toml` entry to a number of bytes that is a multiple of 320 KiB, up to 60 MiB (there is no CLI flag).
 - **`nextExpectedRanges` crash-resume**: Queries active upload session URLs directly via Graph and resumes precisely at the server's reported `nextExpectedRanges` byte offset.
 - **Async server-side copy**: Same-drive copies dispatch Microsoft Graph's async copy endpoint and poll the monitor URL until committed.
-- **rclone migration**: Existing OneDrive remotes (`token`, `drive_id`, `drive_type`, `client_id`, `client_secret`) import with `rship config import-rclone`.
+- **rclone migration**: Existing OneDrive remotes (`token`, `drive_id`, `drive_type`, `client_id`, `client_secret`, `chunk_size`) import with `rship config import-rclone`. A `chunk_size` above 60 MiB, which rclone allows, becomes 60 MiB.
 - **Encrypted vaults**: OneDrive limits a name to 255 characters, so with filename encryption a `crypt` vault on OneDrive accepts names of at most 127 bytes and refuses longer ones up front (see [Client-Side Encryption](/guide/encryption)).
 
 ## Office Files in SharePoint Libraries

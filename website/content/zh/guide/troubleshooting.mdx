@@ -74,7 +74,7 @@ parallelism = 1
 | :--- | :--- |
 | `journal.db`（`-wal`、`-shm`） | `WAL + FULL` 模式 SQLite 日志库，记录作业历史、传输意图（`Intent`）、未完成续传 URI/ETag 与 `bisync_state`。 |
 | `baselines/<pair_key>.db` | 按同步对惰性分片的 `WAL + NORMAL` `WITHOUT ROWID` SQLite 库，存储双端 `sync_baseline` 基线记录。 |
-| `inventory/<scope>.db` | 按作用域惰性分片的 `WAL + NORMAL` schema v3 SQLite 增量索引（`scope_meta` + `delta_nodes`），由独立的 `rship-inventory-actor` 线程管理（可用 `rship gc --prune-inventory` 清理孤立、闲置或遗留 v1 分片）。 |
+| `inventory/<scope>.db` | 按作用域惰性分片的 `WAL + NORMAL` schema v4 SQLite 增量索引（`scope_meta` + `delta_nodes`），由独立的 `rship-inventory-actor` 线程管理（可用 `rship gc --prune-inventory` 清理孤立、闲置或遗留 v1 分片）。 |
 | `cooldowns/<hash>.json` | 按 `(quota_group, plane)` 聚合的跨进程 429/限流冷却标记（上限 `30s`、下限 `1s`；仅在 `state_dir` 已存在时写入）。 |
 | `locks/` 与 `locks/slots/` | 目标端 `ProcessLock` 与 Google Drive `mkdir` 慢路径 `FileScopeLocker` 互斥锁文件（`<sha256>.lock`），以及 `locks/slots/` 下的可选 `max_concurrent_processes` 进程槽位锁。 |
 | `locks/jobs/` 与 `locks/baselines/` | 运行作业的进程持有的存活锁（让 `rship gc` 和 `rship status` 能分辨作业是在运行还是已经退出），以及进程正在使用的基线分片上的共享租约。 |
@@ -117,9 +117,9 @@ parallelism = 1
 
 **现象**：出现一条警告，说明因为源端扫描或传输出错，跳过了目标端的删除。
 
-只要有任何一次列举失败或报告自身不完整（某一页请求失败、遍历途中目录消失、后端无法表示的条目、WebDAV 中属性被拒绝的条目、残留的 SFTP `.rship.bak.*` 文件），本次运行会照常传输能传的文件，但不会删除任何东西。请查看警告上方的错误，修复原因后重新运行。如果是 `bisync`，则会在改动任何一端之前停止。
+只要有任何一次列举失败或报告自身不完整（某一页请求失败、遍历途中目录消失、后端无法表示的条目、Google 无法导出的文档、WebDAV 中属性被拒绝的条目、残留的 SFTP `.rship.bak.*` 文件），本次运行会照常传输能传的文件，但不会删除任何东西。请查看警告上方的错误，修复原因后重新运行。如果是 `bisync`，则会在改动任何一端之前停止。
 
-目标端的目录也可能是被有意保留的：目录永远不会被递归删除，因此仍包含被排除的子目录、列举时看不到的文件（Google 原生文档、OneNote 笔记本、Dropbox Paper 文件）或删除失败的文件的目录都会被保留。
+目标端的目录也可能是被有意保留的：目录永远不会被递归删除，因此仍包含被排除的子目录、列举时看不到的文件（Google 表单、设置了 `skip_gdocs = true` 时的 Google 原生文档、OneNote 笔记本、Dropbox Paper 文件）、Google 原生文档（以只读导出文件列出）或删除失败的文件的目录都会被保留。
 
 ### 3. 源目录为空导致 `sync` 删除了全部文件
 

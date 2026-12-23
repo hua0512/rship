@@ -29,6 +29,14 @@ impl<'a, 'ctx> PromptWizard<'a, 'ctx> {
     ) -> Result<Self> {
         let (remote, did_prompt) = resolve_remote_name(remote_arg, default_name, ctx, kind)?;
         let full_wizard = ctx.force_wizard || (ctx.interactive && !any_flag);
+        // Older versions could save values the backend can't use; don't build on them.
+        if let Some(saved) = ctx.app_cfg.remotes.get_mut(&remote) {
+            for change in saved.fit_to_backend_limits() {
+                prompt::warn(&format!(
+                    "Correcting a saved setting of `{remote}`: {change}"
+                ));
+            }
+        }
         Ok(Self {
             remote,
             did_prompt,

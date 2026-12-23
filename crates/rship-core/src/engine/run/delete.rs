@@ -4,9 +4,9 @@
 use futures::StreamExt;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use tracing::info;
+use tracing::{debug, info};
 
-use crate::backend::{BackendPath, DeleteBatchOutcome};
+use crate::backend::{BackendPath, DeleteBatchOutcome, StorageBackend};
 use crate::error::{Error, Result};
 use crate::notice::{Notice, emit_notice};
 use crate::path::RelPath;
@@ -68,6 +68,7 @@ pub(super) struct DeletePlan {
     /// Directories by depth, deleted deepest first after every file.
     dirs: BTreeMap<usize, DeleteSpillLog>,
     scratch_dir: Option<Arc<dyn RunScratchDir>>,
+    dst: Arc<dyn StorageBackend>,
     /// Every planned delete, including those past `--max-delete` (not logged).
     planned: u64,
     /// The planned deletes that are not directories (`--max-delete-percent`).
@@ -75,11 +76,12 @@ pub(super) struct DeletePlan {
 }
 
 impl DeletePlan {
-    pub(super) fn new(cfg: &EngineConfig) -> Self {
+    pub(super) fn new(cfg: &EngineConfig, dst: Arc<dyn StorageBackend>) -> Self {
         Self {
             files: DeleteSpillLog::new(cfg.scratch_dir.clone()),
             dirs: BTreeMap::new(),
             scratch_dir: cfg.scratch_dir.clone(),
+            dst,
             planned: 0,
             planned_files: 0,
         }
@@ -97,6 +99,11 @@ impl DeletePlan {
         plan_opts: &PlanOptions,
         keep: &mut ProtectedDirs,
     ) -> Result<bool> {
+        if self.dst.entry_is_read_only(&dst_entry) {
+            debug!(path = %dst_entry.nfc_path, "keeping a read-only destination entry");
+            keep.protect_ancestors(&dst_entry.nfc_path);
+            return Ok(false);
+        }
         let Some((dst, kind)) = safety::plan_dst_only(
             &dst_entry,
             &cfg.filter,
@@ -464,6 +471,9 @@ impl TransferEngine {
             pair_chunk.clear();
             let mut replaced_nfcs = Vec::new();
             for item in raw_chunk.drain(..) {
+                if keep.is_kept(&item.nfc_path) {
+                    continue;
+                }
                 // `--force-type-replace` removes (and archives) everything under a
                 // directory it replaces, and reports it: never touch it here.
                 if keep.is_under_replaced(&item.nfc_path) {
@@ -531,6 +541,9 @@ impl TransferEngine {
         let mut targets = Vec::with_capacity(raw_chunk.len());
         let mut replaced_nfcs = Vec::new();
         for item in raw_chunk.drain(..) {
+            if keep.is_kept(&item.nfc_path) {
+                continue;
+            }
             if keep.is_under_replaced(&item.nfc_path) {
                 replaced_nfcs.push(item.nfc_path);
                 continue;
@@ -671,7 +684,7 @@ async fn record_planned_file_deletes(
         > 0
     {
         for item in raw_chunk.drain(..) {
-            if keep.is_under_replaced(&item.nfc_path) {
+            if keep.is_under_replaced(&item.nfc_path) || keep.is_kept(&item.nfc_path) {
                 continue;
             }
             report.record_deleted(Some(ctx.emitter), item.nfc_path.as_str(), item.kind, true);
@@ -697,6 +710,7 @@ async fn record_planned_dir_deletes(
     {
         for item in raw_chunk.drain(..) {
             if !keep.is_under_replaced(&item.nfc_path)
+                && !keep.is_kept(&item.nfc_path)
                 && keep.dir_delete_decision(&item.nfc_path) != DirDeleteDecision::Keep
             {
                 report.record_deleted(

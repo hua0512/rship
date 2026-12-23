@@ -1049,6 +1049,7 @@ fn parse_conflict_kind(s: &str) -> Result<ConflictKind> {
         "type_flip_dir_over_file" => Ok(ConflictKind::TypeFlipDirOverFile),
         "concurrent_bisync_edit" => Ok(ConflictKind::ConcurrentBisyncEdit),
         "modify_delete_conflict" => Ok(ConflictKind::ModifyDeleteConflict),
+        "same_file" => Ok(ConflictKind::SameFile),
         other => Err(Error::state_store(format!(
             "unknown conflict kind `{other}` in sync index"
         ))),

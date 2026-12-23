@@ -487,12 +487,9 @@ impl WebdavBackend {
         }))
     }
 
-    /// Uploads can reuse cached parents. An explicit mkdir must also restore directories
-    /// removed outside this backend, including ancestors of the requested path.
-    pub(super) async fn mkdir_impl(&self, path: &RelPath, verify_cached: bool) -> Result<()> {
-        if path.is_root()
-            || (!verify_cached && lock_unpoisoned(&self.inner.known_dirs).contains(path.as_str()))
-        {
+    /// Create `path` and its ancestors, trusting the ones `known_dirs` says exist.
+    pub(super) async fn mkdir_impl(&self, path: &RelPath) -> Result<()> {
+        if path.is_root() || lock_unpoisoned(&self.inner.known_dirs).contains(path.as_str()) {
             return Ok(());
         }
         let mut acc = String::new();
@@ -501,34 +498,49 @@ impl WebdavBackend {
                 acc.push('/');
             }
             acc.push_str(seg);
-            let cached = lock_unpoisoned(&self.inner.known_dirs).contains(&acc);
-            if cached && !verify_cached {
+            if lock_unpoisoned(&self.inner.known_dirs).contains(&acc) {
                 continue;
             }
             let _guard = self.inner.mkdir_lock.acquire(&acc).await?;
             if lock_unpoisoned(&self.inner.known_dirs).contains(&acc) {
-                if !cached {
-                    // Another creator just confirmed this segment while we waited.
-                    continue;
-                }
-                let rel = RelPath::parse(&acc)?;
-                match self.probe_listing_root(&rel).await {
-                    Ok(true) => continue,
-                    Ok(false) => {
-                        self.forget_known_dirs(&rel);
-                        return Err(Error::conflict(format!(
-                            "WebDAV mkdir blocked by file `{acc}`"
-                        )));
-                    }
-                    Err(err) if err.kind == ErrorKind::NotFound => self.forget_known_dirs(&rel),
-                    Err(err) => return Err(err),
-                }
+                // Another creator just confirmed this segment while we waited.
+                continue;
             }
             let url = self.dir_url_for_rel(&acc);
             self.mkcol_reconciled("MKCOL", &url).await?;
             lock_unpoisoned(&self.inner.known_dirs).insert(acc.clone());
         }
         Ok(())
+    }
+
+    /// An explicit mkdir: `path` exists afterwards, even if it or an ancestor in
+    /// `known_dirs` was removed outside this backend.
+    ///
+    /// Only `path` itself is checked up front. The server reports a missing ancestor by
+    /// refusing the `MKCOL` (`409`, RFC 4918 9.3.1), and only then is the whole chain
+    /// created again, so a directory below cached ancestors costs one request.
+    pub(super) async fn mkdir_verified(&self, path: &RelPath) -> Result<()> {
+        if lock_unpoisoned(&self.inner.known_dirs).contains(path.as_str()) {
+            let _guard = self.inner.mkdir_lock.acquire(path.as_str()).await?;
+            match self.probe_listing_root(path).await {
+                Ok(true) => return Ok(()),
+                Ok(false) => {
+                    self.forget_known_dirs(path);
+                    return Err(Error::conflict(format!(
+                        "WebDAV mkdir blocked by file `{path}`"
+                    )));
+                }
+                Err(err) if err.kind == ErrorKind::NotFound => self.forget_known_dirs(path),
+                Err(err) => return Err(err),
+            }
+        }
+        match self.mkdir_impl(path).await {
+            Err(err) if is_missing_parent(&err) => {
+                self.evict_known_dir_chain(path);
+                self.mkdir_impl(path).await
+            }
+            other => other,
+        }
     }
 
     /// Delete one file or one empty collection, never recursively (C2).
@@ -1036,6 +1048,13 @@ impl DavFingerprint {
             is_collection: item.is_collection,
         }
     }
+}
+
+/// Whether a request that creates `path` failed because its parent does not exist. RFC 4918
+/// asks for `409`; some servers answer `404`.
+fn is_missing_parent(err: &Error) -> bool {
+    err.kind == ErrorKind::NotFound
+        || (err.kind == ErrorKind::PreconditionFailed && err.message().contains("HTTP 409"))
 }
 
 fn require_resource_type(item: &DavPropItem) -> Result<()> {

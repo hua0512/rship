@@ -60,6 +60,8 @@ Over a plain `http://` URL, Basic and Bearer credentials travel in clear text on
 | `infinicloud` | Streaming `PUT` | Yes | Yes | Compatible with TeraCLOUD / InfiniCloud WebDAV |
 | `generic` | Streaming `PUT` | Yes | Yes | Default fallback for Nginx/Caddy/Apache DAV |
 
+`--vendor sharepoint-ntlm` is also accepted and applies SharePoint's file name rules, but rship has no NTLM login. It signs in with Basic auth, which the server may refuse, and `rship config import-rclone` warns about such remotes.
+
 ## Flags Reference (`rship auth webdav`)
 
 | Flag | Default | Description |
@@ -71,6 +73,7 @@ Over a plain `http://` URL, Basic and Bearer credentials travel in clear text on
 | `--password` / `--password-file` | Prompt | Basic auth password, or a file to read it from (`-` reads stdin). Prompted without echo when `--username` is given in a terminal; also read from `RSHIP_AUTH_WEBDAV_PASSWORD` |
 | `--bearer-token` / `--bearer-token-file` | None | HTTP Bearer auth token (alternative to username/password), or a file to read it from; also read from `RSHIP_AUTH_WEBDAV_BEARER_TOKEN` |
 | `--chunked-upload-root` | Auto-derived | Explicit Nextcloud/OwnCloud `/remote.php/dav/uploads/<user>` URL |
+| `--nextcloud-chunk-size` | `10485760` | Nextcloud/OwnCloud: files above this many bytes are sent in chunks of this size, at most 100 MiB each. `0` turns chunked uploads off. Saved as `nextcloud_chunk_size` |
 
 ## Protocol Internals
 

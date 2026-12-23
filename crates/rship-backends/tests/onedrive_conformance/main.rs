@@ -6,6 +6,7 @@
 mod common;
 
 mod conformance;
+mod copy_verification;
 mod faults_and_checksums;
 mod lost_response;
 mod mock_server;

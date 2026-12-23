@@ -11,13 +11,13 @@ use rship_core::state::OperationRecord;
 use crate::cli::S3AuthArgs;
 use crate::errors::config_err;
 use crate::prompt::{self, SelectItem};
-use rship::config::{AppPaths, RemoteConfig, S3RemoteConfig};
+use rship::config::{AppPaths, RemoteConfig, S3RemoteConfig, redact_url_credentials};
 use rship::secrets::resolve_opt_secret;
 
 use super::wizard::PromptWizard;
 use super::{
     AuthContext, AuthOutcome, BuildContext, PortableBundle, ProviderAdapter, abort_gc_for_remotes,
-    clear_secret_opt, merge_flag_secret,
+    clear_secret_opt, merge_flag_secret, reject_unusable_flags,
 };
 
 pub struct S3Adapter;
@@ -132,6 +132,12 @@ pub(super) fn handle_auth(mut args: S3AuthArgs, ctx: &mut AuthContext<'_>) -> Re
         || args.sse.is_some()
         || args.kms_key_id.is_some();
 
+    let saved_provider = match args.remote.as_ref().and_then(|r| ctx.app_cfg.remotes.get(r)) {
+        Some(RemoteConfig::S3(s)) => s.provider.as_str(),
+        _ => "aws",
+    };
+    reject_unusable_flags(flag_settings(&args, saved_provider).into())?;
+
     let default_name = args.provider.as_deref().unwrap_or("s3");
     let mut wiz =
         PromptWizard::begin(args.remote.take(), default_name, "s3", any_config_flag, ctx)?;
@@ -165,6 +171,10 @@ pub(super) fn handle_auth(mut args: S3AuthArgs, ctx: &mut AuthContext<'_>) -> Re
         existing_prov.unwrap_or(S3Provider::Aws),
     )?;
     let prof = parsed_provider.profile();
+    let switched = existing_prov.is_some_and(|p| p != parsed_provider);
+    let existing =
+        existing.map(|s| settings_for_provider(s, parsed_provider, args.provider.as_deref()));
+    let existing = existing.as_ref();
 
     // 2. Authentication mode & credentials
     let mut creds = S3CredentialSettings::resolve(&mut wiz, &args, existing)?;
@@ -175,6 +185,16 @@ pub(super) fn handle_auth(mut args: S3AuthArgs, ctx: &mut AuthContext<'_>) -> Re
 
     // 4. Endpoint
     let endpoint = resolve_endpoint(&mut wiz, &args, existing, parsed_provider, effective_region)?;
+
+    if switched && !wiz.full_wizard && args.endpoint.is_none() && endpoint.is_some() {
+        prompt::warn(&format!(
+            "Kept the endpoint of the previous provider ({}); pass `--endpoint` to change it.",
+            endpoint
+                .as_deref()
+                .map(redact_url_credentials)
+                .unwrap_or_default()
+        ));
+    }
 
     // 5. Default bucket
     let bucket = wiz.optional_text(
@@ -256,6 +276,56 @@ pub(super) fn handle_auth(mut args: S3AuthArgs, ctx: &mut AuthContext<'_>) -> Re
         wiz.ctx.paths.config_file.display()
     );
     wiz.finish(scfg.into(), &msg)
+}
+
+/// Only the transfer and listing settings given as flags, for `--provider` or else
+/// `saved_provider`.
+fn flag_settings(args: &S3AuthArgs, saved_provider: &str) -> S3RemoteConfig {
+    let mut flags = S3RemoteConfig::new(args.provider.as_deref().unwrap_or(saved_provider));
+    flags.chunk_size = args.chunk_size;
+    flags.upload_cutoff = args.upload_cutoff;
+    flags.copy_cutoff = args.copy_cutoff;
+    flags.list_version = args.list_version;
+    flags.list_chunk = args.list_chunk;
+    flags
+}
+
+/// The saved settings to build on when the remote uses `provider`, chosen by `--provider
+/// label` or in the menu.
+///
+/// Addressing and listing settings belong to a provider, so another provider starts from
+/// its own defaults. Every label without its own profile (`ceph`, `linode`, ...) is saved as
+/// `generic`: a change between two of them can't be seen, so naming one applies its
+/// addressing and listing defaults again.
+fn settings_for_provider(
+    saved: &S3RemoteConfig,
+    provider: S3Provider,
+    label: Option<&str>,
+) -> S3RemoteConfig {
+    let mut settings = saved.clone();
+    let switched = S3Provider::parse(&saved.provider) != Some(provider);
+    let names_generic = provider == S3Provider::Generic
+        && label.and_then(S3Provider::listing_defaults).is_some();
+    if switched || names_generic {
+        settings.force_path_style = None;
+        settings.list_version = None;
+        settings.list_url_encode = None;
+    }
+    if switched {
+        settings.list_chunk = None;
+        settings.provider = provider.as_str().to_string();
+        let mut fitted = RemoteConfig::from(settings);
+        for change in fitted.fit_to_backend_limits() {
+            prompt::warn(&format!(
+                "Correcting a saved setting for the new provider: {change}"
+            ));
+        }
+        let RemoteConfig::S3(fitted) = fitted else {
+            unreachable!("the settings above are an S3 remote")
+        };
+        settings = *fitted;
+    }
+    settings
 }
 
 /// How the remote authenticates: static keys, `env_auth`, or an AWS profile.

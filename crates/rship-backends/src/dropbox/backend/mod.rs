@@ -99,7 +99,7 @@ pub fn build_download_headers(
 }
 
 struct DropboxInner {
-    batch: tokio::sync::OnceCell<tokio::sync::mpsc::Sender<batch::Pending>>,
+    batch: std::sync::Mutex<Option<tokio::sync::mpsc::Sender<batch::Pending>>>,
     digests: std::sync::Mutex<
         std::collections::HashMap<String, (u64, crate::dropbox::hash::DropboxContentHasher)>,
     >,
@@ -599,6 +599,10 @@ pub(super) enum DropboxApiError {
     SessionExpired {
         summary: String,
     },
+    /// The session was closed. It may still hold bytes that wait for a batch commit.
+    SessionClosed {
+        summary: String,
+    },
     InvalidAsyncJobId {
         summary: String,
     },
@@ -690,7 +694,7 @@ impl DropboxApiError {
                 summary: summary_owned,
             };
         }
-        if tags.contains(&"insufficient_space") {
+        if tags.iter().copied().any(is_quota_tag) {
             return Self::InsufficientSpace {
                 summary: summary_owned,
             };
@@ -718,13 +722,16 @@ impl DropboxApiError {
                 summary: summary_owned,
             };
         }
+        if matches!(tags.as_slice(), ["closed"] | ["lookup_failed", "closed"]) {
+            return Self::SessionClosed {
+                summary: summary_owned,
+            };
+        }
         if matches!(
             tags.as_slice(),
             ["not_found"]
-                | ["closed"]
                 | ["not_closed"]
                 | ["lookup_failed", "not_found"]
-                | ["lookup_failed", "closed"]
                 | ["lookup_failed", "not_closed"]
         ) {
             return Self::SessionExpired {
@@ -759,7 +766,7 @@ impl DropboxApiError {
                 summary: summary_owned,
             };
         }
-        if segs.contains(&"insufficient_space") {
+        if segs.iter().copied().any(is_quota_tag) {
             return Self::InsufficientSpace {
                 summary: summary_owned,
             };
@@ -784,13 +791,16 @@ impl DropboxApiError {
                 summary: summary_owned,
             };
         }
+        if matches!(segs.as_slice(), ["closed"] | ["lookup_failed", "closed"]) {
+            return Self::SessionClosed {
+                summary: summary_owned,
+            };
+        }
         if matches!(
             segs.as_slice(),
             ["not_found"]
-                | ["closed"]
                 | ["not_closed"]
                 | ["lookup_failed", "not_found"]
-                | ["lookup_failed", "closed"]
                 | ["lookup_failed", "not_closed"]
         ) {
             return Self::SessionExpired {
@@ -821,6 +831,7 @@ impl DropboxApiError {
             | Self::RateLimited { summary, .. }
             | Self::IncorrectOffset { summary, .. }
             | Self::SessionExpired { summary }
+            | Self::SessionClosed { summary }
             | Self::InvalidAsyncJobId { summary }
             | Self::Other { summary } => summary,
         }
@@ -830,8 +841,16 @@ impl DropboxApiError {
         matches!(self, Self::NotFound { .. } | Self::FromNotFound { .. })
     }
 
+    /// No more bytes can be added to the session.
     pub(super) fn is_session_expired(&self) -> bool {
-        matches!(self, Self::SessionExpired { .. })
+        matches!(
+            self,
+            Self::SessionExpired { .. } | Self::SessionClosed { .. }
+        )
+    }
+
+    pub(super) fn is_session_closed(&self) -> bool {
+        matches!(self, Self::SessionClosed { .. })
     }
 
     pub(super) fn is_throttled(&self) -> bool {
@@ -844,6 +863,11 @@ impl DropboxApiError {
             _ => None,
         }
     }
+}
+
+/// `insufficient_space`, also with the `team_folder_` or `member_folder_` prefix.
+fn is_quota_tag(tag: &str) -> bool {
+    tag.ends_with("insufficient_space")
 }
 
 fn summary_segments(summary: &str) -> Vec<&str> {
@@ -1019,6 +1043,33 @@ fn classify_dropbox_rpc_response(
     ))
 }
 
+/// The error for a failure that Dropbox names with the same tags in the reply to one
+/// request and in the result of one batch item. `None` when it is none of those.
+fn classify_api_error(
+    context: &str,
+    err: &DropboxApiError,
+    detail: &str,
+    retry_after: Option<Duration>,
+) -> Option<Error> {
+    match err {
+        DropboxApiError::RateLimited {
+            retry_after: own, ..
+        } => Some(Error::rate_limited(
+            format!("{context}: Dropbox rate limited: {detail}"),
+            retry_after.or_else(|| apply_nonzero_retry_floor(*own)),
+        )),
+        DropboxApiError::ContentHashMismatch { .. } => Some(Error::integrity(format!(
+            "{context}: Dropbox content_hash mismatch: {detail}"
+        ))),
+        DropboxApiError::InsufficientSpace { .. } => Some(Error::new(
+            ErrorKind::QuotaExceeded,
+            RetryClass::Permanent,
+            format!("{context}: Dropbox storage quota exceeded: {detail}"),
+        )),
+        _ => None,
+    }
+}
+
 fn classify_dropbox_error(
     context: &str,
     status: StatusCode,
@@ -1040,10 +1091,7 @@ fn classify_dropbox_error(
     let retry_after =
         apply_nonzero_retry_floor(json_retry_after.or_else(|| parse_retry_after(headers)));
 
-    if status == StatusCode::TOO_MANY_REQUESTS
-        || status == StatusCode::SERVICE_UNAVAILABLE
-        || api_err.is_throttled()
-    {
+    if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE {
         return Error::rate_limited(
             format!(
                 "{context}: Dropbox rate limited (HTTP {}): {}",
@@ -1053,16 +1101,12 @@ fn classify_dropbox_error(
             retry_after,
         );
     }
-    if matches!(api_err, DropboxApiError::ContentHashMismatch { .. }) {
-        let msg = if api_err.summary().is_empty() {
-            text.trim()
-        } else {
-            api_err.summary()
-        };
-        return Error::integrity(format!(
-            "{context}: Dropbox content_hash mismatch (HTTP {}): {msg}",
-            status.as_u16()
-        ));
+    let detail = match api_err.summary() {
+        "" => text.trim(),
+        summary => summary,
+    };
+    if let Some(e) = classify_api_error(context, &api_err, detail, retry_after) {
+        return e;
     }
     if status == StatusCode::REQUEST_TIMEOUT {
         let mut e = Error::new(
@@ -1074,13 +1118,6 @@ fn classify_dropbox_error(
             e = e.with_retry_after(ra);
         }
         return e;
-    }
-    if matches!(api_err, DropboxApiError::InsufficientSpace { .. }) {
-        return Error::new(
-            ErrorKind::QuotaExceeded,
-            RetryClass::Permanent,
-            format!("{context}: Dropbox storage quota exceeded"),
-        );
     }
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
         return Error::new(

@@ -1,3 +1,4 @@
+use crate::path::RelPath;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::time::Duration;
@@ -251,6 +252,8 @@ pub struct Error {
     pub message: String,
     #[source]
     pub source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    /// See [`Error::for_item`].
+    item: Option<Box<RelPath>>,
 }
 
 impl Error {
@@ -262,6 +265,7 @@ impl Error {
             retries_exhausted: false,
             message: message.into(),
             source: None,
+            item: None,
         }
     }
 
@@ -365,6 +369,27 @@ impl Error {
     pub fn with_retries_exhausted(mut self) -> Self {
         self.retries_exhausted = true;
         self
+    }
+
+    /// Mark a listing error as being about the single item at `path`, which exists but
+    /// cannot be listed as an entry (such as a document its provider cannot export).
+    /// Everything else in the listing is still complete, so this never stands for a
+    /// directory whose children are unknown.
+    ///
+    /// `path` has the coordinates of [`Entry::nfc_path`](crate::types::Entry::nfc_path) in
+    /// the same listing. A listing yields such an error in place of the entry and then
+    /// continues; the engine reports the item, leaves its counterpart alone, and deletes
+    /// nothing in that run.
+    #[must_use]
+    pub fn for_item(mut self, path: RelPath) -> Self {
+        self.item = Some(Box::new(path));
+        self
+    }
+
+    /// The path of the only item this listing error affects ([`Error::for_item`]).
+    /// `None` when the listing itself is incomplete.
+    pub fn item_path(&self) -> Option<&RelPath> {
+        self.item.as_deref()
     }
 
     pub fn config(msg: impl Into<String>) -> Self {

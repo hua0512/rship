@@ -4,26 +4,29 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use futures::StreamExt;
 use rship_core::ErrorCategory;
-use rship_core::backend::{BackendPath, ChunkUpload, CompletedPart, ListOptions, UploadInit};
+use rship_core::backend::{
+    BackendPath, ChunkUpload, CompletedPart, ListOptions, StorageBackend, UploadInit,
+};
 use rship_core::buffer::BufferPool;
 use rship_core::chunking::{UploadPlan, part_byte_range, plan_upload};
 use rship_core::clock::SystemClock;
 use rship_core::engine::{DeletedEntry, MAX_REPORT_DELETED, TransferErrorInfo};
 use rship_core::filter::FilterSet;
 use rship_core::memory::MemoryBudget;
-use rship_core::path::TargetPath;
+use rship_core::path::{RelPath, TargetPath};
 use rship_core::source::{
     ByteStream, DataSource, SeekableSource, SpoolSeekableSource, bounded_range_stream,
 };
 use rship_core::state::{DstPrecondition, OperationRecord, OperationState, SourceVersion};
 use rship_core::types::{ByteRange, EntryKind};
+use std::collections::HashSet;
 use std::process::ExitCode;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::cli::{CatArgs, DeleteArgs, PurgeArgs, RcatArgs};
 use crate::errors::{EXIT_OK, exit_code_for_category};
-use crate::ops::CliRuntime;
+use crate::ops::{CliRuntime, UnlistedItems};
 use crate::ui::{Style, print_planned_deletions};
 use rship::config::parse_byte_size;
 
@@ -72,10 +75,13 @@ pub async fn execute_ls(
     let resolved = rt.resolve_any_target(target, None).await?;
     let prefix = resolved.prefix;
     let is_single_file = resolved.single_file.is_some();
+    let backend = resolved.backend;
     let mut stream: rship_core::backend::EntryStream = match resolved.single_file {
         Some(entry) => Box::pin(futures::stream::once(async move { Ok(entry) })),
-        None => resolved.backend.list_stream(&prefix, recursive).await?,
+        None => backend.list_stream(&prefix, recursive).await?,
     };
+    let filter = FilterSet::default();
+    let mut unlisted = UnlistedItems::default();
     let st = Style::stdout();
     let mut file_count = 0u64;
     let mut dir_count = 0u64;
@@ -83,13 +89,15 @@ pub async fn execute_ls(
     if json {
         let mut entries = Vec::new();
         while let Some(res) = stream.next().await {
-            entries.push(res?);
+            entries.extend(unlisted.admit(res, backend.as_ref(), &prefix, &filter)?);
         }
         outln!("{}", serde_json::to_string_pretty(&entries)?)?;
-        return Ok(ExitCode::SUCCESS);
+        return Ok(unlisted.report());
     }
     while let Some(res) = stream.next().await {
-        let entry = res?;
+        let Some(entry) = unlisted.admit(res, backend.as_ref(), &prefix, &filter)? else {
+            continue;
+        };
         let display_path: String = if is_single_file {
             entry
                 .nfc_path
@@ -141,7 +149,7 @@ pub async fn execute_ls(
             )?;
         }
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(unlisted.report())
 }
 
 pub async fn execute_delete(args: DeleteArgs, rt: &mut CliRuntime<'_>) -> Result<ExitCode> {
@@ -167,8 +175,11 @@ pub async fn execute_delete(args: DeleteArgs, rt: &mut CliRuntime<'_>) -> Result
         }
     };
     type ByteEntryStream = rship_core::backend::EntryStream;
+    let mut unlisted = UnlistedItems::default();
     while let Some(item) = stream.next().await {
-        let mut entry = item?;
+        let Some(mut entry) = unlisted.admit(item, backend.as_ref(), &prefix, &filter)? else {
+            continue;
+        };
         if entry.kind != EntryKind::File {
             continue;
         }
@@ -267,6 +278,10 @@ pub async fn execute_delete(args: DeleteArgs, rt: &mut CliRuntime<'_>) -> Result
         }
     }
 
+    for info in unlisted.errors {
+        errors.push(info.message.clone());
+        error_details.push(info);
+    }
     let error_category = if errors.is_empty() {
         None
     } else {
@@ -343,14 +358,30 @@ fn path_depth(bp: &BackendPath) -> usize {
     bp.nfc_path.as_str().split('/').count()
 }
 
+/// Delete one directory. `false` when there was nothing to delete, such as a directory
+/// the backend does not store.
+async fn delete_dir(backend: &dyn StorageBackend, dir: &BackendPath) -> rship_core::Result<bool> {
+    let mut outcome = backend
+        .delete_batch_detailed(std::slice::from_ref(dir))
+        .await?;
+    match outcome.failures.pop() {
+        Some((_, err)) => Err(err),
+        None => Ok(outcome.already_gone.is_empty()),
+    }
+}
+
 pub async fn execute_purge(args: PurgeArgs, rt: &mut CliRuntime<'_>) -> Result<ExitCode> {
     let (backend, prefix) = rt.resolve_backend(&args.target, None).await?;
 
     let mut files = Vec::new();
     let mut dirs = Vec::new();
     let mut stream = backend.list_stream(&prefix, true).await?;
+    let filter = FilterSet::default();
+    let mut unlisted = UnlistedItems::default();
     while let Some(item) = stream.next().await {
-        let entry = item?;
+        let Some(entry) = unlisted.admit(item, backend.as_ref(), &prefix, &filter)? else {
+            continue;
+        };
         let bp = BackendPath::from_entry(&entry);
         match entry.kind {
             EntryKind::Directory => dirs.push(bp),
@@ -366,6 +397,20 @@ pub async fn execute_purge(args: PurgeArgs, rt: &mut CliRuntime<'_>) -> Result<E
             .into());
         }
     }
+    // Relative to `prefix`: the directories that still hold an item nobody could list.
+    let mut occupied: HashSet<RelPath> = HashSet::new();
+    for info in &unlisted.errors {
+        let mut path = info.path.as_deref().and_then(|p| RelPath::parse(p).ok());
+        while let Some(dir) = path.and_then(|p| p.parent()) {
+            occupied.insert(dir.clone());
+            path = Some(dir);
+        }
+    }
+    dirs.retain(|bp| {
+        bp.nfc_path
+            .strip_prefix(&prefix)
+            .is_none_or(|rel| !occupied.contains(&rel))
+    });
     dirs.sort_by_key(|a| std::cmp::Reverse(path_depth(a)));
     let total_planned = (files.len() + dirs.len()) as u64;
     // Reported paths are relative to the purged directory.
@@ -426,30 +471,38 @@ pub async fn execute_purge(args: PurgeArgs, rt: &mut CliRuntime<'_>) -> Result<E
             let results: Vec<_> = futures::stream::iter(level)
                 .map(|bp| {
                     let backend = &backend;
-                    async move { backend.delete(bp).await }
+                    async move { delete_dir(backend.as_ref(), bp).await }
                 })
                 .buffered(PURGE_DIR_DELETE_CONCURRENCY)
                 .collect()
                 .await;
             for (bp, res) in level.iter().zip(results) {
-                if let Err(e) = res {
-                    let msg = format!("purge `{}`: {e}", bp.nfc_path);
-                    error_details.push(TransferErrorInfo::from_error_with_message(
-                        Some(bp.nfc_path.as_str().to_string()),
-                        &e,
-                        msg.clone(),
-                    ));
-                    errors.push(msg);
-                } else {
-                    deleted_paths.push(&rel_of(bp), EntryKind::Directory);
-                    deleted += 1;
+                match res {
+                    Ok(true) => {
+                        deleted_paths.push(&rel_of(bp), EntryKind::Directory);
+                        deleted += 1;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        let msg = format!("purge `{}`: {e}", bp.nfc_path);
+                        error_details.push(TransferErrorInfo::from_error_with_message(
+                            Some(bp.nfc_path.as_str().to_string()),
+                            &e,
+                            msg.clone(),
+                        ));
+                        errors.push(msg);
+                    }
                 }
             }
             start = end;
         }
     }
-    let removes_target_dir = !prefix.is_root();
-    if !args.dry_run && errors.is_empty() && !prefix.is_root() {
+    for info in unlisted.errors {
+        errors.push(info.message.clone());
+        error_details.push(info);
+    }
+    let removes_target_dir = !prefix.is_root() && errors.is_empty();
+    if !args.dry_run && removes_target_dir {
         let _ = backend.delete(&BackendPath::from_rel(prefix)).await;
     }
 
@@ -531,6 +584,7 @@ pub async fn execute_purge(args: PurgeArgs, rt: &mut CliRuntime<'_>) -> Result<E
 pub async fn execute_mkdir(target: &str, rt: &mut CliRuntime<'_>) -> Result<ExitCode> {
     match TargetPath::parse(target).with_context(|| format!("invalid path `{target}`"))? {
         TargetPath::Local(path) => {
+            super::warn_if_drive_like(target);
             std::fs::create_dir_all(&path)
                 .with_context(|| format!("mkdir `{}`", path.display()))?;
             Ok(ExitCode::SUCCESS)

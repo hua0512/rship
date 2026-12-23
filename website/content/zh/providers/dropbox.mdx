@@ -41,6 +41,12 @@ rship about dbx:
 | `--client-secret` / `--client-secret-file` | 无 | 可选的 App Secret（公开桌面 PKCE 应用可留空），或从文件读取（`-` 表示从标准输入读取）；也可从 `RSHIP_AUTH_DROPBOX_CLIENT_SECRET` 读取 |
 | `--root-path` | `/` | Dropbox 内的操作根目录（如 `/backups`） |
 | `--access-token` / `--access-token-file` | 无 | 直接传入 Bearer 令牌（用于 CI 或自动化测试），或从文件读取；也可从 `RSHIP_AUTH_DROPBOX_ACCESS_TOKEN` 读取 |
+| `--chunk-size` | `50331648` | 上传分片大小（字节）：4 MiB 的整数倍，最大 148 MiB |
+| `--batch-mode` | `off` | 批量提交已上传的文件：`off`、`sync` 或 `async`。`async` 的批次更大、等待更久；无论哪种模式，都会等 Dropbox 确认文件后才算完成 |
+| `--batch-size` | `0` | 每批的文件数，最多 `1000`。`0` 表示 `sync` 为 4 个、`async` 为 100 个 |
+| `--batch-timeout-ms` | `0` | 凑满一批的最长等待时间，最多 `60000` 毫秒。`0` 表示 `sync` 为 500 毫秒、`async` 为 10 秒 |
+
+后四项在 `config.toml` 中保存为 `chunk_size`、`batch_mode`、`batch_size` 和 `batch_timeout_ms`。从 rclone 导入的远端如果没有在 `rclone.conf` 中设置 `batch_mode`，会使用 `sync`，因为这是 rclone 的默认值。
 
 ## 协议细节
 

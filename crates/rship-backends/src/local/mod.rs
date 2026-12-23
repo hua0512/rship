@@ -28,10 +28,11 @@ use crate::common::{crc32c_update, crc64_nvme_update};
 use async_trait::async_trait;
 use durability::DurabilityTracker;
 use fs_util::{
-    BatchFlushOptions, LocalSeekableFile, canonicalize_deepest_ancestor, clear_readonly_if_windows,
-    detect_mtime_granularity, encode_local_segment, ensure_no_symlink_escape, entry_raw_override,
-    join_segments, local_disk_quota, metadata_to_entry, open_read_sequential_opt,
-    open_read_shared_opt, probe_case_sensitivity, strip_root_prefix,
+    BatchFlushOptions, LocalNames, LocalSeekableFile, canonicalize_deepest_ancestor,
+    clear_readonly_if_windows, detect_mtime_granularity, ensure_no_symlink_escape,
+    entry_raw_override, join_segments, local_disk_quota, metadata_to_entry,
+    open_read_sequential_opt, open_read_shared_opt, probe_case_sensitivity, segment_name,
+    strip_root_prefix,
 };
 use rship_core::backend::{
     BackendPath, ChunkAck, ChunkUpload, CompletedPart, DeleteBatchOutcome, EntryStream,
@@ -225,7 +226,7 @@ impl LocalBackend {
 pub struct LocalBackend {
     name: String,
     root: PathBuf,
-    encoding: EncodingMode,
+    names: LocalNames,
     case_sensitive: bool,
     mtime_granularity: Duration,
     follow_symlinks: bool,
@@ -260,7 +261,7 @@ impl LocalBackend {
         }
         Ok(Self {
             name: name.into(),
-            encoding: EncodingMode::Identity,
+            names: LocalNames::new(EncodingMode::Identity),
             case_sensitive,
             mtime_granularity,
             follow_symlinks: false,
@@ -278,7 +279,14 @@ impl LocalBackend {
     }
 
     pub fn with_encoding(mut self, mode: EncodingMode) -> Self {
-        self.encoding = mode;
+        self.names.encoding = mode;
+        self
+    }
+
+    /// Test hook: map names as on Windows, whatever the system.
+    #[cfg(test)]
+    pub(in crate::local) fn with_windows_names(mut self) -> Self {
+        self.names.windows = true;
         self
     }
 
@@ -351,12 +359,12 @@ impl LocalBackend {
     /// Resolve an existing entry's exact native path (preserving raw NFD spelling and
     /// applying `EncodingMode` per segment).
     fn resolve_existing(&self, bp: &BackendPath) -> Result<PathBuf> {
-        join_segments(&self.root, self.encoding, bp.raw_path())
+        join_segments(&self.root, self.names, bp.raw_path())
     }
 
     /// Resolve a new destination path (applying `EncodingMode` BEFORE Windows `\\?\`).
     fn resolve_new(&self, rel: &RelPath) -> Result<PathBuf> {
-        join_segments(&self.root, self.encoding, rel.as_str())
+        join_segments(&self.root, self.names, rel.as_str())
     }
 
     /// Resolve a destination path for writing, reusing the on-disk spelling of existing
@@ -374,10 +382,10 @@ impl LocalBackend {
             return self.resolve_new(rel);
         }
         let root = self.root.clone();
-        let encoding = self.encoding;
+        let names = self.names;
         let rel = rel.clone();
         tokio::task::spawn_blocking(move || {
-            fs_util::resolve_existing_spelling(&root, encoding, &rel, leaf_may_exist)
+            fs_util::resolve_existing_spelling(&root, names, &rel, leaf_may_exist)
         })
         .await
         .map_err(|e| Error::protocol(format!("resolve destination path join: {e}")))?
@@ -780,7 +788,7 @@ impl StorageBackend for LocalBackend {
     async fn sync_durable_file(&self, path: &BackendPath) -> Result<()> {
         let root = self.root.clone();
         let os_path = if path.raw_path.is_some()
-            || (self.encoding == EncodingMode::Identity && path.nfc_path.as_str().is_ascii())
+            || (self.names.encoding == EncodingMode::Identity && path.nfc_path.as_str().is_ascii())
         {
             self.resolve_existing(path)?
         } else {
@@ -810,7 +818,7 @@ impl StorageBackend for LocalBackend {
         }
         crate::common::lock_unpoisoned(&self.verified_dirs).clear();
         let src_abs = if path.raw_path.is_some()
-            || (self.encoding == EncodingMode::Identity && path.nfc_path.as_str().is_ascii())
+            || (self.names.encoding == EncodingMode::Identity && path.nfc_path.as_str().is_ascii())
         {
             self.resolve_existing(path)?
         } else {
@@ -820,12 +828,12 @@ impl StorageBackend for LocalBackend {
             Some(parent) => parent.join(new_name)?,
             None => RelPath::parse(new_name)?,
         };
-        let encoded_new = encode_local_segment(self.encoding, new_name)?;
         let dst_parent = src_abs.parent().unwrap_or(&self.root);
-        let dst_abs = to_os_path(&dst_parent.join(&*encoded_new));
+        let new_name = segment_name(dst_parent, self.names, new_name)?;
+        let dst_abs = to_os_path(&dst_parent.join(&*new_name));
         let root = self.root.clone();
         let nfc_new = new_rel.clone();
-        let encoding = self.encoding;
+        let names = self.names;
         let durability = self.durability.clone();
 
         tokio::task::spawn_blocking(move || {
@@ -856,7 +864,7 @@ impl StorageBackend for LocalBackend {
             durability.after_entry_change(dst_abs.parent().unwrap_or(&root))?;
             let meta = std::fs::symlink_metadata(&dst_abs)
                 .map_err(|e| Error::io(format!("stat renamed `{}`", dst_abs.display()), e))?;
-            let raw_override = entry_raw_override(&root, &dst_abs, &nfc_new, encoding);
+            let raw_override = entry_raw_override(&root, &dst_abs, &nfc_new, names);
             metadata_to_entry(&meta, raw_override, nfc_new)
                 .ok_or_else(|| Error::protocol("renamed entry is neither file nor directory"))
         })

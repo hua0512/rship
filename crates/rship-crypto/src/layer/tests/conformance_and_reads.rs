@@ -589,3 +589,42 @@ async fn rclone_crypt_filename_255b_boundary_and_exact_64kib_block_range_reads()
         }
     }
 }
+
+#[tokio::test]
+async fn listing_names_an_unlistable_item_by_its_plaintext_path() {
+    use rship_core::chaos::ChaosBackend;
+
+    let keys = MasterKey::from_bytes([0x5A; 32]).derive_subkeys();
+    let inner = Arc::new(ChaosBackend::sequential_gdrive_like("inner", 256 * 1024));
+    let crypt =
+        CryptoBackend::new(inner.clone(), CryptoConfig::new("crypt"), keys.clone()).unwrap();
+    for name in ["dir/bad.txt", "dir/good.txt"] {
+        let encrypted = crypt
+            .encrypt_backend_path(&BackendPath::from_rel(RelPath::parse(name).unwrap()))
+            .unwrap()
+            .nfc_path;
+        let size = usize::try_from(ciphertext_size(5).unwrap()).unwrap();
+        inner.insert_file(encrypted.as_str(), vec![0; size], 0);
+        if name.ends_with("bad.txt") {
+            inner.fail_listing_of(encrypted.as_str());
+        }
+    }
+
+    let items: Vec<Result<Entry>> = crypt
+        .list_stream(&RelPath::root(), true)
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    let mut files = Vec::new();
+    let mut unlisted = Vec::new();
+    for item in items {
+        match item {
+            Ok(entry) if entry.kind == EntryKind::File => files.push(entry.nfc_path),
+            Ok(_) => {}
+            Err(err) => unlisted.push(err.item_path().expect("an item error").clone()),
+        }
+    }
+    assert_eq!(files, [RelPath::parse("dir/good.txt").unwrap()]);
+    assert_eq!(unlisted, [RelPath::parse("dir/bad.txt").unwrap()]);
+}

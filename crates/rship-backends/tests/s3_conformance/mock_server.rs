@@ -214,6 +214,55 @@ pub(crate) struct MockS3Faults {
     /// `Content-Range`), like a misbehaving cache or gateway.
     pub(crate) shift_next_range_reply: bool,
     pub(crate) replace_before_delete: bool,
+    /// Reject `If-Match` on `DeleteObject`, like providers without conditional deletes.
+    pub(crate) forbid_delete_if_match: bool,
+    pub(crate) conversion: Conversion,
+}
+
+/// How a server converts objects between their plain and their gzip form. A converted reply is
+/// a whole object without a length, whatever range was asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Conversion {
+    #[default]
+    Never,
+    /// Google Cloud Storage: unpacks an object stored gzip-encoded unless the request accepts
+    /// gzip. Its front end rewrites `Accept-Encoding`, so signing that header fails.
+    Google,
+    /// Cloudflare R2: unpacks like Google, and compresses other objects if the request accepts
+    /// gzip.
+    R2,
+    /// A gateway that never sends a length, and compresses if the request accepts gzip.
+    NoLengths,
+}
+
+impl Conversion {
+    fn reply(self, headers: &HeaderMap, obj: &MockS3Object) -> Option<Response> {
+        let has = |name: http::header::HeaderName, needle: &str| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.contains(needle))
+        };
+        if self == Self::Google && has(http::header::AUTHORIZATION, "accept-encoding") {
+            return Some(StatusCode::FORBIDDEN.into_response());
+        }
+        let accepts_gzip = has(http::header::ACCEPT_ENCODING, "gzip");
+        let stored_gzip = obj.metadata.contains_key("content-encoding");
+        let body = match self {
+            Self::Google | Self::R2 if stored_gzip && !accepts_gzip => b"unpacked".to_vec(),
+            Self::R2 | Self::NoLengths if !stored_gzip && accepts_gzip => b"packed".to_vec(),
+            Self::NoLengths => obj.data.clone(),
+            _ => return None,
+        };
+        let chunk = futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from(body))]);
+        Some(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(http::header::ETAG, format!("W/{}", obj.etag))
+                .body(Body::from_stream(chunk))
+                .unwrap(),
+        )
+    }
 }
 
 pub(crate) struct MockS3State {
@@ -983,6 +1032,15 @@ fn execute_s3_request(
             g.counters.unencoded_requester_lists += 1;
         }
         g.counters.list_requests.push((v1, max_keys));
+        // Keys are only URL-encoded on request.
+        let encode = qmap.contains_key("encoding-type");
+        let list_key = |raw: &str| {
+            if encode {
+                encode_s3_url_key(raw)
+            } else {
+                raw.replace('&', "&amp;").replace('<', "&lt;")
+            }
+        };
         let cont = qmap
             .get(if v1 { "marker" } else { "continuation-token" })
             .cloned();
@@ -1027,7 +1085,7 @@ fn execute_s3_request(
             let obj = &g.objects[&k];
             contents_xml.push_str(&format!(
                 "<Contents><Key>{}</Key><LastModified>{}</LastModified><ETag>{}</ETag><Size>{}</Size></Contents>",
-                encode_s3_url_key(&k),
+                list_key(&k),
                 list_last_modified(&obj.last_modified),
                 obj.etag.replace('"', "&quot;"),
                 obj.data.len()
@@ -1036,16 +1094,17 @@ fn execute_s3_request(
             last_key = Some(k);
         }
 
-        let mut xml = String::from(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><EncodingType>url</EncodingType>",
-        );
+        let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult>");
+        if encode {
+            xml.push_str("<EncodingType>url</EncodingType>");
+        }
         xml.push_str(&format!(
             "<IsTruncated>{}</IsTruncated>",
             if truncated { "true" } else { "false" }
         ));
         if truncated && let Some(lk) = last_key {
             if v1 {
-                xml.push_str(&format!("<NextMarker>{lk}</NextMarker>"))
+                xml.push_str(&format!("<NextMarker>{}</NextMarker>", list_key(&lk)))
             } else {
                 xml.push_str(&format!(
                     "<NextContinuationToken>{lk}</NextContinuationToken>"
@@ -1056,7 +1115,7 @@ fn execute_s3_request(
         for cp in common_prefixes {
             xml.push_str(&format!(
                 "<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>",
-                encode_s3_url_key(&cp)
+                list_key(&cp)
             ));
         }
         xml.push_str("</ListBucketResult>");
@@ -1550,14 +1609,17 @@ fn execute_s3_request(
             {
                 return resp;
             }
+            if let Some(resp) = g.faults.conversion.reply(&headers, obj) {
+                return resp;
+            }
             let mut resp = Response::builder()
                 .status(StatusCode::OK)
-                .header(http::header::CONTENT_LENGTH, obj.data.len())
                 .header(http::header::ETAG, &obj.etag)
                 .header(
                     http::header::LAST_MODIFIED,
                     header_last_modified(&obj.last_modified),
-                );
+                )
+                .header(http::header::CONTENT_LENGTH, obj.data.len());
             if g.faults.sse_kms_mode {
                 resp = resp.header("x-amz-server-side-encryption", "aws:kms");
             }
@@ -1615,6 +1677,9 @@ fn execute_s3_request(
             }
             if let Some(resp) = post_commit_fault.and_then(InjectedFault::into_post_commit_response)
             {
+                return resp;
+            }
+            if let Some(resp) = g.faults.conversion.reply(&headers, obj) {
                 return resp;
             }
             let send_ck_mode = headers
@@ -1970,6 +2035,13 @@ fn execute_s3_request(
                 let obj = g.objects.get_mut(&key).unwrap();
                 obj.etag = "\"replacement\"".to_string();
                 obj.data = b"new".to_vec();
+            }
+            if g.faults.forbid_delete_if_match && headers.contains_key(http::header::IF_MATCH) {
+                return xml_error(
+                    StatusCode::NOT_IMPLEMENTED,
+                    "NotImplemented",
+                    "If-Match is not supported",
+                );
             }
             if let Some(expected) = headers.get(http::header::IF_MATCH)
                 && !g

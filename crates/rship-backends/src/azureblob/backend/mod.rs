@@ -9,8 +9,9 @@ use base64::engine::general_purpose::STANDARD as B64;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use rship_core::backend::{
-    BackendPath, ChunkAck, ChunkUpload, CompletedPart, EntryStream, OrderedListPage,
-    ReconcileOutcome, StorageBackend, UploadInit, UploadProgress, UploadSessionInit,
+    BackendPath, ChunkAck, ChunkUpload, CompletedPart, DeleteBatchOutcome, EntryStream,
+    OrderedListPage, ReconcileOutcome, StorageBackend, UploadInit, UploadProgress,
+    UploadSessionInit,
 };
 use rship_core::clock::{Clock, SystemClock};
 use rship_core::path::RelPath;
@@ -364,6 +365,10 @@ impl AzureBlobBackend {
             .cfg
             .retry_policy()
             .with_skip_response_body(method == Method::HEAD);
+        // `HEAD` runs on the data client, which has no time limit of its own.
+        let request_timeout = request_timeout.or_else(|| {
+            (method == Method::HEAD).then(|| self.inner.transport.config().control_timeout)
+        });
         if let Some(timeout) = request_timeout {
             policy_cfg = policy_cfg.with_request_timeout(timeout);
         }
@@ -380,7 +385,13 @@ impl AzureBlobBackend {
                 let final_url = final_url.clone();
                 let body = body.clone();
                 let auth = &self.inner.auth;
-                let client = self.inner.transport.control_client();
+                // The control client decompresses replies, which removes `Content-Length` and
+                // `Content-Encoding` from the `HEAD` of a blob stored gzip-encoded.
+                let client = if method == Method::HEAD {
+                    self.inner.transport.data_client()
+                } else {
+                    self.inner.transport.control_client()
+                };
                 let now = self.now_utc();
                 let built = (|| -> Result<reqwest::RequestBuilder> {
                     if let Some(b) = &body {
@@ -459,12 +470,16 @@ impl AzureBlobBackend {
     }
 
     async fn head_blob(&self, full_key: &str) -> Result<Option<HeaderMap>> {
-        let url = self.inner.cfg.blob_url(full_key);
+        self.head_blob_url(&self.inner.cfg.blob_url(full_key)).await
+    }
+
+    /// `HEAD` a blob of any container in the account (`url` without credentials).
+    async fn head_blob_url(&self, url: &str) -> Result<Option<HeaderMap>> {
         let (status, headers, _) = self
             .control_request(
                 "Azure HEAD blob",
                 Method::HEAD,
-                &url,
+                url,
                 HeaderMap::new(),
                 None,
                 true,
@@ -512,14 +527,7 @@ impl AzureBlobBackend {
     }
 
     fn headers_to_entry(&self, raw_rel: &str, headers: &HeaderMap) -> Result<Entry> {
-        let hns_dir = headers
-            .get("x-ms-resource-type")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("directory"))
-            || headers
-                .get("x-ms-meta-hdi_isfolder")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+        let hns_dir = is_hns_directory(headers);
         let size = match headers.get(http::header::CONTENT_LENGTH) {
             None if hns_dir => 0,
             value => value
@@ -586,6 +594,17 @@ impl AzureBlobBackend {
             _ => None,
         }
     }
+}
+
+/// Whether blob properties describe a directory of an account with a hierarchical namespace.
+pub(super) fn is_hns_directory(headers: &HeaderMap) -> bool {
+    let has = |name: &str, want: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case(want))
+    };
+    has("x-ms-resource-type", "directory") || has("x-ms-meta-hdi_isfolder", "true")
 }
 
 /// Format Unix nanoseconds in rclone `azureblob` RFC3339Nano UTC (`YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ`).
@@ -739,6 +758,8 @@ fn map_azure_http_error_with_headers(
                 RetryClass::Permanent,
                 format!("{msg} (destination blob type is incompatible with BlockBlob operation)"),
             ),
+            // Hierarchical namespace: Delete Blob is never recursive.
+            Some("DirectoryIsNotEmpty") => Error::directory_not_empty(msg),
             _ => Error::new(ErrorKind::Conflict, RetryClass::Permanent, msg),
         },
         412 => match error_code {
@@ -863,7 +884,16 @@ impl StorageBackend for AzureBlobBackend {
     }
 
     async fn delete(&self, path: &BackendPath) -> Result<()> {
-        self.delete_impl(path).await
+        self.delete_impl(path).await.map(|_| ())
+    }
+
+    async fn delete_batch_detailed(&self, paths: &[BackendPath]) -> Result<DeleteBatchOutcome> {
+        Ok(
+            crate::common::objstore::delete_batch_detailed(paths, |bp| async move {
+                self.delete_impl(&bp).await
+            })
+            .await,
+        )
     }
 
     async fn compute_hash(&self, path: &BackendPath, kind: HashKind) -> Result<Option<Checksum>> {

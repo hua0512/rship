@@ -8,6 +8,9 @@ use url::Url;
 pub const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 pub const SHORTCUT_MIME: &str = "application/vnd.google-apps.shortcut";
 pub const WORKSPACE_MIME_PREFIX: &str = "application/vnd.google-apps.";
+/// Stands in for the MIME type of a native document that is listed as an export (and for
+/// the target type of a shortcut to one); never sent by Drive.
+pub(crate) const EXPORT_MIME: &str = "rship/export";
 
 /// Explicit minimal `fields` mask for single-file responses (`files.get`, `files.create`,
 /// `files.update`, and resumable upload completion).

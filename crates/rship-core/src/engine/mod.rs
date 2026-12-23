@@ -52,6 +52,7 @@ pub use report::{
     MAX_REPORT_DELETED, MAX_REPORT_ERRORS, MAX_REPORT_FILE_RESULTS, RunReport, TransferErrorInfo,
     high_delete_warning_message,
 };
+pub use run::{ListingError, item_listing_error};
 pub(crate) use safety::{DirDeleteDecision, DirDeleteOutcome, ProtectedDirs, delete_dst_dir};
 
 const DIFF_PAGE_SIZE: usize = 512;
@@ -544,12 +545,9 @@ impl TransferEngine {
         scan_started_ns: i64,
         is_src: bool,
         index: &Arc<dyn SyncDiffIndex>,
-    ) -> (bool, u64, Vec<TransferErrorInfo>, ProtectedDirs) {
+    ) -> run::ObservedSide {
         let filter = &cfg.filter;
-        let mut errors = Vec::new();
-        let mut complete = true;
-        let mut files_observed = 0u64;
-        let mut protected_dirs = ProtectedDirs::default();
+        let mut side = run::ObservedSide::default();
         let pruned_dst_dirs = safety::PrunedDirSink::default();
         let stream_res = if is_src {
             let list_opts = ListOptions::recursive()
@@ -558,7 +556,8 @@ impl TransferEngine {
             tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => {
-                    return (false, 0, errors, protected_dirs);
+                    side.mark_unknown();
+                    return side;
                 }
                 res = backend.list_with_options(prefix, &list_opts) => res,
             }
@@ -568,24 +567,20 @@ impl TransferEngine {
             tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => {
-                    return (false, 0, errors, protected_dirs);
+                    side.mark_unknown();
+                    return side;
                 }
                 res = safety::list_dst_root(backend, prefix, &list_opts) => res,
             }
         };
-        let stream = match stream_res {
+        let mut stream = match stream_res {
             Ok(s) => s,
             Err(e) => {
-                errors.push(TransferErrorInfo::from_error_with_message(
-                    None,
-                    &e,
-                    format!("list `{}` failed: {e}", backend.name()),
-                ));
-                return (false, 0, errors, protected_dirs);
+                side.list_failed(backend.name(), &e);
+                return side;
             }
         };
 
-        let mut stream = stream;
         let mut batch = Vec::with_capacity(OBSERVE_BATCH_SIZE);
         let cancelled = self.cancel.cancelled();
         tokio::pin!(cancelled);
@@ -593,7 +588,7 @@ impl TransferEngine {
             let item = tokio::select! {
                 biased;
                 () = &mut cancelled => {
-                    complete = false;
+                    side.mark_unknown();
                     break;
                 }
                 next = stream.next() => match next {
@@ -609,53 +604,31 @@ impl TransferEngine {
                     let admitted = if is_src {
                         filter.matches_entry_path(&entry)
                     } else {
-                        safety::admit_dst_entry(filter, &entry, &mut protected_dirs)
+                        side.admit_dst(filter, scan_started_ns, &entry)
                     };
                     if !admitted {
                         continue;
-                    }
-                    if safety::is_observed_dst_file(filter, &entry, scan_started_ns) {
-                        files_observed += 1;
                     }
                     batch.push(entry);
                     if batch.len() >= OBSERVE_BATCH_SIZE {
                         let to_flush =
                             std::mem::replace(&mut batch, Vec::with_capacity(OBSERVE_BATCH_SIZE));
                         if let Err(e) = flush_batch(index, is_src, to_flush).await {
-                            errors.push(TransferErrorInfo::from_error_with_message(
-                                None,
-                                &e,
-                                format!("sync index insert failed: {e}"),
-                            ));
-                            complete = false;
+                            side.index_error(&e, "insert");
                             break;
                         }
                     }
                 }
-                Err(e) => {
-                    complete = false;
-                    if errors.len() < MAX_REPORT_ERRORS {
-                        errors.push(TransferErrorInfo::from_error_with_message(
-                            None,
-                            &e,
-                            format!("observe `{}` error: {e}", backend.name()),
-                        ));
-                    }
-                }
+                Err(e) => side.listing_error(backend.name(), prefix, filter, &e),
             }
         }
         if !batch.is_empty()
             && let Err(e) = flush_batch(index, is_src, batch).await
         {
-            errors.push(TransferErrorInfo::from_error_with_message(
-                None,
-                &e,
-                format!("sync index flush failed: {e}"),
-            ));
-            complete = false;
+            side.index_error(&e, "flush");
         }
-        protected_dirs.absorb(pruned_dst_dirs.take());
-        (complete, files_observed, errors, protected_dirs)
+        side.keep.absorb(pruned_dst_dirs.take());
+        side
     }
 
     /// D3 for `--files-from`: listed paths are `stat`ed one by one, and a missing source root
@@ -1274,7 +1247,7 @@ pub(crate) fn strip_rel_prefix(path: &RelPath, prefix: &RelPath) -> Option<RelPa
 
 /// Make a listed `entry` relative to the listing `prefix` (its NFC path, and its raw path
 /// when that has the prefix too). `None` for the prefix itself or an entry outside it.
-pub(super) fn relative_to_prefix(mut entry: Entry, prefix: &RelPath) -> Option<Entry> {
+pub(crate) fn relative_to_prefix(mut entry: Entry, prefix: &RelPath) -> Option<Entry> {
     if !prefix.is_root() {
         let old_raw = entry.raw_path.take();
         entry.nfc_path = strip_rel_prefix(&entry.nfc_path, prefix)?;

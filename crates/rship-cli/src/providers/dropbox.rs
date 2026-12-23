@@ -22,10 +22,19 @@ use super::oauth::{
 use super::wizard::PromptWizard;
 use super::{
     AuthContext, AuthOutcome, BuildContext, PortableBundle, ProviderAdapter, abort_gc_for_remotes,
-    cleanup_remote_keyring_secrets, clear_secret_opt,
+    cleanup_remote_keyring_secrets, clear_secret_opt, reject_unusable_flags,
 };
 
 pub struct DropboxAdapter;
+
+/// Whether a flag other than a login flag sets something, so no full wizard is needed.
+fn has_settings_flag(args: &DropboxAuthArgs) -> bool {
+    args.root_path.is_some()
+        || args.chunk_size.is_some()
+        || args.batch_mode.is_some()
+        || args.batch_size.is_some()
+        || args.batch_timeout_ms.is_some()
+}
 
 pub(super) async fn handle_auth(
     args: DropboxAuthArgs,
@@ -33,15 +42,16 @@ pub(super) async fn handle_auth(
 ) -> Result<AuthOutcome> {
     let explicit_static = args.access_token.is_some();
     let explicit_oauth = args.client_id.is_some() || args.client_secret.is_some();
-    let any_meta_flag = args.root_path.is_some();
+    let any_flag = explicit_static || explicit_oauth || has_settings_flag(&args);
 
-    let mut wiz = PromptWizard::begin(
-        args.remote,
-        "dropbox",
-        "dropbox",
-        explicit_static || explicit_oauth || any_meta_flag,
-        ctx,
-    )?;
+    let mut flags = DropboxRemoteConfig::default();
+    flags.chunk_size = args.chunk_size;
+    flags.batch_mode = args.batch_mode.clone();
+    flags.batch_size = args.batch_size;
+    flags.batch_timeout_ms = args.batch_timeout_ms;
+    reject_unusable_flags(flags.into())?;
+
+    let mut wiz = PromptWizard::begin(args.remote, "dropbox", "dropbox", any_flag, ctx)?;
 
     let mut existing = match wiz.ctx.app_cfg.remotes.get(&wiz.remote) {
         Some(RemoteConfig::Dropbox(d)) => (**d).clone(),
@@ -290,6 +300,22 @@ mod tests {
     use crate::providers::{test_paths, test_transport_overrides};
     use rship::config::AppConfig;
     use tempfile::TempDir;
+
+    #[test]
+    fn every_settings_flag_skips_the_full_wizard() {
+        assert!(!has_settings_flag(&DropboxAuthArgs::default()));
+        let sets: [fn(&mut DropboxAuthArgs); 4] = [
+            |a| a.chunk_size = Some(4 << 20),
+            |a| a.batch_mode = Some("off".into()),
+            |a| a.batch_size = Some(1),
+            |a| a.batch_timeout_ms = Some(1),
+        ];
+        for (i, set) in sets.iter().enumerate() {
+            let mut args = DropboxAuthArgs::default();
+            set(&mut args);
+            assert!(has_settings_flag(&args), "flag {i}");
+        }
+    }
 
     #[tokio::test]
     async fn handle_auth_preserves_team_fields_across_edit() {

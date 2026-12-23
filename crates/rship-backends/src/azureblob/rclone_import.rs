@@ -157,7 +157,9 @@ pub fn parse_rclone_azureblob_conf(content: &str) -> Result<RcloneAzureBlobImpor
         }
 
         let name = sec.name.clone();
-        let use_emulator = sec.get_bool("use_emulator").unwrap_or(false);
+        let use_emulator = sec
+            .bool_or_warn("use_emulator", &mut report.warnings)
+            .unwrap_or(false);
         let mut account = sec.get_non_empty("account");
         let mut key = sec.get_non_empty("key");
         let sas_url = sec.get_non_empty("sas_url");
@@ -165,15 +167,21 @@ pub fn parse_rclone_azureblob_conf(content: &str) -> Result<RcloneAzureBlobImpor
         let access_tier = sec.get_non_empty("access_tier");
         let mut container = sec.get_non_empty("container");
 
-        let no_check_container = sec.get_bool("no_check_container").unwrap_or(false);
-        let use_msi = sec.get_bool("use_msi").unwrap_or(false);
+        let no_check_container = sec
+            .bool_or_warn("no_check_container", &mut report.warnings)
+            .unwrap_or(false);
+        let use_msi = sec
+            .bool_or_warn("use_msi", &mut report.warnings)
+            .unwrap_or(false);
         let service_principal_file = sec
             .get_non_empty("service_principal_file")
             .map(|p| expand_tilde_path(&p));
         let tenant = sec.get_non_empty("tenant");
         let client_id = sec.get_non_empty("client_id");
         let client_secret = sec.get_non_empty("client_secret");
-        let env_auth = sec.get_bool("env_auth").unwrap_or(false);
+        let env_auth = sec
+            .bool_or_warn("env_auth", &mut report.warnings)
+            .unwrap_or(false);
 
         // If `sas_url` contains a base endpoint URL (virtual-host or path-style Azurite, with
         // optional container path), infer `account`, `endpoint`, and `container` when omitted.
@@ -215,7 +223,9 @@ pub fn parse_rclone_azureblob_conf(content: &str) -> Result<RcloneAzureBlobImpor
             || sec.get_non_empty("username").is_some()
             || sec.get_non_empty("password").is_some();
 
-        let anonymous = sec.get_bool("anonymous").unwrap_or(false)
+        let anonymous = sec
+            .bool_or_warn("anonymous", &mut report.warnings)
+            .unwrap_or(false)
             || (account.is_some()
                 && key.is_none()
                 && sas_url.is_none()
@@ -230,7 +240,6 @@ pub fn parse_rclone_azureblob_conf(content: &str) -> Result<RcloneAzureBlobImpor
 
         let ignored_ops: Vec<&str> = [
             "archive_tier_delete",
-            "chunk_size",
             "upload_concurrency",
             "memory_pool_flush_time",
             "memory_pool_use_mmap",
@@ -252,12 +261,15 @@ pub fn parse_rclone_azureblob_conf(content: &str) -> Result<RcloneAzureBlobImpor
             ));
         }
 
+        let chunk_size = sec.size_or_warn("chunk_size", None, &mut report.warnings);
+        // `off` means "always copy block by block".
+        let copy_cutoff = sec.size_or_warn("copy_cutoff", Some(0), &mut report.warnings);
+        let copy_concurrency = sec.number_or_warn("copy_concurrency", &mut report.warnings);
+
         report.remotes.push(ImportedRcloneAzureBlob {
-            chunk_size: sec.get_size("chunk_size")?,
-            copy_cutoff: sec.get_size("copy_cutoff")?,
-            copy_concurrency: sec
-                .get_non_empty("copy_concurrency")
-                .and_then(|v| v.parse().ok()),
+            chunk_size,
+            copy_cutoff,
+            copy_concurrency,
             name,
             account,
             key,
@@ -412,8 +424,11 @@ chunk_size = 16Mi
         assert!(
             rep.warnings
                 .iter()
-                .any(|w| w.contains("no_check_container") && w.contains("chunk_size"))
+                .any(|w| w.contains("no_check_container") && !w.contains("chunk_size")),
+            "chunk_size is mapped, so it must not be listed as ignored: {:?}",
+            rep.warnings
         );
+        assert_eq!(sp.chunk_size, Some(16 * 1024 * 1024));
 
         let encrypted = "RCLONE_ENCRYPT_V0:\nAAAA\n";
         let err = parse_rclone_azureblob_conf(encrypted).unwrap_err();

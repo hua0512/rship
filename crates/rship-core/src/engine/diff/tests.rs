@@ -323,17 +323,53 @@ mod prop_tests {
         entries: Vec<Entry>,
         page_cap: usize,
         concurrency: usize,
+        names: NameScheme,
+    }
+
+    /// How a store turns a file name into its key.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum NameScheme {
+        Plain,
+        /// Stores a carriage return as its control picture, quoting the picture itself.
+        ControlPictures,
+        /// Stores a full-width backslash as `\`.
+        Backslashes,
+    }
+
+    impl NameScheme {
+        fn key<'a>(self, raw: &'a str) -> std::borrow::Cow<'a, str> {
+            match self {
+                Self::Plain => raw.into(),
+                Self::ControlPictures => raw.replace('␍', "‛␍").replace('\r', "␍").into(),
+                Self::Backslashes => raw.replace('＼', "\\").into(),
+            }
+        }
     }
 
     impl PagedOrderedBackend {
-        fn new(name: &str, mut entries: Vec<Entry>, page_cap: usize, concurrency: usize) -> Self {
-            entries.sort_by_key(entry_wire_key);
+        fn new(name: &str, entries: Vec<Entry>, page_cap: usize, concurrency: usize) -> Self {
+            Self::with_names(name, entries, page_cap, concurrency, NameScheme::Plain)
+        }
+
+        fn with_names(
+            name: &str,
+            mut entries: Vec<Entry>,
+            page_cap: usize,
+            concurrency: usize,
+            names: NameScheme,
+        ) -> Self {
+            entries.sort_by_key(|e| key_for_path(e, &names.key(e.raw_path())));
             Self {
                 name: name.to_string(),
                 entries,
                 page_cap: page_cap.max(1),
                 concurrency: concurrency.max(1),
+                names,
             }
+        }
+
+        fn wire_key(&self, entry: &Entry) -> String {
+            key_for_path(entry, &self.names.key(entry.raw_path()))
         }
     }
 
@@ -343,7 +379,14 @@ mod prop_tests {
             &self.name
         }
         fn kind(&self) -> &'static str {
-            "prop-ordered"
+            match self.names {
+                NameScheme::Plain => "prop-ordered",
+                NameScheme::ControlPictures => "prop-control-pictures",
+                NameScheme::Backslashes => "prop-backslashes",
+            }
+        }
+        fn ordered_wire_path<'a>(&self, raw: &'a str) -> std::borrow::Cow<'a, str> {
+            self.names.key(raw)
         }
         fn endpoint_identity(&self) -> String {
             format!("prop://{}", self.name)
@@ -378,7 +421,7 @@ mod prop_tests {
             let mut matched: Vec<Entry> = self
                 .entries
                 .iter()
-                .filter(|e| after.is_none_or(|a| entry_wire_key(e).as_str() > a))
+                .filter(|e| after.is_none_or(|a| self.wire_key(e).as_str() > a))
                 .cloned()
                 .collect();
             let limit = (max_keys as usize).min(self.page_cap).max(1);
@@ -386,7 +429,7 @@ mod prop_tests {
             if is_truncated {
                 matched.truncate(limit);
             }
-            let last_wire_key = matched.last().map(entry_wire_key);
+            let last_wire_key = matched.last().map(|e| self.wire_key(e));
             let next_cursor = if is_truncated {
                 last_wire_key.clone()
             } else {
@@ -471,38 +514,66 @@ mod prop_tests {
     }
 
     fn entry_map_strategy() -> impl Strategy<Value = BTreeMap<RelPath, Entry>> {
-        prop::collection::vec(
-            (
-                merge_key_strategy(),
-                prop::bool::ANY,
-                0u64..10_000,
-                1i64..1000,
-            ),
-            0..=24,
+        entry_map_of(merge_key_strategy())
+    }
+
+    /// Names that the [`NameScheme`]s file in different places, next to names that sort
+    /// between those places, NFD names and names that normalize to an earlier one.
+    fn escaped_entry_map_strategy() -> impl Strategy<Value = BTreeMap<RelPath, Entry>> {
+        let seg = prop::sample::select(vec![
+            "Icon",
+            "Icon\r",
+            "Icon␍",
+            "Icon.png",
+            "Icons",
+            "a＼b",
+            "a＼b＼c",
+            "a.b",
+            "az",
+            "cafe\u{0301}",
+            "Kelvin",
+            "\u{212A}elvin",
+            "z",
+        ]);
+        entry_map_of(prop::collection::vec(seg, 1..=3).prop_map(|v| v.join("/")))
+    }
+
+    fn name_scheme_strategy() -> impl Strategy<Value = NameScheme> {
+        prop::sample::select(vec![
+            NameScheme::Plain,
+            NameScheme::ControlPictures,
+            NameScheme::Backslashes,
+        ])
+    }
+
+    fn entry_map_of(
+        names: impl Strategy<Value = String>,
+    ) -> impl Strategy<Value = BTreeMap<RelPath, Entry>> {
+        prop::collection::vec((names, prop::bool::ANY, 0u64..10_000, 1i64..1000), 0..=24).prop_map(
+            |rows| {
+                let mut map = BTreeMap::new();
+                for (raw, is_dir, size, mtime) in rows {
+                    let nfc = RelPath::parse(&raw).unwrap();
+                    map.entry(nfc.clone()).or_insert_with(|| Entry {
+                        node_id: None,
+                        parent_id: None,
+                        raw_path: crate::types::raw_path_override(&nfc, &raw),
+                        nfc_path: nfc,
+                        kind: if is_dir {
+                            EntryKind::Directory
+                        } else {
+                            EntryKind::File
+                        },
+                        size: if is_dir { 0 } else { size },
+                        mtime_ns: mtime * 1_000_000_000,
+                        ctime_ns: None,
+                        etag: None,
+                        checksum: None,
+                    });
+                }
+                map
+            },
         )
-        .prop_map(|rows| {
-            let mut map = BTreeMap::new();
-            for (raw, is_dir, size, mtime) in rows {
-                let nfc = RelPath::parse(&raw).unwrap();
-                map.entry(nfc.clone()).or_insert_with(|| Entry {
-                    node_id: None,
-                    parent_id: None,
-                    raw_path: crate::types::raw_path_override(&nfc, &raw),
-                    nfc_path: nfc,
-                    kind: if is_dir {
-                        EntryKind::Directory
-                    } else {
-                        EntryKind::File
-                    },
-                    size: if is_dir { 0 } else { size },
-                    mtime_ns: mtime * 1_000_000_000,
-                    ctime_ns: None,
-                    etag: None,
-                    checksum: None,
-                });
-            }
-            map
-        })
     }
 
     #[derive(Debug, Clone)]
@@ -619,6 +690,140 @@ mod prop_tests {
             prop_assert_eq!(got_src_only, ref_src_only);
             prop_assert_eq!(got_dst_only, ref_dst_only);
             prop_assert_eq!(got_both, ref_both);
+        }
+
+        /// Two stores that escape names differently list them in different orders. Every
+        /// name still pairs up: the merge never reports an entry as one-sided while the
+        /// other side holds it, unless it corrects that with a late pair.
+        #[test]
+        fn prop_merge_pairs_names_the_two_stores_file_differently(
+            src_map in escaped_entry_map_strategy(),
+            dst_map in escaped_entry_map_strategy(),
+            src_names in name_scheme_strategy(),
+            dst_names in name_scheme_strategy(),
+            page_cap in 1usize..=6,
+            concurrency in 1usize..=4,
+            cursor in prop::option::of(0usize..24),
+        ) {
+            let src_b: Arc<dyn StorageBackend> = Arc::new(PagedOrderedBackend::with_names(
+                "src",
+                src_map.values().cloned().collect(),
+                page_cap,
+                concurrency,
+                src_names,
+            ));
+            let dst_b: Arc<dyn StorageBackend> = Arc::new(PagedOrderedBackend::with_names(
+                "dst",
+                dst_map.values().cloned().collect(),
+                page_cap,
+                concurrency,
+                dst_names,
+            ));
+            let mut src_keys: Vec<String> =
+                src_map.values().map(|e| provider_key(src_b.as_ref(), e)).collect();
+            src_keys.sort();
+            let cursor = cursor.and_then(|i| src_keys.get(i).cloned());
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let items = rt.block_on(async {
+                let mut diff = StreamingMergeDiffSource::start(
+                    src_b.clone(),
+                    RelPath::root(),
+                    dst_b,
+                    RelPath::root(),
+                    cursor.clone(),
+                    None,
+                    None,
+                    CancelFlag::new(),
+                )
+                .await
+                .unwrap();
+                let mut items = Vec::new();
+                loop {
+                    let floor = diff.min_buffered_src_wire_key();
+                    let Some(item) = diff.next_item().await else { break };
+                    items.push((item, diff.last_item_was_late(), floor));
+                }
+                assert!(diff.drain_errors().is_empty());
+                items
+            });
+
+            let mut src_seen = BTreeSet::new();
+            let mut deletable = BTreeSet::new();
+            for (item, late, _) in &items {
+                match item {
+                    DiffItem::SrcOnly(e) => {
+                        // Nothing in `Kelvin` tells that the other side may spell it with a
+                        // Kelvin sign; that pair is only corrected at the end.
+                        let respelled = dst_map
+                            .get(&e.nfc_path)
+                            .is_some_and(|dst| dst.raw_path() > e.raw_path());
+                        prop_assert!(
+                            respelled || !dst_map.contains_key(&e.nfc_path),
+                            "{:?} exists",
+                            e.nfc_path
+                        );
+                        prop_assert!(src_seen.insert(e.nfc_path.clone()));
+                    }
+                    DiffItem::DstOnly(e) => {
+                        prop_assert!(deletable.insert(e.nfc_path.clone()));
+                    }
+                    DiffItem::Both { src, dst } => {
+                        prop_assert_eq!(&src.nfc_path, &dst.nfc_path);
+                        prop_assert_eq!(src.size, src_map[&src.nfc_path].size);
+                        prop_assert_eq!(dst.size, dst_map[&dst.nfc_path].size);
+                        prop_assert!(src_seen.insert(src.nfc_path.clone()) || *late);
+                        if *late {
+                            deletable.remove(&dst.nfc_path);
+                        }
+                    }
+                    other => prop_assert!(false, "unexpected {:?}", other),
+                }
+            }
+            for (path, e) in &src_map {
+                // An entry before the cursor may come again, paired with a late one.
+                let listed = cursor.as_ref().is_none_or(|c| provider_key(src_b.as_ref(), e) > *c);
+                prop_assert!(!listed || src_seen.contains(path), "{:?} is missing", path);
+            }
+            if cursor.is_none() {
+                let orphans: BTreeSet<RelPath> = dst_map
+                    .keys()
+                    .filter(|path| !src_map.contains_key(*path))
+                    .cloned()
+                    .collect();
+                prop_assert_eq!(deletable, orphans);
+            }
+            // The resume cursor never passes a source entry that is still to come.
+            let src_key = |item: &DiffItem| match item {
+                DiffItem::SrcOnly(e) | DiffItem::Both { src: e, .. } => {
+                    let key = provider_key(src_b.as_ref(), e);
+                    cursor.as_ref().is_none_or(|c| key > *c).then_some(key)
+                }
+                _ => None,
+            };
+            for i in 1..items.len() {
+                let (done, pending) = items.split_at(i);
+                let floor = &pending[0].2;
+                let done: BTreeSet<_> = done.iter().filter_map(|(item, ..)| src_key(item)).collect();
+                let pending = pending
+                    .iter()
+                    .filter_map(|(item, ..)| src_key(item))
+                    .filter(|key| !done.contains(key))
+                    .min();
+                if let (Some(pending), Some(done)) = (pending, done.last())
+                    && pending < *done
+                {
+                    prop_assert!(
+                        floor.as_ref().is_some_and(|floor| *floor <= pending),
+                        "floor {:?} would let the cursor pass {:?}",
+                        floor,
+                        pending
+                    );
+                }
+            }
         }
 
         #[test]

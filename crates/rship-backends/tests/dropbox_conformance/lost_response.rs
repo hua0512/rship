@@ -431,6 +431,11 @@ async fn parity_batch_independent_results_and_timeout() {
             .await
         }
     };
+    state.lock().unwrap().fail_batch_item(
+        "/bad",
+        serde_json::json!({".tag": "path", "path": {".tag": "disallowed_name"}}),
+        1,
+    );
     let (ok, bad) = tokio::join!(send("good"), send("bad"));
     assert!(ok.unwrap().completed.is_some());
     assert!(bad.is_err());
@@ -438,7 +443,8 @@ async fn parity_batch_independent_results_and_timeout() {
     let faults = state.lock().unwrap().fault_injector();
     faults.push("finish_batch", InjectedFault::commit_then_reset());
     assert!(send("lost").await.unwrap().completed.is_some());
-    assert!(faults.op_requests("finish_batch") >= 4);
+    // The lost reply is resolved by looking up the destination, not by a second commit.
+    assert_eq!(faults.op_requests("finish_batch"), 3);
     let cancelled = tokio::spawn(send("cancelled"));
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -468,6 +474,6 @@ async fn parity_batch_independent_results_and_timeout() {
             .iter()
             .filter_map(|v| v["entries"].as_array().map(Vec::len))
             .collect::<Vec<_>>(),
-        [2, 1, 1, 1]
+        [2, 1, 1]
     );
 }

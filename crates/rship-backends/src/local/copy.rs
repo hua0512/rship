@@ -7,7 +7,7 @@ use super::fs_util::copy_file_ex_to_staging;
 #[cfg(not(windows))]
 use super::fs_util::create_staging_exclusive;
 use super::fs_util::{
-    StagedCommit, StagingGuard, cache_verified_dir, commit_staging_file,
+    LocalNames, StagedCommit, StagingGuard, cache_verified_dir, commit_staging_file,
     create_staging_exclusive_for_rename, ensure_no_symlink_escape, ensure_no_symlink_escape_cached,
     join_segments, open_read_sequential_opt, open_read_shared_opt,
 };
@@ -197,10 +197,14 @@ impl LocalBackend {
         let src_root = PathBuf::from(src_root_str);
         // The source backend's own names: its endpoint does not say which encoding it
         // uses, so it is taken to be `Identity`, as before.
-        let src_abs = join_segments(&src_root, EncodingMode::Identity, src_path.raw_path())?;
+        let src_names = LocalNames {
+            encoding: EncodingMode::Identity,
+            ..self.names
+        };
+        let src_abs = join_segments(&src_root, src_names, src_path.raw_path())?;
 
         let dst_root = self.root.clone();
-        let encoding = self.encoding;
+        let names = self.names;
         let final_path = self
             .resolve_write_path(&init.dst_path, init.precondition.may_exist())
             .await?;
@@ -334,7 +338,7 @@ impl LocalBackend {
                     part_path: &part_path,
                     final_path: &final_path,
                     root: &dst_root,
-                    encoding,
+                    names,
                     dst_rel,
                     mtime_ns: expected_mtime_ns,
                     precondition: &precondition,

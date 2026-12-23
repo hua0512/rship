@@ -151,6 +151,14 @@ pub(super) fn decode_node_id(raw: &str) -> (Option<&str>, &str) {
     (None, raw)
 }
 
+/// Whether two drive IDs name the same drive.
+///
+/// Personal drive IDs are hexadecimal and Graph changes their case between endpoints.
+/// Business and SharePoint IDs (`b!…`) are base64url, where case matters.
+fn same_drive(a: &str, b: &str) -> bool {
+    a == b || (!a.starts_with("b!") && a.eq_ignore_ascii_case(b))
+}
+
 /// A Graph commit's reply, or the item a reconcile proved to be its result.
 enum GraphOutcome {
     Response(StatusCode, HeaderMap, Bytes),
@@ -440,10 +448,10 @@ impl OnedriveBackend {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            return Ok((did != cfg_did).then(|| did.to_string()));
+            return Ok((!same_drive(did, cfg_did)).then(|| did.to_string()));
         }
         let own = self.resolve_drive_id().await?;
-        Ok((did != own).then(|| did.to_string()))
+        Ok((!same_drive(did, &own)).then(|| did.to_string()))
     }
 
     async fn graph_request(
@@ -1051,6 +1059,14 @@ mod tests {
     use super::*;
     use rship_transport::oauth::StaticBearerAuth;
     use rship_transport::{LimiterPlane, TransportConfig};
+
+    #[test]
+    fn drive_ids_ignore_case_except_for_business_drives() {
+        assert!(same_drive("1234ABCDEF567890", "1234abcdef567890"));
+        assert!(!same_drive("1234ABCDEF567890", "1234ABCDEF567891"));
+        assert!(same_drive("b!aBcD", "b!aBcD"));
+        assert!(!same_drive("b!aBcD", "b!abcd"));
+    }
 
     #[test]
     fn control_and_data_limiters_are_plane_isolated() {

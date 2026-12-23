@@ -119,7 +119,7 @@ Google Drive Service Accounts have **0 bytes of personal My Drive quota** on mod
 
 ## Metadata Cache Modes & Tuning
 
-Because Google Drive is an ID-graph filesystem that permits duplicate sibling names, `rship` combines an in-process **L0 `IndexedDirLru`** (16,384 entries, cascading subtree invalidation) with an optional persistent **L1 SQLite inventory** (`<state_dir>/inventory/*.db`, schema v3 `delta_nodes` + `scope_meta`) kept current via `changes.list` and leased Shadow Generation MVCC.
+Because Google Drive is an ID-graph filesystem that permits duplicate sibling names, `rship` combines an in-process **L0 `IndexedDirLru`** (16,384 entries, cascading subtree invalidation) with an optional persistent **L1 SQLite inventory** (`<state_dir>/inventory/*.db`, schema v4 `delta_nodes` + `scope_meta`) kept current via `changes.list` and leased Shadow Generation MVCC.
 
 ### `metadata_cache` Modes
 
@@ -152,6 +152,8 @@ l1_validation_ttl = "60s"         # point-op L1 cursor freshness TTL ("0s" disab
 quota_group = "corp-drive-acct"   # share 429 cooldowns & process slots across aliases
 max_concurrent_processes = 2      # opt-in cross-process concurrency cap (>= 1; unset = unlimited)
 stop_on_upload_limit = true
+skip_gdocs = false                # true = leave native Google documents out
+export_formats = "docx,xlsx,pptx,svg"
 ```
 
 | Key | Default | Description |
@@ -163,12 +165,36 @@ stop_on_upload_limit = true
 | `l1_validation_ttl` | `"60s"` | How long `scope_meta.validated_at` is trusted by point operations without re-checking `changes.list`. |
 | `quota_group` | remote name | Logical account group shared across remote aliases for `<state_dir>/cooldowns/*.json` and process slots (supported on all 7 HTTP backends). |
 | `max_concurrent_processes` | unset | Opt-in limit on concurrent `rship` processes per `quota_group` using `<state_dir>/locks/slots/`. Every remote in a `quota_group` must use the same value. Zero filesystem activity when unset. |
+| `upload_cutoff` | `5242880` | Largest file to upload in one request, in bytes. `0` always uploads in chunks. |
+| `chunk_size` | `268435456` | Upload chunk size in bytes, a multiple of 256 KiB (`262144`). |
+| `skip_gdocs` | `false` | `true` leaves native Google documents out of listings; see [Google Docs, Sheets and Slides](#google-docs-sheets-and-slides). |
+| `export_formats` | `"docx,xlsx,pptx,svg"` | Preferred export formats, in order. Each document gets the first format in the list that its type supports, or its default format. |
 
 ## Listing & Delete Safety
 
 - **A missing path is an error**: if a path you pass does not exist, is not a folder, is in the trash, or goes through a broken shortcut, the listing fails with `NotFound` (exit code `3`) instead of looking like an empty folder. The same applies to a configured `root_folder_id` or `shared_drive_id` that does not exist. A typo such as `rship sync gdrive:photso ./backup` stops before anything is changed.
-- **Incomplete listings disable deletes**: a folder shortcut whose target cannot be opened (`403`/`404` on its first page) is skipped as one entry. Any other failure while listing (a folder below an opened shortcut target, a later page, the listed folder itself, or an item with an empty name) is reported as a listing error, so `sync` deletes nothing on that run.
-- **Folder deletes are never recursive**: Drive's trash and delete remove everything inside a folder, including native Google Docs and shortcuts that rship does not list. Before deleting a folder, rship asks Drive for any child that is not in the trash (with no type or name filter) and keeps the folder if there is one. The Drive API has no non-recursive folder delete, so a child created in the short window between that check and the delete is removed with the folder. Deleting the configured root itself is refused.
+- **Incomplete listings disable deletes**: a folder shortcut whose target cannot be opened (`403`/`404` on its first page) is skipped as one entry. Any other failure while listing (a folder below an opened shortcut target, a later page, the listed folder itself, or an item with an empty name) is reported as a listing error, so `sync` deletes nothing on that run. A Google document that cannot be exported is reported by name and also turns deletes off for that run; everything else is still transferred.
+- **Folder deletes are never recursive**: Drive's trash and delete remove everything inside a folder, including items that rship does not list, such as Google Forms, broken shortcuts, and native documents under `skip_gdocs = true`. Before deleting a folder, rship asks Drive for any child that is not in the trash (with no type or name filter) and keeps the folder if there is one. The Drive API has no non-recursive folder delete, so a child created in the short window between that check and the delete is removed with the folder. Deleting the configured root itself is refused.
+
+## Google Docs, Sheets and Slides
+
+A native Google document has no file content of its own. rship lists it as the file Google exports it to, with the extension added to its name: the document `Report` is listed as `Report.docx`.
+
+| Type | Default | Also available in `export_formats` |
+| :--- | :--- | :--- |
+| Docs | `docx` | `pdf`, `txt`, `md`, `rtf`, `epub`, `odt`, `zip` |
+| Sheets | `xlsx` | `pdf`, `ods`, `csv`, `tsv`, `zip` |
+| Slides | `pptx` | `pdf`, `txt`, `odp`, `png`, `jpg` |
+| Drawings | `svg` | `pdf`, `png`, `jpg` |
+
+Other native types, such as Forms and Sites, are not listed.
+
+- **Exports are read-only.** rship never overwrites, renames or deletes a native document or a shortcut to one, and refuses before it uploads anything. A `sync` to a Drive folder keeps the documents in it. A `move` from Drive copies the export and then reports that the document itself was kept.
+- **An ordinary item with the same name wins.** If a folder holds the document `Report` and also a file `Report.docx`, only the file is listed and synced, and a warning names the hidden export. Rename one of them to list both.
+- **Listing a document exports it once.** Drive reports no size or checksum for a native document, so rship exports it, at most four at a time, to find out. With the inventory (`metadata_cache = "auto"` or `"full"`), the result is kept until the document's modification time changes. Without it, every run exports every listed document again, also when the Drive folder is the destination or a filter excludes the document. Set `skip_gdocs = true` if you do not need the exports.
+- **Google may export the same document to different bytes each time.** rship transfers and verifies exactly the export it measured, or measures again right before the transfer. With the inventory, an unchanged document is copied once. Without it, an unchanged document is copied again whenever the new export has another size.
+- **Google refuses exports over 10 MB.** Such a document, an empty export, or one you may view but not download is reported as an error for that one item.
+- **Changing `skip_gdocs` or `export_formats` starts a new inventory**, built by one full listing. So does the first run after upgrading from 0.1.2 or earlier, which did not record native documents. `rship gc --prune-inventory` removes the old one once it has been idle.
 
 ## File Names
 
