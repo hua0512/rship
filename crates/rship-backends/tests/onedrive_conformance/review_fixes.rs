@@ -275,6 +275,12 @@ mod with_local {
     /// after the upgrade sees a rename and must keep the content on both sides.
     #[tokio::test]
     async fn onedrive_bisync_keeps_files_whose_listed_name_changes_with_the_encoding() {
+        // On Windows a plain `：` in a local name stands for `:`, so a real one is escaped.
+        let saved_as = if cfg!(windows) {
+            "a‛：b.txt"
+        } else {
+            "a：b.txt"
+        };
         for edited_locally in [false, true] {
             let (base_url, st) = start_mock_graph().await;
             {
@@ -305,7 +311,7 @@ mod with_local {
                 assert!(!rep.implicit_resync, "the baseline is recorded");
             };
             bisync(true).await;
-            assert!(tmp.path().join("a：b.txt").exists());
+            assert!(tmp.path().join(saved_as).exists());
 
             {
                 let mut g = st.lock().unwrap();
@@ -316,7 +322,7 @@ mod with_local {
             let mut contents = vec![b"data-od-a".to_vec()];
             if edited_locally {
                 contents.push(b"edited after the last run".to_vec());
-                std::fs::write(tmp.path().join("a：b.txt"), &contents[1]).unwrap();
+                std::fs::write(tmp.path().join(saved_as), &contents[1]).unwrap();
             }
             bisync(false).await;
 
