@@ -939,7 +939,7 @@ async fn try_server_side_copy(
         }
         return Ok(None);
     };
-    if let Err(err) = verify_committed_checksum(&task.src, &entry) {
+    if let Err(err) = verify_copied_entry(&task.src, &entry) {
         discard_corrupt_commit(ctx, &op.rec, op.persisted, file.dst_rel, Some(entry), task).await?;
         return Err(err);
     }
@@ -969,6 +969,18 @@ async fn try_server_side_copy(
             op_id_to_retire,
         }
     }))
+}
+
+/// Check the object a server-side copy produced against the source entry. The engine never saw
+/// the bytes, and many servers report no checksum, so the size is compared as well.
+fn verify_copied_entry(src: &Entry, copied: &Entry) -> Result<()> {
+    if copied.size != src.size {
+        return Err(Error::integrity(format!(
+            "server-side copy of `{}` has {} bytes, but the source has {}",
+            src.nfc_path, copied.size, src.size
+        )));
+    }
+    verify_committed_checksum(src, copied)
 }
 
 /// Optional `--strict-source`: freeze source into a private quota-bounded local snapshot

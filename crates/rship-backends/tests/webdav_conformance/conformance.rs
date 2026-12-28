@@ -110,7 +110,7 @@ async fn nextcloud_chunked_v2_resumes_across_crash_and_server_side_copies_zero_b
 
     // Upload first 32 KiB chunk.
     let c1 = payload[..32 * 1024].to_vec();
-    backend
+    let ack = backend
         .upload_chunk(
             &op,
             ChunkUpload::new(
@@ -124,11 +124,14 @@ async fn nextcloud_chunked_v2_resumes_across_crash_and_server_side_copies_zero_b
         .await
         .unwrap();
 
-    // Crash & restart: query_upload MUST confirm exact 32 KiB prefix from PROPFIND!
-    assert_eq!(
-        backend.query_upload(&op).await.unwrap(),
-        UploadProgress::SequentialOffset(32 * 1024)
-    );
+    // Crash and restart: the listing must report exactly this chunk, under the identity its
+    // `PUT` was acknowledged with, and not Nextcloud's `.file` entry.
+    let UploadProgress::CompletedParts(parts) = backend.query_upload(&op).await.unwrap() else {
+        panic!("Nextcloud reports the chunks it holds");
+    };
+    assert_eq!(parts.len(), 1, "{parts:?}");
+    assert_eq!((parts[0].part_number, parts[0].length), (1, 32 * 1024));
+    assert_eq!(Some(&parts[0].etag), ack.etag.as_ref());
 
     // Upload remaining 48 KiB chunk and assemble via MOVE .file.
     let c2 = payload[32 * 1024..].to_vec();

@@ -3,7 +3,7 @@
 
 use bytes::Bytes;
 use futures::StreamExt;
-use http::{HeaderMap, HeaderName, HeaderValue};
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use rship_core::backend::{
     BackendPath, DirPruner, EntryStream, ListOptions, StorageBackend, UploadInit,
 };
@@ -12,10 +12,11 @@ use rship_core::state::{DstPrecondition, ScopeLocker};
 use rship_core::types::{Entry, EntryKind, StorageQuota};
 use rship_core::{Error, ErrorKind, Result};
 use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::mpsc;
 
-use crate::common::http::{HttpResponse, ReconcileAction, StreamedResponse};
+use crate::common::http::{HttpResponse, PolicyDecision, ReconcileAction, StreamedResponse};
 use crate::common::lock_unpoisoned;
 use crate::webdav::xml::{DavPropItem, DavResponse, MultistatusParser, PROPFIND_QUOTA_BODY};
 
@@ -43,6 +44,16 @@ struct DeleteProbe {
     is_collection: bool,
     /// Strong ETag to send as `If-Match` (weak ETags never match `If-Match`).
     etag: Option<String>,
+}
+
+/// How a server-side `COPY` ended.
+enum CopyOutcome {
+    /// The server accepted it.
+    Done,
+    /// The response was lost, but the destination proves the copy landed.
+    Reconciled(Entry),
+    /// The server does not implement `COPY`.
+    Unsupported,
 }
 
 enum DirOutcome {
@@ -278,6 +289,9 @@ impl DirSink<'_> {
         if is_dir && self.ctx.pruner.as_ref().is_some_and(|p| p(&nfc_rel)) {
             return Ok(());
         }
+        if is_dir {
+            self.ctx.backend.note_listed_dir(&raw_rel, &nfc_rel);
+        }
         let bp = BackendPath::new(&raw_rel, nfc_rel.clone(), None);
         self.send(dav_item_entry(&bp, resp.item)).await?;
         if is_dir && self.ctx.max_depth.is_none_or(|limit| rel_depth < limit) {
@@ -365,6 +379,12 @@ impl WebdavBackend {
     ) -> Result<EntryStream> {
         if !self.probe_listing_root(prefix).await? {
             return Ok(Box::pin(futures::stream::empty()));
+        }
+        // The start collection exists, and so do its ancestors.
+        let mut existing = Some(prefix.clone());
+        while let Some(dir) = existing.filter(|d| !d.is_root()) {
+            self.note_listed_dir(dir.as_str(), &dir);
+            existing = dir.parent();
         }
         let effective_max_depth = options.effective_max_depth();
         if effective_max_depth == Some(0) {
@@ -741,7 +761,7 @@ impl WebdavBackend {
     }
 
     pub(super) fn can_server_side_copy_from_impl(&self, src_endpoint: &str) -> bool {
-        src_endpoint == self.endpoint_identity()
+        src_endpoint == self.inner.identity && !self.inner.copy_unsupported.load(Ordering::Relaxed)
     }
 
     pub(super) async fn server_side_copy_impl(
@@ -753,6 +773,16 @@ impl WebdavBackend {
         if !self.can_server_side_copy_from(src_endpoint) {
             return Ok(None);
         }
+        match self.copy_once(src_path, init).await {
+            Err(err) if self.forget_missing_parent(&err, &init.dst_path) => {
+                self.copy_once(src_path, init).await
+            }
+            other => other,
+        }
+    }
+
+    /// One `COPY` of `src_path` to `init.dst_path`; `None` when the server has no `COPY`.
+    async fn copy_once(&self, src_path: &BackendPath, init: &UploadInit) -> Result<Option<Entry>> {
         self.ensure_parent_dirs(&init.dst_path).await?;
         let src_rel = src_path.raw_path();
         let src_url = self.url_for_rel(src_rel);
@@ -780,8 +810,15 @@ impl WebdavBackend {
         // changed since then. With `Any`/`Absent` (e.g. `--backup-dir` archives), a stale
         // same-size file already sitting there is otherwise indistinguishable from our result,
         // and the engine would go on to overwrite or delete the only current copy.
-        let dst_before = self.propfind_one(&dst_url).await?.map(DavFingerprint::of);
-        let res = self
+        //
+        // `Absent` needs no request: the planner saw nothing there, and `Overwrite: F` keeps
+        // the server from replacing a file created since.
+        let dst_before = if matches!(init.precondition, DstPrecondition::Absent) {
+            None
+        } else {
+            self.propfind_one(&dst_url).await?.map(DavFingerprint::of)
+        };
+        let outcome = self
             .execute_reconcile_control(
                 "COPY",
                 &src_url,
@@ -794,7 +831,15 @@ impl WebdavBackend {
                         Bytes::new(),
                     )
                 },
-                |resp: HttpResponse| dav_mutation_policy_decision("COPY", resp, false, |_| None),
+                |resp: HttpResponse| {
+                    if matches!(
+                        resp.status,
+                        StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+                    ) {
+                        return PolicyDecision::Ok(CopyOutcome::Unsupported);
+                    }
+                    dav_mutation_policy_decision("COPY", resp, false, |_| CopyOutcome::Done)
+                },
                 |err, active_src_url| {
                     let dst_bp = dst_bp.clone();
                     let precondition = init.precondition.clone();
@@ -823,9 +868,9 @@ impl WebdavBackend {
                         if !src_now.is_collection
                             && src_now.content_length == dst_now.content_length
                         {
-                            return Ok(ReconcileAction::Resolved(Some(dav_item_entry(
-                                &dst_bp, dst_now,
-                            )?)));
+                            return Ok(ReconcileAction::Resolved(CopyOutcome::Reconciled(
+                                dav_item_entry(&dst_bp, dst_now)?,
+                            )));
                         }
                         // Another writer replaced the destination concurrently.
                         match precondition {
@@ -836,23 +881,19 @@ impl WebdavBackend {
                     }
                 },
             )
-            .await;
+            .await?;
 
-        let reconciled = match res {
-            Ok(v) => v,
-            Err(err) => {
-                if err.kind == ErrorKind::PreconditionFailed
-                    && err.message().contains("HTTP 409")
-                    && let Some(parent) = init.dst_path.parent()
-                {
-                    self.evict_known_dir_chain(&parent);
-                }
-                return Err(err);
+        match outcome {
+            CopyOutcome::Reconciled(entry) => return Ok(Some(entry)),
+            CopyOutcome::Unsupported => {
+                tracing::debug!(
+                    remote = %self.inner.cfg.remote_name,
+                    "WebDAV server has no COPY; files are streamed instead"
+                );
+                self.inner.copy_unsupported.store(true, Ordering::Relaxed);
+                return Ok(None);
             }
-        };
-
-        if let Some(entry) = reconciled {
-            return Ok(Some(entry));
+            CopyOutcome::Done => {}
         }
         if let Some(entry) = self.stat(&dst_bp).await? {
             return Ok(Some(entry));

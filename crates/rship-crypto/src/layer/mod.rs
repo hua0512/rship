@@ -1691,6 +1691,10 @@ impl StorageBackend for CryptoBackend {
         self.inner.defers_durable_writes()
     }
 
+    fn default_part_concurrency(&self) -> Option<usize> {
+        self.inner.default_part_concurrency()
+    }
+
     fn retry_quota(&self) -> Option<Arc<dyn rship_core::engine::RetryQuota>> {
         self.inner.retry_quota()
     }

@@ -78,10 +78,12 @@ Over a plain `http://` URL, Basic and Bearer credentials travel in clear text on
 ## Protocol Internals
 
 - **Nextcloud / OwnCloud Chunked Upload v2**: Files above `10 MiB` upload to `/remote.php/dav/uploads/<user>/<op_id>` in `10 MiB` default parts (up to `100 MiB` cap) and atomically `MOVE` to the destination path, so an interrupted transfer never leaves a partial file at the destination.
+- **Parallel chunks (Nextcloud)**: 4 chunks of a file upload at once; `--part-concurrency` changes this. More than 4 helps little: on a local Nextcloud 35, 8 chunks saved another 10 to 15% for one large file and nothing for several files at once. A resumed upload sends only the chunks the server lacks, and a chunk that arrives corrupt is sent again alone. OwnCloud receives one chunk at a time.
 - **Nextcloud's 10,000-chunk limit**: Nextcloud numbers chunks 1 to 10,000. rship keeps the `10 MiB` default when a file fits and otherwise grows the chunk size (up to `100 MiB`) until it does. A file larger than 10,000 × 100 MiB (about 976 GiB) is refused before anything is uploaded, as is an explicit `--chunk-size` too small to fit (the error names the minimum).
 - **Auto URL resolution**: Providing `https://host/remote.php/dav/files/alice[/subpath]` automatically resolves the matching `/remote.php/dav/uploads/alice` chunked upload root unless `--chunked-upload-root` is set.
 - **Corporate proxies & self-signed NAS certs**: Combine with global `--ca-cert ./nas-ca.pem` and `--proxy` flags cleanly.
 - **Large directories**: each directory's `PROPFIND` reply is parsed as it streams in, so memory does not grow with the directory and the 16 MiB control-response cap does not limit directory size.
+- **Server-side `COPY`**: used only within one account (same base URL and user name; with a bearer token or a login header, the same remote). Files between two accounts are downloaded and uploaded, because a server may show each account different files at one URL. The same happens on servers that do not support `COPY`.
 - **Encrypted vaults**: most WebDAV servers limit a name to 255 characters, so with filename encryption a `crypt` vault on WebDAV accepts names of at most 127 bytes and refuses longer ones up front (see [Client-Side Encryption](/guide/encryption)).
 
 ## Listing & Delete Safety

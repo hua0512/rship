@@ -2,6 +2,28 @@
 
 All notable changes to `rship` are documented in this file.
 
+## [Unreleased]
+
+### Upgrade notes
+
+- WebDAV remotes with a login are now identified by URL and account. State saved by earlier versions no longer matches them: unfinished uploads start again, and the first `sync` may transfer unchanged files once more.
+- rship no longer refuses overlapping paths when two WebDAV remotes use one URL with different accounts, because each account may have its own files. If both accounts see the same files, do not `move` or `sync` between overlapping paths.
+
+### Fixed
+
+- WebDAV: copying or moving between two accounts at one URL, as on Synology or InfiniCLOUD, could copy the destination account's file of the same name, and `move` then deleted the source. Such files are now downloaded and uploaded.
+- A server-side copy whose size differs from the source is an error on every backend, and `move` keeps the source.
+- WebDAV: files are downloaded and uploaded when the server does not support `COPY`, instead of failing.
+- WebDAV: a user name and password written into the remote's URL no longer appear in the state database, error messages or `Destination` headers. The warning about logins over plain `http://` now covers them.
+- Nextcloud: a file sent in chunks (over 10 MiB by default) no longer fails with `404` when its destination folder does not exist yet.
+- WebDAV: an upload into a directory that another program just removed creates it again instead of failing.
+
+### Changed
+
+- **Faster uploads of large files to Nextcloud.** rship sends 4 chunks of a file at once instead of one; `--part-concurrency` changes the number. Against a local Nextcloud 35, a 286 MiB file took 3.4 s instead of 7.6 s, and 4.5 s instead of 10.1 s with 50 ms of added latency. An interrupted upload sends only the chunks the server lacks, and a chunk that arrives corrupt is sent again alone. ownCloud still receives one chunk at a time.
+- **SDK:** `StorageBackend` has a new method with a default, `default_part_concurrency`. Backends that wrap another should forward it.
+- WebDAV sends fewer requests: none to create directories that the listing already showed, and one less for each new file copied on the server.
+
 ## [0.1.4] - 2026-12-23
 
 This release fixes bugs introduced in 0.1.3. Some of them could make `sync` delete good files, so upgrade from 0.1.3 before your next `sync`. The provider fixes were tested against mock servers that now follow the providers' documentation more closely, not against live accounts.

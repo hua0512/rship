@@ -53,7 +53,7 @@ A source path that does not exist is an error (exit code `3`) and nothing is cha
 
 - `--transfers <N>` *(default: `[defaults]` or `4`)* — Concurrent file workers.
 - `--adaptive` / `--no-adaptive` — Enable or explicitly disable Falcon dual-lane (`<= 1 MiB` small pipelined vs `> 1 MiB` large streaming) concurrency control.
-- `--part-concurrency <N>` *(default: `[defaults]` or `4`)* — Concurrent parts for parallel-multipart backends (S3, Azure Blob, Local).
+- `--part-concurrency <N>` *(default: `[defaults]` or `4`)* — Concurrent parts for parallel-multipart backends (S3, Azure Blob, Nextcloud, Local).
 - `--chunk-size <SIZE>` — Override protocol chunk size (`64M`, `128M`, `256K`).
 - `--max-buffer-mem <SIZE>` — Cap on the transfer buffer pool, cached and in-use buffers together (e.g. `8M`, `16M`). Other memory (HTTP clients, SQLite caches, key derivation) comes on top.
 - `--bwlimit <RATE>` — Sustained bandwidth cap or timetable (`10M`, `500K`, `"08:00,10M 23:00,off"`, `off`).

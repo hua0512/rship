@@ -232,6 +232,9 @@ impl StorageBackend for PregenIdBackend {
     fn retry_quota(&self) -> Option<Arc<dyn rship_core::engine::RetryQuota>> {
         Some(self.quota.clone())
     }
+    fn default_part_concurrency(&self) -> Option<usize> {
+        Some(3)
+    }
     async fn prepare_operation_id(&self, init: &UploadInit) -> Result<Option<NodeId>> {
         self.requested
             .lock()
@@ -296,6 +299,8 @@ async fn crypt_forwards_prepare_operation_id_with_encrypted_path() {
         .retry_quota()
         .expect("crypt must forward the inner retry quota");
     assert!(Arc::ptr_eq(&quota, &inner.quota));
+    // So is the number of parts it wants to receive at once.
+    assert_eq!(crypt.default_part_concurrency(), Some(3));
 }
 
 #[tokio::test]

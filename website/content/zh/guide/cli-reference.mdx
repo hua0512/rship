@@ -57,7 +57,7 @@ section: core
 
 - `--transfers <N>` *（默认读取 `[defaults]` 或 `4`）* — 文件级并发 worker 数量。
 - `--adaptive` / `--no-adaptive` — 启用或关闭 Falcon 双通道自适应并发控制器（`<= 1 MiB` 小文件与 `> 1 MiB` 大文件分通道独立调度）。
-- `--part-concurrency <N>` *（默认读取 `[defaults]` 或 `4`）* — 单个大文件的分片上传并发数（适用于 S3、Azure Blob、Local 等支持并行分片的后端）。
+- `--part-concurrency <N>` *（默认读取 `[defaults]` 或 `4`）* — 单个大文件的分片上传并发数（适用于 S3、Azure Blob、Nextcloud、Local 等支持并行分片的后端）。
 - `--chunk-size <SIZE>` — 覆盖协议分片大小（如 `64M`、`128M`、`256K`）。
 - `--max-buffer-mem <SIZE>` — 传输缓冲池的上限，已缓存与正在使用的缓冲合计计算（如 `8M`、`16M`）。其他内存（HTTP 客户端、SQLite 缓存、密钥派生）不计入其中。
 - `--bwlimit <RATE>` — 带宽上限或分时段限速表（如 `10M`、`500K`、`"08:00,10M 23:00,off"`、`off`）。

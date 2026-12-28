@@ -11,6 +11,8 @@ pub const DEFAULT_WEBDAV_SINGLE_SHOT_MAX: u64 = 10 * 1024 * 1024;
 pub const MAX_NEXTCLOUD_CHUNK_BYTES: u64 = 100 * 1024 * 1024;
 /// Nextcloud chunked upload v2 numbers chunks 1 to 10,000.
 pub const MAX_NEXTCLOUD_PARTS: u32 = 10_000;
+/// Chunks of one file sent to Nextcloud at once unless the user sets `--part-concurrency`.
+pub const DEFAULT_NEXTCLOUD_PART_CONCURRENCY: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebdavChunkNaming {
@@ -149,11 +151,17 @@ impl std::fmt::Debug for WebdavConfig {
             .collect();
         f.debug_struct("WebdavConfig")
             .field("remote_name", &self.remote_name)
-            .field("url", &self.url)
+            .field("url", &rship_transport::redact_url_for_dump(&self.url))
             .field("vendor", &self.vendor)
             .field("auth", &self.auth)
             .field("headers", &redacted_headers)
-            .field("chunked_upload_root", &self.chunked_upload_root)
+            .field(
+                "chunked_upload_root",
+                &self
+                    .chunked_upload_root
+                    .as_deref()
+                    .map(rship_transport::redact_url_for_dump),
+            )
             .field("single_shot_max_bytes", &self.single_shot_max_bytes)
             .field("default_chunk_size", &self.default_chunk_size)
             .field("max_retries", &self.max_retries)
@@ -247,9 +255,17 @@ impl WebdavConfig {
     }
 }
 
+/// Remove `user:password@` from `url`.
+pub(super) fn strip_userinfo(url: &mut Url) {
+    // These fail only for URLs without a host, which cannot carry credentials.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+}
+
 fn normalize_url_preserving_encoding(raw: &str) -> String {
     match Url::parse(raw) {
         Ok(mut parsed) => {
+            strip_userinfo(&mut parsed);
             parsed.set_query(None);
             parsed.set_fragment(None);
             parsed.as_str().trim_end_matches('/').to_string()

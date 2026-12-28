@@ -704,6 +704,14 @@ pub trait StorageBackend: Send + Sync {
         false
     }
 
+    /// How many parts of one file to upload at once when the user did not choose, for a
+    /// backend with [`crate::types::UploadTopology::ParallelParts`]. `None` (the default)
+    /// leaves it to the engine, which sends up to 8 parts of a large file to a network
+    /// destination. Wrappers must forward this to the backend they wrap.
+    fn default_part_concurrency(&self) -> Option<usize> {
+        None
+    }
+
     /// Shared retry budget for this backend's `(remote, principal)` scope, if it keeps one.
     ///
     /// The engine draws its own transfer-level retries from this quota when the run has

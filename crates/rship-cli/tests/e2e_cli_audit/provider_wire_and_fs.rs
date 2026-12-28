@@ -1723,7 +1723,7 @@ fn tier2_webdav_nextcloud_chunked_v2_headers_and_numeric_chunks() {
         11,
         "expected 11 chunk PUTs: {chunk_puts:?}"
     );
-    let chunk_names: Vec<&str> = chunk_puts
+    let mut chunk_names: Vec<&str> = chunk_puts
         .iter()
         .map(|r| {
             r.path
@@ -1733,6 +1733,8 @@ fn tier2_webdav_nextcloud_chunked_v2_headers_and_numeric_chunks() {
                 .unwrap_or("")
         })
         .collect();
+    // Chunks go up in parallel, so they arrive in any order.
+    chunk_names.sort_by_key(|n| n.parse::<u32>().unwrap_or(0));
     let expected_names: Vec<String> = (1..=11).map(|i| i.to_string()).collect();
     assert_eq!(
         chunk_names,

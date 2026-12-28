@@ -24,6 +24,7 @@ use rship_core::{Error, ErrorKind, Result, RetryClass};
 use rship_transport::{HttpTransport, LimiterScope, ScopedLimiter, parse_retry_after};
 use std::collections::HashSet;
 use std::future::Future;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::Duration;
 use url::Url;
@@ -35,8 +36,9 @@ use crate::common::http::{
 };
 use crate::common::lock_unpoisoned;
 use crate::webdav::config::{
-    DEFAULT_WEBDAV_CHUNK_SIZE, DEFAULT_WEBDAV_SINGLE_SHOT_MAX, MAX_NEXTCLOUD_CHUNK_BYTES,
-    MAX_NEXTCLOUD_PARTS, WebdavAuth, WebdavChunkNaming, WebdavConfig,
+    DEFAULT_NEXTCLOUD_PART_CONCURRENCY, DEFAULT_WEBDAV_CHUNK_SIZE, DEFAULT_WEBDAV_SINGLE_SHOT_MAX,
+    MAX_NEXTCLOUD_CHUNK_BYTES, MAX_NEXTCLOUD_PARTS, WebdavAuth, WebdavChunkNaming, WebdavConfig,
+    strip_userinfo,
 };
 use crate::webdav::xml::{
     DavPropItem, DavResponse, PROPFIND_ALL_BODY, parse_multistatus, parse_multistatus_responses,
@@ -44,6 +46,10 @@ use crate::webdav::xml::{
 };
 
 pub(super) const MAX_WEBDAV_REDIRECTS: usize = 5;
+
+/// Most directories `known_dirs` learns from listings, to bound its memory on huge trees.
+/// A directory left out costs one extra `MKCOL`.
+const MAX_LISTED_KNOWN_DIRS: usize = 65_536;
 
 pub(super) static METHOD_PROPFIND: LazyLock<Method> =
     LazyLock::new(|| Method::from_bytes(b"PROPFIND").expect("valid PROPFIND method"));
@@ -57,7 +63,10 @@ pub(super) static METHOD_MOVE: LazyLock<Method> =
 struct WebdavInner {
     cfg: WebdavConfig,
     base_url: String,
+    /// Percent-decoded path of `base_url`, without a trailing slash.
     base_path: String,
+    /// See [`endpoint_identity`].
+    identity: String,
     chunked_root: Option<String>,
     transport: HttpTransport,
     no_redirect_control: reqwest::Client,
@@ -67,7 +76,11 @@ struct WebdavInner {
     auth_header: Option<HeaderValue>,
     custom_headers: Vec<(HeaderName, HeaderValue)>,
     mkdir_lock: InProcessScopeLocker,
+    /// Collections that exist as far as this backend knows: created by it or seen in a
+    /// listing. Another program may have removed them since; a `409` evicts them.
     known_dirs: StdMutex<HashSet<String>>,
+    /// The server answered `COPY` with `405` or `501`: do not ask again.
+    copy_unsupported: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -101,6 +114,49 @@ fn plaintext_credentials_notice(cfg: &WebdavConfig, url: &Url) -> Option<Notice>
     })
 }
 
+/// Move `user:password@` out of `url` into `cfg.auth`, so that it reaches neither the
+/// journal, error messages nor `Destination` headers. Configured credentials win.
+fn take_url_credentials(cfg: &mut WebdavConfig, url: &mut Url) {
+    if url.username().is_empty() && url.password().is_none() {
+        return;
+    }
+    let configured = !matches!(cfg.auth, WebdavAuth::None)
+        || cfg
+            .headers
+            .iter()
+            .any(|(name, _)| name.trim().eq_ignore_ascii_case("authorization"));
+    if !configured {
+        cfg.auth = WebdavAuth::Basic {
+            username: percent_decode_path(url.username()),
+            password: percent_decode_path(url.password().unwrap_or_default()),
+        };
+    }
+    strip_userinfo(url);
+    cfg.url = url.to_string();
+}
+
+/// Endpoint identity: the base URL and the account.
+///
+/// Servers such as Synology or InfiniCLOUD serve each user their own files at one URL, so the
+/// URL alone would let a `COPY` read the destination account's file instead of the source's.
+/// Tokens and login headers name no user; the remote name stands in for one.
+fn endpoint_identity(cfg: &WebdavConfig, base_url: &str) -> String {
+    let segment = crate::common::http::percent_encode_segment;
+    let has_login_header = cfg.headers.iter().any(|(name, _)| {
+        let name = name.trim();
+        name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("cookie")
+    });
+    let account = match &cfg.auth {
+        WebdavAuth::Basic { username, .. } => format!("{}@", segment(username)),
+        WebdavAuth::Bearer { .. } => format!("bearer:{}@", segment(&cfg.remote_name)),
+        WebdavAuth::None if has_login_header => {
+            format!("headers:{}@", segment(&cfg.remote_name))
+        }
+        WebdavAuth::None => String::new(),
+    };
+    format!("webdav://{account}{base_url}")
+}
+
 /// Emit `notice` the first time `remote` produces it in this process.
 fn emit_notice_once_per_remote(notice: &Notice, remote: &str) {
     static NOTED: LazyLock<StdMutex<HashSet<String>>> =
@@ -111,14 +167,22 @@ fn emit_notice_once_per_remote(notice: &Notice, remote: &str) {
 }
 
 impl WebdavBackend {
-    pub fn new(cfg: WebdavConfig, transport: HttpTransport) -> Result<Self> {
+    pub fn new(mut cfg: WebdavConfig, transport: HttpTransport) -> Result<Self> {
         let raw_base = cfg.normalized_base_url();
-        let mut parsed = Url::parse(&raw_base)
-            .map_err(|e| Error::protocol(format!("invalid WebDAV URL `{raw_base}`: {e}")))?;
+        let mut parsed = Url::parse(&raw_base).map_err(|e| {
+            Error::protocol(format!(
+                "invalid WebDAV URL `{}`: {e}",
+                rship_transport::redact_url_for_dump(&raw_base)
+            ))
+        })?;
+        take_url_credentials(&mut cfg, &mut parsed);
         parsed.set_query(None);
         parsed.set_fragment(None);
         let base_url = parsed.as_str().trim_end_matches('/').to_string();
-        let base_path = parsed.path().trim_end_matches('/').to_string();
+        let base_path = percent_decode_path(parsed.path())
+            .trim_end_matches('/')
+            .to_string();
+        let identity = endpoint_identity(&cfg, &base_url);
         let chunked_root = cfg.resolve_chunked_upload_root();
         if let Some(notice) = plaintext_credentials_notice(&cfg, &parsed) {
             emit_notice_once_per_remote(&notice, &cfg.remote_name);
@@ -168,6 +232,7 @@ impl WebdavBackend {
                 cfg,
                 base_url,
                 base_path,
+                identity,
                 chunked_root,
                 transport,
                 no_redirect_control,
@@ -178,6 +243,7 @@ impl WebdavBackend {
                 custom_headers,
                 mkdir_lock: InProcessScopeLocker::default(),
                 known_dirs: StdMutex::new(HashSet::new()),
+                copy_unsupported: AtomicBool::new(false),
             }),
         })
     }
@@ -216,6 +282,34 @@ impl WebdavBackend {
         }
     }
 
+    /// Remember that a listing showed the collection `raw_rel`, so an upload into it does not
+    /// try to create it. Only for a name the server stores the way rship writes it: `MKCOL`
+    /// and `PUT` address the NFC spelling, which may be another collection.
+    fn note_listed_dir(&self, raw_rel: &str, rel: &RelPath) {
+        if rel.is_root() || raw_rel != rel.as_str() {
+            return;
+        }
+        let mut dirs = lock_unpoisoned(&self.inner.known_dirs);
+        if dirs.len() < MAX_LISTED_KNOWN_DIRS {
+            dirs.insert(raw_rel.to_string());
+        }
+    }
+
+    /// If `err` is a `409` (RFC 4918: an ancestor is missing) for a request that writes `dst`,
+    /// forget its ancestors. Returns whether they were believed to exist: the request is then
+    /// worth repeating, because the next attempt creates them.
+    fn forget_missing_parent(&self, err: &Error, dst: &RelPath) -> bool {
+        if err.kind != ErrorKind::PreconditionFailed || !err.message().contains("HTTP 409") {
+            return false;
+        }
+        let Some(parent) = dst.parent().filter(|p| !p.is_root()) else {
+            return false;
+        };
+        let known = lock_unpoisoned(&self.inner.known_dirs).contains(parent.as_str());
+        self.evict_known_dir_chain(&parent);
+        known
+    }
+
     fn evict_known_dir_chain(&self, rel: &RelPath) {
         let mut dirs = lock_unpoisoned(&self.inner.known_dirs);
         let target = rel.as_str();
@@ -245,8 +339,7 @@ impl WebdavBackend {
         };
         let decoded = percent_decode_path(&path_part);
         let decoded_trimmed = decoded.trim_end_matches('/');
-        let base_decoded = percent_decode_path(&self.inner.base_path);
-        let base_trimmed = base_decoded.trim_end_matches('/');
+        let base_trimmed = self.inner.base_path.as_str();
 
         let rel_raw = if base_trimmed.is_empty() {
             decoded_trimmed.trim_start_matches('/')
@@ -282,12 +375,10 @@ impl WebdavBackend {
         }
     }
     /// The configured base path, percent-decoded, for messages.
-    fn decoded_base_path(&self) -> String {
-        let decoded = percent_decode_path(&self.inner.base_path);
-        if decoded.is_empty() {
-            "/".to_string()
-        } else {
-            decoded
+    fn decoded_base_path(&self) -> &str {
+        match self.inner.base_path.as_str() {
+            "" => "/",
+            path => path,
         }
     }
 
@@ -309,6 +400,12 @@ impl WebdavBackend {
     #[doc(hidden)]
     pub fn apply_auth_header(&self, headers: &mut HeaderMap) {
         self.apply_auth(headers);
+    }
+
+    /// Whether uploads use Nextcloud's numbered chunks, which may arrive in any order.
+    fn numbers_chunks(&self) -> bool {
+        self.inner.chunked_root.is_some()
+            && self.inner.cfg.vendor.chunk_naming() == WebdavChunkNaming::NumericPart
     }
 
     fn control_retry_config(&self, long_timeout: bool) -> RetryPolicyConfig {
@@ -982,7 +1079,7 @@ impl StorageBackend for WebdavBackend {
     }
 
     fn endpoint_identity(&self) -> String {
-        format!("webdav://{}", self.inner.base_url)
+        self.inner.identity.clone()
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -1010,10 +1107,14 @@ impl StorageBackend for WebdavBackend {
             hashes: vec![],
             mtime_granularity: Duration::from_secs(1),
             can_set_mtime: self.inner.cfg.vendor.supports_oc_mtime(),
-            upload_topology: UploadTopology::Sequential,
-            chunk_alignment: if supports_chunked
-                && self.inner.cfg.vendor.chunk_naming() == WebdavChunkNaming::NumericPart
-            {
+            // Nextcloud takes numbered chunks in any order; ownCloud's byte ranges are sent
+            // one after another.
+            upload_topology: if self.numbers_chunks() {
+                UploadTopology::ParallelParts
+            } else {
+                UploadTopology::Sequential
+            },
+            chunk_alignment: if self.numbers_chunks() {
                 // Nextcloud numbers chunks 1..=10,000: the planner grows the chunk size for
                 // large files and rejects a file that cannot fit before uploading anything.
                 ChunkAlignment::MultipleOfMaxParts {
@@ -1042,6 +1143,11 @@ impl StorageBackend for WebdavBackend {
             default_write_qps: None,
             io_profile: rship_core::types::IoProfile::NETWORK,
         }
+    }
+
+    fn default_part_concurrency(&self) -> Option<usize> {
+        self.numbers_chunks()
+            .then_some(DEFAULT_NEXTCLOUD_PART_CONCURRENCY)
     }
 
     async fn stat(&self, path: &BackendPath) -> Result<Option<Entry>> {

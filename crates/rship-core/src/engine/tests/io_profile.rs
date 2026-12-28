@@ -20,6 +20,8 @@ struct SscDst {
     kind: &'static str,
     io: IoProfile,
     ssc_calls: AtomicU64,
+    /// Bytes missing from every server-side copy (the server copied another file).
+    ssc_short_by: u64,
 }
 
 #[async_trait]
@@ -88,10 +90,11 @@ impl StorageBackend for SscDst {
         init: &UploadInit,
     ) -> Result<Option<Entry>> {
         self.ssc_calls.fetch_add(1, Ordering::Relaxed);
-        let entry = Entry::file(init.dst_path.clone(), init.total_size, init.src_mtime_ns);
+        let size = init.total_size - self.ssc_short_by;
+        let entry = Entry::file(init.dst_path.clone(), size, init.src_mtime_ns);
         self.inner.insert_file(
             init.dst_path.as_str(),
-            vec![0u8; init.total_size as usize],
+            vec![0u8; size as usize],
             init.src_mtime_ns,
         );
         Ok(Some(entry))
@@ -106,6 +109,7 @@ async fn copy_one(kind: &'static str, io: IoProfile, bwlimit: bool) -> (RunRepor
         kind,
         io,
         ssc_calls: AtomicU64::new(0),
+        ssc_short_by: 0,
     });
     let engine = TransferEngine::new(
         src,
@@ -169,4 +173,37 @@ fn io_profile_presets() {
         IoProfile::NETWORK.with_local_seekable_reads(true),
         "the in-memory test backend reads through local seekable handles"
     );
+}
+
+/// A server-side copy of another size than the source is not that file: `move` must report it
+/// and keep the source. Stores without checksums give no other sign.
+#[tokio::test]
+async fn move_keeps_the_source_when_a_server_side_copy_has_another_size() {
+    let src = Arc::new(ChaosBackend::sequential_gdrive_like("src", 256 * 1024));
+    src.insert_file("a.bin", vec![1u8; 1024], 1_700_000_000_000_000_000);
+    let dst = Arc::new(SscDst {
+        inner: Arc::new(ChaosBackend::sequential_gdrive_like("dst", 256 * 1024)),
+        kind: "webdav",
+        io: IoProfile::NETWORK,
+        ssc_calls: AtomicU64::new(0),
+        ssc_short_by: 1,
+    });
+    let engine = TransferEngine::new(
+        src.clone(),
+        dst.clone(),
+        Arc::new(MemoryJournalStore::new()),
+        BufferPool::new(512 * 1024, 64 * 1024).unwrap(),
+        Arc::new(VirtualClock::new_instant_sleep(1_700_000_000)),
+        CancelFlag::new(),
+    );
+    let cfg = EngineConfig::new("job-short-copy", JobMode::Move, "src", "dst");
+    let rep = engine
+        .run(&cfg, Arc::new(MemorySyncIndex::new()))
+        .await
+        .unwrap();
+    assert!(!rep.is_success());
+    assert!(dst.ssc_calls.load(Ordering::Relaxed) > 0);
+    let path = |p: &str| BackendPath::from_rel(RelPath::parse(p).unwrap());
+    assert!(src.stat(&path("a.bin")).await.unwrap().is_some());
+    assert!(dst.stat(&path("a.bin")).await.unwrap().is_none());
 }

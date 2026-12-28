@@ -74,6 +74,14 @@ pub(crate) struct MockDavState {
     /// Answer `412` to every `DELETE` carrying `If-Match` (a server whose `If-Match` never
     /// matches its own `PROPFIND` ETags).
     pub(crate) if_match_always_fails: bool,
+    /// Hold every `PUT` this long, and those whose last path segment is listed in
+    /// `slow_puts` for that long instead.
+    pub(crate) put_delay: std::time::Duration,
+    pub(crate) slow_puts: BTreeMap<String, std::time::Duration>,
+    /// Answer a `PUT` whose last path segment is listed with this status.
+    pub(crate) refused_puts: BTreeMap<String, StatusCode>,
+    pub(crate) puts_in_flight: usize,
+    pub(crate) most_puts_in_flight: usize,
 }
 
 fn format_http_date(secs: i64) -> String {
@@ -341,6 +349,24 @@ pub(crate) async fn handle_dav(
         None
     };
 
+    if op_name == "PUT" {
+        let name = path.rsplit('/').next().unwrap_or_default().to_string();
+        let (delay, refused) = {
+            let mut g = st.lock().unwrap();
+            g.puts_in_flight += 1;
+            g.most_puts_in_flight = g.most_puts_in_flight.max(g.puts_in_flight);
+            let delay = g.slow_puts.get(&name).copied().unwrap_or(g.put_delay);
+            (delay, g.refused_puts.get(&name).copied())
+        };
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        st.lock().unwrap().puts_in_flight -= 1;
+        if let Some(status) = refused {
+            return status.into_response();
+        }
+    }
+
     let normal_resp = {
         let mut g = st.lock().unwrap();
 
@@ -472,6 +498,19 @@ pub(crate) async fn handle_dav(
                                     );
                                 }
                             }
+                            if g.x_hash_supported && path.contains("/uploads/alice/") {
+                                // Nextcloud lists the future result next to the chunks.
+                                let chunks = g.files.iter().filter(|(f, _)| f.starts_with(&prefix));
+                                let sum = chunks.map(|(_, data)| data.len()).sum();
+                                push_item(
+                                    &mut xml,
+                                    &format!("{prefix}.file"),
+                                    false,
+                                    sum,
+                                    None,
+                                    None,
+                                );
+                            }
                             if let Some(extras) = g.extra_propfind_entries.get(&path) {
                                 for (href, is_col, len) in extras {
                                     let etag = (!g.omit_etag).then_some("\"extra\"");
@@ -531,6 +570,15 @@ pub(crate) async fn handle_dav(
                     && !g.dirs.contains(parent)
                 {
                     StatusCode::CONFLICT.into_response()
+                } else if g.x_hash_supported
+                    && path.contains("/uploads/")
+                    && let Some(dst) = header_str(&headers, "destination")
+                    && let dst = decode_path(url::Url::parse(&dst).unwrap().path())
+                    && let Some((parent, _)) = dst.rsplit_once('/')
+                    && !g.dirs.contains(parent)
+                {
+                    // Nextcloud resolves the folder of `Destination` for every chunk.
+                    StatusCode::NOT_FOUND.into_response()
                 } else {
                     // Auto-register parent dir if missing unless `enforce_parent_dir_on_put` is enabled.
                     if let Some((parent, _)) = path.rsplit_once('/') {
@@ -570,10 +618,15 @@ pub(crate) async fn handle_dav(
                     let hash_md5 = (g.x_hash_supported
                         && x_hash.is_some_and(|h| h.eq_ignore_ascii_case("md5")))
                     .then(|| md5_hex(&data));
-                    g.files.insert(path.clone(), data);
+                    let is_new = g.files.insert(path.clone(), data).is_none();
                     g.bump_etag(&path);
                     let etag = g.etag_of(&path);
-                    let mut resp = (StatusCode::CREATED, [("etag", etag)]).into_response();
+                    let mut resp = if is_new && g.x_hash_supported && path.contains("/uploads/") {
+                        // Nextcloud sends no ETag for a new chunk, only for a rewritten one.
+                        StatusCode::CREATED.into_response()
+                    } else {
+                        (StatusCode::CREATED, [("etag", etag)]).into_response()
+                    };
                     if accepted_oc_mtime {
                         resp.headers_mut()
                             .insert("x-oc-mtime", "accepted".parse().unwrap());
@@ -758,6 +811,15 @@ pub(crate) async fn handle_dav(
                         let mut assembled = Vec::new();
                         for (_, data) in chunks {
                             assembled.extend_from_slice(&data);
+                        }
+                        if let Some(total) = header_str(&headers, "oc-total-length")
+                            && total != assembled.len().to_string()
+                        {
+                            let msg = format!(
+                                "Chunks on server do not sum up to {total} but to {} bytes",
+                                assembled.len()
+                            );
+                            return (StatusCode::BAD_REQUEST, msg).into_response();
                         }
                         let oc_checksum = header_str(&headers, "oc-checksum");
                         g.checksum_headers_seen

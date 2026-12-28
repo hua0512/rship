@@ -31,7 +31,7 @@ use rship_core::path::RelPath;
 use rship_core::source::{ByteStream, DataSource, RemoteRangeReadable};
 use rship_core::state::{DstPrecondition, OperationRecord};
 use rship_core::types::{ByteRange, Checksum, Entry, EntryKind, HashKind, raw_path_override};
-use rship_core::{Error, ErrorKind, Result};
+use rship_core::{Error, Result, RetryClass};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -126,6 +126,16 @@ fn is_checksum_rejection(status: StatusCode, body: &[u8]) -> bool {
         && String::from_utf8_lossy(body)
             .to_ascii_lowercase()
             .contains("checksum")
+}
+
+/// Identity of a stored Nextcloud chunk in the engine's manifest of acknowledged parts.
+///
+/// Nextcloud sends no `ETag` for a newly created chunk, and rewriting a chunk can keep its
+/// `ETag`, so the length is what a later listing can be compared with. That is enough: only
+/// this session writes to its directory, and a chunk enters the manifest only after its
+/// `PUT` succeeded and any `X-Hash-MD5` in the answer matched.
+fn chunk_identity(len: u64) -> String {
+    format!("len:{len}")
 }
 
 fn default_unknown_pre_op() -> PreOpState {
@@ -382,12 +392,6 @@ impl WebdavBackend {
         let resp_body = self.inner.transport.read_data_body(resp).await?;
 
         if !status.is_success() {
-            if status == StatusCode::CONFLICT
-                && let Some(dst) = params.dst_path
-                && let Some(parent) = dst.parent()
-            {
-                self.evict_known_dir_chain(&parent);
-            }
             if let Some((kind, expected_hex)) = source_checksum
                 && is_checksum_rejection(status, &resp_body)
             {
@@ -399,13 +403,19 @@ impl WebdavBackend {
                     "server-computed value",
                 ));
             }
-            let err = classify_dav_status(
+            let mut err = classify_dav_status(
                 params.context,
                 status,
                 &resp_headers,
                 &resp_body,
                 params.is_upload_session,
             );
+            if let Some(dst) = params.dst_path
+                && self.forget_missing_parent(&err, dst)
+            {
+                // The body is spent, so the engine has to send it again.
+                err.retry = RetryClass::Retryable;
+            }
             if err.is_throttled() {
                 self.inner.data_limiter.record_throttle_with_cooldown(
                     err.retry_after,
@@ -430,12 +440,12 @@ impl WebdavBackend {
                         .delete_reconciled("DELETE(corrupt chunked-v2 chunk)", params.url)
                         .await;
                 }
-                return Err(checksum_mismatch_error(
-                    params.context,
-                    "MD5",
-                    &streamed,
-                    &server,
-                ));
+                let mut err = checksum_mismatch_error(params.context, "MD5", &streamed, &server);
+                if params.is_upload_session && self.numbers_chunks() {
+                    // Chunks are independent, so only this one has to be sent again.
+                    err.retry = RetryClass::Retryable;
+                }
+                return Err(err);
             }
             (Some(_), None) => {
                 tracing::debug!(
@@ -574,6 +584,9 @@ impl WebdavBackend {
             known => known,
         };
 
+        // Nextcloud looks up the folder of `Destination` on every chunk `PUT`.
+        self.ensure_parent_dirs(&init.dst_path).await?;
+
         let mut mkcol_headers = HeaderMap::new();
         mkcol_headers.insert(
             HeaderName::from_static("destination"),
@@ -628,45 +641,47 @@ impl WebdavBackend {
             return Ok(UploadProgress::Expired);
         };
 
-        let meta_total_size = serde_json::from_str::<WebdavSessionMeta>(&op.backend_meta)
-            .map(|m| m.total_size)
-            .unwrap_or(op.src_version.size);
-        let total_size = meta_total_size.max(op.src_version.size);
-
-        // Support both Nextcloud Chunking v2 numeric part names (`1..=10000`) and
-        // ownCloud byte-range names (`{start:016}-{end_exclusive:016}`). Zero-byte chunk
-        // files (`content_length == 0`) are always rejected.
-        let mut ranges: HashMap<u64, u64> = HashMap::new();
-        for item in items {
+        // Zero-byte chunk files are always rejected.
+        let chunks = items.iter().filter_map(|item| {
             if !item.has_resource_type || item.is_collection || item.content_length == 0 {
-                continue;
+                return None;
             }
-            let name = item
-                .href
-                .trim_end_matches('/')
-                .rsplit('/')
-                .next()
-                .unwrap_or("");
+            let name = item.href.trim_end_matches('/').rsplit('/').next()?;
+            Some((name, item.content_length))
+        });
+
+        if self.numbers_chunks() {
+            // Chunks arrive in any order: report each one, and let the engine keep those its
+            // own manifest says were acknowledged. Nextcloud also lists the future result as
+            // `.file`, which is not a chunk.
+            let mut parts: Vec<CompletedPart> = chunks
+                .filter_map(|(name, length)| {
+                    let part_number = name.parse::<u32>().ok()?;
+                    (1..=MAX_NEXTCLOUD_PARTS)
+                        .contains(&part_number)
+                        .then(|| CompletedPart {
+                            part_number,
+                            offset: u64::from(part_number - 1)
+                                .saturating_mul(op.planned_chunk_size),
+                            length,
+                            etag: chunk_identity(length),
+                            checksum: None,
+                        })
+                })
+                .collect();
+            parts.sort_unstable_by_key(|p| p.part_number);
+            return Ok(UploadProgress::CompletedParts(parts));
+        }
+
+        // ownCloud names chunks by byte range: `{start:016}-{end_exclusive:016}`.
+        let mut ranges: HashMap<u64, u64> = HashMap::new();
+        for (name, length) in chunks {
             if let Some((start_s, end_s)) = name.split_once('-')
                 && let (Ok(start), Ok(end)) = (start_s.parse::<u64>(), end_s.parse::<u64>())
                 && end > start
-                && item.content_length == end - start
+                && length == end - start
             {
                 ranges.insert(start, end);
-            } else if let Ok(part_num) = name.parse::<u32>()
-                && (1..=MAX_NEXTCLOUD_PARTS).contains(&part_num)
-                && op.planned_chunk_size > 0
-                && total_size > 0
-            {
-                let start = u64::from(part_num - 1).saturating_mul(op.planned_chunk_size);
-                if start < total_size {
-                    let expected_len = op.planned_chunk_size.min(total_size - start);
-                    if item.content_length == expected_len
-                        || start.saturating_add(item.content_length) == total_size
-                    {
-                        ranges.insert(start, start.saturating_add(item.content_length));
-                    }
-                }
             }
         }
 
@@ -744,11 +759,24 @@ impl WebdavBackend {
                 },
                 chunk.body,
             )
-            .await?;
-        let etag = resp_headers
-            .get(http::header::ETAG)
-            .and_then(|v| v.to_str().ok())
-            .map(ToOwned::to_owned);
+            .await
+            .inspect_err(|err| {
+                // The session or the destination folder is gone. The engine opens a new
+                // session, which has to create the folder again.
+                if err.retry == RetryClass::SessionExpired
+                    && let Some(parent) = op.dst_nfc_path.parent()
+                {
+                    self.evict_known_dir_chain(&parent);
+                }
+            })?;
+        let etag = if self.numbers_chunks() {
+            Some(chunk_identity(chunk.len))
+        } else {
+            resp_headers
+                .get(http::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned)
+        };
         Ok(ChunkAck {
             next_offset: Some(end_exclusive),
             etag,
@@ -762,6 +790,16 @@ impl WebdavBackend {
         op: &OperationRecord,
         _parts: &[CompletedPart],
     ) -> Result<Entry> {
+        match self.assemble_once(op).await {
+            Err(err) if self.forget_missing_parent(&err, &op.dst_nfc_path) => {
+                self.assemble_once(op).await
+            }
+            other => other,
+        }
+    }
+
+    /// One `MOVE` of the uploaded chunks to the destination.
+    async fn assemble_once(&self, op: &OperationRecord) -> Result<Entry> {
         let meta: WebdavSessionMeta = serde_json::from_str(&op.backend_meta)
             .map_err(|e| Error::protocol(format!("decode WebDAV session meta: {e}")))?;
         self.ensure_parent_dirs(&op.dst_nfc_path).await?;
@@ -815,7 +853,7 @@ impl WebdavBackend {
         let dst_bp = BackendPath::new(&op.dst_raw_path, op.dst_nfc_path.clone(), None);
         let pre_op = Self::resolve_pre_op(op, Some(&meta));
 
-        let outcome_res = self
+        let outcome = self
             .execute_reconcile_control(
                 "MOVE(chunked-v2-assemble)",
                 &assemble_url,
@@ -884,20 +922,7 @@ impl WebdavBackend {
                     }
                 },
             )
-            .await;
-
-        let outcome = match outcome_res {
-            Ok(v) => v,
-            Err(err) => {
-                if err.kind == ErrorKind::PreconditionFailed
-                    && err.message().contains("HTTP 409")
-                    && let Some(parent) = op.dst_nfc_path.parent()
-                {
-                    self.evict_known_dir_chain(&parent);
-                }
-                return Err(err);
-            }
-        };
+            .await?;
 
         match outcome {
             MoveAssembleOutcome::Reconciled(entry) => Ok(entry),
@@ -1021,6 +1046,7 @@ impl WebdavBackend {
 mod tests {
     use super::*;
     use crate::common::StreamingDigest as _;
+    use rship_core::ErrorKind;
 
     #[test]
     fn streaming_sha1_matches_rfc3174_vectors() {

@@ -364,7 +364,7 @@ async fn webdav_c6_mkcol_reconciles_commit_then_503_and_reset_without_405_failur
     // 1. begin_upload MKCOL with CommitThenError(503) — pre-fix blindly retried and failed with HTTP 405!
     let init1 = UploadInit {
         op_id: "op-mkcol-503".into(),
-        dst_path: RelPath::parse("mkcol/f1.bin").unwrap(),
+        dst_path: RelPath::parse("f1.bin").unwrap(),
         existing_node_id: None,
         pregenerated_id: None,
         total_size: 1024,
@@ -1287,11 +1287,13 @@ async fn webdav_c3_nextcloud_chunk_put_verifies_x_hash_md5_and_drops_corrupt_chu
         "got: {err:?}"
     );
 
+    assert!(err.is_integrity() && err.is_retryable(), "{err:?}");
+
     // The corrupt chunk was removed, so recovery does not count it as uploaded.
-    match backend.query_upload(&op).await.unwrap() {
-        rship_core::backend::UploadProgress::SequentialOffset(off) => assert_eq!(off, 0),
-        other => panic!("unexpected progress: {other:?}"),
-    }
+    assert_eq!(
+        backend.query_upload(&op).await.unwrap(),
+        rship_core::backend::UploadProgress::CompletedParts(vec![])
+    );
 }
 
 #[tokio::test]

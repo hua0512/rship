@@ -885,6 +885,11 @@ async fn open_shared_part_source(
 /// How many parts of this file upload at once.
 fn part_concurrency(ctx: &TransferCtx<'_>, total_parts: u32) -> usize {
     let cfg = ctx.cfg;
+    if cfg.part_concurrency == 4
+        && let Some(n) = ctx.dst.default_part_concurrency()
+    {
+        return n.max(1);
+    }
     let (src_io, dst_io) = (ctx.src_caps.io_profile, ctx.dst.capabilities().io_profile);
     let is_local_dst = dst_io.local_disk_backed;
     let is_local_crypt_pair = is_local_dst

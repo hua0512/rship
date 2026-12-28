@@ -78,10 +78,12 @@ rship auth webdav alist \
 ## 协议细节
 
 - **Nextcloud / OwnCloud Chunked Upload v2**：超过 `10 MiB` 的文件默认按 `10 MiB` 分片（上限 `100 MiB`）写入 `/remote.php/dav/uploads/<user>/<op_id>`，全部上传完再执行原子 `MOVE` 提交到最终位置，传输中断时不会在目标位置留下残缺文件。
+- **并行分片（Nextcloud）**：单个文件同时上传 4 个分片，可用 `--part-concurrency` 调整。超过 4 个收益很小：在本地 Nextcloud 35 上，8 个分片上传单个大文件只再快 10% 到 15%，同时上传多个文件时则没有提升。续传时只发送服务器缺少的分片；某个分片损坏时只重传该分片。OwnCloud 仍逐个接收分片。
 - **Nextcloud 的 10,000 分片上限**：Nextcloud 的分片编号为 1 到 10,000。文件能放下时 rship 保持默认的 `10 MiB` 分片，否则逐步增大分片（最大 `100 MiB`）直到放得下。超过 10,000 × 100 MiB（约 976 GiB）的文件会在上传前被拒绝；显式指定的 `--chunk-size` 过小、无法放下时同样会被拒绝（错误信息会给出最小值）。
 - **自动推导上传目录**：当 `--url` 形如 `https://host/remote.php/dav/files/alice[/subpath]` 且未手填 `--chunked-upload-root` 时，会自动推导出对应的 `/remote.php/dav/uploads/alice`。
 - **企业代理与 NAS 自签证书**：直接搭配全局参数 `--ca-cert ./nas-ca.pem` 与 `--proxy` 使用即可。
 - **大目录**：每个目录的 `PROPFIND` 响应边接收边解析，内存不会随目录大小增长，16 MiB 的控制面响应上限也不再限制目录规模。
+- **服务端 `COPY`**：仅在同一账号内使用（基础 URL 与用户名都相同；使用 Bearer 令牌或登录请求头时，须为同一远端）。不同账号之间的文件会先下载再上传，因为同一 URL 下服务器可能向每个账号展示不同的文件。服务器不支持 `COPY` 时也是如此。
 - **加密库**：大多数 WebDAV 服务器的名称上限为 255 个字符，因此开启文件名加密后，WebDAV 上的 `crypt` 加密库只接受不超过 127 字节的名称，更长的名称会被直接拒绝（详见[客户端加密](/guide/encryption)）。
 
 <span id="listing--delete-safety" className="block scroll-mt-24" aria-hidden="true" />

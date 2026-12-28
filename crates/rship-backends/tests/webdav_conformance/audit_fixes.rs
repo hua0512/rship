@@ -461,8 +461,8 @@ async fn webdav_p0_query_upload_rejects_zero_byte_chunks() {
 
     assert_eq!(
         backend.query_upload(&op).await.unwrap(),
-        UploadProgress::SequentialOffset(0),
-        "0-byte chunk files must NEVER advance confirmed offset"
+        UploadProgress::CompletedParts(vec![]),
+        "0-byte chunk files must never count as uploaded"
     );
 }
 
@@ -509,7 +509,7 @@ async fn webdav_p0_trailing_slash_strict_nginx_and_no_301_get_downgrade() {
     let op = make_op(&backend, &init, &sess);
     assert_eq!(
         backend.query_upload(&op).await.unwrap(),
-        UploadProgress::SequentialOffset(0)
+        UploadProgress::CompletedParts(vec![])
     );
     backend.abort_upload(&op).await.unwrap();
 
@@ -730,10 +730,12 @@ async fn webdav_p0_nextcloud_chunking_v2_headers_and_11_numeric_parts() {
             .await
             .unwrap();
         if part == 5 {
-            assert_eq!(
-                backend.query_upload(&op).await.unwrap(),
-                UploadProgress::SequentialOffset(5 * chunk_size)
-            );
+            let UploadProgress::CompletedParts(parts) = backend.query_upload(&op).await.unwrap()
+            else {
+                panic!("Nextcloud reports the chunks it holds");
+            };
+            let held: Vec<_> = parts.iter().map(|p| (p.part_number, p.length)).collect();
+            assert_eq!(held, (1..=5).map(|n| (n, chunk_size)).collect::<Vec<_>>());
         }
     }
 

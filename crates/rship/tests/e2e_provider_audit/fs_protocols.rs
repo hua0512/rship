@@ -1292,7 +1292,12 @@ async fn tier1_webdav_nextcloud_chunked_v2_upload_and_query_resume() {
     assert_eq!(ack1.next_offset, Some(c1.len() as u64));
 
     let prog = backend.query_upload(&op).await.expect("query_upload");
-    assert_eq!(prog, UploadProgress::SequentialOffset(c1.len() as u64));
+    let UploadProgress::CompletedParts(held) = prog else {
+        panic!("Nextcloud reports the chunks it holds: {prog:?}");
+    };
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!((held[0].part_number, held[0].length), (1, c1.len() as u64));
+    assert_eq!(Some(&held[0].etag), ack1.etag.as_ref());
     op.confirmed_offset = c1.len() as u64;
 
     let ack2 = backend
@@ -1873,7 +1878,7 @@ async fn tier2_webdav_query_upload_ignores_zero_byte_chunks() {
     );
     assert_eq!(
         nc.query_upload(&op_nc).await.unwrap(),
-        UploadProgress::SequentialOffset(0)
+        UploadProgress::CompletedParts(vec![])
     );
 
     // ownCloud byte-range `0000000000000000-0000000000008192` with 0 bytes
@@ -2116,14 +2121,23 @@ async fn tier2_webdav_percent_encoded_destination_nfd_bfs_and_nfd_rename() {
     assert!(!copy_dest.contains(' '));
 }
 
+/// The numbers of the chunks a Nextcloud session reports.
+#[cfg(feature = "webdav")]
+fn held_chunks(progress: rship::core::backend::UploadProgress) -> Vec<u32> {
+    match progress {
+        rship::core::backend::UploadProgress::CompletedParts(parts) => {
+            parts.iter().map(|p| p.part_number).collect()
+        }
+        other => panic!("Nextcloud reports the chunks it holds: {other:?}"),
+    }
+}
+
 #[cfg(feature = "webdav")]
 #[tokio::test]
 async fn tier2_webdav_nextcloud_v2_numeric_parts_11_headers_and_ocis_root() {
     use rship::backends::webdav::{WebdavAuth, WebdavConfig, WebdavVendor};
     use rship::core::ErrorKind;
-    use rship::core::backend::{
-        BackendPath, ChunkUpload, CompletedPart, StorageBackend, UploadProgress,
-    };
+    use rship::core::backend::{BackendPath, ChunkUpload, CompletedPart, StorageBackend};
     use rship::core::path::RelPath;
     use rship::core::state::DstPrecondition;
     use webdav_helpers::*;
@@ -2205,14 +2219,14 @@ async fn tier2_webdav_nextcloud_v2_numeric_parts_11_headers_and_ocis_root() {
         });
         if part_num == 10 {
             assert_eq!(
-                backend.query_upload(&op).await.unwrap(),
-                UploadProgress::SequentialOffset((10 * chunk_size) as u64)
+                held_chunks(backend.query_upload(&op).await.unwrap()),
+                (1..=10).collect::<Vec<_>>()
             );
         }
     }
     assert_eq!(
-        backend.query_upload(&op).await.unwrap(),
-        UploadProgress::SequentialOffset(total_size as u64)
+        held_chunks(backend.query_upload(&op).await.unwrap()),
+        (1..=11).collect::<Vec<_>>()
     );
 
     let entry = backend
