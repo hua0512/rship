@@ -22,6 +22,7 @@ All notable changes to `rship` are documented in this file.
 
 - **Faster uploads of large files to Nextcloud.** rship sends 4 chunks of a file at once instead of one; `--part-concurrency` changes the number. Against a local Nextcloud 35, a 286 MiB file took 3.4 s instead of 7.6 s, and 4.5 s instead of 10.1 s with 50 ms of added latency. An interrupted upload sends only the chunks the server lacks, and a chunk that arrives corrupt is sent again alone. ownCloud still receives one chunk at a time.
 - **SDK:** `StorageBackend` has a new method with a default, `default_part_concurrency`. Backends that wrap another should forward it.
+- Updated `zbus` to 5.19.1, which fixes a security problem (RUSTSEC-2026-0724) in how the Linux keyring support reads D-Bus messages.
 - WebDAV sends fewer requests: none to create directories that the listing already showed, and one less for each new file copied on the server.
 
 ## [0.1.4] - 2026-12-23
